@@ -1,0 +1,10 @@
+/target/
+/evidence/
+/release/
+*.partial
+*.tmp
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example

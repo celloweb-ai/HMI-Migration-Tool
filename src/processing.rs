@@ -1,0 +1,352 @@
+use crate::model::{BoxN, Kind, Page, Settings};
+use image::{
+    imageops::{self, FilterType},
+    DynamicImage, Rgb, RgbImage,
+};
+
+pub fn crop(img: &DynamicImage, b: BoxN) -> DynamicImage {
+    let x = (b.x * img.width() as f32)
+        .round()
+        .clamp(0., (img.width() - 1) as f32) as u32;
+    let y = (b.y * img.height() as f32)
+        .round()
+        .clamp(0., (img.height() - 1) as f32) as u32;
+    let w = (b.w * img.width() as f32).round().max(1.) as u32;
+    let h = (b.h * img.height() as f32).round().max(1.) as u32;
+    img.crop_imm(x, y, w.min(img.width() - x), h.min(img.height() - y))
+}
+pub fn dominant(img: &RgbImage) -> [u8; 3] {
+    let mut bins = vec![0u32; 32768];
+    let stride = ((img.width() as u64 * img.height() as u64 / 100000).max(1)) as usize;
+    for p in img.pixels().step_by(stride) {
+        let i = ((p[0] as usize >> 3) << 10) | ((p[1] as usize >> 3) << 5) | (p[2] as usize >> 3);
+        bins[i] += 1;
+    }
+    let i = bins
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, v)| *v)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    [
+        (((i >> 10) & 31) * 8 + 4) as u8,
+        (((i >> 5) & 31) * 8 + 4) as u8,
+        ((i & 31) * 8 + 4) as u8,
+    ]
+}
+pub fn auto_crop(img: &DynamicImage) -> BoxN {
+    let small = img.thumbnail(1000, 1000).to_rgb8();
+    let (w, h) = small.dimensions();
+    if w < 20 || h < 20 {
+        return BoxN::default();
+    }
+    // Find the broadest sustained non-white block, rather than isolated page text.
+    let rows: Vec<_> = (0..h)
+        .map(|y| {
+            (0..w)
+                .filter(|&x| {
+                    let p = small.get_pixel(x, y);
+                    p[0].min(p[1]).min(p[2]) < 220
+                })
+                .count() as f32
+                / w as f32
+        })
+        .collect();
+    let mut best = (0, 0);
+    let mut begin = None;
+    for y in 0..=h {
+        if y < h && rows[y as usize] > 0.35 {
+            if begin.is_none() {
+                begin = Some(y);
+            }
+        } else if let Some(s) = begin.take() {
+            if y - s > best.1 - best.0 {
+                best = (s, y);
+            }
+        }
+    }
+    if best.1 - best.0 < h / 6 {
+        return BoxN::default();
+    }
+    let mut left = w;
+    let mut right = 0;
+    for x in 0..w {
+        let hits = (best.0..best.1)
+            .filter(|&y| {
+                let p = small.get_pixel(x, y);
+                p[0].min(p[1]).min(p[2]) < 220
+            })
+            .count();
+        if hits as f32 / (best.1 - best.0) as f32 > 0.3 {
+            left = left.min(x);
+            right = right.max(x);
+        }
+    }
+    if right <= left || right - left < w / 4 {
+        return BoxN::default();
+    }
+    let pad = 2;
+    let x = left.saturating_sub(pad);
+    let y = best.0.saturating_sub(pad);
+    let r = (right + pad + 1).min(w);
+    let b = (best.1 + pad).min(h);
+    BoxN {
+        x: x as f32 / w as f32,
+        y: y as f32 / h as f32,
+        w: (r - x) as f32 / w as f32,
+        h: (b - y) as f32 / h as f32,
+    }
+}
+fn distance(a: [u8; 3], b: [u8; 3]) -> i32 {
+    (0..3)
+        .map(|i| (a[i] as i32 - b[i] as i32).abs())
+        .max()
+        .unwrap()
+}
+
+pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbImage {
+    let mut img = crop(original, page.crop).to_rgb8();
+    let old = dominant(&img);
+    let bg = settings.background.unwrap_or(old);
+    let (w, h) = img.dimensions();
+    if settings.background.is_some() {
+        for p in img.pixels_mut() {
+            if distance(p.0, old) < 32 {
+                *p = Rgb(bg);
+            } else if settings.contrast
+                && old[0] > 128
+                && bg[0] < 100
+                && (p[0] as i16 - p[1] as i16).abs() < 16
+                && (p[1] as i16 - p[2] as i16).abs() < 16
+                && p[0] < 130
+            {
+                let v = 235u8.saturating_sub(p[0] / 3);
+                *p = Rgb([v, v, v]);
+            }
+        }
+    }
+    let protected: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect)
+        .map(|r| r.rect.local(page.crop))
+        .collect();
+    for region in &page.regions {
+        if region.kind != Kind::Value && !(region.kind == Kind::Unit && !settings.keep_units) {
+            continue;
+        }
+        let r = region.rect.local(page.crop);
+        let x0 = (r.x * w as f32 - 1.).floor().clamp(0., w as f32) as u32;
+        let y0 = (r.y * h as f32 - 1.).floor().clamp(0., h as f32) as u32;
+        let x1 = ((r.x + r.w) * w as f32 + 1.).ceil().clamp(0., w as f32) as u32;
+        let y1 = ((r.y + r.h) * h as f32 + 1.).ceil().clamp(0., h as f32) as u32;
+        let fill = if settings.background.is_some() {
+            bg
+        } else {
+            local_background(&img, x0, y0, x1, y1, old)
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if !protected
+                    .iter()
+                    .any(|b| b.contains(x as f32 / w as f32, y as f32 / h as f32))
+                {
+                    img.put_pixel(x, y, Rgb(fill));
+                }
+            }
+        }
+    }
+    if settings.denoise {
+        img = median(&img);
+    }
+    if settings.deskew && page.angle.abs() > 0.05 {
+        img = rotate(&img, -page.angle, bg);
+    }
+    img
+}
+fn local_background(
+    img: &RgbImage,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    fallback: [u8; 3],
+) -> [u8; 3] {
+    let mut values = vec![];
+    for x in x0.saturating_sub(2)..(x1 + 2).min(img.width()) {
+        for y in [y0.saturating_sub(2), (y1 + 1).min(img.height() - 1)] {
+            values.push(img.get_pixel(x, y).0);
+        }
+    }
+    for y in y0..y1 {
+        for x in [x0.saturating_sub(2), (x1 + 1).min(img.width() - 1)] {
+            values.push(img.get_pixel(x, y).0);
+        }
+    }
+    if values.is_empty() {
+        return fallback;
+    }
+    let mut out = [0; 3];
+    for c in 0..3 {
+        values.sort_unstable_by_key(|p| p[c]);
+        out[c] = values[values.len() / 2][c];
+    }
+    out
+}
+fn median(img: &RgbImage) -> RgbImage {
+    let mut out = img.clone();
+    if img.width() < 3 || img.height() < 3 {
+        return out;
+    }
+    for y in 1..img.height() - 1 {
+        for x in 1..img.width() - 1 {
+            let mut p = [0; 3];
+            for c in 0..3 {
+                let mut a = [0; 9];
+                let mut i = 0;
+                for yy in y - 1..=y + 1 {
+                    for xx in x - 1..=x + 1 {
+                        a[i] = img.get_pixel(xx, yy)[c];
+                        i += 1;
+                    }
+                }
+                a.sort_unstable();
+                p[c] = a[4];
+            }
+            out.put_pixel(x, y, Rgb(p));
+        }
+    }
+    out
+}
+pub fn rotate(img: &RgbImage, degrees: f32, bg: [u8; 3]) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let mut out = RgbImage::from_pixel(w, h, Rgb(bg));
+    let a = degrees.to_radians();
+    let (s, c) = a.sin_cos();
+    let cx = w as f32 / 2.;
+    let cy = h as f32 / 2.;
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let sx = c * dx + s * dy + cx;
+            let sy = -s * dx + c * dy + cy;
+            if sx >= 0. && sy >= 0. && sx < (w - 1) as f32 && sy < (h - 1) as f32 {
+                let ix = sx as u32;
+                let iy = sy as u32;
+                let fx = sx - ix as f32;
+                let fy = sy - iy as f32;
+                let mut p = [0; 3];
+                for k in 0..3 {
+                    p[k] = ((1. - fx) * (1. - fy) * img.get_pixel(ix, iy)[k] as f32
+                        + fx * (1. - fy) * img.get_pixel(ix + 1, iy)[k] as f32
+                        + (1. - fx) * fy * img.get_pixel(ix, iy + 1)[k] as f32
+                        + fx * fy * img.get_pixel(ix + 1, iy + 1)[k] as f32)
+                        .round() as u8;
+                }
+                out.put_pixel(x, y, Rgb(p));
+            }
+        }
+    }
+    out
+}
+pub fn fit(img: &RgbImage, size: (u32, u32), bg: [u8; 3], sharp: bool) -> RgbImage {
+    let scale = (size.0 as f64 / img.width() as f64).min(size.1 as f64 / img.height() as f64);
+    let w = (img.width() as f64 * scale).round().max(1.) as u32;
+    let h = (img.height() as f64 * scale).round().max(1.) as u32;
+    let mut resized = imageops::resize(img, w, h, FilterType::Lanczos3);
+    if sharp {
+        resized = imageops::unsharpen(&resized, 0.7, 8);
+    }
+    let mut canvas = RgbImage::from_pixel(size.0, size.1, Rgb(bg));
+    imageops::replace(
+        &mut canvas,
+        &resized,
+        ((size.0 - w) / 2) as i64,
+        ((size.1 - h) / 2) as i64,
+    );
+    canvas
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Region, Source};
+    #[test]
+    fn units_toggle_without_changing_original_or_tags() {
+        let mut input = RgbImage::from_pixel(100, 100, Rgb([255, 255, 255]));
+        for (x, y) in [(20, 20), (60, 60), (85, 85)] {
+            input.put_pixel(x, y, Rgb([200, 0, 0]));
+        }
+        let original = DynamicImage::ImageRgb8(input);
+        let mut p = Page::new(0, "p".into(), Source::Image("x".into()));
+        p.regions = vec![
+            Region {
+                text: "14".into(),
+                kind: Kind::Value,
+                rect: BoxN {
+                    x: 0.1,
+                    y: 0.1,
+                    w: 0.2,
+                    h: 0.2,
+                },
+            },
+            Region {
+                text: "bar".into(),
+                kind: Kind::Unit,
+                rect: BoxN {
+                    x: 0.5,
+                    y: 0.5,
+                    w: 0.2,
+                    h: 0.2,
+                },
+            },
+        ];
+        let mut s = Settings {
+            background: Some([30, 30, 30]),
+            ..Settings::default()
+        };
+        let a = clean(&original, &p, &s);
+        s.keep_units = false;
+        let b = clean(&original, &p, &s);
+        assert_eq!(a.dimensions(), b.dimensions());
+        assert_eq!(a.get_pixel(20, 20).0, [30, 30, 30]);
+        assert_eq!(a.get_pixel(60, 60).0, [200, 0, 0]);
+        assert_eq!(b.get_pixel(60, 60).0, [30, 30, 30]);
+        assert_eq!(b.get_pixel(85, 85).0, [200, 0, 0]);
+        assert_eq!(original.to_rgb8().get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(p.regions.len(), 2);
+        p.regions.push(Region {
+            text: "protegido".into(),
+            kind: Kind::Protect,
+            rect: BoxN {
+                x: 0.15,
+                y: 0.15,
+                w: 0.1,
+                h: 0.1,
+            },
+        });
+        let protected = clean(&original, &p, &s);
+        assert_eq!(protected.get_pixel(20, 20).0, [200, 0, 0]);
+    }
+    #[test]
+    fn letterbox_preserves_aspect() {
+        let input = RgbImage::from_pixel(100, 100, Rgb([200, 0, 0]));
+        let out = fit(&input, (160, 90), [30, 30, 30], false);
+        assert_eq!(out.get_pixel(0, 45).0, [30, 30, 30]);
+        assert_eq!(out.get_pixel(80, 45).0, [200, 0, 0]);
+    }
+    #[test]
+    fn detects_large_display_without_footer() {
+        let mut img = RgbImage::from_pixel(1000, 1000, Rgb([255, 255, 255]));
+        for y in 200..700 {
+            for x in 100..900 {
+                img.put_pixel(x, y, Rgb([30, 30, 30]));
+            }
+        }
+        let b = auto_crop(&DynamicImage::ImageRgb8(img));
+        assert!((b.x - 0.1).abs() < 0.01);
+        assert!((b.y - 0.2).abs() < 0.01);
+        assert!((b.h - 0.5).abs() < 0.01);
+    }
+}

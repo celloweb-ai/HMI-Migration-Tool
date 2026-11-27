@@ -1,0 +1,182 @@
+use crate::{export, ingest, model::*, ocr, processing};
+use anyhow::{ensure, Result};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    sync::{atomic::AtomicBool, Arc},
+};
+
+pub fn run(dir: &Path) -> Result<()> {
+    let pdf_path = dir.join("Fixture.pdf");
+    {
+        use pdfium_render::prelude::*;
+        let pdf = ingest::pdfium()?;
+        let mut doc = pdf.create_new_pdf()?;
+        doc.pages_mut().create_page_at_end(PdfPagePaperSize::a4())?;
+        doc.pages_mut()
+            .create_page_at_end(PdfPagePaperSize::a4r())?;
+        doc.save_to_file(&pdf_path)?;
+    }
+    let pdf_pages = ingest::import(&pdf_path, 0)?;
+    ensure!(pdf_pages.len() == 2, "Enumeração PDF");
+    let pdf_thumb = ingest::load(&pdf_pages[0].source, 260)?;
+    ensure!(pdf_thumb.width() == 260, "Renderização PDF sob demanda");
+    pdf_thumb.save(dir.join("pdf-thumbnail.png"))?;
+    let source = dir.join("Demo_Separacao.jpg");
+    std::fs::write(&source, include_bytes!("../assets/Demo_Separacao.jpg"))?;
+    let mut pages = ingest::import(&source, 0)?;
+    ensure!(pages.len() == 1, "Importação JPG");
+    let mut page = pages.remove(0);
+    ocr::analyze(&mut page)?;
+    let rows = export::tags(&page);
+    let tags: Vec<_> = rows.iter().map(|r| r.tag.clone()).collect();
+    ensure!(
+        tags.contains(&"PT-201A".to_owned()),
+        "OCR não encontrou PT-201A: {tags:?}"
+    );
+    ensure!(
+        tags.contains(&"TT-204".to_owned()),
+        "OCR não encontrou TT-204: {tags:?}"
+    );
+    let settings = Settings::default();
+    let input = ingest::load(&page.source, 1600)?;
+    let clean = processing::clean(&input, &page, &settings);
+    clean.save(dir.join("clean-preview.png"))?;
+    let docx = dir.join("Fixture.docx");
+    let mut zip = zip::ZipWriter::new(File::create(&docx)?);
+    let opt = zip::write::SimpleFileOptions::default();
+    for(name,data)in[("word/document.xml",br#"<w:document xmlns:w="w" xmlns:a="a" xmlns:r="r"><w:body><a:blip r:embed="rId1"/></w:body></w:document>"#.as_slice()),("word/_rels/document.xml.rels",br#"<Relationships><Relationship Id="rId1" Target="media/image1.jpg"/></Relationships>"#.as_slice()),("word/media/image1.jpg",include_bytes!("../assets/Demo_Separacao.jpg").as_slice())]{zip.start_file(name,opt)?;zip.write_all(data)?;}
+    zip.finish()?;
+    let docs = ingest::import(&docx, 1)?;
+    ensure!(docs.len() == 1, "DOCX sem Office");
+    let decoded = ingest::load(&docs[0].source, 1600)?;
+    ensure!(decoded.width() == input.width(), "DOCX preserva imagem");
+    // Corrupt images are enumerated safely and fail individually during decode.
+    let broken = Page::new(
+        2,
+        "Imagem ausente".into(),
+        Source::Image(dir.join("missing.jpg")),
+    );
+    let dest = dir.join("Pacote_Validacao.zip");
+    if dest.exists() {
+        anyhow::bail!("Diretório de evidência já contém Pacote_Validacao.zip; use uma nova pasta para não sobrescrever");
+    }
+    let report = export::export(
+        vec![page.clone(), broken],
+        settings.clone(),
+        &dest,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )?;
+    ensure!(
+        report.exported == 1 && report.warnings.len() == 1,
+        "Lote continua após erro isolado"
+    );
+    let mut archive = zip::ZipArchive::new(File::open(&dest)?)?;
+    let mut bytes = vec![];
+    archive
+        .by_name("displays/Tela_0001_Clean.jpg")?
+        .read_to_end(&mut bytes)?;
+    let image = image::load_from_memory(&bytes)?;
+    ensure!(
+        (image.width(), image.height()) == (1920, 1080),
+        "Resolução Full HD"
+    );
+    ensure!(bytes.len() < 2_000_000, "JPG menor que 2 MB");
+    ensure!(
+        bytes.windows(11).any(|w| w == b"ICC_PROFILE"),
+        "Perfil sRGB ICC"
+    );
+    ensure!(
+        archive.by_name("tags/Lista_Tags_Original.xlsx").is_ok(),
+        "Excel"
+    );
+    ensure!(
+        archive.by_name("tags/Lista_Tags_Original.txt").is_ok(),
+        "TXT"
+    );
+    ensure!(
+        export::export(
+            vec![page.clone()],
+            settings.clone(),
+            &dest,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {}
+        )
+        .is_err(),
+        "Colisão não sobrescreve ZIP"
+    );
+    let cancelled = dir.join("cancelled.zip");
+    ensure!(
+        export::export(
+            vec![page.clone()],
+            settings.clone(),
+            &cancelled,
+            Arc::new(AtomicBool::new(true)),
+            |_, _, _| {}
+        )
+        .is_err(),
+        "Cancelamento"
+    );
+    ensure!(
+        !cancelled.exists() && !cancelled.with_extension("zip.partial").exists(),
+        "Cancelamento remove temporário"
+    );
+    let existing_partial = dir.join("collision.zip.partial");
+    std::fs::write(&existing_partial, b"preserve")?;
+    ensure!(
+        export::export(
+            vec![page.clone()],
+            settings.clone(),
+            &dir.join("collision.zip"),
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {}
+        )
+        .is_err(),
+        "Parcial existente bloqueia exportação"
+    );
+    ensure!(
+        std::fs::read(&existing_partial)? == b"preserve",
+        "Parcial preexistente preservado"
+    );
+    std::fs::write(
+        dir.join("session.pivision"),
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"version":1,"pages":[page],"settings":settings}),
+        )?,
+    )?;
+    let settings_4k = Settings {
+        resolution: 2,
+        background: Some([30, 30, 30]),
+        keep_units: false,
+        denoise: true,
+        ..settings.clone()
+    };
+    let mut page_4k = page.clone();
+    page_4k.angle = 0.8;
+    let report_4k = export::export(
+        vec![page_4k],
+        settings_4k,
+        &dir.join("Pacote_4K.zip"),
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )?;
+    let mut archive_4k = zip::ZipArchive::new(File::open(&report_4k.path)?)?;
+    let mut bytes_4k = vec![];
+    archive_4k
+        .by_name("displays/Tela_0001_Clean.jpg")?
+        .read_to_end(&mut bytes_4k)?;
+    let image_4k = image::load_from_memory(&bytes_4k)?;
+    ensure!(
+        (image_4k.width(), image_4k.height()) == (3840, 2160) && bytes_4k.len() < 2_000_000,
+        "4K abaixo de 2 MB"
+    );
+    std::fs::write(
+        dir.join("self-test.json"),
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"success":true,"checks":["PDF enumeração e renderização","OCR original Windows","Tags ISA","Importação JPG","DOCX sem Office","ZIP streaming","Falha isolada","JPG Full HD <2 MB","JPG 4K <2 MB com deskew e denoise","ICC sRGB","Excel e TXT","Colisão preservada","Parcial preexistente preservado","Cancelamento remove parcial"],"ocr_tags":tags,"export":report,"export_4k":report_4k,"peak_working_set_bytes":crate::metrics::memory().1}),
+        )?,
+    )?;
+    Ok(())
+}

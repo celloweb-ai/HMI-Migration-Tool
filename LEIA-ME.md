@@ -1,0 +1,63 @@
+# PI Vision Display Extractor & Upscaler 2.1
+
+Aplicativo desktop nativo Rust, em português, para Windows 10/11 x64. Implementado a partir do anexo cujo conteúdo está identificado como especificação técnica v2.1. O aplicativo Python existente na pasta superior foi preservado.
+
+## Abrir
+
+Extraia **todo** o pacote portátil e execute `PI_Vision_Extractor.exe`. Mantenha `pdfium.dll` ao lado do executável. Não exige Python, Word, Acrobat, conta ou conexão de rede. O OCR usa os idiomas de reconhecimento instalados no Windows, preferindo inglês. Se o OCR não estiver disponível, a interface permite criar caixas e concluir a revisão manualmente.
+
+Clique em **Abrir demonstração** para experimentar com um desenho fictício.
+
+## Operação
+
+1. **Selecionar telas:** adicione PDF, DOCX ou JPG, inclusive misturados. PNG/BMP/TIFF também são aceitos. Marque miniaturas ou informe `1,3,5-12`. O intervalo corresponde à posição global na fila; no DOCX os itens são imagens incorporadas, na ordem do documento, não páginas do Word. O filtro busca nomes; não é um classificador automático de sinóticos.
+2. **Delimitar display:** arraste sobre a folha para definir o recorte. Use detecção de moldura, coordenadas percentuais e cópia proporcional ao lote. A detecção é heurística e pode deixar a página inteira quando não há uma moldura clara. Confira documentos com tamanhos diferentes. Alterar o recorte invalida o OCR anterior.
+3. **Configurar e revisar:** execute **Extrair tags do lote (OCR)**. O OCR lê a região original, antes da limpeza. A tabela mostra tags, unidades, valores e coordenadas originais. Escolha fundo, HEX/conta-gotas, unidades, redução de ruído e inclinação. O controle de unidades reutiliza as caixas já reconhecidas. Compare original/processado com o deslizador. As caixas coloridas representam tag, rótulo, valor, unidade ou proteção. Clique para editar classificação/texto; arraste para adicionar uma caixa. Corrija identificadores de OCR e aprove a revisão de cada tela. **Salvar lista de tags** exporta TXT ou Excel separadamente.
+4. **Exportar ZIP:** escolha Full HD, QHD ou 4K e qualidade 92–95%. O ZIP contém JPGs, TXT UTF-8, Excel com `Resumo_Unico` e `Detalhado_Por_Tela`, manifest e instruções. A exportação executa OCR nas telas ainda não analisadas. Revise antes para controlar a limpeza. Cancelar interrompe nos checkpoints entre etapas/telas; a chamada de OCR em andamento precisa retornar.
+
+`Ctrl+O`: adicionar arquivos; `Ctrl+S`: salvar sessão; `Ctrl+Z`: desfazer; `Ctrl+roda`: zoom. Use as barras de rolagem para navegar na imagem ampliada. Uma sessão `.pivision` guarda os caminhos de origem e as configurações, sem incorporar os documentos; mantenha esses arquivos disponíveis. As últimas 20 alterações estruturais/configurações podem ser desfeitas. Seleção e navegação não têm histórico individual.
+
+## Imagens e dados
+
+O motor processa uma tela por vez e grava diretamente no ZIP. O JPG é RGB com perfil ICC sRGB, canvas 16:9, proporção preservada e padding. O codificador tenta qualidade de 95/94/93 até 92, conforme o limite configurado. Imagens que ainda atingem 2.000.000 bytes são omitidas com aviso; não se reduz silenciosamente a qualidade abaixo de 92. Escolha uma resolução menor ou ative redução de ruído.
+
+Falhas individuais são registradas e o lote continua. Se todas as telas falharem, nenhum ZIP final é publicado. O destino não é sobrescrito; escolha um nome novo. Um `.zip.partial` já existente é preservado. A publicação final usa renomeação sem substituição no Windows.
+
+Tags são hipóteses do OCR e precisam de conferência. O programa não inventa destinos PI Point/AF e não consulta nem publica no PI Vision. A planilha armazena coordenadas normalizadas **na imagem/página original**, antes de recorte, deskew e padding. A troca de fundo substitui pixels próximos à cor predominante; cores e linhas devem ser conferidas visualmente. As áreas removidas são preenchidas com cor de fundo ou amostragem local; não há inpainting estrutural.
+
+## Cobertura e limites
+
+| Requisito do anexo | Entrega |
+|---|---|
+| RF-01 | PDF via PDFium; imagens raster do DOCX sem Office; JPG em lote/drag-and-drop |
+| RF-02 | Grade virtualizada, cache LRU de até 40 miniaturas, seleção/intervalo e zoom |
+| RF-03 | Recorte manual, proporção 16:9 opcional, heurística de moldura e cópia proporcional |
+| RF-04/05 | OCR Windows sobre o original; normalização/deduplicação; TXT e Excel com duas abas |
+| RF-06/07 | Máscaras de valores/estados, revisão/proteção e controle de unidades sem repetir OCR |
+| RF-08 | Original, cinza, dark, preto, branco, RGB, HEX e conta-gotas |
+| RF-09 | Deskew informado pelo OCR ou ajustado manualmente, mediana, Lanczos3 e nitidez; cobertura parcial |
+| RF-10 | JPG com ICC sRGB, Full HD/QHD/4K, qualidade 92–95, limite de 2 MB e ZIP em streaming |
+
+**Não incluídos nesta versão:** execução ONNX/Real-ESRGAN/LaMa, aceleração DirectML/Vulkan/CUDA, redesenho automático de tubulações/fontes ou reconstrução vetorial. O fallback determinístico de CPU funciona sem modelos. A paleta neutra se inspira no anexo; não é certificação ISA-101/EEMUA. Não há garantia automática de remover 100% das leituras ou preservar 100% dos rótulos em todo scan: revise máscaras e tags.
+
+Limites: arquivos de entrada até 512 MiB; imagens até 36 milhões de pixels; membro de DOCX até 80 MiB; até 20.000 membros ZIP; render PDF até 400 DPI, limitado a 6.500 pixels por lado/36 MP. Miniaturas de 260 px são calculadas apenas para itens visíveis. Os modelos de OCR pertencem ao Windows e são liberados após cada reconhecimento. Sessões limitadas a 50 MiB na abertura pela interface.
+
+As metas de RAM <80 MB em repouso, pico <600 MB, seleção <50 ms e consumo de CPU próximo de zero não constituem garantias em todas as máquinas. A GUI solicita repintura por eventos; o renderer/driver e o OCR afetam o consumo. Os testes incluem medições e fixtures, mas não substituem benchmark com manuais industriais extensos ou Windows 10 em máquina limpa. Não foi realizada importação em uma instalação AVEVA PI Vision.
+
+## Compilar e validar
+
+Rust estável com Edition 2021 e um toolchain x64 Windows. `Cargo.lock` fixa a resolução das dependências. O primeiro build baixa crates; o app distribuído funciona offline.
+
+```powershell
+cargo test --locked
+cargo build --release --locked
+# pdfium.dll deve estar em runtime/ ou ao lado do executável.
+$p = Start-Process .\target\release\pi-vision-extractor.exe -ArgumentList '--self-test','evidence\nova-execucao' -Wait -PassThru -WindowStyle Hidden
+$p.ExitCode
+```
+
+O autoteste cobre PDF, JPG, DOCX, OCR real, ZIP/Excel/TXT, sRGB, Full HD e 4K, falha isolada, cancelamento e preservação de colisões. Use uma pasta de evidência nova. Resultados ficam em `self-test.json` ou `self-test-error.txt`. O script `tools/package.py` monta o pacote portátil com licenças e SHA-256; usa Python somente no desenvolvimento. O bundle inclui PDFium build 7616 com licenças de terceiros. As bibliotecas Rust são distribuídas conforme as licenças documentadas em `licenses/`.
+
+Validação desta entrega: sete testes Rust aprovados e 14 verificações no autoteste do executável otimizado. Uma segunda leitura com Pillow/openpyxl confirmou os JPGs Full HD e 4K, perfil ICC e as duas abas do Excel. Na demonstração fictícia, os JPGs ficaram em 201.712 e 479.821 bytes; pico de working set do autoteste aproximadamente 269 MiB. Esses resultados correspondem à fixture incluída, não a um benchmark de documentos industriais arbitrários. O OCR reconheceu um identificador visual como `CV-201` em vez de `V-201`, demonstrando a necessidade de revisar a tabela antes da entrega.
+
+Arquitetura: `model.rs` (contratos), `ingest.rs` (fontes/limites), `ocr.rs` (reconhecimento/classificação), `processing.rs` (transformações), `export.rs` (streaming e relatórios), `worker.rs` (fila em thread separada), `app.rs` (GUI) e `validation.rs` (autoteste).

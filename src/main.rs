@@ -1,0 +1,64 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod app;
+mod export;
+mod ingest;
+mod metrics;
+mod model;
+mod ocr;
+mod processing;
+mod validation;
+mod worker;
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--self-test") {
+        let dir = std::path::PathBuf::from(args.get(1).map(String::as_str).unwrap_or("evidence"));
+        std::fs::create_dir_all(&dir)?;
+        let result = validation::run(&dir);
+        if let Err(ref e) = result {
+            std::fs::write(dir.join("self-test-error.txt"), format!("{e:#}"))?;
+        }
+        return result;
+    }
+    let mut files = vec![];
+    let mut screenshot = None;
+    let mut step = None;
+    let mut session = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--screenshot" => {
+                i += 1;
+                screenshot = args.get(i).map(Into::into);
+            }
+            "--step" => {
+                i += 1;
+                step = args.get(i).and_then(|s| s.parse::<usize>().ok());
+            }
+            "--session" => {
+                i += 1;
+                session = args.get(i).map(std::path::PathBuf::from);
+            }
+            _ => files.push(std::path::PathBuf::from(&args[i])),
+        }
+        i += 1;
+    }
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1360., 900.])
+            .with_min_inner_size([1120., 740.])
+            .with_title("PI Vision Display Extractor & Upscaler 2.1"),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "PI Vision Display Extractor",
+        options,
+        Box::new(move |cc| {
+            let mut app = app::App::new(cc, files, screenshot);
+            app.configure_start(step, session);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
