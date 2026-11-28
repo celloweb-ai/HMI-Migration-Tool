@@ -41,7 +41,7 @@ struct UiSmoke {
     frames: usize,
     capture_sent: bool,
 }
-const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 13] = [
+const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 19] = [
     (
         "01-about-pt-light",
         Language::Portuguese,
@@ -121,6 +121,48 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 13] = [
         false,
         1,
     ),
+    (
+        "14-comparison-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "15-comparison-en-dark-zoom",
+        Language::English,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "16-comparison-full-original",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "17-comparison-full-normalized",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "18-export-batch-three",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        3,
+    ),
+    (
+        "19-partial-export-warning",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        3,
+    ),
 ];
 pub struct App {
     preferences: Preferences,
@@ -145,6 +187,10 @@ pub struct App {
     visible_thumbs: Vec<usize>,
     original: Option<TextureHandle>,
     cleaned: Option<TextureHandle>,
+    comparison_original: Option<TextureHandle>,
+    review_comparison: bool,
+    comparison_split: f32,
+    comparison_view: crate::viewer::ViewState,
     preview_error: String,
     rev: u64,
     preview_inflight: bool,
@@ -193,7 +239,14 @@ impl App {
             region.remove = false;
             region.manual = true;
         }
-        self.pages = vec![page];
+        self.pages = (0..3)
+            .map(|id| {
+                let mut p = page.clone();
+                p.id = id;
+                p.label = format!("Demo_{:02}.jpg", id + 1);
+                p
+            })
+            .collect();
         self.range = range_text(&self.pages);
         self.set_focus(0);
         self.preferences_path = None;
@@ -214,6 +267,7 @@ impl App {
         self.show_about = about;
         self.go(step);
         self.normalized_view.fit();
+        self.comparison_view.fit();
         self.expanded_view.fit();
         self.expanded = if stage == 11 { Some(true) } else { None };
         if stage == 10 {
@@ -221,6 +275,40 @@ impl App {
         }
         if stage == 12 {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1120., 740.)));
+        }
+        self.review_comparison = (13..=16).contains(&stage);
+        if stage == 13 {
+            self.pages[0].crop = BoxN {
+                x: 0.08,
+                y: 0.1,
+                w: 0.84,
+                h: 0.8,
+            };
+            self.invalidate();
+        }
+        self.comparison_split = if stage == 15 {
+            1.0
+        } else if stage == 16 {
+            0.0
+        } else {
+            0.5
+        };
+        if stage == 14 {
+            self.comparison_view.scale = Some(0.8);
+        }
+        if stage == 18 {
+            self.report = Some(ExportReport {
+                path: PathBuf::from("Fixture_Partial.zip"),
+                requested: 3,
+                exported: 1,
+                failed: 2,
+                tags: 6,
+                warnings: vec![
+                    "Demo_02.jpg: Arquivo de origem não encontrado".into(),
+                    "Demo_03.jpg: Arquivo de origem não encontrado".into(),
+                ],
+                bytes: 100000,
+            });
         }
         self.dirty = false;
     }
@@ -376,6 +464,10 @@ impl App {
             visible_thumbs: Vec::new(),
             original: None,
             cleaned: None,
+            comparison_original: None,
+            review_comparison: false,
+            comparison_split: 0.5,
+            comparison_view: Default::default(),
             preview_error: String::new(),
             rev: 0,
             preview_inflight: false,
@@ -546,7 +638,7 @@ impl App {
             });
     }
     fn selected(&self) -> Vec<Page> {
-        self.pages.iter().filter(|p| p.selected).cloned().collect()
+        selected_pages(&self.pages)
     }
     fn count(&self) -> usize {
         self.pages.iter().filter(|p| p.selected).count()
@@ -572,6 +664,7 @@ impl App {
             self.visible_thumbs.clear();
             let _ = self.tx.send(Task::Thumbnails(vec![], vec![]));
             self.original = None;
+            self.comparison_original = None;
             self.cleaned = None;
             self.selected_region = None;
             self.focus = self.focus.filter(|i| *i < self.pages.len());
@@ -592,10 +685,12 @@ impl App {
             let dirty = self.dirty;
             self.focus = Some(i);
             self.original = None;
+            self.comparison_original = None;
             self.cleaned = None;
             self.selected_region = None;
             self.original_view.fit();
             self.normalized_view.fit();
+            self.comparison_view.fit();
             self.expanded_view.fit();
             self.invalidate();
             self.dirty = dirty;
@@ -609,6 +704,7 @@ impl App {
             self.drag = None;
             self.original_view.fit();
             self.normalized_view.fit();
+            self.comparison_view.fit();
             self.invalidate();
             self.dirty = dirty;
         }
@@ -788,6 +884,13 @@ impl App {
                     }
                     match result {
                         Ok((a, b)) => {
+                            if let Some(i) = self.focus {
+                                self.comparison_original = Some(texture(
+                                    ctx,
+                                    "comparison-before",
+                                    crate::processing::crop(&a, self.pages[i].crop),
+                                ));
+                            }
                             self.pixels = Some(a.to_rgb8());
                             self.original = Some(texture(ctx, "preview-before", a));
                             self.cleaned = Some(texture(ctx, "preview-after", b));
@@ -796,6 +899,7 @@ impl App {
                         Err(e) => {
                             self.preview_error = e;
                             self.original = None;
+                            self.comparison_original = None;
                             self.cleaned = None;
                         }
                     }
@@ -821,8 +925,8 @@ impl App {
                     match result {
                         Ok(report) => {
                             self.notice = tr(format!(
-                                "ZIP gerado: {} telas, {} tags únicas.",
-                                report.exported, report.tags
+                                "ZIP gerado: {} de {} telas; {} falhas.",
+                                report.exported, report.requested, report.failed
                             ));
                             self.report = Some(report);
                         }
@@ -1018,7 +1122,9 @@ impl App {
                         .small()
                         .color(palette().muted),
                     );
-                    ui.add(
+                    let actions_width = if self.step == 3 { 360.0_f32 } else { 260.0_f32 };
+                    ui.add_sized(
+                        [(ui.available_width() - actions_width).max(40.), 20.],
                         egui::Label::new(
                             RichText::new(tr(&self.notice))
                                 .small()
@@ -1027,6 +1133,23 @@ impl App {
                         .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.step == 3
+                            && ui
+                                .add_enabled(
+                                    !self.busy && self.count() > 0,
+                                    egui::Button::new(
+                                        RichText::new(tr(format!(
+                                            "Exportar {} telas",
+                                            self.count()
+                                        )))
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(TEAL),
+                                )
+                                .clicked()
+                        {
+                            self.choose_export();
+                        }
                         if self.step < 3 {
                             if ui
                                 .add_enabled(
@@ -1827,7 +1950,25 @@ impl App {
             "Somente a área do processo"
         }));
         if review {
-            ui.label(RichText::new(tr("Imagens completas em painéis independentes. Use Ajustar para ver tudo; +, − ou Ctrl + roda para zoom.")).small().color(palette().muted));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Visualização"));
+                ui.selectable_value(&mut self.review_comparison, false, tr("Dois painéis"));
+                ui.selectable_value(&mut self.review_comparison, true, tr("Comparação"));
+            });
+            if self.review_comparison {
+                ui.horizontal(|ui| {
+                    ui.label(tr("ORIGINAL"));
+                    ui.add(
+                        egui::Slider::new(&mut self.comparison_split, 0.0..=1.0)
+                            .show_value(false)
+                            .text(tr("Comparação")),
+                    );
+                    ui.label(tr("NORMALIZADA"));
+                });
+                ui.label(RichText::new(tr("Original à esquerda; normalizada à direita. Mova o comparador para revelar cada imagem do recorte.")).small().color(palette().muted));
+            } else {
+                ui.label(RichText::new(tr("Imagens completas em painéis independentes. Use Ajustar para ver tudo; +, − ou Ctrl + roda para zoom.")).small().color(palette().muted));
+            }
             if let Some(i) = self.focus {
                 let rows = export::tags(&self.pages[i]);
                 egui::CollapsingHeader::new(tr(format!(
@@ -1898,6 +2039,26 @@ impl App {
         };
         if review {
             let normalized = self.cleaned.clone().unwrap_or(original.clone());
+            if self.review_comparison {
+                let before = self.comparison_original.clone().unwrap_or(original);
+                let mut image = crate::viewer::comparison(
+                    ui,
+                    &before,
+                    &normalized,
+                    &mut self.comparison_view,
+                    self.comparison_split,
+                );
+                image.clip = image.clip.intersect(Rect::from_min_max(
+                    image.rect.min,
+                    Pos2::new(
+                        image.rect.left() + self.comparison_split * image.rect.width(),
+                        image.rect.bottom(),
+                    ),
+                ));
+                let frame = self.focus.map(|i| self.pages[i].crop).unwrap_or_default();
+                self.original_interaction_in(ui, &image, review, frame);
+                return;
+            }
             ui.columns(2, |columns| {
                 let image = crate::viewer::show(
                     &mut columns[0],
@@ -2001,13 +2162,22 @@ impl App {
         image: &crate::viewer::ImageView,
         review: bool,
     ) {
+        self.original_interaction_in(ui, image, review, BoxN::default());
+    }
+    fn original_interaction_in(
+        &mut self,
+        ui: &egui::Ui,
+        image: &crate::viewer::ImageView,
+        review: bool,
+        frame: BoxN,
+    ) {
         let (rect, response) = (image.rect, &image.response);
         let Some(i) = self.focus else {
             return;
         };
         let page = self.pages[i].clone();
         let painter = ui.painter().with_clip_rect(image.clip.intersect(rect));
-        let crop = box_rect(page.crop, rect);
+        let crop = box_rect(page.crop.local(frame), rect);
         painter.rect_stroke(
             crop,
             0.,
@@ -2024,7 +2194,7 @@ impl App {
                 } else {
                     kind_color(region.kind)
                 };
-                let bounds = box_rect(region.rect, rect);
+                let bounds = box_rect(region.rect.local(frame), rect);
                 if bounds.intersects(rect) {
                     painter.rect_stroke(
                         bounds,
@@ -2043,7 +2213,9 @@ impl App {
             }
         }
         if response.drag_started() && !self.busy {
-            self.drag = response.interact_pointer_pos();
+            self.drag = response
+                .interact_pointer_pos()
+                .filter(|p| image.clip.contains(*p));
         }
         if let (Some(start), Some(end)) = (self.drag, response.interact_pointer_pos()) {
             if response.dragged() && !self.busy {
@@ -2058,7 +2230,9 @@ impl App {
         if response.drag_stopped() && !self.busy {
             if let (Some(start), Some(end)) = (self.drag.take(), response.interact_pointer_pos()) {
                 if start.distance(end) > 6. {
-                    let selected = Rect::from_two_pos(start, end).intersect(rect);
+                    let selected = Rect::from_two_pos(start, end)
+                        .intersect(rect)
+                        .intersect(image.clip);
                     let mut b = BoxN {
                         x: (selected.left() - rect.left()) / rect.width(),
                         y: (selected.top() - rect.top()) / rect.height(),
@@ -2090,7 +2264,7 @@ impl App {
                                 } else {
                                     String::new()
                                 },
-                                rect: b,
+                                rect: b.global(frame),
                                 kind,
                             });
                             self.selected_region = Some(self.pages[i].regions.len() - 1);
@@ -2101,9 +2275,14 @@ impl App {
             }
         }
         if response.clicked() && !self.busy {
-            if let Some(position) = response.interact_pointer_pos() {
-                let x = ((position.x - rect.left()) / rect.width()).clamp(0., 1.);
-                let y = ((position.y - rect.top()) / rect.height()).clamp(0., 1.);
+            if let Some(position) = response
+                .interact_pointer_pos()
+                .filter(|p| image.clip.contains(*p))
+            {
+                let x =
+                    frame.x + ((position.x - rect.left()) / rect.width()).clamp(0., 1.) * frame.w;
+                let y =
+                    frame.y + ((position.y - rect.top()) / rect.height()).clamp(0., 1.) * frame.h;
                 if self.eyedropper {
                     if let Some(pixels) = &self.pixels {
                         let color = pixels
@@ -2141,15 +2320,28 @@ impl App {
         ui.add_space(16.);
         if let Some(report) = self.report.clone() {
             egui::Frame::new()
-                .fill(palette().success)
+                .fill(if report.failed > 0 {
+                    palette().panel
+                } else {
+                    palette().success
+                })
+                .stroke(if report.failed > 0 {
+                    Stroke::new(1.0_f32, palette().warning)
+                } else {
+                    Stroke::NONE
+                })
                 .corner_radius(10.)
                 .inner_margin(22.)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(tr("Pacote gerado com sucesso"))
-                            .size(22.)
-                            .strong()
-                            .color(palette().accent),
+                        RichText::new(tr(if report.failed == 0 {
+                            "Pacote gerado com sucesso"
+                        } else {
+                            "Exportação parcial — confira as falhas"
+                        }))
+                        .size(22.)
+                        .strong()
+                        .color(palette().accent),
                     );
                     ui.label(tr(format!(
                         "{} telas  ·  {} tags únicas  ·  {:.2} MB",
@@ -2157,6 +2349,18 @@ impl App {
                         report.tags,
                         report.bytes as f64 / 1_000_000.
                     )));
+                    ui.label(
+                        RichText::new(tr(format!(
+                            "{} de {} telas exportadas; {} não exportadas.",
+                            report.exported, report.requested, report.failed
+                        )))
+                        .strong()
+                        .color(if report.failed > 0 {
+                            palette().warning
+                        } else {
+                            palette().accent
+                        }),
+                    );
                     ui.label(report.path.display().to_string());
                     if ui.button(tr("Abrir pasta de destino")).clicked() {
                         open_folder(report.path.parent().unwrap());
@@ -2225,7 +2429,7 @@ impl App {
             .add_enabled(
                 !self.busy && n > 0,
                 egui::Button::new(
-                    RichText::new(tr("Gerar pacote ZIP  →"))
+                    RichText::new(tr(format!("Exportar {} telas em um ZIP  →", n)))
                         .color(Color32::WHITE)
                         .strong()
                         .size(18.),
@@ -2235,17 +2439,65 @@ impl App {
             )
             .clicked()
         {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter(tr("Pacote ZIP"), &["zip"])
-                .set_file_name("PI_Vision_Displays.zip")
-                .save_file()
-            {
-                self.report = None;
-                self.dispatch(Task::Export(self.selected(), self.settings.clone(), path));
-            }
+            self.choose_export();
+        }
+    }
+    fn choose_export(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(tr("Pacote ZIP"), &["zip"])
+            .set_file_name("PI_Vision_Displays.zip")
+            .save_file()
+        {
+            self.report = None;
+            self.dispatch(Task::Export(self.selected(), self.settings.clone(), path));
         }
     }
     fn export_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(tr("LOTE DE EXPORTAÇÃO"))
+                .strong()
+                .color(palette().accent),
+        );
+        ui.label(tr(format!(
+            "{} de {} telas selecionadas",
+            self.count(),
+            self.pages.len()
+        )));
+        ui.label(RichText::new(tr("Todas as telas marcadas serão convertidas no mesmo ZIP, independentemente da tela aberta na revisão.")).small().color(palette().muted));
+        let mut choose = None;
+        ui.horizontal(|ui| {
+            if ui.button(tr("Selecionar todas")).clicked() {
+                choose = Some(true);
+            }
+            if ui.button(tr("Nenhuma")).clicked() {
+                choose = Some(false);
+            }
+        });
+        let mut changed = false;
+        if let Some(selected) = choose {
+            for page in &mut self.pages {
+                changed |= page.selected != selected;
+                page.selected = selected;
+            }
+        }
+        egui::CollapsingHeader::new(tr("Telas incluídas no lote"))
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("export-pages")
+                    .max_height(145.)
+                    .show(ui, |ui| {
+                        for page in &mut self.pages {
+                            changed |= ui.checkbox(&mut page.selected, tr(&page.label)).changed();
+                        }
+                    });
+            });
+        if changed {
+            self.range = range_text(&self.pages);
+            self.dirty = true;
+            self.report = None;
+        }
+        ui.separator();
         ui.heading(tr("Saída"));
         ui.add_space(10.);
         ui.label(tr("Resolução do canvas"));
@@ -2369,7 +2621,11 @@ impl eframe::App for App {
                 0 => self.selection(ui),
                 1 => self.canvas(ui, false),
                 2 => self.canvas(ui, true),
-                _ => self.export_screen(ui),
+                _ => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("export-summary")
+                        .show(ui, |ui| self.export_screen(ui));
+                }
             });
         if self.show_errors {
             egui::Window::new(tr("Avisos do processamento"))

@@ -1,3 +1,4 @@
+pub use crate::batch_validation::run as batch_check;
 use crate::{export, ingest, model::*, ocr, processing};
 use anyhow::{ensure, Result};
 use std::{
@@ -72,6 +73,10 @@ pub fn run(dir: &Path) -> Result<()> {
     ensure!(
         report.exported == 1 && report.warnings.len() == 1,
         "Lote continua após erro isolado"
+    );
+    ensure!(
+        report.requested == 2 && report.failed == 1,
+        "Relatório de falha parcial deve informar o lote completo"
     );
     let mut archive = zip::ZipArchive::new(File::open(&dest)?)?;
     let mut bytes = vec![];

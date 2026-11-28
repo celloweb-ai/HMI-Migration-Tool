@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod batch_validation;
 mod branding;
 mod cache;
 mod export;
@@ -15,6 +16,25 @@ mod viewer;
 mod worker;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--batch-check") {
+        let dir = std::path::PathBuf::from(
+            args.get(1)
+                .map(String::as_str)
+                .unwrap_or("evidence/batch-check"),
+        );
+        std::fs::create_dir_all(&dir)?;
+        let result = validation::batch_check(&dir).and_then(|()| {
+            if let Some(path) = args.get(2) {
+                batch_validation::real_pdf(std::path::Path::new(path), &dir)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(ref error) = result {
+            std::fs::write(dir.join("batch-error.txt"), format!("{error:#}"))?;
+        }
+        return result;
+    }
     if args.first().is_some_and(|a| a == "--quality-check") {
         let source = std::path::PathBuf::from(
             args.get(1)

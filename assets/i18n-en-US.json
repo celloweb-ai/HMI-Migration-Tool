@@ -212,5 +212,19 @@
   "NORMALIZADA": "NORMALIZED",
   "Ampliar imagem": "Expand image",
   "Aumentar zoom": "Zoom in",
-  "Diminuir zoom": "Zoom out"
+  "Diminuir zoom": "Zoom out",
+  "Visualização": "View",
+  "Dois painéis": "Two panels",
+  "Original à esquerda; normalizada à direita. Mova o comparador para revelar cada imagem do recorte.": "Original on the left; normalized on the right. Move the slider to reveal each cropped image.",
+  "ZIP gerado: {} de {} telas; {} falhas.": "ZIP created: {} of {} screens; {} failures.",
+  "Exportação parcial — confira as falhas": "Partial export — check the failures",
+  "{} de {} telas exportadas; {} não exportadas.": "{} of {} screens exported; {} not exported.",
+  "Exportar {} telas em um ZIP  →": "Export {} screens to one ZIP  →",
+  "LOTE DE EXPORTAÇÃO": "EXPORT BATCH",
+  "{} de {} telas selecionadas": "{} of {} screens selected",
+  "Todas as telas marcadas serão convertidas no mesmo ZIP, independentemente da tela aberta na revisão.": "All checked screens will be converted to the same ZIP, regardless of the screen open for review.",
+  "Selecionar todas": "Select all",
+  "Telas incluídas no lote": "Screens included in the batch",
+  "JPG excede 2 MB; PNG sem perdas foi preservado no pacote.": "JPG exceeds 2 MB; lossless PNG was preserved in the package.",
+  "Exportar {} telas": "Export {} screens"
 }

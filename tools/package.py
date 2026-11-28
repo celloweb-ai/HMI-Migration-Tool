@@ -11,7 +11,7 @@ import tomllib
 from windows_icon import embed_icon
 
 ROOT = Path(__file__).resolve().parents[1]
-CARGO_HOME = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+CARGO_HOME = Path(os.environ.get("CARGO_HOME", ROOT / ".dev/cargo-home" if (ROOT / ".dev/cargo-home").is_dir() else Path.home() / ".cargo"))
 VERSION=tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
 DEST = ROOT / "release" / f"PI_Vision_Extractor_{VERSION}_Windows_x64"
 DEST.mkdir(parents=True, exist_ok=True)
@@ -85,6 +85,9 @@ benchmark=ROOT / "evidence" / f"benchmark-{VERSION}" / "benchmark.json"
 if benchmark.is_file():shutil.copy2(benchmark,DEST / "pdf-cache-benchmark.json")
 ui_evidence=ROOT / "evidence" / f"interface-final-{VERSION}" / "ui-smoke.json"
 if ui_evidence.is_file():shutil.copy2(ui_evidence,DEST / "ui-smoke.json")
+for name in ("batch-check.json","real-pdf-check.json"):
+    evidence=ROOT / "evidence" / f"batch-{VERSION}" / name
+    if evidence.is_file():shutil.copy2(evidence,DEST / name)
 lines=[]
 for file in sorted(DEST.rglob("*")):
     if file.is_file() and file.name != "SHA256SUMS.txt":

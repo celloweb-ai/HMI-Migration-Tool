@@ -1,5 +1,15 @@
 # Alterações
 
+## 2.5.0
+
+- Modo Comparação com deslizador restaurado como alternativa aos dois painéis na revisão; zoom e edição de caixas no lado original, com coordenadas relativas ao recorte.
+- Lista de telas selecionáveis na exportação, seleção de todas/nenhuma e botão que informa quantas telas serão processadas no mesmo ZIP.
+- Resultado informa telas solicitadas, exportadas e não exportadas, distinguindo exportação completa e parcial.
+- Exportação acessível por botão fixo no rodapé; resumo com rolagem para janelas pequenas e relatórios extensos.
+- Corrigido descarte da tela no modo JPG + PNG quando apenas o JPG excede 2 MB; o PNG agora é preservado, com aviso.
+- Teste de lote pelo worker da interface: importação mista, seleção parcial, falha isolada e preservação do PNG com JPG grande.
+- Limpeza da pasta de trabalho: fontes, executáveis, ambiente Python e artefatos do HMI Migration Studio antigo removidos; projeto Rust e seu cache de desenvolvimento preservados.
+
 ## 2.4.0
 
 - Comparação em dois painéis independentes: original completo e imagem normalizada completa, preservando proporções.

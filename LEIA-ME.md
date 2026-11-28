@@ -1,6 +1,6 @@
-# PI Vision Display Extractor & Upscaler 2.4.0
+# PI Vision Display Extractor & Upscaler 2.5.0
 
-Aplicativo desktop nativo Rust, com interface Português-BR e English-US, para Windows 10/11 x64. Implementado a partir do anexo cujo conteúdo está identificado como especificação técnica v2.1. O aplicativo Python existente na pasta superior foi preservado.
+Aplicativo desktop nativo Rust, com interface Português-BR e English-US, para Windows 10/11 x64. Implementado a partir do anexo cujo conteúdo está identificado como especificação técnica v2.1. Os arquivos do HMI Migration Studio antigo foram removidos na reorganização da pasta de trabalho da versão 2.5.0.
 
 ## Abrir
 
@@ -24,6 +24,18 @@ Validação da 2.3.0: 20 testes Rust e 17 verificações do executável portáti
 2. **Delimitar display:** arraste sobre a folha para definir o recorte. Use detecção de moldura, coordenadas percentuais e cópia proporcional ao lote. A detecção é heurística e pode deixar a página inteira quando não há uma moldura clara. Confira documentos com tamanhos diferentes. Alterar o recorte invalida o OCR anterior.
 3. **Configurar e revisar:** execute **Extrair tags do lote (OCR)**. O OCR lê a região original, antes da limpeza. A tabela recolhível mostra tags, unidades, valores e coordenadas originais. Escolha fundo, HEX/conta-gotas, unidades, redução de ruído e inclinação. O controle de unidades reutiliza as caixas já reconhecidas. Compare os painéis **ORIGINAL** e **NORMALIZADA**, ambos completos e com proporção preservada. Cada painel tem zoom independente por **+ / −** ou **Ctrl + roda**, **Ajustar** para exibição integral e botão de ampliação. Na normalizada ampliada, arraste ou use as barras para navegar. As caixas são editadas no original completo e representam tag, rótulo, valor, unidade ou proteção. Clique para editar classificação/texto; arraste para adicionar uma caixa. Corrija identificadores de OCR e aprove a revisão de cada tela. **Salvar lista de tags** exporta TXT ou Excel separadamente.
 4. **Exportar ZIP:** escolha Full HD, QHD ou 4K e qualidade 92–95%. Escolha JPG compacto, PNG sem perdas ou ambos. O ZIP contém imagens, TXT UTF-8, Excel com `Resumo_Unico` e `Detalhado_Por_Tela`, manifest e instruções. A exportação executa OCR nas telas ainda não analisadas. Revise antes para controlar a limpeza. Cancelar interrompe nos checkpoints entre etapas/telas; a chamada de OCR em andamento precisa retornar.
+
+## Comparação e conversão de múltiplas telas — 2.5.0
+
+Na revisão, **Visualização** permite alternar entre **Dois painéis** e **Comparação**. A comparação mantém a tela anterior com o deslizador: original do recorte à esquerda e normalizada à direita, alinhadas. Leve-o a uma extremidade para ver integralmente uma das imagens. O zoom é compartilhado nesse modo. A edição de caixas é feita sobre a parte original visível; o modo de dois painéis continua disponível para inspeção independente.
+
+Na exportação, **LOTE DE EXPORTAÇÃO** lista todas as telas importadas. Marque as desejadas ou use **Selecionar todas**; o botão informa a quantidade que será convertida em **um único ZIP**. A tela aberta na revisão não restringe o lote. O resultado mostra quantas foram solicitadas, exportadas e não exportadas. Em caso de resultado parcial, confira os avisos por arquivo e o `manifest.json`.
+
+No modo **JPG + PNG**, uma tela cujo JPG exceda 2 MB continua sendo exportada em PNG sem perdas, com aviso sobre o JPG omitido. No modo **JPG compacto**, o limite de 2 MB continua sendo aplicado; use PNG ou reduza a resolução para entradas que excedam esse limite.
+
+Validação da 2.5.0: 24 testes Rust e 18 verificações do executável aprovados. O teste do worker importou sete telas de quatro arquivos (PDF de três páginas, DOCX com duas imagens, JPG e PNG), exportou as sete juntas e depois somente duas selecionadas. Com uma origem ausente, exportou sete de oito e informou uma falha. Um teste de JPG acima de 2 MB preservou o PNG sem alterar seus pixels. No PDF de avaliação com 295 páginas, as páginas 171–175 foram convertidas juntas para JPG Full HD, sem falhas ou avisos, com 108 tags únicas. As imagens e o conteúdo do PDF de avaliação permanecem apenas nas evidências locais.
+
+A ação **Exportar N telas** também fica fixa no rodapé; o resumo da exportação permite rolagem em janelas pequenas. As 19 capturas de interface incluem os dois modos de revisão, extremos do comparador, zoom, lote com três telas e aviso de exportação parcial. A pasta superior foi reduzida ao novo projeto Rust, ao atalho de abertura e a um README. O cache Rust de desenvolvimento foi preservado em `.dev/cargo-home`, ignorado pelo Git.
 
 `Ctrl+O`: adicionar arquivos; `Ctrl+S`: salvar sessão; `Ctrl+Z`: desfazer; `Ctrl+roda`: zoom. Use as barras de rolagem para navegar na imagem ampliada. Uma sessão `.pivision` guarda os caminhos de origem e as configurações, sem incorporar os documentos; mantenha esses arquivos disponíveis. As últimas 20 alterações estruturais/configurações podem ser desfeitas, incluindo a seleção de valores numéricos. Seleção de páginas e navegação não têm histórico individual.
 

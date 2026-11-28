@@ -32,6 +32,37 @@ pub fn show(
     expandable: bool,
     editable: bool,
 ) -> ImageView {
+    show_layers(ui, id, title, image, state, expandable, editable, None)
+}
+pub fn comparison(
+    ui: &mut egui::Ui,
+    original: &TextureHandle,
+    normalized: &TextureHandle,
+    state: &mut ViewState,
+    split: f32,
+) -> ImageView {
+    show_layers(
+        ui,
+        "comparison-view",
+        &tr("Comparação"),
+        original,
+        state,
+        false,
+        true,
+        Some((normalized, split)),
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn show_layers(
+    ui: &mut egui::Ui,
+    id: &str,
+    title: &str,
+    image: &TextureHandle,
+    state: &mut ViewState,
+    expandable: bool,
+    editable: bool,
+    overlay: Option<(&TextureHandle, f32)>,
+) -> ImageView {
     ui.push_id(id, |ui| {
         let available = ui.available_size();
         let fit = if state.last_fit > 0. {
@@ -124,6 +155,21 @@ pub fn show(
                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                             Color32::WHITE,
                         );
+                        if let Some((normalized, split)) = overlay {
+                            let right = comparison_right(rect, split);
+                            ui.painter()
+                                .with_clip_rect(right.intersect(ui.clip_rect()))
+                                .image(
+                                    normalized.id(),
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
+                                    Color32::WHITE,
+                                );
+                            ui.painter().line_segment(
+                                [right.left_top(), right.left_bottom()],
+                                egui::Stroke::new(2.0_f32, palette().accent),
+                            );
+                        }
                         let response = ui.interact(
                             rect,
                             ui.id().with("image"),
@@ -147,10 +193,23 @@ pub fn show(
     })
     .inner
 }
+pub fn comparison_right(rect: Rect, split: f32) -> Rect {
+    Rect::from_min_max(
+        Pos2::new(rect.left() + rect.width() * split.clamp(0., 1.), rect.top()),
+        rect.max,
+    )
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn comparison_reveals_either_complete_image_at_the_ends() {
+        let rect = Rect::from_min_size(Pos2::new(30., 40.), Vec2::new(600., 400.));
+        assert_eq!(comparison_right(rect, 0.), rect);
+        assert_eq!(comparison_right(rect, 1.).width(), 0.);
+        assert_eq!(comparison_right(rect, 0.5).left(), 330.);
+    }
     #[test]
     fn fit_shows_the_entire_image_at_any_aspect_ratio() {
         for image in [

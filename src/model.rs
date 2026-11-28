@@ -274,6 +274,9 @@ pub fn range_text(pages: &[Page]) -> String {
     }
     parts.join(", ")
 }
+pub fn selected_pages(pages: &[Page]) -> Vec<Page> {
+    pages.iter().filter(|p| p.selected).cloned().collect()
+}
 
 #[cfg(test)]
 mod tests {

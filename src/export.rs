@@ -145,7 +145,9 @@ pub fn xlsx(rows: &[TagRow]) -> Result<Vec<u8>> {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportReport {
     pub path: PathBuf,
+    pub requested: usize,
     pub exported: usize,
+    pub failed: usize,
     pub tags: usize,
     pub warnings: Vec<String>,
     pub bytes: u64,
@@ -222,11 +224,17 @@ pub fn export(
                     }
                 }
                 if encoded.len() >= 2_000_000 {
-                    bail!("JPG excede 2 MB na qualidade mínima de 92%; escolha PNG sem perdas ou reduza a resolução");
+                    if !settings.output_format.png() {
+                        bail!("JPG excede 2 MB na qualidade mínima de 92%; escolha PNG sem perdas ou reduza a resolução");
+                    }
+                    warnings.push(format!(
+                        "{}: JPG excede 2 MB; PNG sem perdas foi preservado no pacote.",
+                        p.label
+                    ));
                 }
             }
             Ok((
-                settings.output_format.jpeg().then_some(encoded),
+                (settings.output_format.jpeg() && encoded.len() < 2_000_000).then_some(encoded),
                 settings.output_format.png().then_some(output),
                 tag_rows,
             ))
@@ -299,7 +307,9 @@ pub fn export(
     progress(total, total, "Pacote pronto".into());
     Ok(ExportReport {
         path: path.to_path_buf(),
+        requested: total,
         exported,
+        failed: total - exported,
         tags: unique,
         warnings,
         bytes,

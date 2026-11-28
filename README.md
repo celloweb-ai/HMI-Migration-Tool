@@ -18,6 +18,8 @@ Aplicativo **Rust para Windows 10/11 x64**, com interface Português-BR e Englis
 - Sessões de revisão e exportação em streaming com tratamento de falhas individuais.
 - Original e normalizada em dois painéis completos, com zoom independente, ajuste integral e janela ampliada.
 - Lista de valores numéricos na etapa de recorte, com seleção individual ou todos/nenhum para remover ou preservar.
+- Revisão alternável entre **Dois painéis** e **Comparação**, com deslizador e zoom.
+- Exportação de todas as telas marcadas em um único ZIP, com seleção do lote e contagem de sucessos/falhas.
 
 O OCR depende de um idioma de reconhecimento instalado no Windows. Os resultados precisam de revisão. Esta versão usa CPU; **não inclui ONNX, Real-ESRGAN, LaMa nem redesenho automático**.
 
@@ -28,6 +30,7 @@ Para obter maior fidelidade nos textos pequenos e nas linhas, selecione **PNG se
 Instale um toolchain Rust estável x64 para Windows e execute na raiz do repositório:
 
 ```powershell
+if (Test-Path .dev/cargo-home) { $env:CARGO_HOME = (Resolve-Path .dev/cargo-home).Path }
 cargo test --locked
 cargo build --release --locked
 .\target\release\pi-vision-extractor.exe
@@ -62,7 +65,9 @@ $p.ExitCode
 
 O autoteste verifica PDF, DOCX, JPG, OCR, Excel/TXT, perfil sRGB, exportação Full HD/4K, cancelamento e preservação de arquivos existentes. A entrega original passou em sete testes Rust e 14 verificações do executável.
 
-`PI_Vision_Extractor.exe --ui-smoke evidence\interface` captura 13 telas reais nas duas línguas e nos dois temas, incluindo popup, quatro etapas, zoom, janela ampliada e tamanho mínimo, e fecha ao concluir. Esse modo usa a demonstração incluída com OCR e não grava as preferências do usuário.
+`PI_Vision_Extractor.exe --ui-smoke evidence\interface` captura 19 telas reais nas duas línguas e nos dois temas, incluindo popup, quatro etapas, zoom, comparação, resultado parcial e tamanho mínimo, e fecha ao concluir. Esse modo usa a demonstração incluída com OCR e não grava as preferências do usuário.
+
+`PI_Vision_Extractor.exe --batch-check evidence\lote` testa o worker da interface com sete telas de PDF/DOCX/JPG/PNG, seleção de duas, uma falha isolada e JPG grande com PNG preservado. Um terceiro argumento opcional aceita um PDF local para testar até cinco páginas em lote. Use uma pasta de evidências nova; fontes e resultados permanecem locais.
 
 Consulte o [manual e a matriz de cobertura](LEIA-ME.md) para operação, limites e detalhes de implementação.
 
