@@ -213,10 +213,41 @@ pub fn run(dir: &Path) -> Result<()> {
         image::load_from_memory(&lossless_bytes)?.to_rgb8() == expected,
         "PNG mantém todos os pixels processados sem perdas"
     );
+    let mut selection = page.clone();
+    let value = selection
+        .regions
+        .iter_mut()
+        .find(|r| r.numeric_value())
+        .ok_or_else(|| anyhow::anyhow!("Fixture sem valor numérico"))?;
+    value.remove = false;
+    value.manual = true;
+    selection.analyzed = false;
+    let preserved = processing::clean(&source, &selection, &png_settings);
+    let preserved = processing::fit(&preserved, png_settings.size(), background, &png_settings);
+    ensure!(
+        preserved != expected,
+        "Desmarcar um valor deve preservá-lo na imagem"
+    );
+    let selection_report = export::export(
+        vec![selection],
+        png_settings.clone(),
+        &dir.join("Pacote_Selecao.zip"),
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )?;
+    let mut selection_zip = zip::ZipArchive::new(File::open(&selection_report.path)?)?;
+    let mut selection_bytes = Vec::new();
+    selection_zip
+        .by_name("displays/Tela_0001_Clean.png")?
+        .read_to_end(&mut selection_bytes)?;
+    ensure!(
+        image::load_from_memory(&selection_bytes)?.to_rgb8() == preserved,
+        "Exportação com novo OCR respeita a seleção numérica"
+    );
     std::fs::write(
         dir.join("self-test.json"),
         serde_json::to_vec_pretty(
-            &serde_json::json!({"success":true,"version":env!("CARGO_PKG_VERSION"),"checks":["PDF enumeração e renderização","OCR original Windows","Tags ISA","Importação JPG","DOCX sem Office","ZIP streaming","Falha isolada","JPG Full HD <2 MB","JPG 4K <2 MB com deskew e denoise","ICC sRGB","Excel e TXT","Colisão preservada","Parcial preexistente preservado","Cancelamento remove parcial","PNG 4K com ICC","Modo PNG-only","PNG preserva pixels sem perdas"],"ocr_tags":tags,"export":report,"export_4k":report_4k,"export_png":png_report,"peak_working_set_bytes":crate::metrics::memory().1}),
+            &serde_json::json!({"success":true,"version":env!("CARGO_PKG_VERSION"),"checks":["PDF enumeração e renderização","OCR original Windows","Tags ISA","Importação JPG","DOCX sem Office","ZIP streaming","Falha isolada","JPG Full HD <2 MB","JPG 4K <2 MB com deskew e denoise","ICC sRGB","Excel e TXT","Colisão preservada","Parcial preexistente preservado","Cancelamento remove parcial","PNG 4K com ICC","Modo PNG-only","PNG preserva pixels sem perdas","Seleção numérica preservada no PNG após OCR na exportação"],"ocr_tags":tags,"export":report,"export_4k":report_4k,"export_png":png_report,"export_selection":selection_report,"peak_working_set_bytes":crate::metrics::memory().1}),
         )?,
     )?;
     Ok(())

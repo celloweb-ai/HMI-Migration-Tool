@@ -16,6 +16,8 @@ Aplicativo **Rust para Windows 10/11 x64**, com interface Português-BR e Englis
 - Renderização PDF até 600 DPI e redução Lanczos3 com SIMD na exportação.
 - ZIP com JPG e/ou PNG sem perdas em Full HD/QHD/4K, lista TXT e Excel com duas abas.
 - Sessões de revisão e exportação em streaming com tratamento de falhas individuais.
+- Original e normalizada em dois painéis completos, com zoom independente, ajuste integral e janela ampliada.
+- Lista de valores numéricos na etapa de recorte, com seleção individual ou todos/nenhum para remover ou preservar.
 
 O OCR depende de um idioma de reconhecimento instalado no Windows. Os resultados precisam de revisão. Esta versão usa CPU; **não inclui ONNX, Real-ESRGAN, LaMa nem redesenho automático**.
 
@@ -60,7 +62,7 @@ $p.ExitCode
 
 O autoteste verifica PDF, DOCX, JPG, OCR, Excel/TXT, perfil sRGB, exportação Full HD/4K, cancelamento e preservação de arquivos existentes. A entrega original passou em sete testes Rust e 14 verificações do executável.
 
-`PI_Vision_Extractor.exe --ui-smoke evidence\interface` captura nove telas reais nas duas línguas e nos dois temas, incluindo popup e quatro etapas, e fecha ao concluir. Esse modo usa a demonstração incluída e não grava as preferências do usuário.
+`PI_Vision_Extractor.exe --ui-smoke evidence\interface` captura 13 telas reais nas duas línguas e nos dois temas, incluindo popup, quatro etapas, zoom, janela ampliada e tamanho mínimo, e fecha ao concluir. Esse modo usa a demonstração incluída com OCR e não grava as preferências do usuário.
 
 Consulte o [manual e a matriz de cobertura](LEIA-ME.md) para operação, limites e detalhes de implementação.
 

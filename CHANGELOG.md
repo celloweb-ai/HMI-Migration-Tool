@@ -1,5 +1,15 @@
 # Alterações
 
+## 2.4.0
+
+- Comparação em dois painéis independentes: original completo e imagem normalizada completa, preservando proporções.
+- Zoom independente por botões e Ctrl + roda, navegação por barras/arraste na normalizada, botão Ajustar e janela ampliada.
+- Seleção de valores numéricos na etapa Delimitar display: OCR do lote, seleção individual, Selecionar todos e Nenhum.
+- Valores marcados são removidos; desmarcados são protegidos de máscaras sobrepostas e permanecem visíveis na normalização/exportação.
+- Decisões manuais persistem na sessão e são preservadas ao repetir OCR ou alterar o recorte.
+- Marcação manual de valores/áreas protegidas na etapa anterior e traduções Português-BR / English-US atualizadas.
+- Testes de seleção, compatibilidade de sessões, persistência após OCR/recorte e ajuste integral em diferentes proporções.
+
 ## 2.3.0
 
 - Interface Português-BR / English-US com troca imediata, incluindo controles, mensagens de andamento e avisos.

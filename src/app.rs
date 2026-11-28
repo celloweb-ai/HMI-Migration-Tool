@@ -41,7 +41,7 @@ struct UiSmoke {
     frames: usize,
     capture_sent: bool,
 }
-const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 9] = [
+const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 13] = [
     (
         "01-about-pt-light",
         Language::Portuguese,
@@ -93,6 +93,34 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 9] = [
         false,
         3,
     ),
+    (
+        "10-review-pt-dark",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "11-normalized-zoom",
+        Language::English,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "12-normalized-expanded",
+        Language::English,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "13-values-minimum-window",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        1,
+    ),
 ];
 pub struct App {
     preferences: Preferences,
@@ -121,8 +149,10 @@ pub struct App {
     rev: u64,
     preview_inflight: bool,
     preview_due: Option<Instant>,
-    zoom: f32,
-    split: f32,
+    original_view: crate::viewer::ViewState,
+    normalized_view: crate::viewer::ViewState,
+    expanded_view: crate::viewer::ViewState,
+    expanded: Option<bool>,
     show_boxes: bool,
     drag: Option<Pos2>,
     draw: Option<Kind>,
@@ -153,17 +183,16 @@ impl App {
         let source = directory.join("Demo_Separacao.jpg");
         std::fs::write(&source, include_bytes!("../assets/Demo_Separacao.jpg"))?;
         let mut page = Page::new(0, "Demo_Separacao.jpg".into(), Source::Image(source));
-        page.analyzed = true;
-        page.regions.push(Region {
-            text: "PT-201A".into(),
-            kind: Kind::Tag,
-            rect: BoxN {
-                x: 0.1,
-                y: 0.1,
-                w: 0.12,
-                h: 0.04,
-            },
-        });
+        let mut page = std::thread::spawn(move || -> anyhow::Result<Page> {
+            crate::ocr::analyze(&mut page)?;
+            Ok(page)
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("UI fixture OCR thread failed"))??;
+        if let Some(region) = page.regions.iter_mut().find(|r| r.numeric_value()) {
+            region.remove = false;
+            region.manual = true;
+        }
         self.pages = vec![page];
         self.range = range_text(&self.pages);
         self.set_focus(0);
@@ -184,6 +213,15 @@ impl App {
         self.preferences.apply(ctx);
         self.show_about = about;
         self.go(step);
+        self.normalized_view.fit();
+        self.expanded_view.fit();
+        self.expanded = if stage == 11 { Some(true) } else { None };
+        if stage == 10 {
+            self.normalized_view.scale = Some(1.);
+        }
+        if stage == 12 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1120., 740.)));
+        }
         self.dirty = false;
     }
     fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
@@ -342,8 +380,10 @@ impl App {
             rev: 0,
             preview_inflight: false,
             preview_due: None,
-            zoom: 1.,
-            split: 0.5,
+            original_view: Default::default(),
+            normalized_view: Default::default(),
+            expanded_view: Default::default(),
+            expanded: None,
             show_boxes: true,
             drag: None,
             draw: None,
@@ -554,7 +594,9 @@ impl App {
             self.original = None;
             self.cleaned = None;
             self.selected_region = None;
-            self.zoom = 1.;
+            self.original_view.fit();
+            self.normalized_view.fit();
+            self.expanded_view.fit();
             self.invalidate();
             self.dirty = dirty;
         }
@@ -564,6 +606,9 @@ impl App {
             let dirty = self.dirty;
             self.step = step;
             self.draw = None;
+            self.drag = None;
+            self.original_view.fit();
+            self.normalized_view.fit();
             self.invalidate();
             self.dirty = dirty;
         }
@@ -1308,6 +1353,7 @@ impl App {
     }
     fn crop_controls(&mut self, ui: &mut egui::Ui) {
         self.page_nav(ui);
+        self.numeric_controls(ui);
         ui.heading(tr("Enquadramento"));
         ui.label(
             RichText::new(tr("Arraste na página para recortar apenas o display."))
@@ -1601,7 +1647,24 @@ impl App {
                 }
             }
         });
-        ui.label(RichText::new(tr("Edite as caixas no lado ORIGINAL. Arraste para adicionar; clique para editar. Leve o comparador ao fim para ver o original inteiro.")).small().color(palette().muted));
+        ui.label(RichText::new(tr("Edite as caixas na imagem ORIGINAL. Arraste para adicionar; clique em uma caixa para editar.")).small().color(palette().muted));
+        self.region_editor(ui);
+        if let Some(i) = self.focus {
+            let mut analyzed = self.pages[i].analyzed;
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    egui::Checkbox::new(&mut analyzed, tr("Revisão desta tela concluída")),
+                )
+                .changed()
+            {
+                self.snapshot();
+                self.pages[i].analyzed = analyzed;
+                self.invalidate();
+            }
+        }
+    }
+    fn region_editor(&mut self, ui: &mut egui::Ui) {
         if let (Some(i), Some(r)) = (self.focus, self.selected_region) {
             if r < self.pages[i].regions.len() {
                 let mut reg = self.pages[i].regions[r].clone();
@@ -1622,7 +1685,13 @@ impl App {
                                 .changed();
                         }
                     });
+                if reg.kind == Kind::Value {
+                    changed |= ui
+                        .checkbox(&mut reg.remove, tr("Remover este valor"))
+                        .changed();
+                }
                 if changed {
+                    reg.manual = true;
                     self.snapshot();
                     self.pages[i].regions[r] = reg;
                     self.invalidate();
@@ -1635,59 +1704,150 @@ impl App {
                 }
             }
         }
-        if let Some(i) = self.focus {
-            let mut analyzed = self.pages[i].analyzed;
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    egui::Checkbox::new(&mut analyzed, tr("Revisão desta tela concluída")),
-                )
-                .changed()
-            {
+    }
+    fn numeric_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new(tr("VALORES NUMÉRICOS"))
+                .strong()
+                .color(palette().accent),
+        );
+        ui.label(
+            RichText::new(tr(
+                "Marcados: remover. Desmarcados: preservar na imagem normalizada.",
+            ))
+            .small()
+            .color(palette().muted),
+        );
+        if ui
+            .add_enabled(
+                !self.busy,
+                egui::Button::new(tr("Reconhecer valores do lote (OCR)")),
+            )
+            .clicked()
+        {
+            self.snapshot();
+            self.dispatch(Task::Analyze(self.selected()));
+        }
+        let Some(i) = self.focus else {
+            return;
+        };
+        let indices: Vec<_> = self.pages[i]
+            .regions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.numeric_value()
+                    && self.pages[i]
+                        .crop
+                        .contains(r.rect.x + r.rect.w / 2., r.rect.y + r.rect.h / 2.)
+            })
+            .map(|(j, _)| j)
+            .collect();
+        if indices.is_empty() {
+            ui.label(RichText::new(tr("Execute o OCR para listar os valores numéricos. Você também pode marcar uma área manualmente.")).small().color(palette().muted));
+        } else {
+            let selected = indices
+                .iter()
+                .filter(|&&j| self.pages[i].regions[j].remove)
+                .count();
+            ui.label(tr(format!(
+                "{} de {} valores serão removidos",
+                selected,
+                indices.len()
+            )));
+            let mut all = None;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(tr("Selecionar todos")))
+                    .clicked()
+                {
+                    all = Some(true);
+                }
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(tr("Nenhum")))
+                    .clicked()
+                {
+                    all = Some(false);
+                }
+            });
+            if let Some(remove) = all {
                 self.snapshot();
-                self.pages[i].analyzed = analyzed;
+                for &j in &indices {
+                    self.pages[i].regions[j].remove = remove;
+                    self.pages[i].regions[j].manual = true;
+                }
                 self.invalidate();
             }
+            egui::ScrollArea::vertical()
+                .id_salt("numeric-values")
+                .max_height(160.)
+                .show(ui, |ui| {
+                    for &j in &indices {
+                        let region = &self.pages[i].regions[j];
+                        let mut remove = region.remove;
+                        let response = ui.add_enabled(
+                            !self.busy,
+                            egui::Checkbox::new(
+                                &mut remove,
+                                format!("{}  ·  #{}", region.text, j + 1),
+                            ),
+                        );
+                        if response.clicked() {
+                            self.selected_region = Some(j);
+                        }
+                        if response.changed() {
+                            self.snapshot();
+                            self.pages[i].regions[j].remove = remove;
+                            self.pages[i].regions[j].manual = true;
+                            self.invalidate();
+                        }
+                    }
+                });
         }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [
+                (None, "Recortar display"),
+                (Some(Kind::Value), "Marcar valor"),
+                (Some(Kind::Protect), "Preservar área"),
+            ] {
+                if ui.selectable_label(self.draw == mode, tr(label)).clicked() {
+                    self.draw = mode;
+                    self.drag = None;
+                }
+            }
+        });
+        self.region_editor(ui);
+        ui.separator();
     }
     fn canvas(&mut self, ui: &mut egui::Ui, review: bool) {
-        ui.horizontal(|ui| {
-            ui.heading(if review {
-                tr("Revisar antes de exportar")
-            } else {
-                tr("Somente a área do processo")
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr("Ajustar")).clicked() {
-                    self.zoom = 1.;
-                }
-                ui.label(format!("{:.0}%", self.zoom * 100.));
-            });
-        });
+        ui.heading(tr(if review {
+            "Original e normalizada"
+        } else {
+            "Somente a área do processo"
+        }));
         if review {
+            ui.label(RichText::new(tr("Imagens completas em painéis independentes. Use Ajustar para ver tudo; +, − ou Ctrl + roda para zoom.")).small().color(palette().muted));
             if let Some(i) = self.focus {
                 let rows = export::tags(&self.pages[i]);
                 egui::CollapsingHeader::new(tr(format!(
                     "Tags originais · {} ocorrências",
                     rows.len()
                 )))
-                .default_open(true)
+                .default_open(false)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
+                    egui::ScrollArea::both()
                         .id_salt("tag-table")
                         .max_height(112.)
                         .show(ui, |ui| {
                             egui::Grid::new("original-tags")
                                 .striped(true)
-                                .min_col_width(130.)
+                                .min_col_width(110.)
                                 .show(ui, |ui| {
-                                    for h in [
-                                        tr("Tag"),
-                                        tr("Unidade"),
-                                        tr("Valor original"),
-                                        tr("X / Y original"),
-                                    ] {
-                                        ui.label(RichText::new(h).strong().color(palette().accent));
+                                    for label in
+                                        ["Tag", "Unidade", "Valor original", "X / Y original"]
+                                    {
+                                        ui.label(RichText::new(tr(label)).strong());
                                     }
                                     ui.end_row();
                                     for row in rows {
@@ -1706,37 +1866,19 @@ impl App {
                                         ui.end_row();
                                     }
                                 });
-                            if self.pages[i].regions.is_empty() {
-                                ui.label(
-                                    RichText::new(tr(
-                                        "Execute o OCR ou adicione regiões manualmente.",
-                                    ))
-                                    .small()
-                                    .color(palette().muted),
-                                );
-                            }
                         });
                 });
             }
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("ORIGINAL")
-                        .small()
-                        .strong()
-                        .color(palette().muted),
-                );
-                ui.add(
-                    egui::Slider::new(&mut self.split, 0.0..=1.0)
-                        .show_value(false)
-                        .text(tr("Comparação")),
-                );
-                ui.label(
-                    RichText::new(tr("PROCESSADO"))
-                        .small()
-                        .strong()
-                        .color(palette().accent),
-                );
-            });
+        } else {
+            ui.label(
+                RichText::new(tr(if self.draw.is_some() {
+                    "Arraste sobre um valor ou área para marcar. Clique em uma caixa para editar."
+                } else {
+                    "Arraste na página para recortar apenas o display."
+                }))
+                .small()
+                .color(palette().muted),
+            );
         }
         if self.preview_inflight {
             ui.label(
@@ -1754,191 +1896,239 @@ impl App {
             });
             return;
         };
-        let cleaned = self.cleaned.clone().unwrap_or(original.clone());
-        let available = ui.available_size();
-        let base = fit_size(available - Vec2::splat(28.), original.size_vec2());
-        let ctrl_scroll = ui.input(|i| {
-            if i.modifiers.ctrl {
-                i.smooth_scroll_delta.y
-            } else {
-                0.
-            }
-        });
-        if ctrl_scroll != 0. && ui.rect_contains_pointer(ui.max_rect()) {
-            self.zoom = (self.zoom * (ctrl_scroll * 0.002).exp()).clamp(0.25, 5.);
-        }
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let size = base * self.zoom;
-                let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-                ui.painter().rect_filled(rect, 0., palette().canvas);
-                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
-                ui.painter().image(original.id(), rect, uv, Color32::WHITE);
-                if review {
-                    let clip = Rect::from_min_max(
-                        Pos2::new(rect.left() + rect.width() * self.split, rect.top()),
-                        rect.max,
-                    );
-                    ui.painter()
-                        .with_clip_rect(clip.intersect(ui.clip_rect()))
-                        .image(cleaned.id(), rect, uv, Color32::WHITE);
-                    let x = clip.left();
-                    ui.painter().line_segment(
-                        [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                        Stroke::new(2.0_f32, palette().accent),
-                    );
+        if review {
+            let normalized = self.cleaned.clone().unwrap_or(original.clone());
+            ui.columns(2, |columns| {
+                let image = crate::viewer::show(
+                    &mut columns[0],
+                    "original-view",
+                    &tr("ORIGINAL"),
+                    &original,
+                    &mut self.original_view,
+                    true,
+                    true,
+                );
+                self.original_interaction(&columns[0], &image, review);
+                if image.expand {
+                    self.expanded = Some(false);
+                    self.expanded_view.fit();
                 }
-                if let Some(i) = self.focus {
-                    let page = self.pages[i].clone();
-                    let frame = if review { page.crop } else { BoxN::default() };
-                    if !review {
-                        let r = box_rect(page.crop, rect);
-                        let p = ui.painter();
-                        p.rect_filled(
-                            Rect::from_min_max(rect.min, Pos2::new(rect.right(), r.top())),
-                            0.,
-                            Color32::from_black_alpha(120),
-                        );
-                        p.rect_filled(
-                            Rect::from_min_max(Pos2::new(rect.left(), r.bottom()), rect.max),
-                            0.,
-                            Color32::from_black_alpha(120),
-                        );
-                        p.rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(rect.left(), r.top()),
-                                Pos2::new(r.left(), r.bottom()),
-                            ),
-                            0.,
-                            Color32::from_black_alpha(120),
-                        );
-                        p.rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(r.right(), r.top()),
-                                Pos2::new(rect.right(), r.bottom()),
-                            ),
-                            0.,
-                            Color32::from_black_alpha(120),
-                        );
-                        p.rect_stroke(r, 0., Stroke::new(2.0_f32, palette().accent), StrokeKind::Inside);
-                    }
-                    if review && self.show_boxes {
-                        for (j, r) in page.regions.iter().enumerate() {
-                            let b = box_rect(r.rect.local(frame), rect).intersect(rect);
-                            let color = kind_color(r.kind);
-                            let original_clip=Rect::from_min_max(rect.min,Pos2::new(rect.left()+self.split*rect.width(),rect.bottom())).intersect(ui.clip_rect());
-                            ui.painter().with_clip_rect(original_clip).rect_stroke(
-                                b,
-                                1.,
-                                Stroke::new(
-                                    if self.selected_region == Some(j) {
-                                        3.0_f32
-                                    } else {
-                                        1.0_f32
-                                    },
-                                    color,
-                                ),
-                                StrokeKind::Inside,
-                            );
-                        }
-                    }
-                    if response.drag_started() && !self.busy {
-                        self.drag = response.interact_pointer_pos();
-                    }
-                    if let (Some(start), Some(end)) = (self.drag, response.interact_pointer_pos()) {
-                        if response.dragged() && !self.busy {
-                            ui.painter().rect_stroke(
-                                Rect::from_two_pos(start, end).intersect(rect),
-                                0.,
-                                Stroke::new(2.0_f32, palette().accent),
-                                StrokeKind::Inside,
-                            );
-                        }
-                    }
-                    if response.drag_stopped() && !self.busy {
-                        if let (Some(start), Some(end)) =
-                            (self.drag.take(), response.interact_pointer_pos())
-                        {
-                            if start.distance(end) > 6. {
-                                let selected = Rect::from_two_pos(start, end).intersect(rect);
-                                let mut b = BoxN {
-                                    x: (selected.left() - rect.left()) / rect.width(),
-                                    y: (selected.top() - rect.top()) / rect.height(),
-                                    w: selected.width() / rect.width(),
-                                    h: selected.height() / rect.height(),
-                                };
-                                if !review && self.lock_aspect {
-                                    b.h = b.w * original.size_vec2().x / original.size_vec2().y
-                                        * 9.
-                                        / 16.;
-                                    if b.y + b.h > 1. {
-                                        b.h = 1. - b.y;
-                                        b.w = b.h * original.size_vec2().y / original.size_vec2().x
-                                            * 16.
-                                            / 9.;
-                                    }
-                                }
-                                if b.valid() {
-                                    if !review {
-                                        self.snapshot();
-                                        self.pages[i].set_crop(b);
-                                        self.invalidate();
-                                } else if let Some(kind) = self.draw {
-                                    if selected.right()>rect.left()+self.split*rect.width(){self.notice=tr("Adicione caixas sobre o ORIGINAL. Mova o comparador para revelar a área desejada.").into();return;}
-                                        self.snapshot();
-                                        self.pages[i].regions.push(Region {
-                                            text: if kind == Kind::Tag {
-                                                "TAG-000".into()
-                                            } else {
-                                                String::new()
-                                            },
-                                            rect: b.global(frame),
-                                            kind,
-                                        });
-                                        self.selected_region =
-                                            Some(self.pages[i].regions.len() - 1);
-                                        self.invalidate();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if response.clicked() && !self.busy {
-                        if let Some(pos) = response.interact_pointer_pos() {
-                            let x = (pos.x - rect.left()) / rect.width();
-                            let y = (pos.y - rect.top()) / rect.height();
-                            if self.eyedropper {
-                                if let Some(pixels) = &self.pixels {
-                                    let p = pixels
-                                        .get_pixel(
-                                            (x * pixels.width() as f32)
-                                                .clamp(0., (pixels.width() - 1) as f32)
-                                                as u32,
-                                            (y * pixels.height() as f32)
-                                                .clamp(0., (pixels.height() - 1) as f32)
-                                                as u32,
-                                        )
-                                        .0;
-                                    self.settings.background = Some(p);
-                                    self.hex = format!("#{:02X}{:02X}{:02X}", p[0], p[1], p[2]);
-                                    self.eyedropper = false;
-                                    self.invalidate();
-                                }
-                            } else if review && x<=self.split {
-                                let global = BoxN { x, y, w: 0., h: 0. }.global(frame);
-                                self.selected_region = page
-                                    .regions
-                                    .iter()
-                                    .enumerate()
-                                    .rev()
-                                    .find(|(_, r)| r.rect.contains(global.x, global.y))
-                                    .map(|(j, _)| j);
-                            }
-                        }
-                    }
+                let image = crate::viewer::show(
+                    &mut columns[1],
+                    "normalized-view",
+                    &tr("NORMALIZADA"),
+                    &normalized,
+                    &mut self.normalized_view,
+                    true,
+                    false,
+                );
+                if image.expand {
+                    self.expanded = Some(true);
+                    self.expanded_view.fit();
                 }
             });
+        } else {
+            let image = crate::viewer::show(
+                ui,
+                "crop-view",
+                &tr("ORIGINAL"),
+                &original,
+                &mut self.original_view,
+                true,
+                true,
+            );
+            self.original_interaction(ui, &image, review);
+            if image.expand {
+                self.expanded = Some(false);
+                self.expanded_view.fit();
+            }
+        }
+    }
+    fn expanded_image(&mut self, ctx: &egui::Context) {
+        let Some(normalized) = self.expanded else {
+            return;
+        };
+        let Some(texture) = (if normalized {
+            self.cleaned.clone()
+        } else {
+            self.original.clone()
+        }) else {
+            return;
+        };
+        egui::Modal::new(egui::Id::new("expanded-image")).show(ctx, |ui| {
+            let bounds = ctx.content_rect().size() - Vec2::splat(70.);
+            ui.set_width(bounds.x.max(300.));
+            ui.set_height(bounds.y.max(240.));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr(if normalized {
+                        "NORMALIZADA"
+                    } else {
+                        "ORIGINAL"
+                    }))
+                    .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(tr("Fechar")).clicked() {
+                        self.expanded = None;
+                    }
+                });
+            });
+            let image = crate::viewer::show(
+                ui,
+                "expanded-view",
+                &tr(if normalized {
+                    "NORMALIZADA"
+                } else {
+                    "ORIGINAL"
+                }),
+                &texture,
+                &mut self.expanded_view,
+                false,
+                !normalized,
+            );
+            if !normalized {
+                self.original_interaction(ui, &image, self.step == 2);
+            }
+        });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.expanded = None;
+        }
+    }
+    fn original_interaction(
+        &mut self,
+        ui: &egui::Ui,
+        image: &crate::viewer::ImageView,
+        review: bool,
+    ) {
+        let (rect, response) = (image.rect, &image.response);
+        let Some(i) = self.focus else {
+            return;
+        };
+        let page = self.pages[i].clone();
+        let painter = ui.painter().with_clip_rect(image.clip.intersect(rect));
+        let crop = box_rect(page.crop, rect);
+        painter.rect_stroke(
+            crop,
+            0.,
+            Stroke::new(1.5_f32, palette().accent),
+            StrokeKind::Inside,
+        );
+        if self.show_boxes {
+            for (j, region) in page.regions.iter().enumerate() {
+                if !review && !matches!(region.kind, Kind::Value | Kind::Protect) {
+                    continue;
+                }
+                let color = if region.kind == Kind::Value && !region.remove {
+                    kind_color(Kind::Protect)
+                } else {
+                    kind_color(region.kind)
+                };
+                let bounds = box_rect(region.rect, rect);
+                if bounds.intersects(rect) {
+                    painter.rect_stroke(
+                        bounds,
+                        1.,
+                        Stroke::new(
+                            if self.selected_region == Some(j) {
+                                3.0_f32
+                            } else {
+                                1.0_f32
+                            },
+                            color,
+                        ),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        if response.drag_started() && !self.busy {
+            self.drag = response.interact_pointer_pos();
+        }
+        if let (Some(start), Some(end)) = (self.drag, response.interact_pointer_pos()) {
+            if response.dragged() && !self.busy {
+                painter.rect_stroke(
+                    Rect::from_two_pos(start, end).intersect(rect),
+                    0.,
+                    Stroke::new(2.0_f32, palette().accent),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        if response.drag_stopped() && !self.busy {
+            if let (Some(start), Some(end)) = (self.drag.take(), response.interact_pointer_pos()) {
+                if start.distance(end) > 6. {
+                    let selected = Rect::from_two_pos(start, end).intersect(rect);
+                    let mut b = BoxN {
+                        x: (selected.left() - rect.left()) / rect.width(),
+                        y: (selected.top() - rect.top()) / rect.height(),
+                        w: selected.width() / rect.width(),
+                        h: selected.height() / rect.height(),
+                    };
+                    let cropping = !review && self.draw.is_none();
+                    if cropping && self.lock_aspect {
+                        let original = self.original.as_ref().unwrap();
+                        b.h = b.w * original.size_vec2().x / original.size_vec2().y * 9. / 16.;
+                        if b.y + b.h > 1. {
+                            b.h = 1. - b.y;
+                            b.w = b.h * original.size_vec2().y / original.size_vec2().x * 16. / 9.;
+                        }
+                    }
+                    if b.valid() {
+                        if cropping {
+                            self.snapshot();
+                            self.pages[i].set_crop(b);
+                            self.selected_region = None;
+                            self.invalidate();
+                        } else if let Some(kind) = self.draw {
+                            self.snapshot();
+                            self.pages[i].regions.push(Region {
+                                manual: true,
+                                remove: true,
+                                text: if kind == Kind::Tag {
+                                    "TAG-000".into()
+                                } else {
+                                    String::new()
+                                },
+                                rect: b,
+                                kind,
+                            });
+                            self.selected_region = Some(self.pages[i].regions.len() - 1);
+                            self.invalidate();
+                        }
+                    }
+                }
+            }
+        }
+        if response.clicked() && !self.busy {
+            if let Some(position) = response.interact_pointer_pos() {
+                let x = ((position.x - rect.left()) / rect.width()).clamp(0., 1.);
+                let y = ((position.y - rect.top()) / rect.height()).clamp(0., 1.);
+                if self.eyedropper {
+                    if let Some(pixels) = &self.pixels {
+                        let color = pixels
+                            .get_pixel(
+                                (x * pixels.width() as f32).min((pixels.width() - 1) as f32) as u32,
+                                (y * pixels.height() as f32).min((pixels.height() - 1) as f32)
+                                    as u32,
+                            )
+                            .0;
+                        self.settings.background = Some(color);
+                        self.hex = format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
+                        self.eyedropper = false;
+                        self.invalidate();
+                    }
+                } else {
+                    self.selected_region = page
+                        .regions
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, r)| r.rect.contains(x, y))
+                        .map(|(j, _)| j);
+                }
+            }
+        }
     }
     fn export_screen(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Pronto para o PI Vision"));
@@ -2244,6 +2434,9 @@ impl eframe::App for App {
                 });
         }
         self.about(ctx);
+        if !self.show_about {
+            self.expanded_image(ctx);
+        }
         self.capture_ui_smoke(ctx);
         if let Some(path) = self.screenshot.clone() {
             if !self.busy

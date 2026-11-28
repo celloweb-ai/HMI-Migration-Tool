@@ -126,10 +126,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                             if settings.sharpness {
                                 processing::enhance_detail(&mut clean, settings.detail);
                             }
-                            Ok((
-                                processing::crop(&original, page.crop),
-                                DynamicImage::ImageRgb8(clean),
-                            ))
+                            Ok((original, DynamicImage::ImageRgb8(clean)))
                         }
                     })();
                     send(Message::Preview(rev, result.map_err(|e| format!("{e:#}"))));

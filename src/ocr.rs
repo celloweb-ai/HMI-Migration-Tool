@@ -112,6 +112,8 @@ pub fn recognize(img: &DynamicImage) -> Result<(Vec<Region>, f32)> {
                 h: b.Height / rgba.height() as f32,
             };
             regions.push(Region {
+                manual: false,
+                remove: true,
                 kind: classify(&text),
                 text,
                 rect,
@@ -144,6 +146,8 @@ pub fn recognize(img: &DynamicImage) -> Result<(Vec<Region>, f32)> {
                         merged = Some((
                             n,
                             Region {
+                                manual: false,
+                                remove: true,
                                 text: tag,
                                 rect: BoxN {
                                     x,
@@ -178,7 +182,7 @@ pub fn analyze(page: &mut Page) -> Result<()> {
     for r in &mut regions {
         r.rect = r.rect.global(page.crop);
     }
-    page.regions = regions;
+    page.replace_ocr_regions(regions);
     page.angle = angle.clamp(-5., 5.);
     page.analyzed = true;
     page.warnings.clear();

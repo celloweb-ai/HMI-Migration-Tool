@@ -89,9 +89,21 @@ impl Kind {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Region {
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default = "remove_default")]
+    pub remove: bool,
     pub text: String,
     pub rect: BoxN,
     pub kind: Kind,
+}
+fn remove_default() -> bool {
+    true
+}
+impl Region {
+    pub fn numeric_value(&self) -> bool {
+        self.kind == Kind::Value && self.text.chars().any(|c| c.is_ascii_digit())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,10 +135,23 @@ impl Page {
     pub fn set_crop(&mut self, crop: BoxN) {
         if crop.valid() && self.crop != crop {
             self.crop = crop;
-            self.regions.clear();
+            self.regions.retain(|region| region.manual);
             self.analyzed = false;
             self.angle = 0.;
         }
+    }
+    /// Keep explicit user decisions when recognition is run again or on export.
+    pub fn replace_ocr_regions(&mut self, mut detected: Vec<Region>) {
+        let manual: Vec<_> = self.regions.iter().filter(|r| r.manual).cloned().collect();
+        detected.retain(|r| {
+            !manual.iter().any(|m| {
+                m.rect
+                    .contains(r.rect.x + r.rect.w / 2., r.rect.y + r.rect.h / 2.)
+                    && (m.kind != Kind::Value || !m.text.is_empty())
+            })
+        });
+        detected.extend(manual);
+        self.regions = detected;
     }
 }
 
@@ -253,6 +278,41 @@ pub fn range_text(pages: &[Page]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn value_choices_survive_session_crop_and_repeated_ocr() {
+        let old = serde_json::json!({"text":"14.85","kind":"Value","rect":{"x":0.4,"y":0.4,"w":0.1,"h":0.05}});
+        let mut selected: Region = serde_json::from_value(old).unwrap();
+        assert!(selected.remove);
+        assert!(!selected.manual);
+        assert!(selected.numeric_value());
+        let detected = selected.clone();
+        selected.remove = false;
+        selected.manual = true;
+        let mut page = Page::new(0, "source".into(), Source::Image("source.jpg".into()));
+        page.regions = vec![selected];
+        let saved = serde_json::to_vec(&page).unwrap();
+        let mut page: Page = serde_json::from_slice(&saved).unwrap();
+        for _ in 0..2 {
+            page.replace_ocr_regions(vec![detected.clone()]);
+            assert_eq!(page.regions.len(), 1);
+            assert!(!page.regions[0].remove);
+        }
+        page.set_crop(BoxN {
+            x: 0.2,
+            y: 0.2,
+            w: 0.6,
+            h: 0.6,
+        });
+        assert_eq!(page.regions.len(), 1);
+        assert_eq!(page.regions[0].rect, detected.rect);
+        assert!(!page.regions[0].remove);
+        let mut state = detected.clone();
+        state.text = "RUNNING".into();
+        assert!(!state.numeric_value());
+        state.text = "PT-201A".into();
+        state.kind = Kind::Tag;
+        assert!(!state.numeric_value());
+    }
     #[test]
     fn old_sessions_receive_quality_defaults_without_changing_existing_values() {
         let old = serde_json::json!({"background":[217,217,217],"keep_units":true,"contrast":true,"denoise":false,"deskew":true,"sharpness":true,"resolution":0,"quality":94,"txt":true,"xlsx":true});

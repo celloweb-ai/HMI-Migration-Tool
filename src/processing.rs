@@ -146,10 +146,13 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
     let protected: Vec<_> = page
         .regions
         .iter()
-        .filter(|r| r.kind == Kind::Protect)
+        .filter(|r| r.kind == Kind::Protect || (r.kind == Kind::Value && !r.remove))
         .map(|r| r.rect.local(page.crop))
         .collect();
     for region in &page.regions {
+        if region.kind == Kind::Value && !region.remove {
+            continue;
+        }
         if region.kind != Kind::Value && !(region.kind == Kind::Unit && !settings.keep_units) {
             continue;
         }
@@ -366,6 +369,8 @@ mod tests {
         let mut p = Page::new(0, "p".into(), Source::Image("x".into()));
         p.regions = vec![
             Region {
+                manual: false,
+                remove: true,
                 text: "14".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -376,6 +381,8 @@ mod tests {
                 },
             },
             Region {
+                manual: false,
+                remove: true,
                 text: "bar".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -401,6 +408,8 @@ mod tests {
         assert_eq!(original.to_rgb8().get_pixel(0, 0).0, [255, 255, 255]);
         assert_eq!(p.regions.len(), 2);
         p.regions.push(Region {
+            manual: false,
+            remove: true,
             text: "protegido".into(),
             kind: Kind::Protect,
             rect: BoxN {
@@ -427,6 +436,80 @@ mod tests {
         );
         assert_eq!(out.get_pixel(0, 45).0, [30, 30, 30]);
         assert_eq!(out.get_pixel(80, 45).0, [200, 0, 0]);
+    }
+    #[test]
+    fn only_checked_values_are_removed_with_crop_and_overlapping_masks() {
+        let mut source = RgbImage::from_pixel(100, 100, Rgb([255, 255, 255]));
+        source.put_pixel(25, 40, Rgb([200, 0, 0]));
+        source.put_pixel(55, 40, Rgb([200, 0, 0]));
+        let original = DynamicImage::ImageRgb8(source);
+        let mut page = Page::new(0, "source".into(), Source::Image("source.jpg".into()));
+        page.crop = BoxN {
+            x: 0.1,
+            y: 0.2,
+            w: 0.8,
+            h: 0.6,
+        };
+        page.regions = vec![
+            Region {
+                manual: true,
+                remove: true,
+                text: "14.85".into(),
+                kind: Kind::Value,
+                rect: BoxN {
+                    x: 0.2,
+                    y: 0.35,
+                    w: 0.1,
+                    h: 0.1,
+                },
+            },
+            Region {
+                manual: true,
+                remove: false,
+                text: "68.2".into(),
+                kind: Kind::Value,
+                rect: BoxN {
+                    x: 0.5,
+                    y: 0.35,
+                    w: 0.1,
+                    h: 0.1,
+                },
+            },
+            Region {
+                manual: false,
+                remove: true,
+                text: "overlap".into(),
+                kind: Kind::Value,
+                rect: BoxN {
+                    x: 0.48,
+                    y: 0.33,
+                    w: 0.15,
+                    h: 0.15,
+                },
+            },
+        ];
+        let settings = Settings {
+            background: None,
+            deskew: false,
+            denoise: false,
+            sharpness: false,
+            ..Default::default()
+        };
+        let result = clean(&original, &page, &settings);
+        assert_eq!(result.dimensions(), (80, 60));
+        assert_eq!(result.get_pixel(15, 20).0, [255, 255, 255]);
+        assert_eq!(result.get_pixel(45, 20).0, [200, 0, 0]);
+        assert_eq!(original.to_rgb8().get_pixel(25, 40).0, [200, 0, 0]);
+        page.regions[0].remove = false;
+        assert_eq!(
+            clean(&original, &page, &settings).get_pixel(15, 20).0,
+            [200, 0, 0]
+        );
+        page.regions[1].remove = true;
+        assert_eq!(
+            clean(&original, &page, &settings).get_pixel(45, 20).0,
+            [255, 255, 255]
+        );
     }
     #[test]
     fn detects_large_display_without_footer() {

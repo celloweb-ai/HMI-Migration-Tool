@@ -44,6 +44,7 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
                     .iter()
                     .filter(|v| {
                         v.kind == kind
+                            && !v.text.trim().is_empty()
                             && v.rect.x >= r.rect.x + r.rect.w - 0.005
                             && (v.rect.y - r.rect.y).abs() < r.rect.h.max(v.rect.h) * 0.7
                             && v.rect.x - r.rect.x < 0.5
@@ -346,6 +347,8 @@ mod tests {
             ("barg", Kind::Unit, 0.5),
         ] {
             p.regions.push(Region {
+                manual: false,
+                remove: true,
                 text: text.into(),
                 kind,
                 rect: BoxN {
