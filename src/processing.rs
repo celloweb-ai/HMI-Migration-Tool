@@ -28,11 +28,22 @@ pub fn dominant(img: &RgbImage) -> [u8; 3] {
         .max_by_key(|(_, v)| *v)
         .map(|(i, _)| i)
         .unwrap_or(0);
-    [
-        (((i >> 10) & 31) * 8 + 4) as u8,
-        (((i >> 5) & 31) * 8 + 4) as u8,
-        ((i & 31) * 8 + 4) as u8,
-    ]
+    let mut sums = [0u64; 3];
+    let mut count = 0u64;
+    for p in img.pixels().step_by(stride) {
+        let index =
+            ((p[0] as usize >> 3) << 10) | ((p[1] as usize >> 3) << 5) | (p[2] as usize >> 3);
+        if index == i {
+            for c in 0..3 {
+                sums[c] += p[c] as u64;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return [255; 3];
+    }
+    sums.map(|sum| ((sum + count / 2) / count) as u8)
 }
 pub fn auto_crop(img: &DynamicImage) -> BoxN {
     let small = img.thumbnail(1000, 1000).to_rgb8();
@@ -111,17 +122,24 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
     let (w, h) = img.dimensions();
     if settings.background.is_some() {
         for p in img.pixels_mut() {
-            if distance(p.0, old) < 32 {
+            // Transfer neutral background while retaining the coverage of faint text/lines.
+            // A broad threshold used to turn low-contrast foreground into solid background.
+            let neutral =
+                |color: [u8; 3]| color.iter().max().unwrap() - color.iter().min().unwrap() <= 10;
+            if neutral(old) && neutral(p.0) && old[0] > 100 {
+                let ink = 1. - luma(p.0) as f32 / luma(old).max(1) as f32;
+                let foreground = if settings.contrast && luma(bg) < 100 {
+                    235.
+                } else {
+                    0.
+                };
+                for c in 0..3 {
+                    p[c] = (bg[c] as f32 + (foreground - bg[c] as f32) * ink)
+                        .round()
+                        .clamp(0., 255.) as u8;
+                }
+            } else if distance(p.0, old) <= 2 {
                 *p = Rgb(bg);
-            } else if settings.contrast
-                && old[0] > 128
-                && bg[0] < 100
-                && (p[0] as i16 - p[1] as i16).abs() < 16
-                && (p[1] as i16 - p[2] as i16).abs() < 16
-                && p[0] < 130
-            {
-                let v = 235u8.saturating_sub(p[0] / 3);
-                *p = Rgb([v, v, v]);
             }
         }
     }
@@ -157,7 +175,7 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
         }
     }
     if settings.denoise {
-        img = median(&img);
+        img = denoise_edges(&img);
     }
     if settings.deskew && page.angle.abs() > 0.05 {
         img = rotate(&img, -page.angle, bg);
@@ -193,70 +211,72 @@ fn local_background(
     }
     out
 }
-fn median(img: &RgbImage) -> RgbImage {
-    let mut out = img.clone();
-    if img.width() < 3 || img.height() < 3 {
-        return out;
-    }
-    for y in 1..img.height() - 1 {
-        for x in 1..img.width() - 1 {
-            let mut p = [0; 3];
-            for c in 0..3 {
-                let mut a = [0; 9];
-                let mut i = 0;
-                for yy in y - 1..=y + 1 {
-                    for xx in x - 1..=x + 1 {
-                        a[i] = img.get_pixel(xx, yy)[c];
-                        i += 1;
-                    }
-                }
-                a.sort_unstable();
-                p[c] = a[4];
-            }
-            out.put_pixel(x, y, Rgb(p));
-        }
-    }
-    out
+pub fn denoise_edges(img: &RgbImage) -> RgbImage {
+    use imageproc::filter::bilateral::{bilateral_filter, GaussianEuclideanColorDistance};
+    bilateral_filter(img, 1, 1.2, GaussianEuclideanColorDistance::new(12.))
 }
 pub fn rotate(img: &RgbImage, degrees: f32, bg: [u8; 3]) -> RgbImage {
-    let (w, h) = img.dimensions();
-    let mut out = RgbImage::from_pixel(w, h, Rgb(bg));
-    let a = degrees.to_radians();
-    let (s, c) = a.sin_cos();
-    let cx = w as f32 / 2.;
-    let cy = h as f32 / 2.;
-    for y in 0..h {
-        for x in 0..w {
-            let dx = x as f32 - cx;
-            let dy = y as f32 - cy;
-            let sx = c * dx + s * dy + cx;
-            let sy = -s * dx + c * dy + cy;
-            if sx >= 0. && sy >= 0. && sx < (w - 1) as f32 && sy < (h - 1) as f32 {
-                let ix = sx as u32;
-                let iy = sy as u32;
-                let fx = sx - ix as f32;
-                let fy = sy - iy as f32;
-                let mut p = [0; 3];
-                for k in 0..3 {
-                    p[k] = ((1. - fx) * (1. - fy) * img.get_pixel(ix, iy)[k] as f32
-                        + fx * (1. - fy) * img.get_pixel(ix + 1, iy)[k] as f32
-                        + (1. - fx) * fy * img.get_pixel(ix, iy + 1)[k] as f32
-                        + fx * fy * img.get_pixel(ix + 1, iy + 1)[k] as f32)
-                        .round() as u8;
-                }
-                out.put_pixel(x, y, Rgb(p));
-            }
+    use imageproc::geometric_transformations::{rotate_about_center, Border, Interpolation};
+    if degrees.abs() < 0.001 {
+        return img.clone();
+    }
+    rotate_about_center(
+        img,
+        degrees.to_radians(),
+        Interpolation::Bicubic,
+        Border::Constant(Rgb(bg)),
+    )
+}
+fn luma(pixel: [u8; 3]) -> u8 {
+    ((54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) >> 8) as u8
+}
+
+pub fn enhance_detail(image: &mut RgbImage, amount: u8) {
+    if amount == 0 {
+        return;
+    }
+    let gray = image::GrayImage::from_fn(image.width(), image.height(), |x, y| {
+        image::Luma([luma(image.get_pixel(x, y).0)])
+    });
+    let blurred = imageproc::filter::gaussian_blur_f32(&gray, 0.85);
+    let gain = amount.min(100) as f32 / 100.;
+    let maximum = (4. + 14. * gain).round() as i16;
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let detail = gray.get_pixel(x, y)[0] as i16 - blurred.get_pixel(x, y)[0] as i16;
+        // Ignore tiny scan fluctuations; cap overshoot to avoid bright/dark halos around glyphs.
+        if detail.abs() < 3 {
+            continue;
+        }
+        let delta = (detail as f32 * gain)
+            .round()
+            .clamp(-maximum as f32, maximum as f32) as i16;
+        for channel in &mut pixel.0 {
+            *channel = (*channel as i16 + delta).clamp(0, 255) as u8;
         }
     }
-    out
 }
-pub fn fit(img: &RgbImage, size: (u32, u32), bg: [u8; 3], sharp: bool) -> RgbImage {
+
+pub fn fit(img: &RgbImage, size: (u32, u32), bg: [u8; 3], settings: &Settings) -> RgbImage {
     let scale = (size.0 as f64 / img.width() as f64).min(size.1 as f64 / img.height() as f64);
     let w = (img.width() as f64 * scale).round().max(1.) as u32;
     let h = (img.height() as f64 * scale).round().max(1.) as u32;
-    let mut resized = imageops::resize(img, w, h, FilterType::Lanczos3);
-    if sharp {
-        resized = imageops::unsharpen(&resized, 0.7, 8);
+    let mut resized = if img.dimensions() == (w, h) {
+        img.clone()
+    } else {
+        let mut destination = RgbImage::new(w, h);
+        let options = fast_image_resize::ResizeOptions::new().resize_alg(
+            fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
+        );
+        if fast_image_resize::Resizer::new()
+            .resize(img, &mut destination, &options)
+            .is_err()
+        {
+            destination = imageops::resize(img, w, h, FilterType::Lanczos3);
+        }
+        destination
+    };
+    if settings.sharpness {
+        enhance_detail(&mut resized, settings.detail);
     }
     let mut canvas = RgbImage::from_pixel(size.0, size.1, Rgb(bg));
     imageops::replace(
@@ -272,6 +292,70 @@ pub fn fit(img: &RgbImage, size: (u32, u32), bg: [u8; 3], sharp: bool) -> RgbIma
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+    #[test]
+    fn background_transfer_preserves_faint_gray_lines() {
+        let mut image = RgbImage::from_pixel(50, 50, Rgb([217; 3]));
+        for x in 5..45 {
+            image.put_pixel(x, 25, Rgb([195; 3]));
+        }
+        let page = Page::new(0, "line".into(), Source::Image("fixture".into()));
+        let settings = Settings {
+            sharpness: false,
+            ..Settings::default()
+        };
+        let output = clean(&DynamicImage::ImageRgb8(image.clone()), &page, &settings);
+        assert_eq!(output.get_pixel(20, 25).0, [195; 3]);
+        assert_eq!(output.get_pixel(20, 20).0, [217; 3]);
+        let dark = clean(
+            &DynamicImage::ImageRgb8(image),
+            &page,
+            &Settings {
+                background: Some([30; 3]),
+                ..settings
+            },
+        );
+        assert!(dark.get_pixel(20, 25)[0] > 40);
+        assert_eq!(dark.get_pixel(20, 20).0, [30; 3]);
+    }
+    #[test]
+    fn bilateral_preserves_single_pixel_pipes_and_reduces_flat_noise() {
+        let mut image = RgbImage::from_fn(41, 41, |x, y| {
+            Rgb([if (x + y) % 2 == 0 { 210 } else { 220 }; 3])
+        });
+        for y in 2..39 {
+            image.put_pixel(20, y, Rgb([30; 3]));
+        }
+        let output = denoise_edges(&image);
+        for y in 3..38 {
+            assert!(
+                output.get_pixel(20, y)[0] < 35,
+                "one-pixel pipe must survive"
+            );
+        }
+        let source_deviation: i32 = (5..15)
+            .map(|x| (image.get_pixel(x, 10)[0] as i32 - 215).abs())
+            .sum();
+        let output_deviation: i32 = (5..15)
+            .map(|x| (output.get_pixel(x, 10)[0] as i32 - 215).abs())
+            .sum();
+        assert!(output_deviation < source_deviation);
+    }
+    #[test]
+    fn adaptive_detail_leaves_flat_colors_unchanged_and_caps_halos() {
+        let mut flat = RgbImage::from_pixel(32, 32, Rgb([70, 120, 180]));
+        let reference = flat.clone();
+        enhance_detail(&mut flat, 100);
+        assert_eq!(flat, reference);
+        let mut edge = RgbImage::from_fn(32, 32, |x, _| Rgb([if x < 16 { 80 } else { 180 }; 3]));
+        let before = edge.clone();
+        enhance_detail(&mut edge, 100);
+        assert!(edge.get_pixel(15, 16)[0] < before.get_pixel(15, 16)[0]);
+        for (a, b) in edge.pixels().zip(before.pixels()) {
+            for c in 0..3 {
+                assert!((a[c] as i16 - b[c] as i16).abs() <= 18);
+            }
+        }
+    }
     #[test]
     fn units_toggle_without_changing_original_or_tags() {
         let mut input = RgbImage::from_pixel(100, 100, Rgb([255, 255, 255]));
@@ -332,7 +416,15 @@ mod tests {
     #[test]
     fn letterbox_preserves_aspect() {
         let input = RgbImage::from_pixel(100, 100, Rgb([200, 0, 0]));
-        let out = fit(&input, (160, 90), [30, 30, 30], false);
+        let out = fit(
+            &input,
+            (160, 90),
+            [30, 30, 30],
+            &Settings {
+                sharpness: false,
+                ..Settings::default()
+            },
+        );
         assert_eq!(out.get_pixel(0, 45).0, [30, 30, 30]);
         assert_eq!(out.get_pixel(80, 45).0, [200, 0, 0]);
     }

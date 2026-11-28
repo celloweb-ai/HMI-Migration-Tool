@@ -1,4 +1,4 @@
-# PI Vision Display Extractor & Upscaler 2.1.1
+# PI Vision Display Extractor & Upscaler 2.2.0
 
 Aplicativo desktop nativo Rust, em português, para Windows 10/11 x64. Implementado a partir do anexo cujo conteúdo está identificado como especificação técnica v2.1. O aplicativo Python existente na pasta superior foi preservado.
 
@@ -13,17 +13,17 @@ Clique em **Abrir demonstração** para experimentar com um desenho fictício.
 1. **Selecionar telas:** adicione PDF, DOCX ou JPG, inclusive misturados. PNG/BMP/TIFF também são aceitos. Marque miniaturas ou informe `1,3,5-12`. O intervalo corresponde à posição global na fila; no DOCX os itens são imagens incorporadas, na ordem do documento, não páginas do Word. O filtro busca nomes; não é um classificador automático de sinóticos.
 2. **Delimitar display:** arraste sobre a folha para definir o recorte. Use detecção de moldura, coordenadas percentuais e cópia proporcional ao lote. A detecção é heurística e pode deixar a página inteira quando não há uma moldura clara. Confira documentos com tamanhos diferentes. Alterar o recorte invalida o OCR anterior.
 3. **Configurar e revisar:** execute **Extrair tags do lote (OCR)**. O OCR lê a região original, antes da limpeza. A tabela mostra tags, unidades, valores e coordenadas originais. Escolha fundo, HEX/conta-gotas, unidades, redução de ruído e inclinação. O controle de unidades reutiliza as caixas já reconhecidas. Compare original/processado com o deslizador. As caixas coloridas representam tag, rótulo, valor, unidade ou proteção. Clique para editar classificação/texto; arraste para adicionar uma caixa. Corrija identificadores de OCR e aprove a revisão de cada tela. **Salvar lista de tags** exporta TXT ou Excel separadamente.
-4. **Exportar ZIP:** escolha Full HD, QHD ou 4K e qualidade 92–95%. O ZIP contém JPGs, TXT UTF-8, Excel com `Resumo_Unico` e `Detalhado_Por_Tela`, manifest e instruções. A exportação executa OCR nas telas ainda não analisadas. Revise antes para controlar a limpeza. Cancelar interrompe nos checkpoints entre etapas/telas; a chamada de OCR em andamento precisa retornar.
+4. **Exportar ZIP:** escolha Full HD, QHD ou 4K e qualidade 92–95%. Escolha JPG compacto, PNG sem perdas ou ambos. O ZIP contém imagens, TXT UTF-8, Excel com `Resumo_Unico` e `Detalhado_Por_Tela`, manifest e instruções. A exportação executa OCR nas telas ainda não analisadas. Revise antes para controlar a limpeza. Cancelar interrompe nos checkpoints entre etapas/telas; a chamada de OCR em andamento precisa retornar.
 
 `Ctrl+O`: adicionar arquivos; `Ctrl+S`: salvar sessão; `Ctrl+Z`: desfazer; `Ctrl+roda`: zoom. Use as barras de rolagem para navegar na imagem ampliada. Uma sessão `.pivision` guarda os caminhos de origem e as configurações, sem incorporar os documentos; mantenha esses arquivos disponíveis. As últimas 20 alterações estruturais/configurações podem ser desfeitas. Seleção e navegação não têm histórico individual.
 
 ## Imagens e dados
 
-O motor processa uma tela por vez e grava diretamente no ZIP. O JPG é RGB com perfil ICC sRGB, canvas 16:9, proporção preservada e padding. O codificador tenta qualidade de 95/94/93 até 92, conforme o limite configurado. Imagens que ainda atingem 2.000.000 bytes são omitidas com aviso; não se reduz silenciosamente a qualidade abaixo de 92. Escolha uma resolução menor ou ative redução de ruído.
+O motor processa uma tela por vez e grava diretamente no ZIP. O JPG é RGB com perfil ICC sRGB, canvas 16:9, proporção preservada e padding. O codificador tenta qualidade de 95/94/93 até 92, conforme o limite configurado. Imagens que ainda atingem 2.000.000 bytes são omitidas com aviso; não se reduz silenciosamente a qualidade abaixo de 92. Escolha uma resolução menor, redução de ruído ou o modo PNG sem perdas. PNG não tem o limite de 2 MB do JPG e mantém os pixels da imagem processada sem perdas de codificação.
 
 Falhas individuais são registradas e o lote continua. Se todas as telas falharem, nenhum ZIP final é publicado. O destino não é sobrescrito; escolha um nome novo. Um `.zip.partial` já existente é preservado. A publicação final usa renomeação sem substituição no Windows.
 
-Tags são hipóteses do OCR e precisam de conferência. O programa não inventa destinos PI Point/AF e não consulta nem publica no PI Vision. A planilha armazena coordenadas normalizadas **na imagem/página original**, antes de recorte, deskew e padding. A troca de fundo substitui pixels próximos à cor predominante; cores e linhas devem ser conferidas visualmente. As áreas removidas são preenchidas com cor de fundo ou amostragem local; não há inpainting estrutural.
+Tags são hipóteses do OCR e precisam de conferência. O programa não inventa destinos PI Point/AF e não consulta nem publica no PI Vision. A planilha armazena coordenadas normalizadas **na imagem/página original**, antes de recorte, deskew e padding. A troca de fundo transfere a cobertura dos traços neutros, preservando diferenças de cinza em vez de apagá-las por um limiar amplo; cores e linhas devem ser conferidas visualmente. As áreas removidas são preenchidas com cor de fundo ou amostragem local; não há inpainting estrutural.
 
 ## Cobertura e limites
 
@@ -35,12 +35,24 @@ Tags são hipóteses do OCR e precisam de conferência. O programa não inventa 
 | RF-04/05 | OCR Windows sobre o original; normalização/deduplicação; TXT e Excel com duas abas |
 | RF-06/07 | Máscaras de valores/estados, revisão/proteção e controle de unidades sem repetir OCR |
 | RF-08 | Original, cinza, dark, preto, branco, RGB, HEX e conta-gotas |
-| RF-09 | Deskew informado pelo OCR ou ajustado manualmente, mediana, Lanczos3 e nitidez; cobertura parcial |
+| RF-09 | Deskew informado pelo OCR ou ajustado manualmente, filtro bilateral, rotação bicúbica, Lanczos3 SIMD e nitidez adaptativa; cobertura parcial |
 | RF-10 | JPG com ICC sRGB, Full HD/QHD/4K, qualidade 92–95, limite de 2 MB e ZIP em streaming |
 
 **Não incluídos nesta versão:** execução ONNX/Real-ESRGAN/LaMa, aceleração DirectML/Vulkan/CUDA, redesenho automático de tubulações/fontes ou reconstrução vetorial. O fallback determinístico de CPU funciona sem modelos. A paleta neutra se inspira no anexo; não é certificação ISA-101/EEMUA. Não há garantia automática de remover 100% das leituras ou preservar 100% dos rótulos em todo scan: revise máscaras e tags.
 
-Limites: arquivos de entrada até 512 MiB; imagens até 36 milhões de pixels; membro de DOCX até 80 MiB; até 20.000 membros ZIP; render PDF até 400 DPI, limitado a 6.500 pixels por lado/36 MP. Miniaturas de 260 px são calculadas para itens visíveis e uma linha adjacente em cada direção. Os modelos de OCR pertencem ao Windows e são liberados após cada reconhecimento. Sessões limitadas a 50 MiB na abertura pela interface.
+Limites: arquivos de entrada até 512 MiB; imagens até 36 milhões de pixels; membro de DOCX até 80 MiB; até 20.000 membros ZIP; render PDF de exportação até 600 DPI (opcional), limitado a 9.000 pixels por lado/36 MP; prévias e miniaturas mantêm limites menores. Miniaturas de 260 px são calculadas para itens visíveis e uma linha adjacente em cada direção. Os modelos de OCR pertencem ao Windows e são liberados após cada reconhecimento. Sessões limitadas a 50 MiB na abertura pela interface.
+
+## Qualidade de imagem — 2.2.0
+
+O processamento incorpora `imageproc` (MIT) para filtro bilateral e rotação bicúbica, e `fast_image_resize` (MIT/Apache-2.0) para Lanczos3 com detecção de SIMD. `image` fornece leitura, codificação e perfil ICC; PDFium renderiza o conteúdo PDF. As bibliotecas e licenças estão inventariadas no pacote. Não há dependência de Python ou de downloads no uso do aplicativo.
+
+O filtro bilateral substitui a mediana: reduz pequenas oscilações em áreas homogêneas e preserva bordas e linhas finas. A troca de fundo conserva traços cinza que antes podiam desaparecer. A nitidez é aplicada à luminância, ignora pequenas oscilações e limita o ganho nas bordas para conter halos; o controle **Detalhe** ajusta sua intensidade. A prévia mostra essa nitidez, mas a resolução final e a renderização PDF de alta qualidade são aplicadas na exportação.
+
+**PNG sem perdas** preserva exatamente os pixels processados, inclusive textos pequenos e linhas coloridas. **JPG compacto** mantém o limite de 2 MB e qualidade mínima 92; o padrão agora é 95. **JPG + PNG** inclui os dois formatos. Se o JPG ainda exceder o limite no modo combinado, selecione PNG sem perdas para exportar essa tela. Todos os formatos são RGB com perfil ICC sRGB. PNGs podem ser maiores e não seguem o limite de 2 MB.
+
+A renderização em maior DPI ajuda conteúdo vetorial e evita perdas por amostragem; uma captura raster de baixa resolução continua limitada aos detalhes presentes na origem. Não há reconstrução generativa ou certificação automática de fidelidade. Sessões anteriores recebem os novos parâmetros padrão e continuam usando JPG até que outro formato seja selecionado.
+
+Validação da 2.2.0: 16 testes Rust e 17 verificações no executável aprovados. Os testes incluem traços cinza fracos, tubulações de um pixel, redução de ruído, limite de halos, compatibilidade de sessões e igualdade de todos os pixels do PNG após decodificação. Uma verificação independente com Pillow confirmou RGB, perfil ICC sRGB, JPG 4:4:4 e saídas Full HD/4K. Os algoritmos foram comparados visualmente em uma tela do PDF de avaliação; não se trata de uma garantia automática sobre qualquer sinótico.
 
 ## Correção de navegação PDF — 2.1.1
 

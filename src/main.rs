@@ -11,6 +11,22 @@ mod validation;
 mod worker;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--quality-check") {
+        let source = std::path::PathBuf::from(
+            args.get(1)
+                .ok_or_else(|| anyhow::anyhow!("Informe o PDF"))?,
+        );
+        let dir = std::path::PathBuf::from(
+            args.get(2)
+                .ok_or_else(|| anyhow::anyhow!("Informe a pasta de resultados"))?,
+        );
+        std::fs::create_dir_all(&dir)?;
+        let result = validation::quality_check(&source, &dir);
+        if let Err(ref error) = result {
+            std::fs::write(dir.join("quality-error.txt"), format!("{error:#}"))?;
+        }
+        return result;
+    }
     if args.first().is_some_and(|a| a == "--benchmark-pdf") {
         let pdf = std::path::PathBuf::from(
             args.get(1)

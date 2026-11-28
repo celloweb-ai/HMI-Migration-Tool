@@ -1198,10 +1198,23 @@ impl App {
                 .color(TEAL),
         );
         ui.checkbox(&mut self.settings.deskew, "Corrigir inclinação");
-        ui.checkbox(&mut self.settings.denoise, "Filtro mediano de ruído");
+        ui.checkbox(
+            &mut self.settings.denoise,
+            "Reduzir ruído preservando bordas",
+        );
         ui.checkbox(
             &mut self.settings.sharpness,
-            "Lanczos3 + nitidez na exportação",
+            "Nitidez adaptativa de textos e linhas",
+        );
+        ui.add_enabled(
+            self.settings.sharpness,
+            egui::Slider::new(&mut self.settings.detail, 0..=100).text("Detalhe"),
+        );
+        ui.checkbox(&mut self.settings.pdf_supersampling,"PDF em alta qualidade (até 600 DPI)").on_hover_text("Renderiza o PDF em maior resolução na exportação e reduz com Lanczos3. A grade de miniaturas continua leve.");
+        ui.label(
+            RichText::new("Ajuste o detalhe e compare textos pequenos e linhas com o original.")
+                .small()
+                .color(MUTED),
         );
         if let Some(i) = self.focus {
             let mut angle = self.pages[i].angle;
@@ -1216,7 +1229,7 @@ impl App {
                 self.invalidate();
             }
         }
-        ui.label(RichText::new("Modelos ONNX não incluídos. O motor determinístico preserva o desenho; não reconstrói símbolos ou tubulações.").small().color(MUTED));
+        ui.label(RichText::new("A qualidade depende da resolução original. Para preservar textos e linhas, use PNG sem perdas na exportação.").small().color(MUTED));
         if self.settings != before {
             self.history.push_back(Session {
                 version: 1,
@@ -1635,7 +1648,12 @@ impl App {
                 .strong()
                 .color(TEAL),
         );
-        ui.label("displays/Tela_0001_Clean.jpg");
+        if self.settings.output_format.jpeg() {
+            ui.label("displays/Tela_0001_Clean.jpg");
+        }
+        if self.settings.output_format.png() {
+            ui.label("displays/Tela_0001_Clean.png");
+        }
         if self.settings.txt {
             ui.label("tags/Lista_Tags_Original.txt");
         }
@@ -1646,7 +1664,7 @@ impl App {
         ui.add_space(15.);
         ui.label(
             RichText::new(
-                "JPG RGB com perfil ICC sRGB · Qualidade 92–95% · Menos de 2 MB por imagem",
+                "Perfil ICC sRGB · JPG 92–95% até 2 MB · PNG sem perdas sem limite de 2 MB",
             )
             .small()
             .color(MUTED),
@@ -1701,7 +1719,19 @@ impl App {
                     ui.selectable_value(&mut self.settings.resolution, i, *s);
                 }
             });
-        ui.add(egui::Slider::new(&mut self.settings.quality, 92..=95).text("Qualidade JPG"));
+        ui.label("Formato das imagens");
+        egui::ComboBox::from_id_salt("output_format")
+            .selected_text(self.settings.output_format.name())
+            .show_ui(ui, |ui| {
+                for format in [OutputFormat::Jpeg, OutputFormat::Png, OutputFormat::Both] {
+                    ui.selectable_value(&mut self.settings.output_format, format, format.name());
+                }
+            });
+        ui.add_enabled(
+            self.settings.output_format.jpeg(),
+            egui::Slider::new(&mut self.settings.quality, 92..=95).text("Qualidade JPG"),
+        );
+        ui.label(RichText::new("Para maior fidelidade em textos pequenos e linhas coloridas, prefira PNG sem perdas. Os arquivos serão maiores.").small().color(MUTED));
         ui.separator();
         ui.label(
             RichText::new("LISTA DE TAGS ORIGINAIS")

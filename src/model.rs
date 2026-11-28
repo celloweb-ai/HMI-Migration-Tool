@@ -130,7 +130,31 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum OutputFormat {
+    #[default]
+    Jpeg,
+    Png,
+    Both,
+}
+impl OutputFormat {
+    pub fn jpeg(self) -> bool {
+        self != Self::Png
+    }
+    pub fn png(self) -> bool {
+        self != Self::Jpeg
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "JPG compacto",
+            Self::Png => "PNG sem perdas",
+            Self::Both => "JPG + PNG sem perdas",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub background: Option<[u8; 3]>,
     pub keep_units: bool,
@@ -138,6 +162,9 @@ pub struct Settings {
     pub denoise: bool,
     pub deskew: bool,
     pub sharpness: bool,
+    pub detail: u8,
+    pub pdf_supersampling: bool,
+    pub output_format: OutputFormat,
     pub resolution: usize,
     pub quality: u8,
     pub txt: bool,
@@ -152,8 +179,11 @@ impl Default for Settings {
             denoise: false,
             deskew: true,
             sharpness: true,
+            detail: 40,
+            pdf_supersampling: true,
+            output_format: OutputFormat::Jpeg,
             resolution: 0,
-            quality: 94,
+            quality: 95,
             txt: true,
             xlsx: true,
         }
@@ -223,6 +253,15 @@ pub fn range_text(pages: &[Page]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_sessions_receive_quality_defaults_without_changing_existing_values() {
+        let old = serde_json::json!({"background":[217,217,217],"keep_units":true,"contrast":true,"denoise":false,"deskew":true,"sharpness":true,"resolution":0,"quality":94,"txt":true,"xlsx":true});
+        let restored: Settings = serde_json::from_value(old).unwrap();
+        assert_eq!(restored.quality, 94);
+        assert_eq!(restored.detail, 40);
+        assert!(restored.pdf_supersampling);
+        assert_eq!(restored.output_format, OutputFormat::Jpeg);
+    }
     #[test]
     fn ranges_are_bounded_and_deduplicated() {
         assert_eq!(

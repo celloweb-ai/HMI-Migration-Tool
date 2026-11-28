@@ -9,11 +9,14 @@ Aplicativo **Rust para Windows 10/11 x64**, em português, para preparar planos 
 - Navegação com documento PDF reutilizado, fila por área visível e cache local persistente de miniaturas (256 MiB).
 - OCR nativo do Windows sobre a imagem original, com revisão de tags e máscaras.
 - Remoção de valores/estados, controle de unidades, proteção de regiões e comparação antes/depois.
-- Fundos personalizados, deskew, redução de ruído, Lanczos3 e nitidez.
-- ZIP com JPG sRGB em Full HD/QHD/4K, lista TXT e Excel com duas abas.
+- Fundo com preservação de traços cinza, redução de ruído bilateral, rotação bicúbica e nitidez adaptativa ajustável.
+- Renderização PDF até 600 DPI e redução Lanczos3 com SIMD na exportação.
+- ZIP com JPG e/ou PNG sem perdas em Full HD/QHD/4K, lista TXT e Excel com duas abas.
 - Sessões de revisão e exportação em streaming com tratamento de falhas individuais.
 
 O OCR depende de um idioma de reconhecimento instalado no Windows. Os resultados precisam de revisão. Esta versão usa CPU; **não inclui ONNX, Real-ESRGAN, LaMa nem redesenho automático**.
+
+Para obter maior fidelidade nos textos pequenos e nas linhas, selecione **PNG sem perdas** na etapa de exportação. O processamento usa as bibliotecas open source [imageproc](https://github.com/image-rs/imageproc), [fast_image_resize](https://github.com/Cykooz/fast_image_resize), [image](https://github.com/image-rs/image) e PDFium. As licenças dos componentes acompanham o pacote portátil.
 
 ## Compilar no Windows
 

@@ -260,13 +260,25 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
 }
 
 pub fn load(source: &Source, max_width: u32) -> Result<DynamicImage> {
+    load_scaled(source, max_width, 400., 6500)
+}
+
+pub fn load_for_export(source: &Source, settings: &crate::model::Settings) -> Result<DynamicImage> {
+    if matches!(source, Source::Pdf { .. }) && settings.pdf_supersampling {
+        load_scaled(source, 9000, 600., 9000)
+    } else {
+        load(source, 16000)
+    }
+}
+
+fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Result<DynamicImage> {
     let img = match source {
         Source::Pdf { path, page } => with_document(path, |doc| {
             let page = doc.pages().get(*page)?;
-            // 400 DPI for export, bounded by the requested width and memory budget.
-            let width = ((page.width().value * 400. / 72.).ceil() as u32)
+            // Native PDF antialiasing is sampled before the final Lanczos reduction.
+            let width = ((page.width().value * dpi / 72.).ceil() as u32)
                 .min(max_width)
-                .min(6500);
+                .min(max_side);
             let height = ((page.height().value / page.width().value) * width as f32).ceil() as u64;
             let width = if height * u64::from(width) > MAX_PIXELS {
                 (width as f64 * (MAX_PIXELS as f64 / (height * u64::from(width)) as f64).sqrt())
@@ -277,7 +289,7 @@ pub fn load(source: &Source, max_width: u32) -> Result<DynamicImage> {
             let bitmap = page.render_with_config(
                 &PdfRenderConfig::new()
                     .set_target_width(width as i32)
-                    .set_maximum_height(6500),
+                    .set_maximum_height(max_side as i32),
             )?;
             PAGE_RENDERS.fetch_add(1, Ordering::Relaxed);
             Ok(bitmap.as_image())

@@ -1,5 +1,15 @@
 # Alterações
 
+## 2.2.0
+
+- Bibliotecas open source imageproc 0.27.0 e fast_image_resize 6.1.0 incorporadas ao motor local.
+- Filtro bilateral em lugar de mediana, preservando tubulações de um pixel.
+- Transferência de fundo que preserva traços/rótulos cinza de baixo contraste.
+- Rotação bicúbica, Lanczos3 com SIMD e nitidez por luminância com limite de halos e ajuste de detalhe.
+- Renderização PDF de exportação até 600 DPI/36 MP; cache da grade permanece inalterado.
+- JPG de qualidade 95 por padrão; novos modos PNG sem perdas e JPG + PNG, com perfil ICC sRGB.
+- Compatibilidade de sessões 2.1.x com os novos parâmetros e testes de preservação de linhas, cores e pixels PNG.
+
 ## 2.1.1
 
 - PDFium carregado uma vez por processo e reutilização de até dois documentos abertos.

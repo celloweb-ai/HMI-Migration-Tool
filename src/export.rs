@@ -4,7 +4,10 @@ use crate::{
     ocr, processing,
 };
 use anyhow::{bail, Context, Result};
-use image::{codecs::jpeg::JpegEncoder, ImageEncoder};
+use image::{
+    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    ImageEncoder, RgbImage,
+};
 use rust_xlsxwriter::{Color, Format, Workbook};
 use serde::Serialize;
 use std::{
@@ -185,7 +188,7 @@ pub fn export(
             bail!("Exportação cancelada. Nenhum ZIP final foi gravado.");
         }
         progress(i, total, format!("Processando {}", p.label));
-        let result = (|| -> Result<(Vec<u8>, Vec<TagRow>)> {
+        let result = (|| -> Result<(Option<Vec<u8>>, Option<RgbImage>, Vec<TagRow>)> {
             if !p.analyzed {
                 ocr::analyze(&mut p).context(
                     "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
@@ -193,40 +196,64 @@ pub fn export(
             }
             // Tag data is captured from original OCR before all image transformations.
             let tag_rows = tags(&p);
-            let original = ingest::load(&p.source, 6500)?;
+            let original = ingest::load_for_export(&p.source, &settings)?;
             let clean = processing::clean(&original, &p, &settings);
             drop(original);
             let bg = settings
                 .background
                 .unwrap_or_else(|| processing::dominant(&clean));
-            let output = processing::fit(&clean, settings.size(), bg, settings.sharpness);
+            let output = processing::fit(&clean, settings.size(), bg, &settings);
             drop(clean);
             let mut encoded = vec![];
-            for q in (92..=settings.quality.clamp(92, 95)).rev() {
-                encoded.clear();
-                let mut encoder = JpegEncoder::new_with_quality(&mut encoded, q);
-                encoder.set_icc_profile(include_bytes!("../assets/sRGB.icc").to_vec())?;
-                encoder.encode(
-                    output.as_raw(),
-                    output.width(),
-                    output.height(),
-                    image::ExtendedColorType::Rgb8,
-                )?;
-                if encoded.len() < 2_000_000 {
-                    break;
+            if settings.output_format.jpeg() {
+                for q in (92..=settings.quality.clamp(92, 95)).rev() {
+                    encoded.clear();
+                    let mut encoder = JpegEncoder::new_with_quality(&mut encoded, q);
+                    encoder.set_icc_profile(include_bytes!("../assets/sRGB.icc").to_vec())?;
+                    encoder.encode(
+                        output.as_raw(),
+                        output.width(),
+                        output.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )?;
+                    if encoded.len() < 2_000_000 {
+                        break;
+                    }
+                }
+                if encoded.len() >= 2_000_000 {
+                    bail!("JPG excede 2 MB na qualidade mínima de 92%; escolha PNG sem perdas ou reduza a resolução");
                 }
             }
-            if encoded.len() >= 2_000_000 {
-                bail!("JPG excede 2 MB na qualidade mínima de 92%; reduza a resolução ou habilite redução de ruído");
-            }
-            Ok((encoded, tag_rows))
+            Ok((
+                settings.output_format.jpeg().then_some(encoded),
+                settings.output_format.png().then_some(output),
+                tag_rows,
+            ))
         })();
         match result {
-            Ok((bytes, tag_rows)) => {
-                let name = format!("displays/Tela_{:04}_Clean.jpg", p.id + 1);
-                zip.start_file(&name, options)?;
-                zip.write_all(&bytes)?;
-                manifest_pages.push(serde_json::json!({"file":name,"source":p.source,"label":p.label,"crop":p.crop,"angle_degrees":p.angle,"bytes":bytes.len(),"regions":p.regions}));
+            Ok((jpeg, png, tag_rows)) => {
+                let jpeg_bytes = jpeg.as_ref().map(Vec::len);
+                let mut files = vec![];
+                if let Some(bytes) = jpeg {
+                    let name = format!("displays/Tela_{:04}_Clean.jpg", p.id + 1);
+                    zip.start_file(&name, options)?;
+                    zip.write_all(&bytes)?;
+                    files.push(name);
+                }
+                if let Some(image) = png {
+                    let name = format!("displays/Tela_{:04}_Clean.png", p.id + 1);
+                    zip.start_file(&name, options)?;
+                    let mut encoder = PngEncoder::new(&mut zip);
+                    encoder.set_icc_profile(include_bytes!("../assets/sRGB.icc").to_vec())?;
+                    encoder.write_image(
+                        image.as_raw(),
+                        image.width(),
+                        image.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )?;
+                    files.push(name);
+                }
+                manifest_pages.push(serde_json::json!({"file":files[0],"files":files,"bytes":jpeg_bytes,"source":p.source,"label":p.label,"crop":p.crop,"angle_degrees":p.angle,"regions":p.regions}));
                 rows.extend(tag_rows);
                 warnings.extend(p.warnings.iter().map(|w| format!("{}: {w}", p.label)));
                 exported += 1;
@@ -254,9 +281,9 @@ pub fn export(
         zip.write_all(&xlsx(&rows)?)?;
     }
     zip.start_file("manifest.json", options)?;
-    zip.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"app":"PI Vision Display Extractor","version":env!("CARGO_PKG_VERSION"),"processing":"CPU Lanczos3; OCR nativo Windows; sem ONNX ou redesenho generativo","settings":settings,"pages":manifest_pages,"warnings":warnings,"tags_original":rows}))?)?;
+    zip.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"app":"PI Vision Display Extractor","version":env!("CARGO_PKG_VERSION"),"processing":"CPU fast_image_resize Lanczos3; imageproc bilateral/bicubic; nitidez adaptativa; OCR Windows","settings":settings,"pages":manifest_pages,"warnings":warnings,"tags_original":rows}))?)?;
     zip.start_file("LEIA-ME.txt", options)?;
-    zip.write_all(format!("PI Vision Display Extractor {version}\r\n\r\n{exported} telas, {unique} tags únicas.\r\nJPG RGB com perfil ICC sRGB. Revisar visualmente a limpeza antes do uso.\r\n\r\n1. Crie um display no PI Vision com a resolução {}x{}.\r\n2. Insira o JPG correspondente como imagem de fundo e bloqueie-o.\r\n3. Use a planilha/TXT de tags originais para configurar os valores dinâmicos.\r\n\r\nCoordenadas da planilha: normalizadas em relação à página/imagem original, antes do recorte e deskew.\r\nNenhuma conexão PI/OT é realizada. Upscale: Lanczos3 + nitidez; não é Real-ESRGAN.\r\n\r\nAvisos:\r\n{}",settings.size().0,settings.size().1,warnings.join("\r\n"),version=env!("CARGO_PKG_VERSION")).as_bytes())?;
+    zip.write_all(format!("PI Vision Display Extractor {version}\r\n\r\n{exported} telas, {unique} tags únicas.\r\nImagens RGB com perfil ICC sRGB. Revisar visualmente a limpeza antes do uso.\r\n\r\n1. Crie um display no PI Vision com a resolução {}x{}.\r\n2. Insira a imagem correspondente como imagem de fundo e bloqueie-o.\r\n3. Use a planilha/TXT de tags originais para configurar os valores dinâmicos.\r\n\r\nCoordenadas da planilha: normalizadas em relação à página/imagem original, antes do recorte e deskew.\r\nNenhuma conexão PI/OT é realizada. Upscale: Lanczos3 + nitidez; não é Real-ESRGAN.\r\n\r\nAvisos:\r\n{}",settings.size().0,settings.size().1,warnings.join("\r\n"),version=env!("CARGO_PKG_VERSION")).as_bytes())?;
     let file = zip.finish()?;
     file.sync_all()?;
     drop(file);

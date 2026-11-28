@@ -122,7 +122,10 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                         if full {
                             Ok((original.clone(), original))
                         } else {
-                            let clean = processing::clean(&original, &page, &settings);
+                            let mut clean = processing::clean(&original, &page, &settings);
+                            if settings.sharpness {
+                                processing::enhance_detail(&mut clean, settings.detail);
+                            }
                             Ok((
                                 processing::crop(&original, page.crop),
                                 DynamicImage::ImageRgb8(clean),

@@ -1,6 +1,6 @@
 [package]
 name = "pi-vision-extractor"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 description = "Extrator offline de displays industriais para PI Vision"
 license = "MIT"
@@ -9,6 +9,8 @@ license = "MIT"
 anyhow = "1"
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tiff"] }
+imageproc = { version = "=0.27.0", default-features = false }
+fast_image_resize = { version = "=6.1.0", features = ["image"] }
 pdfium-render = { version = "=0.8.37", default-features = false, features = ["pdfium_7543", "image_025", "sync"] }
 quick-xml = "0.38"
 regex = "1"

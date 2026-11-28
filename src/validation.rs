@@ -151,6 +151,7 @@ pub fn run(dir: &Path) -> Result<()> {
         background: Some([30, 30, 30]),
         keep_units: false,
         denoise: true,
+        output_format: OutputFormat::Both,
         ..settings.clone()
     };
     let mut page_4k = page.clone();
@@ -172,10 +173,110 @@ pub fn run(dir: &Path) -> Result<()> {
         (image_4k.width(), image_4k.height()) == (3840, 2160) && bytes_4k.len() < 2_000_000,
         "4K abaixo de 2 MB"
     );
+    let mut png_bytes = vec![];
+    archive_4k
+        .by_name("displays/Tela_0001_Clean.png")?
+        .read_to_end(&mut png_bytes)?;
+    let png = image::load_from_memory(&png_bytes)?;
+    ensure!((png.width(), png.height()) == (3840, 2160), "PNG 4K");
+    ensure!(
+        png_bytes.windows(4).any(|w| w == b"iCCP"),
+        "PNG inclui perfil ICC"
+    );
+    let png_settings = Settings {
+        output_format: OutputFormat::Png,
+        ..settings.clone()
+    };
+    let png_report = export::export(
+        vec![page.clone()],
+        png_settings.clone(),
+        &dir.join("Pacote_PNG.zip"),
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+    )?;
+    let mut png_archive = zip::ZipArchive::new(File::open(&png_report.path)?)?;
+    ensure!(
+        png_archive.by_name("displays/Tela_0001_Clean.jpg").is_err(),
+        "PNG-only não deve codificar JPG"
+    );
+    let mut lossless_bytes = vec![];
+    png_archive
+        .by_name("displays/Tela_0001_Clean.png")?
+        .read_to_end(&mut lossless_bytes)?;
+    let source = ingest::load_for_export(&page.source, &png_settings)?;
+    let processed = processing::clean(&source, &page, &png_settings);
+    let background = png_settings
+        .background
+        .unwrap_or_else(|| processing::dominant(&processed));
+    let expected = processing::fit(&processed, png_settings.size(), background, &png_settings);
+    ensure!(
+        image::load_from_memory(&lossless_bytes)?.to_rgb8() == expected,
+        "PNG mantém todos os pixels processados sem perdas"
+    );
     std::fs::write(
         dir.join("self-test.json"),
         serde_json::to_vec_pretty(
-            &serde_json::json!({"success":true,"checks":["PDF enumeração e renderização","OCR original Windows","Tags ISA","Importação JPG","DOCX sem Office","ZIP streaming","Falha isolada","JPG Full HD <2 MB","JPG 4K <2 MB com deskew e denoise","ICC sRGB","Excel e TXT","Colisão preservada","Parcial preexistente preservado","Cancelamento remove parcial"],"ocr_tags":tags,"export":report,"export_4k":report_4k,"peak_working_set_bytes":crate::metrics::memory().1}),
+            &serde_json::json!({"success":true,"version":env!("CARGO_PKG_VERSION"),"checks":["PDF enumeração e renderização","OCR original Windows","Tags ISA","Importação JPG","DOCX sem Office","ZIP streaming","Falha isolada","JPG Full HD <2 MB","JPG 4K <2 MB com deskew e denoise","ICC sRGB","Excel e TXT","Colisão preservada","Parcial preexistente preservado","Cancelamento remove parcial","PNG 4K com ICC","Modo PNG-only","PNG preserva pixels sem perdas"],"ocr_tags":tags,"export":report,"export_4k":report_4k,"export_png":png_report,"peak_working_set_bytes":crate::metrics::memory().1}),
+        )?,
+    )?;
+    Ok(())
+}
+
+/// Exercise a longer-than-GPU-cache navigation and return without putting the source PDF in the report.
+pub fn quality_check(path: &Path, dir: &Path) -> Result<()> {
+    let pages = ingest::import(path, 0)?;
+    ensure!(pages.len() > 170, "Comparação requer PDF com página 171");
+    let mut page = pages[170].clone();
+    let old = ingest::load(&page.source, 6500)?;
+    page.set_crop(processing::auto_crop(&old));
+    page.analyzed = true;
+    let settings = Settings::default();
+    // Reproduce the 2.1.1 background threshold and final unsharp for a real before/after fixture.
+    let mut baseline = processing::crop(&old, page.crop).to_rgb8();
+    let source_bg = processing::dominant(&baseline).map(|v| (v >> 3) * 8 + 4);
+    for pixel in baseline.pixels_mut() {
+        if (0..3)
+            .map(|c| (pixel[c] as i16 - source_bg[c] as i16).abs())
+            .max()
+            .unwrap()
+            < 32
+        {
+            *pixel = image::Rgb([217; 3]);
+        }
+    }
+    let scale = (1920. / baseline.width() as f64).min(1080. / baseline.height() as f64);
+    let width = (baseline.width() as f64 * scale).round() as u32;
+    let height = (baseline.height() as f64 * scale).round() as u32;
+    let before = image::imageops::unsharpen(
+        &image::imageops::resize(
+            &baseline,
+            width,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        ),
+        0.7,
+        8,
+    );
+    let mut before_canvas = image::RgbImage::from_pixel(1920, 1080, image::Rgb([217; 3]));
+    image::imageops::replace(
+        &mut before_canvas,
+        &before,
+        ((1920 - width) / 2) as i64,
+        ((1080 - height) / 2) as i64,
+    );
+    before_canvas.save(dir.join("antes-2.1.1.png"))?;
+    drop(old);
+    drop(baseline);
+    let original = ingest::load_for_export(&page.source, &settings)?;
+    let native_size = (original.width(), original.height());
+    let improved = processing::clean(&original, &page, &settings);
+    drop(original);
+    let after = processing::fit(&improved, settings.size(), [217; 3], &settings);
+    after.save(dir.join("depois-2.2.0.png"))?;
+    std::fs::write(
+        dir.join("quality-check.json"),
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"crop":page.crop,"native_render":native_size,"output":[1920,1080],"libraries":["imageproc 0.27.0","fast_image_resize 6.1.0","image 0.25","PDFium"],"notes":"Comparação sem limpeza OCR para avaliar apenas a qualidade visual; etiquetas e valores não são alterados neste ensaio."}),
         )?,
     )?;
     Ok(())
