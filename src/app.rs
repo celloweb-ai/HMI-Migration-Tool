@@ -6,7 +6,7 @@ use crate::{
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, StrokeKind, TextureHandle, Vec2};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -48,7 +48,7 @@ pub struct App {
     progress: (usize, usize, String),
     thumbs: HashMap<usize, Option<TextureHandle>>,
     lru: VecDeque<usize>,
-    pending: HashSet<usize>,
+    visible_thumbs: Vec<usize>,
     original: Option<TextureHandle>,
     cleaned: Option<TextureHandle>,
     preview_error: String,
@@ -156,7 +156,7 @@ impl App {
             progress: (0, 0, String::new()),
             thumbs: HashMap::new(),
             lru: VecDeque::new(),
-            pending: HashSet::new(),
+            visible_thumbs: Vec::new(),
             original: None,
             cleaned: None,
             preview_error: String::new(),
@@ -213,7 +213,8 @@ impl App {
             self.range = range_text(&self.pages);
             self.thumbs.clear();
             self.lru.clear();
-            self.pending.clear();
+            self.visible_thumbs.clear();
+            let _ = self.tx.send(Task::Thumbnails(vec![], vec![]));
             self.original = None;
             self.cleaned = None;
             self.selected_region = None;
@@ -274,6 +275,9 @@ impl App {
     }
     fn error(&mut self, s: String) {
         self.notice = s.clone();
+        if self.errors.contains(&s) {
+            return;
+        }
         self.errors.push(s);
         if self.errors.len() > 200 {
             self.errors.remove(0);
@@ -344,6 +348,8 @@ impl App {
                     self.settings = s.settings;
                     self.thumbs.clear();
                     self.lru.clear();
+                    self.visible_thumbs.clear();
+                    let _ = self.tx.send(Task::Thumbnails(vec![], vec![]));
                     self.range = range_text(&self.pages);
                     self.focus = None;
                     if !self.pages.is_empty() {
@@ -378,8 +384,10 @@ impl App {
                     }
                 }
                 Message::Thumbnail(id, source, result) => {
-                    self.pending.remove(&id);
                     if self.pages.get(id).is_none_or(|p| p.source != source) {
+                        continue;
+                    }
+                    if !self.visible_thumbs.contains(&id) {
                         continue;
                     }
                     match result {
@@ -397,15 +405,19 @@ impl App {
                         }
                         Err(e) => {
                             self.thumbs.insert(id, None);
-                            self.error(e);
+                            self.error(format!(
+                                "Miniaturas de {}: {e}",
+                                source
+                                    .path()
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                            ));
                         }
                     }
+                    self.lru.retain(|old| *old != id);
                     self.lru.push_back(id);
-                    while self.lru.len() > 40 {
-                        if let Some(old) = self.lru.pop_front() {
-                            self.thumbs.remove(&old);
-                        }
-                    }
+                    self.trim_thumbnails();
                 }
                 Message::Preview(rev, result) => {
                     self.preview_inflight = false;
@@ -457,23 +469,64 @@ impl App {
                 Message::Error(e) => self.error(e),
             }
         }
-        if self.preview_due.is_some_and(|t| t <= Instant::now()) && !self.preview_inflight {
+        if self.preview_due.is_some_and(|t| t <= Instant::now())
+            && !self.preview_inflight
+            && !self.busy
+        {
             self.preview_due = None;
-            if let Some(i) = self.focus {
-                if let Some(p) = self.pages.get(i) {
-                    self.preview_inflight = true;
-                    let _ = self.tx.send(Task::Preview(
-                        p.clone(),
-                        self.settings.clone(),
-                        self.rev,
-                        self.step < 2,
-                    ));
+            if matches!(self.step, 1 | 2) {
+                if let Some(i) = self.focus {
+                    if let Some(p) = self.pages.get(i) {
+                        self.preview_inflight = true;
+                        let _ = self.tx.send(Task::Preview(
+                            p.clone(),
+                            self.settings.clone(),
+                            self.rev,
+                            self.step < 2,
+                        ));
+                    }
                 }
             }
         }
-        if let Some(t) = self.preview_due {
+        if let Some(t) = self
+            .preview_due
+            .filter(|_| !self.preview_inflight && !self.busy)
+        {
             ctx.request_repaint_after(t.saturating_duration_since(Instant::now()));
         }
+    }
+    fn trim_thumbnails(&mut self) {
+        let budget = 40.max(self.visible_thumbs.len());
+        while self.thumbs.len() > budget {
+            let Some(index) = self
+                .lru
+                .iter()
+                .position(|id| !self.visible_thumbs.contains(id))
+            else {
+                break;
+            };
+            if let Some(id) = self.lru.remove(index) {
+                self.thumbs.remove(&id);
+            }
+        }
+    }
+    fn request_thumbnails(&mut self, visible: Vec<usize>, prefetch: Vec<usize>) {
+        if self.busy || self.visible_thumbs == visible {
+            return;
+        }
+        let missing = visible
+            .iter()
+            .filter(|id| !self.thumbs.contains_key(id))
+            .map(|id| self.pages[*id].clone())
+            .collect();
+        let prefetch = prefetch
+            .into_iter()
+            .filter(|id| !self.thumbs.contains_key(id))
+            .map(|id| self.pages[id].clone())
+            .collect();
+        self.visible_thumbs = visible;
+        self.trim_thumbnails();
+        let _ = self.tx.send(Task::Thumbnails(missing, prefetch));
     }
     fn top(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("brand")
@@ -506,7 +559,7 @@ impl App {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            RichText::new("RUST  /  v2.1")
+                            RichText::new(format!("RUST  /  v{}", env!("CARGO_PKG_VERSION")))
                                 .size(12.)
                                 .color(Color32::from_rgb(165, 191, 194)),
                         );
@@ -778,6 +831,20 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, 198., rows, |ui, rows| {
+                let visible = ids
+                    [(rows.start * cols).min(ids.len())..(rows.end * cols).min(ids.len())]
+                    .to_vec();
+                let prefetch = ids
+                    [(rows.end * cols).min(ids.len())..((rows.end + 1) * cols).min(ids.len())]
+                    .iter()
+                    .chain(
+                        ids[(rows.start.saturating_sub(1) * cols).min(ids.len())
+                            ..(rows.start * cols).min(ids.len())]
+                            .iter(),
+                    )
+                    .copied()
+                    .collect();
+                self.request_thumbnails(visible, prefetch);
                 for row in rows {
                     ui.horizontal(|ui| {
                         for col in 0..cols {
@@ -830,15 +897,6 @@ impl App {
                                                 egui::FontId::proportional(13.),
                                                 MUTED,
                                             );
-                                            if !self.thumbs.contains_key(&i)
-                                                && self.pending.len() < 12
-                                                && !self.busy
-                                            {
-                                                self.pending.insert(i);
-                                                let _ = self
-                                                    .tx
-                                                    .send(Task::Thumb(self.pages[i].clone()));
-                                            }
                                         }
                                         if response.clicked() {
                                             self.set_focus(i);
@@ -1730,6 +1788,17 @@ impl eframe::App for App {
                 .open(&mut self.show_errors)
                 .default_width(680.)
                 .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Tentar miniaturas novamente").clicked() {
+                            self.thumbs.retain(|_, texture| texture.is_some());
+                            self.lru.retain(|id| self.thumbs.contains_key(id));
+                            self.visible_thumbs.clear();
+                            self.notice = "Tentando novamente as miniaturas que falharam.".into();
+                        }
+                        if ui.button("Limpar avisos").clicked() {
+                            self.errors.clear();
+                        }
+                    });
                     egui::ScrollArea::vertical()
                         .max_height(500.)
                         .show(ui, |ui| {

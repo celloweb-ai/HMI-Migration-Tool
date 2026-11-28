@@ -6,6 +6,7 @@ Aplicativo **Rust para Windows 10/11 x64**, em português, para preparar planos 
 
 - Importação em lote de PDF, DOCX e JPG; suporte adicional a PNG, BMP e TIFF.
 - Miniaturas virtualizadas, seleção por intervalo e recorte manual ou heurístico.
+- Navegação com documento PDF reutilizado, fila por área visível e cache local persistente de miniaturas (256 MiB).
 - OCR nativo do Windows sobre a imagem original, com revisão de tags e máscaras.
 - Remoção de valores/estados, controle de unidades, proteção de regiões e comparação antes/depois.
 - Fundos personalizados, deskew, redução de ruído, Lanczos3 e nitidez.

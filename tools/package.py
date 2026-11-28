@@ -7,17 +7,21 @@ import os
 import shutil
 import subprocess
 import zipfile
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 CARGO_HOME = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-DEST = ROOT / "release" / "PI_Vision_Extractor_2.1.0_Windows_x64"
+VERSION=tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+DEST = ROOT / "release" / f"PI_Vision_Extractor_{VERSION}_Windows_x64"
 DEST.mkdir(parents=True, exist_ok=True)
 executable=ROOT / "target/release/pi-vision-extractor.exe"
 packaged_executable=DEST / "PI_Vision_Extractor.exe"
 if not packaged_executable.exists() or not filecmp.cmp(executable,packaged_executable,shallow=False):
     shutil.copy2(executable,packaged_executable)
-shutil.copy2(ROOT / "runtime/pdfium.dll", DEST / "pdfium.dll")
-for filename in ("LEIA-ME.md", "LICENSE", "Cargo.lock"):
+pdfium=ROOT / "runtime/pdfium.dll"
+if not (DEST / "pdfium.dll").exists() or not filecmp.cmp(pdfium,DEST / "pdfium.dll",shallow=False):
+    shutil.copy2(pdfium, DEST / "pdfium.dll")
+for filename in ("LEIA-ME.md", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"):
     shutil.copy2(ROOT / filename, DEST / filename)
 shutil.copy2(ROOT / "assets/Demo_Separacao.jpg", DEST / "Demo_Separacao.jpg")
 
@@ -63,8 +67,10 @@ shutil.copytree(pdf_license, DEST / "licenses/pdfium", dirs_exist_ok=True)
 (DEST / "THIRD_PARTY.md").write_text("".join(notices), encoding="utf-8")
 
 for name in ("self-test.json", "independent-check.json"):
-    evidence = ROOT / "evidence" / "verified" / name
+    evidence = ROOT / "evidence" / f"verified-{VERSION}" / name
     if evidence.is_file(): shutil.copy2(evidence, DEST / name)
+benchmark=ROOT / "evidence" / f"benchmark-{VERSION}" / "benchmark.json"
+if benchmark.is_file():shutil.copy2(benchmark,DEST / "pdf-cache-benchmark.json")
 lines=[]
 for file in sorted(DEST.rglob("*")):
     if file.is_file() and file.name != "SHA256SUMS.txt":

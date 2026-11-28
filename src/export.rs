@@ -254,9 +254,9 @@ pub fn export(
         zip.write_all(&xlsx(&rows)?)?;
     }
     zip.start_file("manifest.json", options)?;
-    zip.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"app":"PI Vision Display Extractor","version":"2.1.0","processing":"CPU Lanczos3; OCR nativo Windows; sem ONNX ou redesenho generativo","settings":settings,"pages":manifest_pages,"warnings":warnings,"tags_original":rows}))?)?;
+    zip.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"app":"PI Vision Display Extractor","version":env!("CARGO_PKG_VERSION"),"processing":"CPU Lanczos3; OCR nativo Windows; sem ONNX ou redesenho generativo","settings":settings,"pages":manifest_pages,"warnings":warnings,"tags_original":rows}))?)?;
     zip.start_file("LEIA-ME.txt", options)?;
-    zip.write_all(format!("PI Vision Display Extractor 2.1\r\n\r\n{exported} telas, {unique} tags únicas.\r\nJPG RGB com perfil ICC sRGB. Revisar visualmente a limpeza antes do uso.\r\n\r\n1. Crie um display no PI Vision com a resolução {}x{}.\r\n2. Insira o JPG correspondente como imagem de fundo e bloqueie-o.\r\n3. Use a planilha/TXT de tags originais para configurar os valores dinâmicos.\r\n\r\nCoordenadas da planilha: normalizadas em relação à página/imagem original, antes do recorte e deskew.\r\nNenhuma conexão PI/OT é realizada. Upscale: Lanczos3 + nitidez; não é Real-ESRGAN.\r\n\r\nAvisos:\r\n{}",settings.size().0,settings.size().1,warnings.join("\r\n")).as_bytes())?;
+    zip.write_all(format!("PI Vision Display Extractor {version}\r\n\r\n{exported} telas, {unique} tags únicas.\r\nJPG RGB com perfil ICC sRGB. Revisar visualmente a limpeza antes do uso.\r\n\r\n1. Crie um display no PI Vision com a resolução {}x{}.\r\n2. Insira o JPG correspondente como imagem de fundo e bloqueie-o.\r\n3. Use a planilha/TXT de tags originais para configurar os valores dinâmicos.\r\n\r\nCoordenadas da planilha: normalizadas em relação à página/imagem original, antes do recorte e deskew.\r\nNenhuma conexão PI/OT é realizada. Upscale: Lanczos3 + nitidez; não é Real-ESRGAN.\r\n\r\nAvisos:\r\n{}",settings.size().0,settings.size().1,warnings.join("\r\n"),version=env!("CARGO_PKG_VERSION")).as_bytes())?;
     let file = zip.finish()?;
     file.sync_all()?;
     drop(file);

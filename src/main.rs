@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod cache;
 mod export;
 mod ingest;
 mod metrics;
@@ -10,6 +11,22 @@ mod validation;
 mod worker;
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--benchmark-pdf") {
+        let pdf = std::path::PathBuf::from(
+            args.get(1)
+                .ok_or_else(|| anyhow::anyhow!("Informe o PDF"))?,
+        );
+        let dir = std::path::PathBuf::from(
+            args.get(2)
+                .ok_or_else(|| anyhow::anyhow!("Informe a pasta de resultados"))?,
+        );
+        std::fs::create_dir_all(&dir)?;
+        let result = validation::benchmark_pdf(&pdf, &dir);
+        if let Err(ref error) = result {
+            std::fs::write(dir.join("benchmark-error.txt"), format!("{error:#}"))?;
+        }
+        return result;
+    }
     if args.first().is_some_and(|a| a == "--self-test") {
         let dir = std::path::PathBuf::from(args.get(1).map(String::as_str).unwrap_or("evidence"));
         std::fs::create_dir_all(&dir)?;
@@ -46,7 +63,10 @@ fn main() -> anyhow::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1360., 900.])
             .with_min_inner_size([1120., 740.])
-            .with_title("PI Vision Display Extractor & Upscaler 2.1"),
+            .with_title(format!(
+                "PI Vision Display Extractor & Upscaler {}",
+                env!("CARGO_PKG_VERSION")
+            )),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };

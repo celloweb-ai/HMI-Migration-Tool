@@ -1,4 +1,4 @@
-# PI Vision Display Extractor & Upscaler 2.1
+# PI Vision Display Extractor & Upscaler 2.1.1
 
 Aplicativo desktop nativo Rust, em português, para Windows 10/11 x64. Implementado a partir do anexo cujo conteúdo está identificado como especificação técnica v2.1. O aplicativo Python existente na pasta superior foi preservado.
 
@@ -40,7 +40,19 @@ Tags são hipóteses do OCR e precisam de conferência. O programa não inventa 
 
 **Não incluídos nesta versão:** execução ONNX/Real-ESRGAN/LaMa, aceleração DirectML/Vulkan/CUDA, redesenho automático de tubulações/fontes ou reconstrução vetorial. O fallback determinístico de CPU funciona sem modelos. A paleta neutra se inspira no anexo; não é certificação ISA-101/EEMUA. Não há garantia automática de remover 100% das leituras ou preservar 100% dos rótulos em todo scan: revise máscaras e tags.
 
-Limites: arquivos de entrada até 512 MiB; imagens até 36 milhões de pixels; membro de DOCX até 80 MiB; até 20.000 membros ZIP; render PDF até 400 DPI, limitado a 6.500 pixels por lado/36 MP. Miniaturas de 260 px são calculadas apenas para itens visíveis. Os modelos de OCR pertencem ao Windows e são liberados após cada reconhecimento. Sessões limitadas a 50 MiB na abertura pela interface.
+Limites: arquivos de entrada até 512 MiB; imagens até 36 milhões de pixels; membro de DOCX até 80 MiB; até 20.000 membros ZIP; render PDF até 400 DPI, limitado a 6.500 pixels por lado/36 MP. Miniaturas de 260 px são calculadas para itens visíveis e uma linha adjacente em cada direção. Os modelos de OCR pertencem ao Windows e são liberados após cada reconhecimento. Sessões limitadas a 50 MiB na abertura pela interface.
+
+## Correção de navegação PDF — 2.1.1
+
+O PDFium é inicializado uma única vez por processo. Até dois PDFs abertos são mantidos por thread de processamento, reutilizando a estrutura já interpretada entre páginas. Ao rolar, a fila antiga de miniaturas é substituída pela área atual; ações do usuário têm prioridade. A imagem original da prévia também é reaproveitada ao trocar fundo/unidades, e a grade não solicita prévias de alta resolução.
+
+Miniaturas prontas são salvas em `%LOCALAPPDATA%/PI Vision Display Extractor/cache/thumbnails-v2`, com limite de 256 MiB/5.000 arquivos e descarte dos mais antigos. O cache distingue caminho, página/figura, tamanho e data de alteração da origem. Ao voltar além das 40 texturas mantidas em memória, a miniatura é lida do disco, sem renderizar novamente o PDF. As texturas visíveis são protegidas contra descarte; em janelas muito grandes, o limite de memória acompanha a quantidade de cartões visíveis.
+
+Avisos iguais são agrupados. O erro Windows 32 significa arquivo temporariamente em uso, e não prova corrupção da DLL. O painel permite tentar novamente miniaturas que falharam e limpar avisos antigos. O empacotamento usa uma pasta por versão e evita regravar uma DLL idêntica, preservando a versão que estiver aberta.
+
+Validação da 2.1.1: 12 testes Rust aprovados. Em um PDF industrial de 295 páginas, a leitura inicial do índice levou 29,9 ms; gerar as primeiras 80 miniaturas levou 2,64 s e percorrê-las novamente em ordem inversa levou 0,27 s, com 80 acertos no cache, zero novas renderizações e zero reaberturas do documento durante a navegação. Medição do motor otimizado, sem a interface; os tempos variam com máquina e documento.
+
+Para medir o cache sem incluir o documento no relatório, execute `PI_Vision_Extractor.exe --benchmark-pdf arquivo.pdf evidence\benchmark-novo`. O relatório `benchmark.json` informa até 80 páginas, tempos de primeira passagem/retorno, cache hits, reaberturas e renderizações adicionais. O caminho e o conteúdo do PDF não são gravados nesse relatório.
 
 As metas de RAM <80 MB em repouso, pico <600 MB, seleção <50 ms e consumo de CPU próximo de zero não constituem garantias em todas as máquinas. A GUI solicita repintura por eventos; o renderer/driver e o OCR afetam o consumo. Os testes incluem medições e fixtures, mas não substituem benchmark com manuais industriais extensos ou Windows 10 em máquina limpa. Não foi realizada importação em uma instalação AVEVA PI Vision.
 
@@ -58,6 +70,6 @@ $p.ExitCode
 
 O autoteste cobre PDF, JPG, DOCX, OCR real, ZIP/Excel/TXT, sRGB, Full HD e 4K, falha isolada, cancelamento e preservação de colisões. Use uma pasta de evidência nova. Resultados ficam em `self-test.json` ou `self-test-error.txt`. O script `tools/package.py` monta o pacote portátil com licenças e SHA-256; usa Python somente no desenvolvimento. O bundle inclui PDFium build 7616 com licenças de terceiros. As bibliotecas Rust são distribuídas conforme as licenças documentadas em `licenses/`.
 
-Validação desta entrega: sete testes Rust aprovados e 14 verificações no autoteste do executável otimizado. Uma segunda leitura com Pillow/openpyxl confirmou os JPGs Full HD e 4K, perfil ICC e as duas abas do Excel. Na demonstração fictícia, os JPGs ficaram em 201.712 e 479.821 bytes; pico de working set do autoteste aproximadamente 269 MiB. Esses resultados correspondem à fixture incluída, não a um benchmark de documentos industriais arbitrários. O OCR reconheceu um identificador visual como `CV-201` em vez de `V-201`, demonstrando a necessidade de revisar a tabela antes da entrega.
+Validação da entrega original (2.1.0): sete testes Rust aprovados e 14 verificações no autoteste do executável otimizado. Uma segunda leitura com Pillow/openpyxl confirmou os JPGs Full HD e 4K, perfil ICC e as duas abas do Excel. Na demonstração fictícia, os JPGs ficaram em 201.712 e 479.821 bytes; pico de working set do autoteste aproximadamente 269 MiB. Esses resultados correspondem à fixture incluída, não a um benchmark de documentos industriais arbitrários. O OCR reconheceu um identificador visual como `CV-201` em vez de `V-201`, demonstrando a necessidade de revisar a tabela antes da entrega.
 
 Arquitetura: `model.rs` (contratos), `ingest.rs` (fontes/limites), `ocr.rs` (reconhecimento/classificação), `processing.rs` (transformações), `export.rs` (streaming e relatórios), `worker.rs` (fila em thread separada), `app.rs` (GUI) e `validation.rs` (autoteste).

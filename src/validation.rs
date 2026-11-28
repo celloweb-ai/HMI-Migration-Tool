@@ -180,3 +180,82 @@ pub fn run(dir: &Path) -> Result<()> {
     )?;
     Ok(())
 }
+
+/// Exercise a longer-than-GPU-cache navigation and return without putting the source PDF in the report.
+pub fn benchmark_pdf(path: &Path, dir: &Path) -> Result<()> {
+    use crate::cache::{ThumbnailCache, THUMB_WIDTH};
+    use std::time::Instant;
+    let started = Instant::now();
+    let pages = ingest::import(path, 0)?;
+    let import_ms = started.elapsed().as_secs_f64() * 1000.;
+    ensure!(!pages.is_empty(), "PDF vazio");
+    let pages: Vec<_> = pages.into_iter().take(80).collect();
+    let before = ingest::pdf_stats();
+    let mut cache = ThumbnailCache::new(dir.join("thumbnails"));
+    let started = Instant::now();
+    for page in &pages {
+        cache.load(&page.source, || ingest::load(&page.source, THUMB_WIDTH))?;
+    }
+    let first_pass_ms = started.elapsed().as_secs_f64() * 1000.;
+    let after_first = ingest::pdf_stats();
+    let first_stats = cache.stats;
+    // A fresh cache object also verifies persistence beyond a UI texture LRU or app session.
+    drop(cache);
+    let mut cache = ThumbnailCache::new(dir.join("thumbnails"));
+    let started = Instant::now();
+    for page in pages.iter().rev() {
+        cache.load(&page.source, || ingest::load(&page.source, THUMB_WIDTH))?;
+    }
+    let return_ms = started.elapsed().as_secs_f64() * 1000.;
+    let after_return = ingest::pdf_stats();
+    ensure!(
+        cache.stats.hits == pages.len() && cache.stats.renders == 0,
+        "Navegação de retorno deve usar somente cache"
+    );
+    ensure!(
+        after_return.1 == after_first.1,
+        "Retornar não deve renderizar páginas novamente"
+    );
+    ensure!(
+        after_return.0 == before.0,
+        "Navegação deve reutilizar o PDF já aberto na importação"
+    );
+    std::fs::write(
+        dir.join("benchmark.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "success":true,"pages":pages.len(),"import_ms":import_ms,"first_pass_ms":first_pass_ms,
+            "return_ms":return_ms,"first_pass_cache":first_stats,"return_cache":cache.stats,
+            "document_reopens_during_navigation":after_return.0-before.0,"extra_renders_on_return":after_return.1-after_first.1,
+            "peak_working_set_bytes":crate::metrics::memory().1
+        }))?,
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pdf_engine_and_document_are_reused_after_more_than_forty_pages() {
+        use pdfium_render::prelude::*;
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("evidence")
+            .join(format!("pdf-cache-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("fixture.pdf");
+        {
+            let mut doc = ingest::pdfium().unwrap().create_new_pdf().unwrap();
+            for _ in 0..64 {
+                doc.pages_mut()
+                    .create_page_at_end(PdfPagePaperSize::a4())
+                    .unwrap();
+            }
+            doc.save_to_file(&file).unwrap();
+        }
+        benchmark_pdf(&file, &dir).unwrap();
+        assert!(std::ptr::eq(
+            ingest::pdfium().unwrap(),
+            ingest::pdfium().unwrap()
+        ));
+    }
+}
