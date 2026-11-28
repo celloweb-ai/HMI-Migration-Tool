@@ -1,12 +1,22 @@
-# PI Vision Display Extractor & Upscaler 2.2.0
+# PI Vision Display Extractor & Upscaler 2.3.0
 
-Aplicativo desktop nativo Rust, em português, para Windows 10/11 x64. Implementado a partir do anexo cujo conteúdo está identificado como especificação técnica v2.1. O aplicativo Python existente na pasta superior foi preservado.
+Aplicativo desktop nativo Rust, com interface Português-BR e English-US, para Windows 10/11 x64. Implementado a partir do anexo cujo conteúdo está identificado como especificação técnica v2.1. O aplicativo Python existente na pasta superior foi preservado.
 
 ## Abrir
 
 Extraia **todo** o pacote portátil e execute `PI_Vision_Extractor.exe`. Mantenha `pdfium.dll` ao lado do executável. Não exige Python, Word, Acrobat, conta ou conexão de rede. O OCR usa os idiomas de reconhecimento instalados no Windows, preferindo inglês. Se o OCR não estiver disponível, a interface permite criar caixas e concluir a revisão manualmente.
 
 Clique em **Abrir demonstração** para experimentar com um desenho fictício.
+
+## Idioma, tema e janela inicial — 2.3.0
+
+Na inicialização, uma janela apresenta o ícone do app, nome, versão, desenvolvedor **Marcus Vasconcellos** e bibliotecas utilizadas. Clique em **Fechar / Close** para continuar. O botão **Sobre / About** na barra superior reabre essa janela a qualquer momento.
+
+Os seletores **Idioma / Language** e **Tema / Theme** ficam tanto na barra superior quanto na janela inicial. Há suporte a **Português (Brasil) · pt-BR**, **English (US) · en-US**, **Claro / Light** e **Escuro / Dark**. A mudança é imediata e persiste na próxima abertura. As preferências são gravadas em `%LOCALAPPDATA%/PI Vision Display Extractor/preferences.json`; não dependem da sessão `.pivision`. O idioma da interface não muda o OCR, os textos originais, os nomes dos arquivos exportados ou as colunas das planilhas. Diálogos nativos seguem o idioma do Windows.
+
+O novo ícone é um desenho vetorial original: tela industrial em azul-petróleo com traçado verde e ponto âmbar. Está integrado ao popup, cabeçalho, janela e executável portátil. O pacote inclui um ICO de múltiplos tamanhos para atalhos. O inventário completo de dependências e licenças está em `THIRD_PARTY.md` e `licenses/`; o popup apresenta as bibliotecas principais.
+
+Validação da 2.3.0: 20 testes Rust e 17 verificações do executável portátil aprovados. Nove capturas reais cobrem as duas línguas, os dois temas, o popup e as quatro etapas, sem avisos nessa execução. Os oito recursos de ícone incorporados ao EXE foram comparados com o ICO original. Os testes de preferências cobrem gravação, substituição, leitura e rejeição de JSON corrompido. O modo `--ui-smoke pasta` gera as capturas e fecha automaticamente; não grava preferências pessoais.
 
 ## Operação
 

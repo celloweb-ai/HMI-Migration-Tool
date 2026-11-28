@@ -1,9 +1,12 @@
 # PI Vision Display Extractor & Upscaler
 
-Aplicativo **Rust para Windows 10/11 x64**, em português, para preparar planos de fundo industriais para o AVEVA PI Vision. Funciona offline, sem Python, Word ou Acrobat no computador de destino.
+Aplicativo **Rust para Windows 10/11 x64**, com interface Português-BR e English-US, para preparar planos de fundo industriais para o AVEVA PI Vision. Funciona offline, sem Python, Word ou Acrobat no computador de destino.
 
 ## Funcionalidades
 
+- Seleção de idioma e tema claro/escuro, com preferências salvas automaticamente.
+- Janela de apresentação na abertura com ícone, versão, desenvolvedor e bibliotecas; acesso posterior pelo botão **Sobre / About**.
+- Ícone vetorial original, com versões de 16 a 256 px incorporadas ao executável portátil do Windows.
 - Importação em lote de PDF, DOCX e JPG; suporte adicional a PNG, BMP e TIFF.
 - Miniaturas virtualizadas, seleção por intervalo e recorte manual ou heurístico.
 - Navegação com documento PDF reutilizado, fila por área visível e cache local persistente de miniaturas (256 MiB).
@@ -38,7 +41,13 @@ Python é necessário apenas para o script de empacotamento:
 python tools/package.py
 ```
 
-O resultado fica em `release/`, com executável, DLL, documentação, licenças e hashes SHA-256.
+O resultado fica em `release/`, com executável, DLL, documentação, licenças e hashes SHA-256. O empacotamento no Windows incorpora o ícone com as [APIs de recursos do Windows](https://learn.microsoft.com/en-us/windows/win32/menurc/adding-deleting-and-replacing-resources). O SVG original fica em `assets/app-icon.svg`; `tools/create_icon.py` regenera PNG/ICO usando PySide6 e Pillow apenas no desenvolvimento.
+
+## Idioma, aparência e apresentação
+
+Use **Idioma / Language** e **Tema / Theme** na barra superior ou no popup inicial. Escolha **Português (Brasil) · pt-BR** ou **English (US) · en-US**, e **Claro / Light** ou **Escuro / Dark**. A alteração aparece imediatamente e fica em `%LOCALAPPDATA%/PI Vision Display Extractor/preferences.json`, independentemente da sessão de documentos. O idioma da interface não altera os identificadores extraídos, os documentos nem o idioma do OCR.
+
+A apresentação aparece em toda inicialização. **Fechar / Close** libera a interface; **Sobre / About** reabre a mesma janela. Desenvolvedor: **Marcus Vasconcellos**. O popup lista as bibliotecas principais; o inventário completo e as licenças acompanham o pacote em `THIRD_PARTY.md` e `licenses/`.
 
 ## Validar o executável
 
@@ -50,6 +59,8 @@ $p.ExitCode
 ```
 
 O autoteste verifica PDF, DOCX, JPG, OCR, Excel/TXT, perfil sRGB, exportação Full HD/4K, cancelamento e preservação de arquivos existentes. A entrega original passou em sete testes Rust e 14 verificações do executável.
+
+`PI_Vision_Extractor.exe --ui-smoke evidence\interface` captura nove telas reais nas duas línguas e nos dois temas, incluindo popup e quatro etapas, e fecha ao concluir. Esse modo usa a demonstração incluída e não grava as preferências do usuário.
 
 Consulte o [manual e a matriz de cobertura](LEIA-ME.md) para operação, limites e detalhes de implementação.
 

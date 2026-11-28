@@ -1,5 +1,14 @@
 # Alterações
 
+## 2.3.0
+
+- Interface Português-BR / English-US com troca imediata, incluindo controles, mensagens de andamento e avisos.
+- Temas claro e escuro aplicados à grade, prévia, painéis, diálogos e tabelas.
+- Preferências de idioma/tema persistidas separadamente das sessões de documentos.
+- Popup em toda inicialização com ícone, nome, versão, desenvolvedor, bibliotecas e botão Fechar; reabertura por Sobre.
+- Ícone vetorial original com PNG e ICO de múltiplas resoluções, integrado à janela e ao executável portátil.
+- Validação de traduções, persistência e temas; comando de captura automatizada da interface sem alterar preferências pessoais.
+
 ## 2.2.0
 
 - Bibliotecas open source imageproc 0.27.0 e fast_image_resize 6.1.0 incorporadas ao motor local.

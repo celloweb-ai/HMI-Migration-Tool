@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import zipfile
 import tomllib
+from windows_icon import embed_icon
 
 ROOT = Path(__file__).resolve().parents[1]
 CARGO_HOME = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
@@ -16,14 +17,25 @@ DEST = ROOT / "release" / f"PI_Vision_Extractor_{VERSION}_Windows_x64"
 DEST.mkdir(parents=True, exist_ok=True)
 executable=ROOT / "target/release/pi-vision-extractor.exe"
 packaged_executable=DEST / "PI_Vision_Extractor.exe"
-if not packaged_executable.exists() or not filecmp.cmp(executable,packaged_executable,shallow=False):
+icon=ROOT / "assets/app-icon.ico"
+stamp_path=DEST.parent / f".{VERSION}-packaged-build.json"
+build_identity={"source":hashlib.sha256(executable.read_bytes()).hexdigest(),"icon":hashlib.sha256(icon.read_bytes()).hexdigest()}
+try:
+    prior_identity=json.loads(stamp_path.read_text(encoding="utf-8"))
+except (OSError,ValueError):
+    prior_identity={}
+actual_identity={**build_identity,"packaged":hashlib.sha256(packaged_executable.read_bytes()).hexdigest() if packaged_executable.exists() else None}
+if actual_identity != prior_identity:
     shutil.copy2(executable,packaged_executable)
+    embed_icon(packaged_executable,icon)
+    stamp_path.write_text(json.dumps({**build_identity,"packaged":hashlib.sha256(packaged_executable.read_bytes()).hexdigest()}),encoding="utf-8")
 pdfium=ROOT / "runtime/pdfium.dll"
 if not (DEST / "pdfium.dll").exists() or not filecmp.cmp(pdfium,DEST / "pdfium.dll",shallow=False):
     shutil.copy2(pdfium, DEST / "pdfium.dll")
 for filename in ("LEIA-ME.md", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"):
     shutil.copy2(ROOT / filename, DEST / filename)
 shutil.copy2(ROOT / "assets/Demo_Separacao.jpg", DEST / "Demo_Separacao.jpg")
+shutil.copy2(icon,DEST / "PI_Vision_Extractor.ico")
 
 env = {**os.environ, "CARGO_HOME": str(CARGO_HOME)}
 host = next(line.split(": ", 1)[1] for line in subprocess.check_output(
@@ -71,6 +83,8 @@ for name in ("self-test.json", "independent-check.json"):
     if evidence.is_file(): shutil.copy2(evidence, DEST / name)
 benchmark=ROOT / "evidence" / f"benchmark-{VERSION}" / "benchmark.json"
 if benchmark.is_file():shutil.copy2(benchmark,DEST / "pdf-cache-benchmark.json")
+ui_evidence=ROOT / "evidence" / f"interface-final-{VERSION}" / "ui-smoke.json"
+if ui_evidence.is_file():shutil.copy2(ui_evidence,DEST / "ui-smoke.json")
 lines=[]
 for file in sorted(DEST.rglob("*")):
     if file.is_file() and file.name != "SHA256SUMS.txt":

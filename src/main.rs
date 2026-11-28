@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod branding;
 mod cache;
 mod export;
 mod ingest;
+mod localization;
 mod metrics;
 mod model;
 mod ocr;
+mod preferences;
 mod processing;
 mod validation;
 mod worker;
@@ -56,9 +59,14 @@ fn main() -> anyhow::Result<()> {
     let mut screenshot = None;
     let mut step = None;
     let mut session = None;
+    let mut ui_smoke = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--ui-smoke" => {
+                i += 1;
+                ui_smoke = args.get(i).map(std::path::PathBuf::from);
+            }
             "--screenshot" => {
                 i += 1;
                 screenshot = args.get(i).map(Into::into);
@@ -79,8 +87,10 @@ fn main() -> anyhow::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1360., 900.])
             .with_min_inner_size([1120., 740.])
+            .with_icon(branding::icon())
             .with_title(format!(
-                "PI Vision Display Extractor & Upscaler {}",
+                "{} {}",
+                branding::APP_NAME,
                 env!("CARGO_PKG_VERSION")
             )),
         renderer: eframe::Renderer::Glow,
@@ -92,6 +102,9 @@ fn main() -> anyhow::Result<()> {
         Box::new(move |cc| {
             let mut app = app::App::new(cc, files, screenshot);
             app.configure_start(step, session);
+            if let Some(directory) = ui_smoke {
+                app.configure_ui_smoke(&cc.egui_ctx, directory)?;
+            }
             Ok(Box::new(app))
         }),
     )

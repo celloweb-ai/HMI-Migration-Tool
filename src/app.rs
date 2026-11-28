@@ -1,3 +1,6 @@
+use crate::localization::tr;
+use crate::localization::Language;
+use crate::preferences::{palette, Preferences, Theme};
 use crate::{
     export::{self, ExportReport},
     model::*,
@@ -18,8 +21,7 @@ use std::{
 
 const TEAL: Color32 = Color32::from_rgb(13, 112, 119);
 const INK: Color32 = Color32::from_rgb(22, 45, 51);
-const MUTED: Color32 = Color32::from_rgb(93, 114, 120);
-const CANVAS: Color32 = Color32::from_rgb(232, 238, 239);
+
 const STEPS: [&str; 4] = [
     "Selecionar telas",
     "Delimitar display",
@@ -33,7 +35,71 @@ struct Session {
     pages: Vec<Page>,
     settings: Settings,
 }
+struct UiSmoke {
+    directory: PathBuf,
+    stage: usize,
+    frames: usize,
+    capture_sent: bool,
+}
+const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 9] = [
+    (
+        "01-about-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        true,
+        0,
+    ),
+    ("02-about-en-dark", Language::English, Theme::Dark, true, 0),
+    (
+        "03-about-en-light",
+        Language::English,
+        Theme::Light,
+        true,
+        0,
+    ),
+    (
+        "04-about-pt-dark",
+        Language::Portuguese,
+        Theme::Dark,
+        true,
+        0,
+    ),
+    (
+        "05-select-en-light",
+        Language::English,
+        Theme::Light,
+        false,
+        0,
+    ),
+    (
+        "06-select-pt-dark",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        0,
+    ),
+    ("07-crop-en-dark", Language::English, Theme::Dark, false, 1),
+    (
+        "08-review-en-light",
+        Language::English,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "09-export-en-dark",
+        Language::English,
+        Theme::Dark,
+        false,
+        3,
+    ),
+];
 pub struct App {
+    preferences: Preferences,
+    preferences_path: Option<PathBuf>,
+    show_about: bool,
+    app_icon: TextureHandle,
+    ui_smoke: Option<UiSmoke>,
     pages: Vec<Page>,
     settings: Settings,
     step: usize,
@@ -77,6 +143,96 @@ pub struct App {
     capture_sent: bool,
 }
 impl App {
+    /// Capture real rendered windows without changing the user's saved preferences.
+    pub fn configure_ui_smoke(
+        &mut self,
+        ctx: &egui::Context,
+        directory: PathBuf,
+    ) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&directory)?;
+        let source = directory.join("Demo_Separacao.jpg");
+        std::fs::write(&source, include_bytes!("../assets/Demo_Separacao.jpg"))?;
+        let mut page = Page::new(0, "Demo_Separacao.jpg".into(), Source::Image(source));
+        page.analyzed = true;
+        page.regions.push(Region {
+            text: "PT-201A".into(),
+            kind: Kind::Tag,
+            rect: BoxN {
+                x: 0.1,
+                y: 0.1,
+                w: 0.12,
+                h: 0.04,
+            },
+        });
+        self.pages = vec![page];
+        self.range = range_text(&self.pages);
+        self.set_focus(0);
+        self.preferences_path = None;
+        self.ui_smoke = Some(UiSmoke {
+            directory,
+            stage: 0,
+            frames: 0,
+            capture_sent: false,
+        });
+        self.configure_smoke_stage(ctx);
+        Ok(())
+    }
+    fn configure_smoke_stage(&mut self, ctx: &egui::Context) {
+        let stage = self.ui_smoke.as_ref().unwrap().stage;
+        let (_, language, theme, about, step) = SMOKE_STAGES[stage];
+        self.preferences = Preferences { language, theme };
+        self.preferences.apply(ctx);
+        self.show_about = about;
+        self.go(step);
+        self.dirty = false;
+    }
+    fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
+        let Some(smoke) = self.ui_smoke.as_mut() else {
+            return;
+        };
+        smoke.frames += 1;
+        ctx.request_repaint_after(Duration::from_millis(30));
+        if smoke.capture_sent {
+            for event in ctx.input(|i| i.events.clone()) {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                    let path = smoke
+                        .directory
+                        .join(format!("{}.png", SMOKE_STAGES[smoke.stage].0));
+                    image::save_buffer(
+                        path,
+                        &pixels,
+                        image.width() as u32,
+                        image.height() as u32,
+                        image::ColorType::Rgba8,
+                    )
+                    .expect("Save UI screenshot");
+                    smoke.stage += 1;
+                    smoke.frames = 0;
+                    smoke.capture_sent = false;
+                    if smoke.stage == SMOKE_STAGES.len() {
+                        let report = serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"screenshots":SMOKE_STAGES.iter().map(|s|s.0).collect::<Vec<_>>(),"errors":self.errors,"preferences_written":false});
+                        std::fs::write(
+                            smoke.directory.join("ui-smoke.json"),
+                            serde_json::to_vec_pretty(&report).unwrap(),
+                        )
+                        .unwrap();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.configure_smoke_stage(ctx);
+                    }
+                    return;
+                }
+            }
+        } else if smoke.frames >= 5
+            && !self.busy
+            && !self.preview_inflight
+            && self.preview_due.is_none()
+        {
+            smoke.capture_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+    }
     pub fn configure_start(&mut self, step: Option<usize>, session: Option<PathBuf>) {
         if let Some(path) = session {
             if let Ok(bytes) = std::fs::read(path) {
@@ -102,6 +258,14 @@ impl App {
         screenshot: Option<PathBuf>,
     ) -> Self {
         let ctx = &cc.egui_ctx;
+        let preferences_path = Preferences::path();
+        let (preferences, preferences_error) = match Preferences::load(&preferences_path) {
+            Ok(value) => (value, None),
+            Err(error) => (
+                Preferences::default(),
+                Some(format!("Não foi possível ler as preferências: {error}")),
+            ),
+        };
         let mut style = egui::Style::default();
         style.visuals = egui::Visuals::light();
         style.visuals.override_text_color = Some(INK);
@@ -127,6 +291,7 @@ impl App {
             .text_styles
             .insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
         ctx.set_style(style);
+        preferences.apply(ctx);
         if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
             let mut fonts = egui::FontDefinitions::default();
             fonts
@@ -141,7 +306,21 @@ impl App {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = worker::start(ctx.clone(), cancel.clone());
+        let icon = crate::branding::icon();
+        let app_icon = ctx.load_texture(
+            "application-icon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let mut app = Self {
+            preferences,
+            preferences_path: Some(preferences_path),
+            show_about: true,
+            app_icon,
+            ui_smoke: None,
             pages: vec![],
             settings: Settings::default(),
             step: 0,
@@ -171,7 +350,7 @@ impl App {
             lock_aspect: false,
             selected_region: None,
             history: VecDeque::new(),
-            notice: "Adicione documentos ou arraste os arquivos para esta janela.".into(),
+            notice: tr("Adicione documentos ou arraste os arquivos para esta janela.").into(),
             errors: vec![],
             show_errors: false,
             report: None,
@@ -187,7 +366,144 @@ impl App {
         if !paths.is_empty() {
             app.import(paths);
         }
+        if let Some(error) = preferences_error {
+            app.error(error);
+        }
         app
+    }
+    fn preferences_controls(&mut self, ui: &mut egui::Ui) {
+        let before = self.preferences;
+        ui.horizontal(|ui| {
+            ui.label(tr("Idioma"));
+            egui::ComboBox::from_id_salt(ui.id().with("interface-language"))
+                .width(195.)
+                .selected_text(match self.preferences.language {
+                    Language::Portuguese => "Português (Brasil) · pt-BR",
+                    Language::English => "English (US) · en-US",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.preferences.language,
+                        Language::Portuguese,
+                        "Português (Brasil) · pt-BR",
+                    );
+                    ui.selectable_value(
+                        &mut self.preferences.language,
+                        Language::English,
+                        "English (US) · en-US",
+                    );
+                });
+            ui.separator();
+            ui.label(tr("Tema"));
+            ui.selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"));
+            ui.selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"));
+        });
+        if before != self.preferences {
+            self.preferences.apply(ui.ctx());
+            if let Some(path) = &self.preferences_path {
+                if let Err(error) = self.preferences.save(path) {
+                    self.error(format!("Não foi possível salvar as preferências: {error}"));
+                }
+            }
+        }
+    }
+    fn about(&mut self, ctx: &egui::Context) {
+        if !self.show_about || self.confirm_close {
+            return;
+        }
+        egui::Modal::new(egui::Id::new("startup-about"))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette().panel)
+                    .corner_radius(16.)
+                    .stroke(Stroke::new(1.0_f32, palette().border))
+                    .inner_margin(26.),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(620.);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new(&self.app_icon).fit_to_exact_size(Vec2::splat(88.)));
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("PI Vision Display Extractor")
+                                .size(26.)
+                                .strong()
+                                .color(palette().text),
+                        );
+                        ui.label(
+                            RichText::new("& Upscaler")
+                                .size(21.)
+                                .color(palette().accent),
+                        );
+                        ui.label(format!("{} {}", tr("Versão"), env!("CARGO_PKG_VERSION")));
+                    });
+                });
+                ui.add_space(10.);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Desenvolvedor")).color(palette().muted));
+                    ui.label(RichText::new(crate::branding::DEVELOPER).strong());
+                });
+                ui.label(
+                    RichText::new(tr("Processamento local. Não requer conexão durante o uso."))
+                        .small()
+                        .color(palette().muted),
+                );
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new(tr("Bibliotecas utilizadas"))
+                        .strong()
+                        .color(palette().accent),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("about-libraries")
+                    .max_height(245.)
+                    .show(ui, |ui| {
+                        egui::Grid::new("library-versions")
+                            .num_columns(2)
+                            .striped(true)
+                            .min_col_width(270.)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(tr("Biblioteca")).strong());
+                                ui.label(RichText::new(tr("Versão")).strong());
+                                ui.end_row();
+                                for (name, version) in crate::branding::LIBRARIES {
+                                    ui.label(*name);
+                                    ui.label(*version);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.separator();
+                ui.label(
+                    RichText::new(tr(
+                        "Inventário completo e licenças: THIRD_PARTY.md e licenses/ no pacote.",
+                    ))
+                    .small()
+                    .color(palette().muted),
+                );
+                self.preferences_controls(ui);
+                ui.label(
+                    RichText::new(tr(
+                        "As preferências de idioma e tema são salvas automaticamente.",
+                    ))
+                    .small()
+                    .color(palette().muted),
+                );
+                ui.add_space(6.);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 40.],
+                        egui::Button::new(
+                            RichText::new(tr("Fechar")).strong().color(Color32::WHITE),
+                        )
+                        .fill(TEAL),
+                    )
+                    .clicked()
+                {
+                    self.show_about = false;
+                }
+            });
     }
     fn selected(&self) -> Vec<Page> {
         self.pages.iter().filter(|p| p.selected).cloned().collect()
@@ -223,7 +539,7 @@ impl App {
                 self.focus = Some(0);
             }
             self.invalidate();
-            self.notice = "Última alteração desfeita.".into();
+            self.notice = tr("Última alteração desfeita.").into();
         }
     }
     fn invalidate(&mut self) {
@@ -255,7 +571,7 @@ impl App {
     fn dispatch(&mut self, task: Task) {
         self.cancel.store(false, Ordering::Relaxed);
         self.busy = true;
-        self.progress = (0, 1, "Preparando…".into());
+        self.progress = (0, 1, tr("Preparando…").into());
         let _ = self.tx.send(task);
     }
     fn import(&mut self, paths: Vec<PathBuf>) {
@@ -265,7 +581,7 @@ impl App {
     fn dialog_import(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
             .add_filter(
-                "Documentos e telas",
+                tr("Documentos e telas"),
                 &["pdf", "docx", "jpg", "jpeg", "png", "bmp", "tif", "tiff"],
             )
             .pick_files()
@@ -286,7 +602,7 @@ impl App {
     fn save(&mut self) {
         let path = self.session_path.clone().or_else(|| {
             rfd::FileDialog::new()
-                .add_filter("Sessão PI Vision", &["pivision"])
+                .add_filter(tr("Sessão PI Vision"), &["pivision"])
                 .set_file_name("Meu_projeto.pivision")
                 .save_file()
         });
@@ -306,22 +622,23 @@ impl App {
                 Ok(()) => {
                     self.session_path = Some(path);
                     self.dirty = false;
-                    self.notice =
-                        "Sessão salva. Os arquivos de origem permanecem nos caminhos originais."
-                            .into();
+                    self.notice = tr(
+                        "Sessão salva. Os arquivos de origem permanecem nos caminhos originais.",
+                    )
+                    .into();
                 }
-                Err(e) => self.error(format!("Erro ao salvar: {e:#}")),
+                Err(e) => self.error(tr(format!("Erro ao salvar: {e:#}"))),
             }
         }
     }
     fn open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Sessão PI Vision", &["pivision"])
+            .add_filter(tr("Sessão PI Vision"), &["pivision"])
             .pick_file()
         {
             let result = (|| -> anyhow::Result<Session> {
                 if path.metadata()?.len() > 50 * 1024 * 1024 {
-                    anyhow::bail!("Sessão excede 50 MiB");
+                    anyhow::bail!(tr("Sessão excede 50 MiB"));
                 }
                 let s: Session = serde_json::from_slice(&std::fs::read(&path)?)?;
                 if s.version != 1
@@ -334,7 +651,7 @@ impl App {
                             || p.regions.iter().any(|r| !r.rect.valid())
                     })
                 {
-                    anyhow::bail!("Sessão inválida/incompatível");
+                    anyhow::bail!(tr("Sessão inválida/incompatível"));
                 }
                 Ok(s)
             })();
@@ -358,9 +675,9 @@ impl App {
                     self.session_path = Some(path);
                     self.step = 0;
                     self.dirty = false;
-                    self.notice = "Sessão aberta.".into();
+                    self.notice = tr("Sessão aberta.").into();
                 }
-                Err(e) => self.error(format!("Erro ao abrir: {e:#}")),
+                Err(e) => self.error(tr(format!("Erro ao abrir: {e:#}"))),
             }
         }
     }
@@ -375,10 +692,10 @@ impl App {
                     if self.focus.is_none() && !self.pages.is_empty() {
                         self.set_focus(old);
                     }
-                    self.notice = format!(
+                    self.notice = tr(format!(
                         "{} itens disponíveis. Selecione as telas desejadas.",
                         self.pages.len()
-                    );
+                    ));
                     for e in errors {
                         self.error(e);
                     }
@@ -405,14 +722,14 @@ impl App {
                         }
                         Err(e) => {
                             self.thumbs.insert(id, None);
-                            self.error(format!(
+                            self.error(tr(format!(
                                 "Miniaturas de {}: {e}",
                                 source
                                     .path()
                                     .file_name()
                                     .unwrap_or_default()
                                     .to_string_lossy()
-                            ));
+                            )));
                         }
                     }
                     self.lru.retain(|old| *old != id);
@@ -451,16 +768,17 @@ impl App {
                 Message::Finished => {
                     self.busy = false;
                     self.notice =
-                        "Processamento concluído. Confira os resultados e eventuais avisos.".into();
+                        tr("Processamento concluído. Confira os resultados e eventuais avisos.")
+                            .into();
                 }
                 Message::Exported(result) => {
                     self.busy = false;
                     match result {
                         Ok(report) => {
-                            self.notice = format!(
+                            self.notice = tr(format!(
                                 "ZIP gerado: {} telas, {} tags únicas.",
                                 report.exported, report.tags
-                            );
+                            ));
                             self.report = Some(report);
                         }
                         Err(e) => self.error(e),
@@ -537,13 +855,7 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    egui::Frame::new()
-                        .fill(TEAL)
-                        .corner_radius(6.)
-                        .inner_margin(10.)
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("PI").size(23.).strong().color(Color32::WHITE));
-                        });
+                    ui.add(egui::Image::new(&self.app_icon).fit_to_exact_size(Vec2::splat(52.)));
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("VISION EXTRACTOR")
@@ -552,7 +864,7 @@ impl App {
                                 .color(Color32::WHITE),
                         );
                         ui.label(
-                            RichText::new("Do documento ao display industrial")
+                            RichText::new(tr("Do documento ao display industrial"))
                                 .size(12.)
                                 .color(Color32::from_rgb(165, 191, 194)),
                         );
@@ -572,25 +884,42 @@ impl App {
                     });
                 });
             });
+        egui::TopBottomPanel::top("appearance-preferences")
+            .frame(
+                egui::Frame::new()
+                    .fill(palette().panel)
+                    .inner_margin(egui::Margin::symmetric(26, 9)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    self.preferences_controls(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tr("Sobre")).clicked() {
+                            self.show_about = true;
+                        }
+                    });
+                });
+            });
         egui::TopBottomPanel::top("steps")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
+                    .fill(palette().panel)
                     .inner_margin(egui::Margin::symmetric(26, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (i, label) in STEPS.iter().enumerate() {
+                        let label = tr(label);
                         let active = self.step == i;
                         let text = RichText::new(format!("{}   {label}", i + 1))
-                            .color(if active { Color32::WHITE } else { MUTED })
+                            .color(if active {
+                                Color32::WHITE
+                            } else {
+                                palette().muted
+                            })
                             .strong();
                         let button = egui::Button::new(text)
-                            .fill(if active {
-                                TEAL
-                            } else {
-                                Color32::from_rgb(242, 246, 246)
-                            })
+                            .fill(if active { TEAL } else { palette().inactive })
                             .min_size(Vec2::new(210., 38.));
                         if ui
                             .add_enabled(!self.busy && (i == 0 || self.count() > 0), button)
@@ -606,15 +935,15 @@ impl App {
         egui::TopBottomPanel::bottom("footer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
+                    .fill(palette().panel)
                     .inner_margin(egui::Margin::symmetric(26, 12)),
             )
             .show(ctx, |ui| {
                 if self.busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(&self.progress.2);
-                        if ui.button("Cancelar").clicked() {
+                        ui.label(tr(&self.progress.2));
+                        if ui.button(tr("Cancelar")).clicked() {
                             self.cancel.store(true, Ordering::Relaxed);
                         }
                     });
@@ -627,13 +956,13 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(tr(format!(
                             "{} selecionadas / {} itens",
                             self.count(),
                             self.pages.len()
-                        ))
+                        )))
                         .strong()
-                        .color(TEAL),
+                        .color(palette().accent),
                     );
                     ui.separator();
                     ui.label(
@@ -642,11 +971,15 @@ impl App {
                             crate::metrics::memory().0 as f64 / 1048576.
                         ))
                         .small()
-                        .color(MUTED),
+                        .color(palette().muted),
                     );
                     ui.add(
-                        egui::Label::new(RichText::new(&self.notice).small().color(MUTED))
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new(tr(&self.notice))
+                                .small()
+                                .color(palette().muted),
+                        )
+                        .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.step < 3 {
@@ -654,7 +987,7 @@ impl App {
                                 .add_enabled(
                                     !self.busy && self.count() > 0,
                                     egui::Button::new(
-                                        RichText::new("Avançar  →").color(Color32::WHITE),
+                                        RichText::new(tr("Avançar  →")).color(Color32::WHITE),
                                     )
                                     .fill(TEAL),
                                 )
@@ -665,13 +998,15 @@ impl App {
                         }
                         if self.step > 0
                             && ui
-                                .add_enabled(!self.busy, egui::Button::new("←  Voltar"))
+                                .add_enabled(!self.busy, egui::Button::new(tr("←  Voltar")))
                                 .clicked()
                         {
                             self.go(self.step - 1);
                         }
                         if !self.errors.is_empty()
-                            && ui.button(format!("{} avisos", self.errors.len())).clicked()
+                            && ui
+                                .button(tr(format!("{} avisos", self.errors.len())))
+                                .clicked()
                         {
                             self.show_errors = true;
                         }
@@ -684,15 +1019,17 @@ impl App {
             if ui
                 .add_enabled(
                     !self.busy,
-                    egui::Button::new(RichText::new("+  Adicionar arquivos").color(Color32::WHITE))
-                        .fill(TEAL),
+                    egui::Button::new(
+                        RichText::new(tr("+  Adicionar arquivos")).color(Color32::WHITE),
+                    )
+                    .fill(TEAL),
                 )
                 .clicked()
             {
                 self.dialog_import();
             }
             if ui
-                .add_enabled(!self.busy, egui::Button::new("Abrir sessão"))
+                .add_enabled(!self.busy, egui::Button::new(tr("Abrir sessão")))
                 .clicked()
             {
                 self.open();
@@ -700,7 +1037,7 @@ impl App {
             if ui
                 .add_enabled(
                     !self.busy && !self.pages.is_empty(),
-                    egui::Button::new("Salvar sessão"),
+                    egui::Button::new(tr("Salvar sessão")),
                 )
                 .clicked()
             {
@@ -709,7 +1046,7 @@ impl App {
             if ui
                 .add_enabled(
                     !self.busy && !self.history.is_empty(),
-                    egui::Button::new("Desfazer"),
+                    egui::Button::new(tr("Desfazer")),
                 )
                 .clicked()
             {
@@ -718,12 +1055,12 @@ impl App {
         });
     }
     fn selection(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Suas telas, em um só lugar");
+        ui.heading(tr("Suas telas, em um só lugar"));
         ui.label(
-            RichText::new(
+            RichText::new(tr(
                 "PDF, imagens do Word e capturas de supervisório. Os originais são preservados.",
-            )
-            .color(MUTED),
+            ))
+            .color(palette().muted),
         );
         ui.add_space(8.);
         self.toolbar(ui);
@@ -731,7 +1068,7 @@ impl App {
         if self.pages.is_empty() {
             ui.add_space(65.);
             egui::Frame::new()
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(173, 198, 201)))
+                .stroke(Stroke::new(1.0_f32, palette().border))
                 .corner_radius(14.)
                 .inner_margin(44.)
                 .show(ui, |ui| {
@@ -740,23 +1077,23 @@ impl App {
                         ui.label(
                             RichText::new("PDF  +  DOCX  +  JPG")
                                 .size(28.)
-                                .color(TEAL)
+                                .color(palette().accent)
                                 .strong(),
                         );
                         ui.add_space(12.);
-                        ui.label("Arraste seus arquivos para começar");
+                        ui.label(tr("Arraste seus arquivos para começar"));
                         ui.label(
-                            RichText::new(
+                            RichText::new(tr(
                                 "Sem Word, sem Acrobat, sem enviar documentos para a nuvem.",
-                            )
+                            ))
                             .small()
-                            .color(MUTED),
+                            .color(palette().muted),
                         );
                         ui.add_space(20.);
-                        if ui.button("Escolher arquivos…").clicked() {
+                        if ui.button(tr("Escolher arquivos…")).clicked() {
                             self.dialog_import();
                         }
-                        if ui.button("Abrir demonstração").clicked() {
+                        if ui.button(tr("Abrir demonstração")).clicked() {
                             let path = std::env::temp_dir()
                                 .join(format!("PI_Vision_Demo_{}.jpg", std::process::id()));
                             match std::fs::write(
@@ -772,7 +1109,7 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            ui.label("Intervalo:");
+            ui.label(tr("Intervalo:"));
             let r = ui.add_enabled(
                 !self.busy,
                 egui::TextEdit::singleline(&mut self.range)
@@ -792,7 +1129,7 @@ impl App {
                 }
             }
             if ui
-                .add_enabled(!self.busy, egui::Button::new("Todas"))
+                .add_enabled(!self.busy, egui::Button::new(tr("Todas")))
                 .clicked()
             {
                 for p in &mut self.pages {
@@ -801,7 +1138,7 @@ impl App {
                 self.range = range_text(&self.pages);
             }
             if ui
-                .add_enabled(!self.busy, egui::Button::new("Nenhuma"))
+                .add_enabled(!self.busy, egui::Button::new(tr("Nenhuma")))
                 .clicked()
             {
                 for p in &mut self.pages {
@@ -811,12 +1148,12 @@ impl App {
             }
         });
         if !self.range_error.is_empty() {
-            ui.colored_label(Color32::from_rgb(170, 83, 22), &self.range_error);
+            ui.colored_label(palette().warning, tr(&self.range_error));
         }
-        ui.label(RichText::new("Números do intervalo = posição global na fila. DOCX usa figuras, na ordem do documento.").small().color(MUTED));
+        ui.label(RichText::new(tr("Números do intervalo = posição global na fila. DOCX usa figuras, na ordem do documento.")).small().color(palette().muted));
         ui.add(
             egui::TextEdit::singleline(&mut self.filter)
-                .hint_text("Filtrar pelo nome do arquivo ou página…")
+                .hint_text(tr("Filtrar pelo nome do arquivo ou página…"))
                 .desired_width(f32::INFINITY),
         );
         let ids: Vec<_> = self
@@ -854,14 +1191,10 @@ impl App {
                             let w = (ui.available_width() / ((cols - col) as f32) - 8.).max(120.);
                             let focused = self.focus == Some(i);
                             egui::Frame::new()
-                                .fill(Color32::WHITE)
+                                .fill(palette().panel)
                                 .stroke(Stroke::new(
                                     if focused { 2.0_f32 } else { 1.0_f32 },
-                                    if focused {
-                                        TEAL
-                                    } else {
-                                        Color32::from_rgb(213, 225, 227)
-                                    },
+                                    if focused { TEAL } else { palette().border },
                                 ))
                                 .corner_radius(8.)
                                 .inner_margin(10.)
@@ -874,7 +1207,7 @@ impl App {
                                             Vec2::new(ui.available_width(), 122.),
                                             egui::Sense::click(),
                                         );
-                                        ui.painter().rect_filled(r, 4., CANVAS);
+                                        ui.painter().rect_filled(r, 4., palette().canvas);
                                         if let Some(tex) = tex {
                                             let fitted = fit_rect(r, tex.size_vec2());
                                             ui.painter().image(
@@ -890,12 +1223,12 @@ impl App {
                                                 r.center(),
                                                 egui::Align2::CENTER_CENTER,
                                                 if self.thumbs.contains_key(&i) {
-                                                    "Prévia indisponível"
+                                                    tr("Prévia indisponível")
                                                 } else {
-                                                    "Carregando…"
+                                                    tr("Carregando…")
                                                 },
                                                 egui::FontId::proportional(13.),
-                                                MUTED,
+                                                palette().muted,
                                             );
                                         }
                                         if response.clicked() {
@@ -919,9 +1252,9 @@ impl App {
                                         }
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(&self.pages[i].label)
+                                                RichText::new(tr(&self.pages[i].label))
                                                     .small()
-                                                    .color(MUTED),
+                                                    .color(palette().muted),
                                             )
                                             .truncate(),
                                         );
@@ -955,7 +1288,7 @@ impl App {
             {
                 self.set_focus(ids[pos - 1]);
             }
-            ui.label(format!("Tela {} de {}", pos + 1, ids.len()));
+            ui.label(tr(format!("Tela {} de {}", pos + 1, ids.len())));
             if ui
                 .add_enabled(pos + 1 < ids.len() && !self.busy, egui::Button::new("→"))
                 .clicked()
@@ -965,9 +1298,9 @@ impl App {
         });
         ui.add(
             egui::Label::new(
-                RichText::new(&self.pages[current].label)
+                RichText::new(tr(&self.pages[current].label))
                     .small()
-                    .color(MUTED),
+                    .color(palette().muted),
             )
             .wrap(),
         );
@@ -975,16 +1308,22 @@ impl App {
     }
     fn crop_controls(&mut self, ui: &mut egui::Ui) {
         self.page_nav(ui);
-        ui.heading("Enquadramento");
-        ui.label(RichText::new("Arraste na página para recortar apenas o display.").color(MUTED));
+        ui.heading(tr("Enquadramento"));
+        ui.label(
+            RichText::new(tr("Arraste na página para recortar apenas o display."))
+                .color(palette().muted),
+        );
         if ui
-            .add_enabled(!self.busy, egui::Button::new("Detectar molduras do lote"))
+            .add_enabled(
+                !self.busy,
+                egui::Button::new(tr("Detectar molduras do lote")),
+            )
             .clicked()
         {
             self.snapshot();
             self.dispatch(Task::AutoCrop(self.selected()));
         }
-        ui.checkbox(&mut self.lock_aspect, "Travar proporção em 16:9");
+        ui.checkbox(&mut self.lock_aspect, tr("Travar proporção em 16:9"));
         if let Some(i) = self.focus {
             let old = self.pages[i].crop;
             let mut b = old;
@@ -992,10 +1331,10 @@ impl App {
                 .num_columns(2)
                 .show(ui, |ui| {
                     for (label, v) in [
-                        ("X (%)", &mut b.x),
-                        ("Y (%)", &mut b.y),
-                        ("Largura (%)", &mut b.w),
-                        ("Altura (%)", &mut b.h),
+                        (tr("X (%)"), &mut b.x),
+                        (tr("Y (%)"), &mut b.y),
+                        (tr("Largura (%)"), &mut b.w),
+                        (tr("Altura (%)"), &mut b.h),
                     ] {
                         ui.label(label);
                         let mut n = *v * 100.;
@@ -1019,7 +1358,7 @@ impl App {
             if ui
                 .add_enabled(
                     !self.busy,
-                    egui::Button::new("Copiar recorte para selecionadas"),
+                    egui::Button::new(tr("Copiar recorte para selecionadas")),
                 )
                 .clicked()
             {
@@ -1030,10 +1369,10 @@ impl App {
                     }
                 }
                 self.invalidate();
-                self.notice="Enquadramento proporcional aplicado ao lote. Confira páginas de formatos diferentes.".into();
+                self.notice=tr("Enquadramento proporcional aplicado ao lote. Confira páginas de formatos diferentes.").into();
             }
             if ui
-                .add_enabled(!self.busy, egui::Button::new("Usar página inteira"))
+                .add_enabled(!self.busy, egui::Button::new(tr("Usar página inteira")))
                 .clicked()
             {
                 self.snapshot();
@@ -1042,11 +1381,18 @@ impl App {
             }
         }
         ui.add_space(16.);
-        ui.label(RichText::new("AJUSTE PRECISO").small().strong().color(TEAL));
         ui.label(
-            RichText::new("Ctrl + roda: zoom\nBarras de rolagem: navegar\nCtrl + Z: desfazer")
+            RichText::new(tr("AJUSTE PRECISO"))
                 .small()
-                .color(MUTED),
+                .strong()
+                .color(palette().accent),
+        );
+        ui.label(
+            RichText::new(tr(
+                "Ctrl + roda: zoom\nBarras de rolagem: navegar\nCtrl + Z: desfazer",
+            ))
+            .small()
+            .color(palette().muted),
         );
     }
     fn review_controls(&mut self, ui: &mut egui::Ui) {
@@ -1060,13 +1406,13 @@ impl App {
         if ui
             .add_enabled(
                 !all_rows.is_empty() && !self.busy,
-                egui::Button::new("Salvar lista de tags…"),
+                egui::Button::new(tr("Salvar lista de tags…")),
             )
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Planilha Excel", &["xlsx"])
-                .add_filter("Texto UTF-8", &["txt"])
+                .add_filter(tr("Planilha Excel"), &["xlsx"])
+                .add_filter(tr("Texto UTF-8"), &["txt"])
                 .set_file_name("Lista_Tags_Original.xlsx")
                 .save_file()
             {
@@ -1083,8 +1429,8 @@ impl App {
                     Ok(())
                 })();
                 match result {
-                    Ok(()) => self.notice = format!("Tags salvas em {}", path.display()),
-                    Err(e) => self.error(format!("Falha ao salvar tags: {e:#}")),
+                    Ok(()) => self.notice = tr(format!("Tags salvas em {}", path.display())),
+                    Err(e) => self.error(tr(format!("Falha ao salvar tags: {e:#}"))),
                 }
             }
         }
@@ -1092,7 +1438,7 @@ impl App {
             .add_enabled(
                 !self.busy,
                 egui::Button::new(
-                    RichText::new("Extrair tags do lote (OCR)").color(Color32::WHITE),
+                    RichText::new(tr("Extrair tags do lote (OCR)")).color(Color32::WHITE),
                 )
                 .fill(TEAL),
             )
@@ -1104,52 +1450,42 @@ impl App {
         if let Some(i) = self.focus {
             let p = &self.pages[i];
             ui.label(
-                RichText::new(format!(
+                RichText::new(tr(format!(
                     "{} tags · {} regiões",
                     export::tags(p).len(),
                     p.regions.len()
-                ))
+                )))
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
             );
             if !p.analyzed {
-                ui.colored_label(
-                    Color32::from_rgb(170, 83, 22),
-                    "OCR / revisão ainda pendente",
-                );
+                ui.colored_label(palette().warning, tr("OCR / revisão ainda pendente"));
             }
             if !p.source.path().exists() {
-                ui.colored_label(
-                    Color32::from_rgb(170, 83, 22),
-                    "Arquivo de origem não encontrado",
-                );
+                ui.colored_label(palette().warning, tr("Arquivo de origem não encontrado"));
             }
             for w in &p.warnings {
-                ui.label(
-                    RichText::new(w)
-                        .small()
-                        .color(Color32::from_rgb(170, 83, 22)),
-                );
+                ui.label(RichText::new(tr(w)).small().color(palette().warning));
             }
         }
         ui.separator();
         ui.label(
-            RichText::new("UNIDADES DE ENGENHARIA")
+            RichText::new(tr("UNIDADES DE ENGENHARIA"))
                 .small()
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
         );
         let before = self.settings.clone();
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.settings.keep_units, true, "Manter");
-            ui.radio_value(&mut self.settings.keep_units, false, "Remover");
+            ui.radio_value(&mut self.settings.keep_units, true, tr("Manter"));
+            ui.radio_value(&mut self.settings.keep_units, false, tr("Remover"));
         });
         ui.separator();
         ui.label(
-            RichText::new("FUNDO DO DISPLAY")
+            RichText::new(tr("FUNDO DO DISPLAY"))
                 .small()
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
         );
         let current = self.settings.background;
         egui::ComboBox::from_id_salt("background")
@@ -1157,11 +1493,11 @@ impl App {
             .width(250.)
             .show_ui(ui, |ui| {
                 for (label, color) in [
-                    ("Original", None),
-                    ("ISA-101 · #D9D9D9", Some([217, 217, 217])),
-                    ("PI Vision Dark · #1E1E1E", Some([30, 30, 30])),
-                    ("Preto", Some([0, 0, 0])),
-                    ("Branco", Some([255, 255, 255])),
+                    (tr("Original"), None),
+                    (tr("ISA-101 · #D9D9D9"), Some([217, 217, 217])),
+                    (tr("PI Vision Dark · #1E1E1E"), Some([30, 30, 30])),
+                    (tr("Preto"), Some([0, 0, 0])),
+                    (tr("Branco"), Some([255, 255, 255])),
                 ] {
                     ui.selectable_value(&mut self.settings.background, color, label);
                 }
@@ -1180,7 +1516,7 @@ impl App {
                 }
             }
             if ui
-                .selectable_label(self.eyedropper, "Conta-gotas")
+                .selectable_label(self.eyedropper, tr("Conta-gotas"))
                 .clicked()
             {
                 self.eyedropper = !self.eyedropper;
@@ -1188,40 +1524,42 @@ impl App {
         });
         ui.checkbox(
             &mut self.settings.contrast,
-            "Inverter traços neutros no fundo escuro",
+            tr("Inverter traços neutros no fundo escuro"),
         );
         ui.separator();
         ui.label(
-            RichText::new("RESTAURAÇÃO LOCAL · CPU")
+            RichText::new(tr("RESTAURAÇÃO LOCAL · CPU"))
                 .small()
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
         );
-        ui.checkbox(&mut self.settings.deskew, "Corrigir inclinação");
+        ui.checkbox(&mut self.settings.deskew, tr("Corrigir inclinação"));
         ui.checkbox(
             &mut self.settings.denoise,
-            "Reduzir ruído preservando bordas",
+            tr("Reduzir ruído preservando bordas"),
         );
         ui.checkbox(
             &mut self.settings.sharpness,
-            "Nitidez adaptativa de textos e linhas",
+            tr("Nitidez adaptativa de textos e linhas"),
         );
         ui.add_enabled(
             self.settings.sharpness,
-            egui::Slider::new(&mut self.settings.detail, 0..=100).text("Detalhe"),
+            egui::Slider::new(&mut self.settings.detail, 0..=100).text(tr("Detalhe")),
         );
-        ui.checkbox(&mut self.settings.pdf_supersampling,"PDF em alta qualidade (até 600 DPI)").on_hover_text("Renderiza o PDF em maior resolução na exportação e reduz com Lanczos3. A grade de miniaturas continua leve.");
+        ui.checkbox(&mut self.settings.pdf_supersampling,tr("PDF em alta qualidade (até 600 DPI)")).on_hover_text(tr("Renderiza o PDF em maior resolução na exportação e reduz com Lanczos3. A grade de miniaturas continua leve."));
         ui.label(
-            RichText::new("Ajuste o detalhe e compare textos pequenos e linhas com o original.")
-                .small()
-                .color(MUTED),
+            RichText::new(tr(
+                "Ajuste o detalhe e compare textos pequenos e linhas com o original.",
+            ))
+            .small()
+            .color(palette().muted),
         );
         if let Some(i) = self.focus {
             let mut angle = self.pages[i].angle;
             if ui
                 .add_enabled(
                     !self.busy,
-                    egui::Slider::new(&mut angle, -5.0..=5.0).text("° inclinação"),
+                    egui::Slider::new(&mut angle, -5.0..=5.0).text(tr("° inclinação")),
                 )
                 .changed()
             {
@@ -1229,7 +1567,7 @@ impl App {
                 self.invalidate();
             }
         }
-        ui.label(RichText::new("A qualidade depende da resolução original. Para preservar textos e linhas, use PNG sem perdas na exportação.").small().color(MUTED));
+        ui.label(RichText::new(tr("A qualidade depende da resolução original. Para preservar textos e linhas, use PNG sem perdas na exportação.")).small().color(palette().muted));
         if self.settings != before {
             self.history.push_back(Session {
                 version: 1,
@@ -1243,16 +1581,16 @@ impl App {
         }
         ui.separator();
         ui.label(
-            RichText::new("REVISÃO DE REGIÕES")
+            RichText::new(tr("REVISÃO DE REGIÕES"))
                 .small()
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
         );
-        ui.checkbox(&mut self.show_boxes, "Mostrar caixas de texto");
+        ui.checkbox(&mut self.show_boxes, tr("Mostrar caixas de texto"));
         ui.horizontal_wrapped(|ui| {
             for kind in [Kind::Value, Kind::Protect, Kind::Unit, Kind::Tag] {
                 if ui
-                    .selectable_label(self.draw == Some(kind), format!("+ {}", kind.name()))
+                    .selectable_label(self.draw == Some(kind), tr(format!("+ {}", kind.name())))
                     .clicked()
                 {
                     self.draw = if self.draw == Some(kind) {
@@ -1263,14 +1601,14 @@ impl App {
                 }
             }
         });
-        ui.label(RichText::new("Edite as caixas no lado ORIGINAL. Arraste para adicionar; clique para editar. Leve o comparador ao fim para ver o original inteiro.").small().color(MUTED));
+        ui.label(RichText::new(tr("Edite as caixas no lado ORIGINAL. Arraste para adicionar; clique para editar. Leve o comparador ao fim para ver o original inteiro.")).small().color(palette().muted));
         if let (Some(i), Some(r)) = (self.focus, self.selected_region) {
             if r < self.pages[i].regions.len() {
                 let mut reg = self.pages[i].regions[r].clone();
                 let mut changed = false;
                 changed |= ui.text_edit_singleline(&mut reg.text).changed();
                 egui::ComboBox::from_id_salt("region-kind")
-                    .selected_text(reg.kind.name())
+                    .selected_text(tr(reg.kind.name()))
                     .show_ui(ui, |ui| {
                         for k in [
                             Kind::Label,
@@ -1279,7 +1617,9 @@ impl App {
                             Kind::Unit,
                             Kind::Protect,
                         ] {
-                            changed |= ui.selectable_value(&mut reg.kind, k, k.name()).changed();
+                            changed |= ui
+                                .selectable_value(&mut reg.kind, k, tr(k.name()))
+                                .changed();
                         }
                     });
                 if changed {
@@ -1287,7 +1627,7 @@ impl App {
                     self.pages[i].regions[r] = reg;
                     self.invalidate();
                 }
-                if ui.button("Excluir caixa").clicked() {
+                if ui.button(tr("Excluir caixa")).clicked() {
                     self.snapshot();
                     self.pages[i].regions.remove(r);
                     self.selected_region = None;
@@ -1300,7 +1640,7 @@ impl App {
             if ui
                 .add_enabled(
                     !self.busy,
-                    egui::Checkbox::new(&mut analyzed, "Revisão desta tela concluída"),
+                    egui::Checkbox::new(&mut analyzed, tr("Revisão desta tela concluída")),
                 )
                 .changed()
             {
@@ -1313,12 +1653,12 @@ impl App {
     fn canvas(&mut self, ui: &mut egui::Ui, review: bool) {
         ui.horizontal(|ui| {
             ui.heading(if review {
-                "Revisar antes de exportar"
+                tr("Revisar antes de exportar")
             } else {
-                "Somente a área do processo"
+                tr("Somente a área do processo")
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Ajustar").clicked() {
+                if ui.button(tr("Ajustar")).clicked() {
                     self.zoom = 1.;
                 }
                 ui.label(format!("{:.0}%", self.zoom * 100.));
@@ -1327,70 +1667,90 @@ impl App {
         if review {
             if let Some(i) = self.focus {
                 let rows = export::tags(&self.pages[i]);
-                egui::CollapsingHeader::new(format!("Tags originais · {} ocorrências", rows.len()))
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("tag-table")
-                            .max_height(112.)
-                            .show(ui, |ui| {
-                                egui::Grid::new("original-tags")
-                                    .striped(true)
-                                    .min_col_width(130.)
-                                    .show(ui, |ui| {
-                                        for h in
-                                            ["Tag", "Unidade", "Valor original", "X / Y original"]
-                                        {
-                                            ui.label(RichText::new(h).strong().color(TEAL));
+                egui::CollapsingHeader::new(tr(format!(
+                    "Tags originais · {} ocorrências",
+                    rows.len()
+                )))
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("tag-table")
+                        .max_height(112.)
+                        .show(ui, |ui| {
+                            egui::Grid::new("original-tags")
+                                .striped(true)
+                                .min_col_width(130.)
+                                .show(ui, |ui| {
+                                    for h in [
+                                        tr("Tag"),
+                                        tr("Unidade"),
+                                        tr("Valor original"),
+                                        tr("X / Y original"),
+                                    ] {
+                                        ui.label(RichText::new(h).strong().color(palette().accent));
+                                    }
+                                    ui.end_row();
+                                    for row in rows {
+                                        if ui.selectable_label(false, &row.tag).clicked() {
+                                            self.selected_region =
+                                                self.pages[i].regions.iter().position(|r| {
+                                                    r.kind == Kind::Tag
+                                                        && crate::ocr::normalize_tag(&r.text)
+                                                            .as_ref()
+                                                            == Some(&row.tag)
+                                                });
                                         }
+                                        ui.label(&row.unit);
+                                        ui.label(&row.value);
+                                        ui.label(format!("{:.3} / {:.3}", row.x, row.y));
                                         ui.end_row();
-                                        for row in rows {
-                                            if ui.selectable_label(false, &row.tag).clicked() {
-                                                self.selected_region =
-                                                    self.pages[i].regions.iter().position(|r| {
-                                                        r.kind == Kind::Tag
-                                                            && crate::ocr::normalize_tag(&r.text)
-                                                                .as_ref()
-                                                                == Some(&row.tag)
-                                                    });
-                                            }
-                                            ui.label(&row.unit);
-                                            ui.label(&row.value);
-                                            ui.label(format!("{:.3} / {:.3}", row.x, row.y));
-                                            ui.end_row();
-                                        }
-                                    });
-                                if self.pages[i].regions.is_empty() {
-                                    ui.label(
-                                        RichText::new(
-                                            "Execute o OCR ou adicione regiões manualmente.",
-                                        )
-                                        .small()
-                                        .color(MUTED),
-                                    );
-                                }
-                            });
-                    });
+                                    }
+                                });
+                            if self.pages[i].regions.is_empty() {
+                                ui.label(
+                                    RichText::new(tr(
+                                        "Execute o OCR ou adicione regiões manualmente.",
+                                    ))
+                                    .small()
+                                    .color(palette().muted),
+                                );
+                            }
+                        });
+                });
             }
             ui.horizontal(|ui| {
-                ui.label(RichText::new("ORIGINAL").small().strong().color(MUTED));
+                ui.label(
+                    RichText::new("ORIGINAL")
+                        .small()
+                        .strong()
+                        .color(palette().muted),
+                );
                 ui.add(
                     egui::Slider::new(&mut self.split, 0.0..=1.0)
                         .show_value(false)
-                        .text("Comparação"),
+                        .text(tr("Comparação")),
                 );
-                ui.label(RichText::new("PROCESSADO").small().strong().color(TEAL));
+                ui.label(
+                    RichText::new(tr("PROCESSADO"))
+                        .small()
+                        .strong()
+                        .color(palette().accent),
+                );
             });
         }
         if self.preview_inflight {
-            ui.label(RichText::new("Atualizando prévia…").small().color(MUTED));
+            ui.label(
+                RichText::new(tr("Atualizando prévia…"))
+                    .small()
+                    .color(palette().muted),
+            );
         }
         if !self.preview_error.is_empty() {
-            ui.colored_label(Color32::from_rgb(170, 83, 22), &self.preview_error);
+            ui.colored_label(palette().warning, tr(&self.preview_error));
         }
         let Some(original) = self.original.clone() else {
             ui.centered_and_justified(|ui| {
-                ui.label("A prévia aparecerá aqui.");
+                ui.label(tr("A prévia aparecerá aqui."));
             });
             return;
         };
@@ -1412,7 +1772,7 @@ impl App {
             .show(ui, |ui| {
                 let size = base * self.zoom;
                 let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-                ui.painter().rect_filled(rect, 0., CANVAS);
+                ui.painter().rect_filled(rect, 0., palette().canvas);
                 let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.));
                 ui.painter().image(original.id(), rect, uv, Color32::WHITE);
                 if review {
@@ -1426,7 +1786,7 @@ impl App {
                     let x = clip.left();
                     ui.painter().line_segment(
                         [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                        Stroke::new(2.0_f32, TEAL),
+                        Stroke::new(2.0_f32, palette().accent),
                     );
                 }
                 if let Some(i) = self.focus {
@@ -1461,7 +1821,7 @@ impl App {
                             0.,
                             Color32::from_black_alpha(120),
                         );
-                        p.rect_stroke(r, 0., Stroke::new(2.0_f32, TEAL), StrokeKind::Inside);
+                        p.rect_stroke(r, 0., Stroke::new(2.0_f32, palette().accent), StrokeKind::Inside);
                     }
                     if review && self.show_boxes {
                         for (j, r) in page.regions.iter().enumerate() {
@@ -1491,7 +1851,7 @@ impl App {
                             ui.painter().rect_stroke(
                                 Rect::from_two_pos(start, end).intersect(rect),
                                 0.,
-                                Stroke::new(2.0_f32, TEAL),
+                                Stroke::new(2.0_f32, palette().accent),
                                 StrokeKind::Inside,
                             );
                         }
@@ -1525,7 +1885,7 @@ impl App {
                                         self.pages[i].set_crop(b);
                                         self.invalidate();
                                 } else if let Some(kind) = self.draw {
-                                    if selected.right()>rect.left()+self.split*rect.width(){self.notice="Adicione caixas sobre o ORIGINAL. Mova o comparador para revelar a área desejada.".into();return;}
+                                    if selected.right()>rect.left()+self.split*rect.width(){self.notice=tr("Adicione caixas sobre o ORIGINAL. Mova o comparador para revelar a área desejada.").into();return;}
                                         self.snapshot();
                                         self.pages[i].regions.push(Region {
                                             text: if kind == Kind::Tag {
@@ -1581,46 +1941,46 @@ impl App {
             });
     }
     fn export_screen(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Pronto para o PI Vision");
+        ui.heading(tr("Pronto para o PI Vision"));
         ui.label(
-            RichText::new(
+            RichText::new(tr(
                 "Um pacote com os fundos JPG, as tags originais e o registro do processamento.",
-            )
-            .color(MUTED),
+            ))
+            .color(palette().muted),
         );
         ui.add_space(16.);
         if let Some(report) = self.report.clone() {
             egui::Frame::new()
-                .fill(Color32::from_rgb(226, 245, 237))
+                .fill(palette().success)
                 .corner_radius(10.)
                 .inner_margin(22.)
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Pacote gerado com sucesso")
+                        RichText::new(tr("Pacote gerado com sucesso"))
                             .size(22.)
                             .strong()
-                            .color(TEAL),
+                            .color(palette().accent),
                     );
-                    ui.label(format!(
+                    ui.label(tr(format!(
                         "{} telas  ·  {} tags únicas  ·  {:.2} MB",
                         report.exported,
                         report.tags,
                         report.bytes as f64 / 1_000_000.
-                    ));
+                    )));
                     ui.label(report.path.display().to_string());
-                    if ui.button("Abrir pasta de destino").clicked() {
+                    if ui.button(tr("Abrir pasta de destino")).clicked() {
                         open_folder(report.path.parent().unwrap());
                     }
                     if !report.warnings.is_empty() {
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(tr(format!(
                                 "{} avisos — confira o manifest.json",
                                 report.warnings.len()
-                            ))
-                            .color(Color32::from_rgb(170, 83, 22)),
+                            )))
+                            .color(palette().warning),
                         );
                         for w in report.warnings.iter().take(12) {
-                            ui.label(RichText::new(w).small());
+                            ui.label(RichText::new(tr(w)).small());
                         }
                     }
                 });
@@ -1634,19 +1994,19 @@ impl App {
             .filter(|p| p.selected && !p.analyzed)
             .count();
         ui.horizontal(|ui| {
-            stat(ui, "TELAS SELECIONADAS", &n.to_string());
-            stat(ui, "RESOLUÇÃO", &format!("{} × {}", size.0, size.1));
-            stat(ui, "COR DE FUNDO", &bg_name(self.settings.background));
+            stat(ui, tr("TELAS SELECIONADAS"), &n.to_string());
+            stat(ui, tr("RESOLUÇÃO"), &format!("{} × {}", size.0, size.1));
+            stat(ui, tr("COR DE FUNDO"), &bg_name(self.settings.background));
         });
         ui.add_space(18.);
         if pending > 0 {
-            ui.label(RichText::new(format!("{pending} telas serão analisadas por OCR na exportação. Faça a revisão na etapa 3 para conferir as máscaras.")).color(Color32::from_rgb(170,83,22)));
+            ui.label(RichText::new(tr(format!("{pending} telas serão analisadas por OCR na exportação. Faça a revisão na etapa 3 para conferir as máscaras."))).color(palette().warning));
         }
         ui.label(
-            RichText::new("CONTEÚDO DO PACOTE")
+            RichText::new(tr("CONTEÚDO DO PACOTE"))
                 .small()
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
         );
         if self.settings.output_format.jpeg() {
             ui.label("displays/Tela_0001_Clean.jpg");
@@ -1663,19 +2023,19 @@ impl App {
         ui.label("manifest.json + LEIA-ME.txt");
         ui.add_space(15.);
         ui.label(
-            RichText::new(
+            RichText::new(tr(
                 "Perfil ICC sRGB · JPG 92–95% até 2 MB · PNG sem perdas sem limite de 2 MB",
-            )
+            ))
             .small()
-            .color(MUTED),
+            .color(palette().muted),
         );
-        ui.label(RichText::new("O tamanho é validado. Telas que ultrapassarem o limite ou falharem serão listadas nos avisos.").small().color(MUTED));
+        ui.label(RichText::new(tr("O tamanho é validado. Telas que ultrapassarem o limite ou falharem serão listadas nos avisos.")).small().color(palette().muted));
         ui.add_space(20.);
         if ui
             .add_enabled(
                 !self.busy && n > 0,
                 egui::Button::new(
-                    RichText::new("Gerar pacote ZIP  →")
+                    RichText::new(tr("Gerar pacote ZIP  →"))
                         .color(Color32::WHITE)
                         .strong()
                         .size(18.),
@@ -1686,7 +2046,7 @@ impl App {
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Pacote ZIP", &["zip"])
+                .add_filter(tr("Pacote ZIP"), &["zip"])
                 .set_file_name("PI_Vision_Displays.zip")
                 .save_file()
             {
@@ -1696,9 +2056,9 @@ impl App {
         }
     }
     fn export_controls(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Saída");
+        ui.heading(tr("Saída"));
         ui.add_space(10.);
-        ui.label("Resolução do canvas");
+        ui.label(tr("Resolução do canvas"));
         egui::ComboBox::from_id_salt("resolution")
             .selected_text(
                 [
@@ -1719,38 +2079,42 @@ impl App {
                     ui.selectable_value(&mut self.settings.resolution, i, *s);
                 }
             });
-        ui.label("Formato das imagens");
+        ui.label(tr("Formato das imagens"));
         egui::ComboBox::from_id_salt("output_format")
-            .selected_text(self.settings.output_format.name())
+            .selected_text(tr(self.settings.output_format.name()))
             .show_ui(ui, |ui| {
                 for format in [OutputFormat::Jpeg, OutputFormat::Png, OutputFormat::Both] {
-                    ui.selectable_value(&mut self.settings.output_format, format, format.name());
+                    ui.selectable_value(
+                        &mut self.settings.output_format,
+                        format,
+                        tr(format.name()),
+                    );
                 }
             });
         ui.add_enabled(
             self.settings.output_format.jpeg(),
-            egui::Slider::new(&mut self.settings.quality, 92..=95).text("Qualidade JPG"),
+            egui::Slider::new(&mut self.settings.quality, 92..=95).text(tr("Qualidade JPG")),
         );
-        ui.label(RichText::new("Para maior fidelidade em textos pequenos e linhas coloridas, prefira PNG sem perdas. Os arquivos serão maiores.").small().color(MUTED));
+        ui.label(RichText::new(tr("Para maior fidelidade em textos pequenos e linhas coloridas, prefira PNG sem perdas. Os arquivos serão maiores.")).small().color(palette().muted));
         ui.separator();
         ui.label(
-            RichText::new("LISTA DE TAGS ORIGINAIS")
+            RichText::new(tr("LISTA DE TAGS ORIGINAIS"))
                 .small()
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
         );
-        ui.checkbox(&mut self.settings.txt, "Texto UTF-8 (.txt)");
-        ui.checkbox(&mut self.settings.xlsx, "Excel (.xlsx) com duas abas");
+        ui.checkbox(&mut self.settings.txt, tr("Texto UTF-8 (.txt)"));
+        ui.checkbox(&mut self.settings.xlsx, tr("Excel (.xlsx) com duas abas"));
         ui.separator();
         ui.label(
-            RichText::new("PROCESSAMENTO EM STREAMING")
+            RichText::new(tr("PROCESSAMENTO EM STREAMING"))
                 .small()
                 .strong()
-                .color(TEAL),
+                .color(palette().accent),
         );
-        ui.label(RichText::new("Cada tela é carregada, processada e gravada no ZIP antes da próxima. Cancelar remove o arquivo temporário.").small().color(MUTED));
+        ui.label(RichText::new(tr("Cada tela é carregada, processada e gravada no ZIP antes da próxima. Cancelar remove o arquivo temporário.")).small().color(palette().muted));
         ui.add_space(15.);
-        if ui.button("Salvar sessão de revisão").clicked() {
+        if ui.button(tr("Salvar sessão de revisão")).clicked() {
             self.save();
         }
     }
@@ -1758,12 +2122,16 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::localization::set_language(self.preferences.language);
         self.receive(ctx);
-        if ctx.input(|i| i.viewport().close_requested()) && (self.dirty || self.busy) {
+        if self.ui_smoke.is_none()
+            && ctx.input(|i| i.viewport().close_requested())
+            && (self.dirty || self.busy)
+        {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirm_close = true;
         }
-        if !self.busy {
+        if !self.busy && !self.show_about {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
                 self.undo();
             }
@@ -1790,7 +2158,7 @@ impl eframe::App for App {
             egui::SidePanel::right("controls")
                 .exact_width(326.)
                 .resizable(false)
-                .frame(egui::Frame::new().fill(Color32::WHITE).inner_margin(20.))
+                .frame(egui::Frame::new().fill(palette().panel).inner_margin(20.))
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.add_enabled_ui(!self.busy, |ui| match self.step {
@@ -1804,7 +2172,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(245, 248, 248))
+                    .fill(palette().background)
                     .inner_margin(26.),
             )
             .show(ctx, |ui| match self.step {
@@ -1814,18 +2182,19 @@ impl eframe::App for App {
                 _ => self.export_screen(ui),
             });
         if self.show_errors {
-            egui::Window::new("Avisos do processamento")
+            egui::Window::new(tr("Avisos do processamento"))
                 .open(&mut self.show_errors)
                 .default_width(680.)
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button("Tentar miniaturas novamente").clicked() {
+                        if ui.button(tr("Tentar miniaturas novamente")).clicked() {
                             self.thumbs.retain(|_, texture| texture.is_some());
                             self.lru.retain(|id| self.thumbs.contains_key(id));
                             self.visible_thumbs.clear();
-                            self.notice = "Tentando novamente as miniaturas que falharam.".into();
+                            self.notice =
+                                tr("Tentando novamente as miniaturas que falharam.").into();
                         }
-                        if ui.button("Limpar avisos").clicked() {
+                        if ui.button(tr("Limpar avisos")).clicked() {
                             self.errors.clear();
                         }
                     });
@@ -1833,40 +2202,40 @@ impl eframe::App for App {
                         .max_height(500.)
                         .show(ui, |ui| {
                             for e in self.errors.iter().rev() {
-                                ui.label(e);
+                                ui.label(tr(e));
                                 ui.separator();
                             }
                         });
                 });
         }
         if self.confirm_close {
-            egui::Window::new("Encerrar sessão?")
+            egui::Window::new(tr("Encerrar sessão?"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label(if self.busy {
-                        "Há um processamento em andamento. Cancele-o antes de fechar."
+                        tr("Há um processamento em andamento. Cancele-o antes de fechar.")
                     } else {
-                        "Há alterações não salvas nesta sessão."
+                        tr("Há alterações não salvas nesta sessão.")
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Continuar trabalhando").clicked() {
+                        if ui.button(tr("Continuar trabalhando")).clicked() {
                             self.confirm_close = false;
                         }
                         if self.busy {
-                            if ui.button("Cancelar processamento").clicked() {
+                            if ui.button(tr("Cancelar processamento")).clicked() {
                                 self.cancel.store(true, Ordering::Relaxed);
                                 self.confirm_close = false;
                             }
                         } else {
-                            if ui.button("Salvar e fechar").clicked() {
+                            if ui.button(tr("Salvar e fechar")).clicked() {
                                 self.save();
                                 if !self.dirty {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
-                            if ui.button("Fechar sem salvar").clicked() {
+                            if ui.button(tr("Fechar sem salvar")).clicked() {
                                 self.dirty = false;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -1874,6 +2243,8 @@ impl eframe::App for App {
                     });
                 });
         }
+        self.about(ctx);
+        self.capture_ui_smoke(ctx);
         if let Some(path) = self.screenshot.clone() {
             if !self.busy
                 && !self.preview_inflight
@@ -1926,7 +2297,7 @@ fn box_rect(b: BoxN, canvas: Rect) -> Rect {
 }
 fn kind_color(k: Kind) -> Color32 {
     match k {
-        Kind::Tag => TEAL,
+        Kind::Tag => palette().accent,
         Kind::Value => Color32::from_rgb(220, 76, 65),
         Kind::Unit => Color32::from_rgb(199, 151, 21),
         Kind::Protect => Color32::from_rgb(81, 104, 222),
@@ -1952,17 +2323,22 @@ fn parse_hex(s: &str) -> Option<[u8; 3]> {
         u8::from_str_radix(&s[4..6], 16).ok()?,
     ])
 }
-fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
+fn stat(ui: &mut egui::Ui, label: impl AsRef<str>, value: &str) {
     egui::Frame::new()
-        .fill(Color32::WHITE)
+        .fill(palette().panel)
         .corner_radius(8.)
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(218, 230, 232)))
+        .stroke(Stroke::new(1.0_f32, palette().border))
         .inner_margin(18.)
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_min_width(155.);
-                ui.label(RichText::new(label).small().color(MUTED));
-                ui.label(RichText::new(value).strong().size(19.).color(TEAL));
+                ui.label(RichText::new(label.as_ref()).small().color(palette().muted));
+                ui.label(
+                    RichText::new(value)
+                        .strong()
+                        .size(19.)
+                        .color(palette().accent),
+                );
             });
         });
 }
