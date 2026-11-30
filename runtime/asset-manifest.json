@@ -1,0 +1,103 @@
+{
+  "schema": 2,
+  "assets": [
+    {
+      "name": "LICENSE-Noto.txt",
+      "url": "https://raw.githubusercontent.com/notofonts/noto-fonts/main/LICENSE",
+      "sha256": "0dab92d0544f7b233403f14b84a663bdbfa746982eda629e7f4f9ffe1b036feb",
+      "license": "OFL-1.1"
+    },
+    {
+      "name": "LICENSE-Paddle.txt",
+      "url": "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/main/LICENSE",
+      "sha256": "3840c5c0c61c294264d2dd77b8777be6ddd90121ef4e0e64abcd22edea581d6e",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "LICENSE-ocrs-models.html",
+      "url": "https://raw.githubusercontent.com/creativecommons/creativecommons.org/main/docroot/legalcode/by-sa_4.0.html",
+      "sha256": "d48546c6161cd2698445d184a859363a2436a6a3bcda655564730e3861e74a9e",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "name": "LICENSE-ocrs.txt",
+      "url": "https://raw.githubusercontent.com/robertknight/ocrs/main/LICENSE-APACHE.txt",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "NotoSans-Regular.ttf",
+      "url": "https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf/NotoSans/NotoSans-Regular.ttf",
+      "sha256": "b85c38ecea8a7cfb39c24e395a4007474fa5a4fc864f6ee33309eb4948d232d5",
+      "license": "OFL-1.1"
+    },
+    {
+      "name": "ORT-LICENSE.txt",
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg",
+      "sha256": "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+      "license": "MIT",
+      "archive_sha256": "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a",
+      "archive_member": "LICENSE"
+    },
+    {
+      "name": "ORT-ThirdPartyNotices.txt",
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg",
+      "sha256": "e00f828e0a33de591a355ae6606d2625f5758da7d2c844db7821c9dd3e3647b6",
+      "license": "MIT",
+      "archive_sha256": "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a",
+      "archive_member": "ThirdPartyNotices.txt"
+    },
+    {
+      "name": "en_pp-ocrv5_mobile_rec.onnx",
+      "url": "https://github.com/GreatV/oar-ocr/releases/download/v0.3.0/en_pp-ocrv5_mobile_rec.onnx",
+      "sha256": "8307465d3c9ef2ba4055c3bd0be55aafe11f518630212b7598b70ccb376028ac",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "ocrs-detection.rten",
+      "url": "https://huggingface.co/robertknight/ocrs/resolve/df0edd170279ab971b53e094c627255a87e1a503/text-detection-ssfbcj81.rten",
+      "sha256": "614aafabf27c94d386f7aa036c967c2e47e4b9938fa11531ca8f5698c1ca4c36",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "name": "ocrs-model-card.md",
+      "url": "https://huggingface.co/robertknight/ocrs/raw/df0edd170279ab971b53e094c627255a87e1a503/README.md",
+      "sha256": "dd8758be23f3c41367104b17936afbd4833bffdefccf76d30b010924e99faea1",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "name": "ocrs-recognition.rten",
+      "url": "https://huggingface.co/robertknight/ocrs/resolve/df0edd170279ab971b53e094c627255a87e1a503/text-rec-checkpoint-s52qdbqt.rten",
+      "sha256": "606d9a0414c6b73c99df75b707c11c70d1c8b12e1d4f900922e185fc37bfca65",
+      "license": "CC-BY-SA-4.0"
+    },
+    {
+      "name": "onnxruntime.dll",
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg",
+      "sha256": "dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea",
+      "license": "MIT",
+      "archive_sha256": "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a",
+      "archive_member": "runtimes/win-x64/native/onnxruntime.dll"
+    },
+    {
+      "name": "onnxruntime_providers_shared.dll",
+      "url": "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.23.2/microsoft.ml.onnxruntime.1.23.2.nupkg",
+      "sha256": "a2b3a50956aa75a9879c8472bc7df4f7a8072bcd2db19a1b7d988e7688f293ef",
+      "license": "MIT",
+      "archive_sha256": "25fe172f7fcdf34f2b5b02c8b997f6b88abc282956849d4af4335af23d0c4e4a",
+      "archive_member": "runtimes/win-x64/native/onnxruntime_providers_shared.dll"
+    },
+    {
+      "name": "pp-ocrv5_mobile_det.onnx",
+      "url": "https://github.com/GreatV/oar-ocr/releases/download/v0.3.0/pp-ocrv5_mobile_det.onnx",
+      "sha256": "1eb7b4f7ab657ebd1c66d5f79bca7497f29768a2e3c15e52daecbba1a8e4a039",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "ppocrv5_en_dict.txt",
+      "url": "https://github.com/GreatV/oar-ocr/releases/download/v0.3.0/ppocrv5_en_dict.txt",
+      "sha256": "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6",
+      "license": "Apache-2.0"
+    }
+  ]
+}

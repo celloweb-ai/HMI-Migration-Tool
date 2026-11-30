@@ -1,0 +1,796 @@
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedNumeric {
+    pub numeric_text: String,
+    pub canonical_value: f64,
+    pub unit_suffix: Option<String>,
+    pub numeric_char_count: usize,
+    pub has_unit_suffix: bool,
+    pub is_nan: bool,
+}
+
+const KNOWN_UNITS: &[&str] = &[
+    "%",
+    "pct",
+    "bar",
+    "barg",
+    "bara",
+    "barg(g)",
+    "bar(g)",
+    "bar(a)",
+    "mbar",
+    "mbarg",
+    "kpa",
+    "kpag",
+    "kpaa",
+    "mpa",
+    "pa",
+    "hpa",
+    "psi",
+    "psig",
+    "psia",
+    "mmhg",
+    "inh2o",
+    "mmh2o",
+    "kg/cm2",
+    "kg/cm²",
+    "kgf/cm2",
+    "kgf/cm²",
+    "atm",
+    "degc",
+    "degf",
+    "deg.c",
+    "deg.f",
+    "deg c",
+    "deg f",
+    "°c",
+    "°f",
+    "ºc",
+    "ºf",
+    "celsius",
+    "fahrenheit",
+    "rpm",
+    "hz",
+    "khz",
+    "mhz",
+    "kw",
+    "mw",
+    "gw",
+    "kwh",
+    "mwh",
+    "kva",
+    "mva",
+    "kv",
+    "mv",
+    "ma",
+    "sm3/hr",
+    "nm3/hr",
+    "sm3/h",
+    "nm3/h",
+    "sm³/hr",
+    "nm³/hr",
+    "sm³/h",
+    "nm³/h",
+    "m3/hr",
+    "m³/hr",
+    "m3/h",
+    "m³/h",
+    "m3/d",
+    "m³/d",
+    "m3/s",
+    "m³/s",
+    "m3",
+    "m³",
+    "kg/hr",
+    "kg/h",
+    "kg/min",
+    "kg/s",
+    "t/hr",
+    "t/h",
+    "t/d",
+    "ton/hr",
+    "ton/h",
+    "l/hr",
+    "l/h",
+    "l/min",
+    "l/s",
+    "gpm",
+    "bpd",
+    "bbl/d",
+    "mmscfd",
+    "mms cfd",
+    "mmscfh",
+    "mmscf",
+    "mscfd",
+    "mscf",
+    "scfd",
+    "scfh",
+    "scf",
+    "scfm",
+    "acfm",
+    "sm3",
+    "nm3",
+    "sm³",
+    "nm³",
+    "bbl",
+    "mbbl",
+    "mmbbl",
+    "ton",
+    "tons",
+    "mt",
+    "kl",
+    "gal",
+    "usgal",
+    "amp",
+    "amps",
+    "vdc",
+    "vac",
+    "deg",
+    "degs",
+    "mm/s",
+    "um pk",
+    "µm pk",
+    "um",
+    "µm",
+    "mm",
+    "cm",
+    "km",
+    "sec",
+    "min",
+    "hr",
+    "hrs",
+    "ph",
+    "ppm",
+    "ppb",
+    "ntu",
+    "mg/l",
+    "kg/m3",
+    "kg/m³",
+    "g/cm3",
+    "g/cm³",
+    "sg",
+    "cp",
+    "cst",
+    "mol%",
+    "vol%",
+    "wt%",
+    // Single-letter unit (only allowed when separated by whitespace from number)
+    "c",
+];
+
+const OPERATIONAL_STATES: &[&str] = &[
+    "OPEN", "OPENED", "CLOSED", "CLOSE", "RUN", "RUNNING", "STOP", "STOPPED", "ALM", "ALARM",
+    "BAD", "FAIL", "FAILED", "FAULT", "ON", "OFF", "AUTO", "MAN", "MANUAL", "CASC", "CASCADE",
+    "NORM", "NORMAL", "TRIP", "TRIPPED", "READY", "IDLE", "STANDBY", "LOCAL", "REMOTE", "BYPASS",
+    "INHIBIT", "OVR", "OVERRIDE", "START", "STARTED", "HOLD", "ACTIVE", "INACTIVE", "ENABLE",
+    "ENABLED", "DISABLE", "DISABLED", "HIGH", "LOW", "HI", "LO", "HH", "LL", "OK", "ERR", "ERROR",
+    "---", "----", "###", "####", "????", "N/A", "INF",
+];
+
+fn normalize_unit_token(raw: &str) -> String {
+    raw.trim()
+        .trim_matches(|c: char| matches!(c, ':' | ';' | ',' | '[' | ']' | '{' | '}'))
+        .trim()
+        .replace('º', "°")
+        .to_lowercase()
+}
+
+pub fn is_known_unit(raw: &str) -> bool {
+    let norm = normalize_unit_token(raw);
+    if norm.is_empty() {
+        return false;
+    }
+    KNOWN_UNITS.contains(&norm.as_str())
+}
+
+pub fn is_operational_state(raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, ':' | ';' | ',' | '(' | ')' | '[' | ']'));
+    if clean.is_empty() {
+        return false;
+    }
+    let upper = clean.to_uppercase();
+    OPERATIONAL_STATES.contains(&upper.as_str())
+}
+
+fn normalize_minus(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '−' | '–' | '—' | '﹣' | '－' => '-',
+            other => other,
+        })
+        .collect()
+}
+
+fn parse_mantissa(mantissa: &str) -> Option<f64> {
+    if mantissa.is_empty() || !mantissa.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let unsigned = mantissa.strip_prefix(['+', '-']).unwrap_or(mantissa);
+    if unsigned.is_empty()
+        || !unsigned
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+    {
+        return None;
+    }
+    if unsigned.starts_with(['.', ',']) || unsigned.ends_with(['.', ',']) {
+        return None;
+    }
+    if unsigned.contains("..")
+        || unsigned.contains(",,")
+        || unsigned.contains(".,")
+        || unsigned.contains(",.")
+    {
+        return None;
+    }
+
+    let dots = unsigned.matches('.').count();
+    let commas = unsigned.matches(',').count();
+
+    let canonical_unsigned: String = match (dots, commas) {
+        (0, 0) => unsigned.to_owned(),
+        (1, 0) => unsigned.to_owned(),
+        (0, 1) => unsigned.replace(',', "."),
+        (d, 0) if d >= 2 => {
+            // Multiple dots are only valid as 3-digit thousands grouping (rejects e.g. "1.2.3").
+            let parts: Vec<&str> = unsigned.split('.').collect();
+            if parts[0].is_empty() || parts[0].len() > 3 || !parts[1..].iter().all(|p| p.len() == 3)
+            {
+                return None;
+            }
+            parts.concat()
+        }
+        (0, c) if c >= 2 => {
+            // Multiple commas are only valid as 3-digit thousands grouping.
+            let parts: Vec<&str> = unsigned.split(',').collect();
+            if parts[0].is_empty() || parts[0].len() > 3 || !parts[1..].iter().all(|p| p.len() == 3)
+            {
+                return None;
+            }
+            parts.concat()
+        }
+        (_, _) => {
+            // Mixed '.' and ',': last separator must be decimal, preceding separator(s) must be valid 3-digit grouping.
+            let last_dot = unsigned.rfind('.');
+            let last_comma = unsigned.rfind(',');
+            let (dec_idx, group_sep) = match (last_dot, last_comma) {
+                (Some(d), Some(c)) if d > c => (d, ','),
+                (Some(_), Some(c)) => (c, '.'),
+                _ => return None,
+            };
+            let (int_part, dec_part_with_sep) = unsigned.split_at(dec_idx);
+            let dec_part = &dec_part_with_sep[1..];
+            if dec_part.is_empty() || !dec_part.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let groups: Vec<&str> = int_part.split(group_sep).collect();
+            if groups.len() < 2
+                || groups[0].is_empty()
+                || groups[0].len() > 3
+                || !groups[1..]
+                    .iter()
+                    .all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit()))
+            {
+                return None;
+            }
+            format!("{}.{dec_part}", groups.concat())
+        }
+    };
+
+    let signed = if mantissa.starts_with('-') {
+        format!("-{canonical_unsigned}")
+    } else {
+        canonical_unsigned
+    };
+    let value: f64 = signed.parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn is_scada_mode_badge(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_uppercase().as_str(),
+        "M" | "A" | "C" | "L" | "SI" | "LL" | "HH" | "H" | "MOS" | "MSUO"
+    )
+}
+
+fn parse_unit_with_optional_mode_badge(rest_trimmed: &str) -> Option<String> {
+    if is_known_unit(rest_trimmed) {
+        return Some(rest_trimmed.to_owned());
+    }
+    if let Some(after_pct) = rest_trimmed.strip_prefix('%') {
+        let tail = after_pct.trim();
+        if !tail.is_empty() && tail.split_whitespace().all(is_scada_mode_badge) {
+            return Some("%".to_owned());
+        }
+    }
+    let parts: Vec<&str> = rest_trimmed.split_whitespace().collect();
+    if (2..=3).contains(&parts.len())
+        && is_known_unit(parts[0])
+        && parts[1..].iter().all(|p| is_scada_mode_badge(p))
+    {
+        return Some(parts[0].to_owned());
+    }
+    None
+}
+
+/// Detects dynamic HMI timer / clock strings (`\b\d{1,2}:\d{2}(:\d{2})?\b`, e.g. `02:00:00`, `0:05`).
+pub fn is_dynamic_timer_text(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | ';'));
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return false;
+    }
+    let h = parts[0];
+    let m = parts[1];
+    if !(1..=2).contains(&h.len())
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || m.len() != 2
+        || !m.bytes().all(|b| b.is_ascii_digit())
+        || m.parse::<u8>().map_or(true, |v| v > 59)
+    {
+        return false;
+    }
+    if parts.len() == 3 {
+        let s = parts[2];
+        if s.len() != 2
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || s.parse::<u8>().map_or(true, |v| v > 59)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strict parser distinguishing real process numeric readings (including `NaN`/`NnN`
+/// sentinel readings and readings paired with a known engineering unit) from instrument tags,
+/// equipment IDs, states, timestamps, ratios, and version numbers.
+pub fn is_dynamic_status_text(raw: &str) -> bool {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | ';'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_dynamic_timer_text(trimmed) {
+        return true;
+    }
+    let normalized_dash: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '–' | '—' | '−' => '-',
+            other => other,
+        })
+        .collect();
+    let collapsed = normalized_dash
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_uppercase()
+        .replace("OFFLINE-START", "OFFLINE - START");
+    matches!(
+        collapsed.as_str(),
+        "OFF"
+            | "ON"
+            | "NR"
+            | "ALM"
+            | "WRN"
+            | "OFFLINE"
+            | "OFFLINE FAILED"
+            | "OFFLINE - START PROHIBITED"
+            | "MAINTENANCE"
+            | "ERROR"
+            | "ERR"
+            | "SIM"
+            | "BAD"
+            | "FAULT"
+            | "FAILED"
+            | "TRIP"
+            | "ALARM"
+    )
+}
+
+pub fn parse_numeric_reading(raw: &str) -> Option<ParsedNumeric> {
+    let normalized = normalize_minus(raw);
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() || is_operational_state(trimmed) {
+        return None;
+    }
+    if let Some(parsed) = parse_numeric_reading_core(trimmed) {
+        return Some(parsed);
+    }
+    // Strip a single leading SCADA alarm icon or badge noise token ONLY when the remainder
+    // is a valid numeric reading WITH a known engineering unit suffix (never matches tags like `V101`).
+    let leading_char_ok = |s: &str| {
+        matches!(
+            s,
+            "▼" | "▲" | "△" | "▽" | "⚠" | "!" | "♦" | "◆" | "■" | "●" | "A" | "V" | "D"
+        )
+    };
+    if let Some((prefix, rest)) = trimmed.split_once(char::is_whitespace) {
+        if leading_char_ok(prefix) {
+            let tail = rest.trim();
+            if let Some(parsed) = parse_numeric_reading_core(tail) {
+                if parsed.has_unit_suffix {
+                    return Some(parsed);
+                }
+            }
+        }
+    } else if let Some(first_ch) = trimmed.chars().next() {
+        let mut buf = [0u8; 4];
+        let first_s = first_ch.encode_utf8(&mut buf);
+        if leading_char_ok(first_s) {
+            let tail = trimmed[first_ch.len_utf8()..].trim();
+            if !tail.is_empty() {
+                if let Some(parsed) = parse_numeric_reading_core(tail) {
+                    if parsed.has_unit_suffix {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_numeric_reading_core(trimmed: &str) -> Option<ParsedNumeric> {
+    if trimmed.is_empty() || is_operational_state(trimmed) {
+        return None;
+    }
+
+    if let Some((tok, rest)) = trimmed
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("nan") || prefix.eq_ignore_ascii_case("nnn"))
+        .map(|prefix| (prefix, &trimmed[3..]))
+    {
+        if rest.is_empty() {
+            return Some(ParsedNumeric {
+                numeric_text: tok.to_owned(),
+                canonical_value: f64::NAN,
+                unit_suffix: None,
+                numeric_char_count: 3,
+                has_unit_suffix: false,
+                is_nan: true,
+            });
+        }
+        let had_ws = rest.starts_with(char::is_whitespace);
+        let rest_trimmed = rest.trim();
+        if had_ws || rest_trimmed.starts_with('%') {
+            if let Some(unit) = parse_unit_with_optional_mode_badge(rest_trimmed) {
+                return Some(ParsedNumeric {
+                    numeric_text: tok.to_owned(),
+                    canonical_value: f64::NAN,
+                    unit_suffix: Some(unit),
+                    numeric_char_count: 3,
+                    has_unit_suffix: true,
+                    is_nan: true,
+                });
+            }
+            return None;
+        }
+        // Reject words like "NANO" or "NNN1".
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0usize;
+    if matches!(bytes.first(), Some(b'+' | b'-')) {
+        idx = 1;
+    }
+
+    let mantissa_start = idx;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b.is_ascii_digit() || b == b'.' || b == b',' {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if idx == mantissa_start
+        || !trimmed[mantissa_start..idx]
+            .chars()
+            .any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+
+    // Optional scientific notation exponent: [eE][+-]?\d+
+    if idx < bytes.len() && matches!(bytes[idx], b'e' | b'E') {
+        let mut exp_idx = idx + 1;
+        if exp_idx < bytes.len() && matches!(bytes[exp_idx], b'+' | b'-') {
+            exp_idx += 1;
+        }
+        let exp_digits_start = exp_idx;
+        while exp_idx < bytes.len() && bytes[exp_idx].is_ascii_digit() {
+            exp_idx += 1;
+        }
+        if exp_idx > exp_digits_start {
+            // Do not allow malformed exponent continuation like `1.2e3.4` or `1.2e3-4`.
+            if exp_idx < bytes.len()
+                && matches!(bytes[exp_idx], b'.' | b',' | b'-' | b'+' | b':' | b'/')
+            {
+                return None;
+            }
+            idx = exp_idx;
+        }
+    }
+
+    let (num_slice, rest_slice) = trimmed.split_at(idx);
+
+    // Validate full numeric token (`mantissa` + optional exponent)
+    let canonical_value = if let Some(e_pos) = num_slice.find(['e', 'E']) {
+        let mantissa = &num_slice[..e_pos];
+        let exp = &num_slice[e_pos + 1..];
+        let base = parse_mantissa(mantissa)?;
+        let exp_val: i32 = exp.parse().ok()?;
+        let val = base * 10f64.powi(exp_val);
+        if !val.is_finite() {
+            return None;
+        }
+        val
+    } else {
+        parse_mantissa(num_slice)?
+    };
+
+    if rest_slice.is_empty() {
+        return Some(ParsedNumeric {
+            numeric_text: num_slice.to_owned(),
+            canonical_value,
+            unit_suffix: None,
+            numeric_char_count: num_slice.chars().count(),
+            has_unit_suffix: false,
+            is_nan: false,
+        });
+    }
+
+    // Never accept identifiers, timestamps, ratios, or ranges glued directly to a number.
+    let had_whitespace = rest_slice.starts_with(char::is_whitespace);
+    let rest_trimmed = rest_slice.trim();
+    if rest_trimmed.is_empty() {
+        return Some(ParsedNumeric {
+            numeric_text: num_slice.to_owned(),
+            canonical_value,
+            unit_suffix: None,
+            numeric_char_count: num_slice.chars().count(),
+            has_unit_suffix: false,
+            is_nan: false,
+        });
+    }
+
+    if matches!(
+        rest_trimmed.as_bytes().first(),
+        Some(b'-' | b'+' | b'/' | b':' | b'.' | b',')
+    ) {
+        return None;
+    }
+
+    let unit_str = parse_unit_with_optional_mode_badge(rest_trimmed)?;
+
+    // Reject single-letter ASCII suffixes when glued directly (e.g. `4P`, `20A`, `10m`)
+    let norm_unit = normalize_unit_token(&unit_str);
+    if !had_whitespace && norm_unit.len() == 1 && norm_unit.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+
+    Some(ParsedNumeric {
+        numeric_text: num_slice.to_owned(),
+        canonical_value,
+        unit_suffix: Some(unit_str),
+        numeric_char_count: num_slice.chars().count(),
+        has_unit_suffix: true,
+        is_nan: false,
+    })
+}
+
+pub fn is_standalone_numeric(raw: &str) -> bool {
+    matches!(
+        parse_numeric_reading(raw),
+        Some(ParsedNumeric {
+            has_unit_suffix: false,
+            ..
+        })
+    )
+}
+
+pub fn numbers_agree(a: &ParsedNumeric, b: &ParsedNumeric) -> bool {
+    if a.is_nan || b.is_nan {
+        return a.is_nan && b.is_nan;
+    }
+    let va = if a.canonical_value == 0.0 {
+        0.0
+    } else {
+        a.canonical_value
+    };
+    let vb = if b.canonical_value == 0.0 {
+        0.0
+    } else {
+        b.canonical_value
+    };
+    let scale = va.abs().max(vb.abs()).max(1.0);
+    (va - vb).abs() <= 1e-6 * scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_numeric_formats_and_known_unit_prefixes() {
+        let p = parse_numeric_reading("0").unwrap();
+        assert_eq!(p.canonical_value, 0.0);
+        assert!(!p.has_unit_suffix);
+
+        let p = parse_numeric_reading("-12.34").unwrap();
+        assert!((p.canonical_value + 12.34).abs() < 1e-9);
+        assert!(!p.has_unit_suffix);
+
+        let p = parse_numeric_reading("+0,5").unwrap();
+        assert!((p.canonical_value - 0.5).abs() < 1e-9);
+
+        let p = parse_numeric_reading("1.2e-3").unwrap();
+        assert!((p.canonical_value - 0.0012).abs() < 1e-12);
+
+        // Unicode minus (U+2212) and en-dash
+        let p = parse_numeric_reading("−0.00").unwrap();
+        assert_eq!(p.numeric_text, "-0.00");
+        assert_eq!(p.canonical_value, 0.0);
+
+        // Thousands grouping + decimal
+        let p = parse_numeric_reading("1,234.56").unwrap();
+        assert!((p.canonical_value - 1234.56).abs() < 1e-9);
+        let p = parse_numeric_reading("1.234,56").unwrap();
+        assert!((p.canonical_value - 1234.56).abs() < 1e-9);
+        let p = parse_numeric_reading("12,500").unwrap();
+        assert!((p.canonical_value - 12.5).abs() < 1e-9);
+        let p = parse_numeric_reading("1,234,567").unwrap();
+        assert!((p.canonical_value - 1_234_567.0).abs() < 1e-6);
+
+        // Numeric prefixes followed by known engineering units
+        for (sample, exp_num, exp_unit) in [
+            ("54.0%", "54.0", "%"),
+            ("28 DegC", "28", "DegC"),
+            ("-0.00 Bar", "-0.00", "Bar"),
+            ("14.85 Barg", "14.85", "Barg"),
+            ("120 m3/hr", "120", "m3/hr"),
+            ("68.2 C", "68.2", "C"),
+        ] {
+            let parsed = parse_numeric_reading(sample).unwrap_or_else(|| panic!("{sample}"));
+            assert!(parsed.has_unit_suffix, "{sample}");
+            assert_eq!(parsed.numeric_text, exp_num);
+            assert_eq!(parsed.unit_suffix.as_deref(), Some(exp_unit));
+            assert!(!is_standalone_numeric(sample));
+        }
+
+        for tok in ["NaN", "NAN", "nan", "NnN", "NNN"] {
+            let parsed = parse_numeric_reading(tok).unwrap_or_else(|| panic!("{tok}"));
+            assert!(parsed.is_nan, "{tok}");
+            assert!(!parsed.has_unit_suffix, "{tok}");
+            assert!(is_standalone_numeric(tok), "{tok}");
+        }
+        for (sample, exp_num, exp_unit) in [
+            ("NaN DegC", "NaN", "DegC"),
+            ("NnN %", "NnN", "%"),
+            ("0 MMSCF", "0", "MMSCF"),
+            ("-0 m3", "-0", "m3"),
+            ("-1%M", "-1", "%"),
+            ("0.28 Barg M", "0.28", "Barg"),
+            ("28 DegC M", "28", "DegC"),
+        ] {
+            let parsed = parse_numeric_reading(sample).unwrap_or_else(|| panic!("{sample}"));
+            assert_eq!(parsed.numeric_text, exp_num);
+            assert_eq!(parsed.unit_suffix.as_deref(), Some(exp_unit));
+            assert!(parsed.has_unit_suffix);
+            assert!(!is_standalone_numeric(sample));
+        }
+    }
+
+    #[test]
+    fn rejects_identifiers_states_timestamps_and_non_numeric_formats() {
+        for bad in [
+            "LIC-1042-17",
+            "1042-17",
+            "8P-UCP-1010",
+            "4P",
+            "OPEN",
+            "RUNNING",
+            "CLOSED",
+            "BAD",
+            "STOP",
+            "02:00:00",
+            "50/100",
+            "1.2.3",
+            "---",
+            "###",
+            "PT-201A",
+            "V-201",
+            "2026-11-29",
+            "DegC",
+            "%",
+            "NANO",
+            "MODULE 4P",
+            "",
+        ] {
+            assert!(
+                parse_numeric_reading(bad).is_none(),
+                "must reject non-numeric reading: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn agreement_handles_negative_zero_and_comma_decimal() {
+        let a = parse_numeric_reading("−0.00").unwrap();
+        let b = parse_numeric_reading("0,00").unwrap();
+        assert!(numbers_agree(&a, &b));
+
+        let c = parse_numeric_reading("14.85").unwrap();
+        let d = parse_numeric_reading("14,85").unwrap();
+        assert!(numbers_agree(&c, &d));
+
+        let e = parse_numeric_reading("14.86").unwrap();
+        assert!(!numbers_agree(&c, &e));
+
+        let n1 = parse_numeric_reading("NaN").unwrap();
+        let n2 = parse_numeric_reading("NnN").unwrap();
+        let n3 = parse_numeric_reading("nan").unwrap();
+        assert!(numbers_agree(&n1, &n2));
+        assert!(numbers_agree(&n1, &n3));
+        assert!(!numbers_agree(&n1, &a));
+    }
+
+    #[test]
+    fn leading_icon_or_badge_strip_requires_unit_and_detects_dynamic_status() {
+        for (sample, exp_num, exp_unit) in [
+            ("V 1.17 Barg", "1.17", "Barg"),
+            ("A 1.24 Barg", "1.24", "Barg"),
+            ("D 0.0 m3/hr", "0.0", "m3/hr"),
+            ("▼ 0.88 %", "0.88", "%"),
+        ] {
+            let parsed = parse_numeric_reading(sample).unwrap_or_else(|| panic!("{sample}"));
+            assert_eq!(parsed.numeric_text, exp_num);
+            assert_eq!(parsed.unit_suffix.as_deref(), Some(exp_unit));
+            assert!(parsed.has_unit_suffix);
+        }
+        assert!(parse_numeric_reading("A 12").is_none());
+        assert!(parse_numeric_reading("D 100").is_none());
+        assert!(parse_numeric_reading("1.").is_none());
+
+        for st in [
+            "OFF",
+            "ON",
+            "OFFLINE – Start Prohibited",
+            "Maintenance",
+            "SIM",
+            "ERROR",
+            "NR",
+            "ALM",
+            "WRN",
+            "02:00:00",
+            "0:05",
+            "12:34",
+        ] {
+            assert!(is_dynamic_status_text(st), "{st}");
+        }
+        assert!(is_dynamic_timer_text("02:00:00"));
+        assert!(is_dynamic_timer_text("0:05"));
+        assert!(is_dynamic_timer_text("12:34"));
+        assert!(!is_dynamic_timer_text("12:99"));
+        assert!(!is_dynamic_timer_text("12:34:56:78"));
+        assert!(!is_dynamic_timer_text("PT-201A"));
+        for keep in [
+            "STATUS",
+            "ABORT",
+            "EPCON TUNING",
+            "AUTO",
+            "MANUAL",
+            "NORMAL",
+        ] {
+            assert!(!is_dynamic_status_text(keep), "{keep}");
+        }
+    }
+}

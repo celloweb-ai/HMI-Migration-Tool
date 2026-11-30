@@ -1,0 +1,297 @@
+use super::*;
+
+pub(super) struct UiSmoke {
+    pub(super) directory: PathBuf,
+    pub(super) stage: usize,
+    pub(super) frames: usize,
+    pub(super) capture_sent: bool,
+}
+
+const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 20] = [
+    (
+        "01-about-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        true,
+        0,
+    ),
+    ("02-about-en-dark", Language::English, Theme::Dark, true, 0),
+    (
+        "03-about-en-light",
+        Language::English,
+        Theme::Light,
+        true,
+        0,
+    ),
+    (
+        "04-about-pt-dark",
+        Language::Portuguese,
+        Theme::Dark,
+        true,
+        0,
+    ),
+    (
+        "05-select-en-light",
+        Language::English,
+        Theme::Light,
+        false,
+        0,
+    ),
+    (
+        "06-select-pt-dark",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        0,
+    ),
+    ("07-crop-en-dark", Language::English, Theme::Dark, false, 1),
+    (
+        "08-review-en-light",
+        Language::English,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "09-export-en-dark",
+        Language::English,
+        Theme::Dark,
+        false,
+        3,
+    ),
+    (
+        "10-review-pt-dark",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "11-normalized-zoom",
+        Language::English,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "12-normalized-expanded",
+        Language::English,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "13-values-minimum-window",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        1,
+    ),
+    (
+        "14-comparison-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "15-comparison-en-dark-zoom",
+        Language::English,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "16-comparison-full-original",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        2,
+    ),
+    (
+        "17-comparison-full-normalized",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "18-export-batch-three",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        3,
+    ),
+    (
+        "19-partial-export-warning",
+        Language::Portuguese,
+        Theme::Dark,
+        false,
+        3,
+    ),
+    (
+        "20-help-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        0,
+    ),
+];
+
+impl App {
+    /// Capture real rendered windows without changing the user's saved preferences.
+    pub fn configure_ui_smoke(
+        &mut self,
+        ctx: &egui::Context,
+        directory: PathBuf,
+    ) -> anyhow::Result<()> {
+        std::fs::create_dir_all(&directory)?;
+        let source = directory.join("Demo_Separacao.jpg");
+        std::fs::write(&source, include_bytes!("../assets/Demo_Separacao.jpg"))?;
+        let mut page = Page::new(0, "Demo_Separacao.jpg".into(), Source::Image(source));
+        let mut page = std::thread::spawn(move || -> anyhow::Result<Page> {
+            crate::ocr::analyze(&mut page)?;
+            Ok(page)
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("UI fixture OCR thread failed"))??;
+        if let Some(region) = page.regions.iter_mut().find(|r| r.numeric_value()) {
+            region.remove = false;
+            region.manual = true;
+        }
+        self.pages = (0..3)
+            .map(|id| {
+                let mut p = page.clone();
+                p.id = id;
+                p.selected = true;
+                p.label = format!("Demo_{:02}.jpg", id + 1);
+                p
+            })
+            .collect();
+        self.range = range_text(&self.pages);
+        self.set_focus(0);
+        self.preferences_path = None;
+        self.ui_smoke = Some(UiSmoke {
+            directory,
+            stage: 0,
+            frames: 0,
+            capture_sent: false,
+        });
+        self.configure_smoke_stage(ctx);
+        Ok(())
+    }
+
+    pub(super) fn configure_smoke_stage(&mut self, ctx: &egui::Context) {
+        let stage = self.ui_smoke.as_ref().unwrap().stage;
+        let (_, language, theme, about, step) = SMOKE_STAGES[stage];
+        self.preferences = Preferences { language, theme };
+        self.preferences.apply(ctx);
+        self.show_about = about;
+        self.show_help = stage == 19;
+        self.go(step);
+        self.normalized_view.fit();
+        self.comparison_view.fit();
+        self.expanded_view.fit();
+        self.expanded = if stage == 11 { Some(true) } else { None };
+        if stage == 10 {
+            self.normalized_view.scale = Some(1.);
+        }
+        if stage == 12 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1120., 740.)));
+        }
+        self.review_comparison = (13..=16).contains(&stage);
+        if stage == 13 {
+            self.pages[0].crop = BoxN {
+                x: 0.08,
+                y: 0.1,
+                w: 0.84,
+                h: 0.8,
+            };
+            self.invalidate();
+        }
+        self.comparison_split = if stage == 15 {
+            1.0
+        } else if stage == 16 {
+            0.0
+        } else {
+            0.5
+        };
+        if stage == 14 {
+            self.comparison_view.scale = Some(0.8);
+        }
+        if stage == 18 {
+            self.report = Some(ExportReport {
+                path: PathBuf::from("Fixture_Partial.zip"),
+                requested: 3,
+                exported: 1,
+                failed: 2,
+                tags: 6,
+                warnings: vec![
+                    "Demo_02.jpg: Arquivo de origem não encontrado".into(),
+                    "Demo_03.jpg: Arquivo de origem não encontrado".into(),
+                ],
+                filters_applied: vec![
+                    "Background Snap (#C0C0C0 / paleta ±4)".into(),
+                    "Area Filter (<12 px órfãos)".into(),
+                    "Grayscale Guard (AA neutro)".into(),
+                    "Unsharp Mask (força 40%, σ=1.1)".into(),
+                ],
+                bytes: 100000,
+            });
+        }
+        self.dirty = false;
+    }
+
+    pub(super) fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
+        let Some(smoke) = self.ui_smoke.as_mut() else {
+            return;
+        };
+        smoke.frames += 1;
+        ctx.request_repaint_after(Duration::from_millis(30));
+        if smoke.capture_sent {
+            for event in ctx.input(|i| i.events.clone()) {
+                if let egui::Event::Screenshot { image, .. } = event {
+                    let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+                    let path = smoke
+                        .directory
+                        .join(format!("{}.png", SMOKE_STAGES[smoke.stage].0));
+                    image::save_buffer(
+                        path,
+                        &pixels,
+                        image.width() as u32,
+                        image.height() as u32,
+                        image::ColorType::Rgba8,
+                    )
+                    .expect("Save UI screenshot");
+                    smoke.stage += 1;
+                    smoke.frames = 0;
+                    smoke.capture_sent = false;
+                    if smoke.stage == SMOKE_STAGES.len() {
+                        let report = serde_json::json!({
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "screenshots": SMOKE_STAGES.iter().map(|s| s.0).collect::<Vec<_>>(),
+                            "errors": self.errors,
+                            "preferences_written": false
+                        });
+                        std::fs::write(
+                            smoke.directory.join("ui-smoke.json"),
+                            serde_json::to_vec_pretty(&report).unwrap(),
+                        )
+                        .unwrap();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.configure_smoke_stage(ctx);
+                    }
+                    return;
+                }
+            }
+        } else if smoke.frames >= 5
+            && !self.busy
+            && !self.preview_inflight
+            && self.preview_due.is_none()
+        {
+            smoke.capture_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+    }
+}

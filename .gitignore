@@ -2,6 +2,8 @@
 /.dev/
 /evidence/
 /release/
+/runtime/models/
+/runtime/prerequisites/
 *.partial
 *.tmp
 __pycache__/

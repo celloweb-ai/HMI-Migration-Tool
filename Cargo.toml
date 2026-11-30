@@ -1,24 +1,31 @@
 [package]
-name = "pi-vision-extractor"
-version = "2.5.0"
+name = "hmi-migration-tool"
+version = "3.0.1"
 edition = "2021"
-description = "Extrator offline de displays industriais para PI Vision"
+description = "HMI MIgration Tool: preparação offline de displays industriais para PI Vision"
 license = "MIT"
 
 [dependencies]
+ab_glyph = "=0.2.32"
 anyhow = "1"
+clap = { version = "4", features = ["derive"] }
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tiff"] }
 imageproc = { version = "=0.27.0", default-features = false }
 fast_image_resize = { version = "=6.1.0", features = ["image"] }
+oar-ocr = { version = "=0.11.0", default-features = false, features = ["simd"] }
+ocrs = { version = "=0.14.0", default-features = false, features = ["rten"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-23"] }
 pdfium-render = { version = "=0.8.37", default-features = false, features = ["pdfium_7543", "image_025", "sync"] }
-quick-xml = "0.38"
+quick-xml = "=0.41.0"
+rayon = "=1.12.0"
 regex = "1"
 rfd = "0.15"
-rust_xlsxwriter = "0.92"
+rten = { version = "=0.28.0", default-features = false, features = ["rten_format"] }
+rust_xlsxwriter = "=0.104.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-zip = { version = "4", default-features = false, features = ["deflate"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Foundation", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_Com", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem"] }

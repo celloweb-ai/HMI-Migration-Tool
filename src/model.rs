@@ -2,6 +2,8 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 
+pub const PIPELINE_VERSION: u32 = 6;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Source {
     Image(PathBuf),
@@ -41,20 +43,43 @@ impl BoxN {
             .all(|v| v.is_finite())
             && self.x >= 0.
             && self.y >= 0.
-            && self.w >= 0.005
-            && self.h >= 0.005
+            && self.w >= 0.00001
+            && self.h >= 0.00001
             && self.x + self.w <= 1.001
             && self.y + self.h <= 1.001
     }
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
     }
+    pub fn contains_center(self, other: Self) -> bool {
+        self.contains(other.x + other.w * 0.5, other.y + other.h * 0.5)
+    }
+    pub fn iou(self, other: Self) -> f32 {
+        let ix0 = self.x.max(other.x);
+        let iy0 = self.y.max(other.y);
+        let ix1 = (self.x + self.w).min(other.x + other.w);
+        let iy1 = (self.y + self.h).min(other.y + other.h);
+        let iw = (ix1 - ix0).max(0.);
+        let ih = (iy1 - iy0).max(0.);
+        let inter = iw * ih;
+        if inter <= 0. {
+            return 0.;
+        }
+        let union = self.w * self.h + other.w * other.h - inter;
+        if union <= 0. {
+            0.
+        } else {
+            inter / union
+        }
+    }
     pub fn local(self, parent: Self) -> Self {
+        let pw = parent.w.max(1e-6);
+        let ph = parent.h.max(1e-6);
         Self {
-            x: (self.x - parent.x) / parent.w,
-            y: (self.y - parent.y) / parent.h,
-            w: self.w / parent.w,
-            h: self.h / parent.h,
+            x: (self.x - parent.x) / pw,
+            y: (self.y - parent.y) / ph,
+            w: self.w / pw,
+            h: self.h / ph,
         }
     }
     pub fn global(self, parent: Self) -> Self {
@@ -73,6 +98,7 @@ pub enum Kind {
     Tag,
     Value,
     Unit,
+    Status,
     Protect,
 }
 impl Kind {
@@ -82,6 +108,7 @@ impl Kind {
             Self::Tag => "Tag",
             Self::Value => "Remover",
             Self::Unit => "Unidade",
+            Self::Status => "Status / Alerta",
             Self::Protect => "Proteger",
         }
     }
@@ -93,6 +120,14 @@ pub struct Region {
     pub manual: bool,
     #[serde(default = "remove_default")]
     pub remove: bool,
+    #[serde(default)]
+    pub numeric_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number_bbox: Option<BoxN>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+    #[serde(default)]
+    pub engines_agreed: bool,
     pub text: String,
     pub rect: BoxN,
     pub kind: Kind,
@@ -102,7 +137,30 @@ fn remove_default() -> bool {
 }
 impl Region {
     pub fn numeric_value(&self) -> bool {
-        self.kind == Kind::Value && self.text.chars().any(|c| c.is_ascii_digit())
+        self.kind == Kind::Value && crate::numeric::parse_numeric_reading(&self.text).is_some()
+    }
+    pub fn effective_numeric_rect(&self) -> BoxN {
+        self.number_bbox.filter(|b| b.valid()).unwrap_or(self.rect)
+    }
+    pub fn authorized_for_removal(&self) -> bool {
+        self.kind == Kind::Value
+            && self.remove
+            && self.numeric_only
+            && crate::numeric::parse_numeric_reading(&self.text).is_some()
+    }
+    pub fn blocks_export(&self) -> bool {
+        self.kind == Kind::Value && self.remove && !self.authorized_for_removal()
+    }
+    pub fn refresh_numeric_confirmation(&mut self) {
+        if self.kind == Kind::Value && crate::numeric::is_standalone_numeric(&self.text) {
+            self.numeric_only = true;
+            if self.number_bbox.is_none() {
+                self.number_bbox = Some(self.rect);
+            }
+        } else {
+            self.numeric_only = false;
+            self.number_bbox = None;
+        }
     }
 }
 
@@ -115,6 +173,8 @@ pub struct Page {
     pub crop: BoxN,
     pub regions: Vec<Region>,
     pub analyzed: bool,
+    #[serde(default)]
+    pub pipeline_version: u32,
     pub angle: f32,
     pub warnings: Vec<String>,
 }
@@ -124,13 +184,60 @@ impl Page {
             id,
             label,
             source,
-            selected: true,
+            selected: false,
             crop: BoxN::default(),
             regions: vec![],
             analyzed: false,
+            pipeline_version: PIPELINE_VERSION,
             angle: 0.,
             warnings: vec![],
         }
+    }
+    pub fn normalize_loaded_session(&mut self) {
+        if self.pipeline_version < PIPELINE_VERSION {
+            self.analyzed = false;
+            let notice =
+                "Sessão de versão anterior: execute o OCR novamente para validar os limites numéricos.";
+            if !self.warnings.iter().any(|w| w == notice) {
+                self.warnings.push(notice.into());
+            }
+        }
+    }
+    /// Marks the OCR numeric regions under `rect` for removal WITHOUT creating a placeholder
+    /// region when nothing matches (the caller decides how to handle the miss).
+    pub fn match_manual_value_area(&mut self, rect: BoxN, remove: bool) -> usize {
+        let mut matched = 0usize;
+        for region in &mut self.regions {
+            if region.kind == Kind::Value
+                && region.numeric_only
+                && (rect.contains_center(region.rect)
+                    || rect.iou(region.rect) >= 0.35
+                    || region.rect.contains_center(rect))
+            {
+                region.remove = remove;
+                region.manual = true;
+                matched += 1;
+            }
+        }
+        matched
+    }
+    #[cfg(test)]
+    pub fn resolve_manual_value_area(&mut self, rect: BoxN, remove: bool) -> usize {
+        let matched = self.match_manual_value_area(rect, remove);
+        if matched == 0 {
+            self.regions.push(Region {
+                manual: true,
+                remove,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: None,
+                engines_agreed: false,
+                text: String::new(),
+                rect,
+                kind: Kind::Value,
+            });
+        }
+        matched
     }
     pub fn set_crop(&mut self, crop: BoxN) {
         if crop.valid() && self.crop != crop {
@@ -140,26 +247,52 @@ impl Page {
             self.angle = 0.;
         }
     }
-    /// Keep explicit user decisions when recognition is run again or on export.
+    /// Keep explicit user decisions and resolve legacy/generic manual value masks into OCR numbers.
     pub fn replace_ocr_regions(&mut self, mut detected: Vec<Region>) {
         let manual: Vec<_> = self.regions.iter().filter(|r| r.manual).cloned().collect();
+        let mut unresolved_manual = Vec::new();
+        let mut keep_manual = Vec::new();
+        for m in manual {
+            if m.kind == Kind::Value && !m.numeric_only {
+                let mut resolved_any = false;
+                for r in &mut detected {
+                    if r.kind == Kind::Value
+                        && r.numeric_only
+                        && (m.rect.contains_center(r.rect)
+                            || m.rect.iou(r.rect) >= 0.35
+                            || r.rect.contains_center(m.rect))
+                    {
+                        r.remove = m.remove;
+                        r.manual = true;
+                        resolved_any = true;
+                    }
+                }
+                if !resolved_any {
+                    unresolved_manual.push(m);
+                }
+            } else {
+                keep_manual.push(m);
+            }
+        }
         detected.retain(|r| {
-            !manual.iter().any(|m| {
+            !keep_manual.iter().any(|m| {
                 m.rect
                     .contains(r.rect.x + r.rect.w / 2., r.rect.y + r.rect.h / 2.)
                     && (m.kind != Kind::Value || !m.text.is_empty())
             })
         });
-        detected.extend(manual);
+        detected.extend(keep_manual);
+        detected.extend(unresolved_manual);
         self.regions = detected;
+        self.pipeline_version = PIPELINE_VERSION;
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum OutputFormat {
     #[default]
-    Jpeg,
     Png,
+    Jpeg,
     Both,
 }
 impl OutputFormat {
@@ -178,16 +311,69 @@ impl OutputFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SuperResMode {
+    #[default]
+    Auto,
+    ForceOn,
+    Off,
+}
+impl SuperResMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Automático (<1400 px)",
+            Self::ForceOn => "Forçar Ativado",
+            Self::Off => "Desativado",
+        }
+    }
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_denoise_strength() -> u8 {
+    35
+}
+
+fn default_unsharp_radius() -> f32 {
+    1.1
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub background: Option<[u8; 3]>,
     pub keep_units: bool,
+    #[serde(default = "yes")]
+    pub remove_values: bool,
+    #[serde(default)]
+    pub remove_units: bool,
+    #[serde(default = "yes")]
+    pub remove_dynamic_status: bool,
+    #[serde(default = "yes")]
+    pub remove_colored_borders: bool,
+    #[serde(default)]
+    pub remove_alerts_and_levels: bool,
+    #[serde(default)]
+    pub experion_monochrome: bool,
+    #[serde(default = "yes")]
+    pub trim_system_chrome: bool,
+    #[serde(default = "yes")]
+    pub clean_experion_controls: bool,
     pub contrast: bool,
     pub denoise: bool,
+    #[serde(default = "default_denoise_strength")]
+    pub denoise_strength: u8,
+    #[serde(default)]
+    pub dark_boost: u8,
     pub deskew: bool,
     pub sharpness: bool,
     pub detail: u8,
+    #[serde(default = "default_unsharp_radius")]
+    pub unsharp_radius: f32,
+    #[serde(default)]
+    pub super_res: SuperResMode,
     pub pdf_supersampling: bool,
     pub output_format: OutputFormat,
     pub resolution: usize,
@@ -198,16 +384,28 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            background: Some([217, 217, 217]),
+            background: None,
             keep_units: true,
+            remove_values: true,
+            remove_units: false,
+            remove_dynamic_status: true,
+            remove_colored_borders: true,
+            remove_alerts_and_levels: false,
+            experion_monochrome: false,
+            trim_system_chrome: true,
+            clean_experion_controls: true,
             contrast: true,
             denoise: false,
+            denoise_strength: default_denoise_strength(),
+            dark_boost: 0,
             deskew: true,
             sharpness: true,
             detail: 40,
+            unsharp_radius: default_unsharp_radius(),
+            super_res: SuperResMode::Auto,
             pdf_supersampling: true,
-            output_format: OutputFormat::Jpeg,
-            resolution: 0,
+            output_format: OutputFormat::Png,
+            resolution: 5,
             quality: 95,
             txt: true,
             xlsx: true,
@@ -219,8 +417,96 @@ impl Settings {
         match self.resolution {
             1 => (2560, 1440),
             2 => (3840, 2160),
+            3 => (7680, 4320),
+            4 => (3702, 1940),
+            5 => (3072, 1806),
             _ => (1920, 1080),
         }
+    }
+
+    pub fn reset_post_filters(&mut self) {
+        self.denoise = false;
+        self.denoise_strength = default_denoise_strength();
+        self.dark_boost = 0;
+        self.sharpness = true;
+        self.detail = 40;
+        self.unsharp_radius = default_unsharp_radius();
+        self.super_res = SuperResMode::Auto;
+        self.deskew = true;
+    }
+
+    pub fn apply_preset_pi_vision(&mut self) {
+        self.background = None;
+        self.keep_units = true;
+        self.remove_values = true;
+        self.remove_units = false;
+        self.remove_dynamic_status = true;
+        self.remove_colored_borders = true;
+        self.remove_alerts_and_levels = false;
+        self.experion_monochrome = false;
+        self.trim_system_chrome = true;
+        self.clean_experion_controls = true;
+        self.contrast = true;
+        self.resolution = 5;
+        self.pdf_supersampling = true;
+        self.reset_post_filters();
+    }
+
+    pub fn apply_preset_scanned_pdf(&mut self) {
+        self.apply_preset_pi_vision();
+        self.denoise = true;
+        self.denoise_strength = 45;
+        self.dark_boost = 25;
+        self.pdf_supersampling = true;
+    }
+
+    pub fn apply_preset_original(&mut self) {
+        self.background = None;
+        self.experion_monochrome = false;
+        self.remove_alerts_and_levels = false;
+        self.clean_experion_controls = false;
+        self.denoise = false;
+        self.dark_boost = 0;
+    }
+
+    pub fn applied_filters_summary(&self, upscaled: bool, esrgan_used: bool) -> Vec<String> {
+        let mut list = vec![
+            "Background Snap (#C0C0C0 / paleta ±4)".to_owned(),
+            "Area Filter (<12 px órfãos)".to_owned(),
+            "Grayscale Guard (AA neutro)".to_owned(),
+        ];
+        if self.denoise && self.denoise_strength > 0 {
+            list.push(format!("Denoise Bilateral ({}%)", self.denoise_strength));
+        }
+        if self.dark_boost > 0 {
+            list.push(format!("Dark-Boost ({}%)", self.dark_boost));
+        }
+        let strength = if self.sharpness {
+            self.detail.min(100)
+        } else if upscaled {
+            25
+        } else {
+            0
+        };
+        if strength > 0 {
+            let mode = if upscaled && !self.sharpness {
+                "Auto Unsharp"
+            } else {
+                "Unsharp Mask"
+            };
+            list.push(format!(
+                "{mode} (força {strength}%, σ={:.1})",
+                self.unsharp_radius.clamp(0.5, 2.0)
+            ));
+        }
+        let sr = match (self.super_res, esrgan_used, upscaled) {
+            (_, true, _) => "Real-ESRGAN 4× + Lanczos3",
+            (SuperResMode::Off, false, true) => "Lanczos3 (Super-resolução desativada)",
+            (SuperResMode::Auto | SuperResMode::ForceOn, false, true) => "Lanczos3",
+            _ => "Escala nativa / Lanczos3",
+        };
+        list.push(sr.to_owned());
+        list
     }
 }
 
@@ -282,13 +568,49 @@ pub fn selected_pages(pages: &[Page]) -> Vec<Page> {
 mod tests {
     use super::*;
     #[test]
+    fn match_manual_value_area_never_adds_placeholder_regions() {
+        let mut page = Page::new(0, "p".into(), Source::Image("x".into()));
+        let rect = BoxN {
+            x: 0.1,
+            y: 0.1,
+            w: 0.1,
+            h: 0.1,
+        };
+        assert_eq!(page.match_manual_value_area(rect, true), 0);
+        assert!(page.regions.is_empty());
+        assert_eq!(page.resolve_manual_value_area(rect, true), 0);
+        assert_eq!(page.regions.len(), 1);
+        let zero_parent = BoxN {
+            x: 0.5,
+            y: 0.5,
+            w: 0.0,
+            h: 0.0,
+        };
+        let loc = rect.local(zero_parent);
+        assert!(loc.x.is_finite() && loc.y.is_finite() && loc.w.is_finite() && loc.h.is_finite());
+        let s_zero = Settings {
+            sharpness: true,
+            detail: 0,
+            ..Settings::default()
+        };
+        assert!(!s_zero
+            .applied_filters_summary(false, false)
+            .iter()
+            .any(|f| f.contains("Unsharp")));
+    }
+    #[test]
     fn value_choices_survive_session_crop_and_repeated_ocr() {
         let old = serde_json::json!({"text":"14.85","kind":"Value","rect":{"x":0.4,"y":0.4,"w":0.1,"h":0.05}});
         let mut selected: Region = serde_json::from_value(old).unwrap();
         assert!(selected.remove);
         assert!(!selected.manual);
+        assert!(!selected.numeric_only);
+        assert!(!selected.authorized_for_removal());
+        assert!(selected.blocks_export());
         assert!(selected.numeric_value());
-        let detected = selected.clone();
+        let mut detected = selected.clone();
+        detected.numeric_only = true;
+        detected.number_bbox = Some(detected.rect);
         selected.remove = false;
         selected.manual = true;
         let mut page = Page::new(0, "source".into(), Source::Image("source.jpg".into()));
@@ -299,6 +621,7 @@ mod tests {
             page.replace_ocr_regions(vec![detected.clone()]);
             assert_eq!(page.regions.len(), 1);
             assert!(!page.regions[0].remove);
+            assert!(page.regions[0].numeric_only);
         }
         page.set_crop(BoxN {
             x: 0.2,
@@ -323,7 +646,7 @@ mod tests {
         assert_eq!(restored.quality, 94);
         assert_eq!(restored.detail, 40);
         assert!(restored.pdf_supersampling);
-        assert_eq!(restored.output_format, OutputFormat::Jpeg);
+        assert_eq!(restored.output_format, OutputFormat::Png);
     }
     #[test]
     fn ranges_are_bounded_and_deduplicated() {
@@ -356,5 +679,97 @@ mod tests {
         assert!((q.x - r.x).abs() < 1e-6);
         assert!((q.h - r.h).abs() < 1e-6);
         assert!(!BoxN { x: f32::NAN, ..p }.valid());
+    }
+    #[test]
+    fn imported_pages_start_unselected_by_default() {
+        let p = Page::new(0, "Tela 1".into(), Source::Image("a.png".into()));
+        assert!(!p.selected);
+        assert_eq!(range_text(&[p]), "");
+    }
+    #[test]
+    fn multi_page_import_selection_starts_at_none() {
+        let pages: Vec<Page> = (0..5)
+            .map(|i| {
+                Page::new(
+                    i,
+                    format!("Doc.pdf · Pág. {}", i + 1),
+                    Source::Pdf {
+                        path: "doc.pdf".into(),
+                        page: i as u16,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(pages.iter().filter(|p| p.selected).count(), 0);
+        assert!(selected_pages(&pages).is_empty());
+        assert_eq!(range_text(&pages), "");
+    }
+    #[test]
+    fn legacy_session_invalidates_and_manual_area_resolves_to_ocr_numbers() {
+        let mut legacy = Page::new(0, "Legacy".into(), Source::Image("a.png".into()));
+        legacy.pipeline_version = 1;
+        legacy.analyzed = true;
+        legacy.normalize_loaded_session();
+        assert!(!legacy.analyzed);
+        assert!(!legacy.warnings.is_empty());
+
+        let mut page = Page::new(0, "P".into(), Source::Image("a.png".into()));
+        let matched = page.resolve_manual_value_area(
+            BoxN {
+                x: 0.2,
+                y: 0.2,
+                w: 0.2,
+                h: 0.08,
+            },
+            true,
+        );
+        assert_eq!(matched, 0);
+        assert!(!page.regions[0].numeric_only);
+        assert!(page.regions[0].blocks_export());
+
+        // Subsequent OCR detects exact number inside that drawn manual area -> resolves!
+        let mut ocr_num = Region {
+            manual: false,
+            remove: false,
+            numeric_only: true,
+            number_bbox: Some(BoxN {
+                x: 0.25,
+                y: 0.22,
+                w: 0.08,
+                h: 0.04,
+            }),
+            confidence: Some(0.95),
+            engines_agreed: true,
+            text: "28".into(),
+            rect: BoxN {
+                x: 0.25,
+                y: 0.22,
+                w: 0.08,
+                h: 0.04,
+            },
+            kind: Kind::Value,
+        };
+        page.replace_ocr_regions(vec![ocr_num.clone()]);
+        assert_eq!(page.regions.len(), 1);
+        assert!(page.regions[0].numeric_only);
+        assert!(page.regions[0].remove);
+        assert!(page.regions[0].manual);
+        assert!(!page.regions[0].blocks_export());
+
+        // Drawing directly over existing OCR numeric region updates it without creating a generic rectangle.
+        ocr_num.remove = false;
+        page.regions = vec![ocr_num];
+        let hit = page.resolve_manual_value_area(
+            BoxN {
+                x: 0.24,
+                y: 0.21,
+                w: 0.10,
+                h: 0.06,
+            },
+            true,
+        );
+        assert_eq!(hit, 1);
+        assert_eq!(page.regions.len(), 1);
+        assert!(page.regions[0].remove);
     }
 }

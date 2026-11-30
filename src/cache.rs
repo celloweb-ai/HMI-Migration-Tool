@@ -37,19 +37,24 @@ impl ThumbnailCache {
         }
     }
     pub fn local() -> Self {
+        if let Some(root) = std::env::var_os("HMI_MIGRATION_CACHE_DIR")
+            .or_else(|| std::env::var_os("PIVISION_CACHE_DIR"))
+        {
+            return Self::new(PathBuf::from(root));
+        }
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         Self::new(
-            base.join("PI Vision Display Extractor")
+            base.join(crate::branding::APP_NAME)
                 .join("cache")
-                .join("thumbnails-v2"),
+                .join("thumbnails-v4"),
         )
     }
     fn key(&self, source: &Source) -> Result<PathBuf> {
         let metadata = source.path().metadata()?;
         let mut hash = DefaultHasher::new();
-        "thumbnail-v2-rgb-260".hash(&mut hash);
+        "thumbnail-v4-rgb-260".hash(&mut hash);
         serde_json::to_string(source)?.hash(&mut hash);
         metadata.len().hash(&mut hash);
         metadata.modified().ok().hash(&mut hash);

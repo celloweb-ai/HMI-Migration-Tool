@@ -1,0 +1,45 @@
+name: Windows build and acceptance
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    env:
+      CARGO_INCREMENTAL: '0'
+      HMI_MIGRATION_CACHE_DIR: ${{ github.workspace }}/evidence/cache
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.99.1
+      - name: Provision offline assets
+        run: python tools/fetch_assets.py
+      - run: python tools/fetch_assets.py --offline
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Dependency and license audit
+        run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo install cargo-deny --version 0.22.2 --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo deny --locked check
+          exit $LASTEXITCODE
+      - name: Build and package current sources
+        run: python tools/package.py
+      - name: Accept the portable executable
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          $appVersion = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          $result = Get-Content "release/HMI_Migration_Tool_${appVersion}_Windows_x64/self-test.json" -Raw | ConvertFrom-Json
+          if (-not $result.passed -or $result.app -cne 'HMI MIgration Tool' -or $result.version -ne $appVersion) { throw 'Invalid acceptance report' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: HMI-Migration-Tool-Windows-x64
+          path: release/HMI_Migration_Tool_*_Portatil.zip
+          if-no-files-found: error

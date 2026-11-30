@@ -1,3 +1,18 @@
+# 3.0.1 — HMI MIgration Tool
+
+- Renomeia aplicativo, executáveis, pacotes, cabeçalho e manifestos.
+- Atalhos consultam a versão atual do projeto; o atalho antigo encaminha ao novo.
+- README/manual refletem o fluxo implementado de JPG/PNG e deixam de descrever SVG/aprovações não implementadas.
+- Provisionamento de modelos com manifesto SHA256 versionado e autoteste offline real em `--self-test`.
+- Corrige o CI Windows e verifica a aceitação do pacote portátil.
+- Compila os fontes antes de gerar o ZIP para evitar executável desatualizado.
+- Cache isolável por variável de ambiente e importação das preferências anteriores.
+
+# 3.0.0
+
+- Aprimora limpeza numérica/Experion, OCR duplo, recorte, filtros, ajuda e inventários JPG/PNG.
+- A descrição anterior mencionava reconstrução SVG e aprovações formais que não integravam o executável distribuído. A documentação foi corrigida em 3.0.1.
+
 # Alterações
 
 ## 2.5.0
