@@ -10,7 +10,7 @@ O aplicativo é organizado em **4 etapas sequenciais** na barra superior:
 
 1. **Selecionar telas** — Importação de arquivos e escolha exata das páginas/telas.
 2. **Delimitar display** — Recorte preciso da área de processo (automático e manual) e seleção de valores numéricos.
-3. **Configurar, filtros e revisar (QA Review)** — Presets rápidos, OCR duplo, limpeza Experion → PI Vision, filtros automáticos e manuais em prévia proxy (`~1000 px`) com validação QA Gate e comparação visual.
+3. **Configurar, filtros e revisar (QA Review)** — Presets rápidos, OCR duplo, limpeza Experion → PI Vision, filtros automáticos e manuais em prévia de alta definição (até 4096 px na origem) com validação QA Gate e comparação visual.
 4. **Exportar ZIP** — Escolha de resolução (`3072×1806` PI Vision padrão, Full HD, 2K, `3702×1940` Experion, 4K ou 8K), formato (**JPG compacto**, **PNG sem perdas** ou **JPG + PNG sem perdas**) e geração do pacote `.zip` com registro no `manifest.json`.
 
 Pressione **`F1`** (ou clique em **Ajuda** no topo) a qualquer momento para abrir o resumo interativo dentro do aplicativo.
@@ -55,7 +55,7 @@ O objetivo desta etapa é isolar **apenas a área útil do display**, removendo 
 ## Etapa 3 — Configurar e revisar
 
 1. **Extrair tags e limpar valores**
-   - Clique em **Extrair tags do lote (OCR)** para executar o OCR duplo offline (**Paddle PP-OCRv5** + **OCRS**, além do texto nativo de PDFs) e gerar a prévia limpa.
+   - A página aberta executa o reconhecimento automaticamente. Clique em **Extrair tags do lote (OCR)** para analisar as demais páginas pelo OCR duplo offline (**Paddle PP-OCRv5** + **OCRS**, além do texto nativo de PDFs) e gerar a prévia limpa.
    - A remoção usa **máscara de tinta por pixel** sobre o fundo local do indicador: somente os dígitos numéricos confirmados são apagados, preservando unidades (`DegC`, `Bar`), estados (`OPEN`, `RUNNING`), tags, bordas, gradientes e tubulações.
    - Candidatos sem concordância entre os dois motores ficam desmarcados (`revisar`) para confirmação manual.
 2. **Modos de visualização**

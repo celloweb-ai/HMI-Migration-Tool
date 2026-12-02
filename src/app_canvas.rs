@@ -131,9 +131,15 @@ impl App {
         }
         if self.preview_inflight {
             ui.label(
-                RichText::new(tr("Atualizando prévia…"))
-                    .small()
-                    .color(palette().muted),
+                RichText::new(tr(
+                    if review && self.focus.is_some_and(|i| !self.pages[i].analyzed) {
+                        "Reconhecendo valores e tags para aplicar a remoção…"
+                    } else {
+                        "Atualizando prévia em alta definição…"
+                    },
+                ))
+                .small()
+                .color(palette().muted),
             );
         }
         if !self.preview_error.is_empty() {

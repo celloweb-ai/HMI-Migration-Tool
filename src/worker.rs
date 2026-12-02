@@ -40,11 +40,77 @@ pub enum Message {
     Error(String),
 }
 pub struct PreviewImages {
+    pub analyzed_page: Option<Box<Page>>,
     pub original: DynamicImage,
     pub normalized: DynamicImage,
     pub warning: String,
     pub qa_gate: Option<crate::experion_theme::QaGateReport>,
     pub filters_applied: Vec<String>,
+}
+
+/// Keep source pixels through crop and cleaning. A low-resolution proxy cannot be used for
+/// OCR masks: it merges neighboring strokes and makes the review disagree with the source.
+pub(crate) fn render_preview(
+    page: &Page,
+    original: DynamicImage,
+    settings: &Settings,
+    full: bool,
+) -> anyhow::Result<PreviewImages> {
+    if full {
+        return Ok(PreviewImages {
+            analyzed_page: None,
+            original: original.clone(),
+            normalized: original,
+            warning: String::new(),
+            qa_gate: None,
+            filters_applied: vec![],
+        });
+    }
+    let mut page = page.clone();
+    let needs_ocr = !page.analyzed || page.pipeline_version < crate::model::PIPELINE_VERSION;
+    if needs_ocr {
+        ocr::analyze(&mut page)?;
+    }
+    let mut clean = processing::clean(&original, &page, settings);
+    let bg = settings
+        .background
+        .unwrap_or_else(|| processing::dominant(&clean));
+    let was_upscaled = settings.size().0 > clean.width();
+    let report = processing::apply_post_filters_proxy(&mut clean, bg, settings, was_upscaled);
+    let qa = crate::experion_theme::run_qa_gate(&clean, clean.dimensions());
+    Ok(PreviewImages {
+        warning: page.warnings.join(" · "),
+        analyzed_page: needs_ocr.then(|| Box::new(page)),
+        original,
+        normalized: DynamicImage::ImageRgb8(clean),
+        qa_gate: Some(qa),
+        filters_applied: report.filters_applied,
+    })
+}
+
+type AnalysisCache = Option<(Vec<u8>, Page)>;
+
+fn render_cached_preview(
+    page: &Page,
+    original: DynamicImage,
+    settings: &Settings,
+    full: bool,
+    analysis: &mut AnalysisCache,
+) -> anyhow::Result<PreviewImages> {
+    if full || (page.analyzed && page.pipeline_version == crate::model::PIPELINE_VERSION) {
+        return render_preview(page, original, settings, full);
+    }
+    let key = serde_json::to_vec(page)?;
+    if let Some((_, recognized)) = analysis.as_ref().filter(|(old, _)| *old == key) {
+        let mut result = render_preview(recognized, original, settings, false)?;
+        result.analyzed_page = Some(Box::new(recognized.clone()));
+        return Ok(result);
+    }
+    let result = render_preview(page, original, settings, false)?;
+    if let Some(recognized) = result.analyzed_page.as_ref() {
+        *analysis = Some((key, (**recognized).clone()));
+    }
+    Ok(result)
 }
 pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Receiver<Message>) {
     let (tx, rx) = mpsc::channel();
@@ -54,6 +120,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
         type TextKey = (PathBuf, u64, Option<std::time::SystemTime>);
         let mut pdf_text_cache: HashMap<TextKey, Vec<String>> = HashMap::new();
         let mut docx_text_cache: HashMap<TextKey, HashMap<String, String>> = HashMap::new();
+        let mut preview_analysis: AnalysisCache = None;
         let mut original_preview: Option<(
             Source,
             u64,
@@ -196,7 +263,8 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                             }) {
                             image.clone()
                         } else {
-                            let image = ingest::load(&page.source, 1600)?;
+                            let image = ingest::load(&page.source, 4096)?;
+                            preview_analysis = None;
                             original_preview = Some((
                                 page.source.clone(),
                                 metadata.len(),
@@ -205,52 +273,13 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                             ));
                             image
                         };
-                        if full {
-                            Ok(PreviewImages {
-                                original: original.clone(),
-                                normalized: original,
-                                warning: String::new(),
-                                qa_gate: None,
-                                filters_applied: vec![],
-                            })
-                        } else {
-                            // Fast ~1000px proxy rendering for responsive slider/filter previews;
-                            // full-resolution rendering runs strictly during final ZIP export.
-                            let proxy_source = if original.width() > 1000 {
-                                let proxy_h = ((original.height() as f64 * 1000.0)
-                                    / original.width().max(1) as f64)
-                                    .round()
-                                    .max(1.0) as u32;
-                                DynamicImage::ImageRgb8(image::imageops::resize(
-                                    &original.to_rgb8(),
-                                    1000,
-                                    proxy_h,
-                                    image::imageops::FilterType::Triangle,
-                                ))
-                            } else {
-                                original.clone()
-                            };
-                            let mut clean = processing::clean(&proxy_source, &page, &settings);
-                            let bg = settings
-                                .background
-                                .unwrap_or_else(|| processing::dominant(&clean));
-                            let target_w = settings.size().0;
-                            let was_upscaled = target_w > original.width();
-                            let post_report = processing::apply_post_filters_proxy(
-                                &mut clean,
-                                bg,
-                                &settings,
-                                was_upscaled,
-                            );
-                            let qa = crate::experion_theme::run_qa_gate(&clean, clean.dimensions());
-                            Ok(PreviewImages {
-                                original,
-                                normalized: DynamicImage::ImageRgb8(clean),
-                                warning: String::new(),
-                                qa_gate: Some(qa),
-                                filters_applied: post_report.filters_applied,
-                            })
-                        }
+                        render_cached_preview(
+                            &page,
+                            original,
+                            &settings,
+                            full,
+                            &mut preview_analysis,
+                        )
                     })();
                     send(Message::Preview(rev, result.map_err(|e| format!("{e:#}"))));
                 }
@@ -375,6 +404,100 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn filter_changes_reuse_pending_ocr_but_crop_changes_do_not() {
+        let input = page(0);
+        let mut recognized = input.clone();
+        recognized.analyzed = true;
+        let mut analysis = Some((serde_json::to_vec(&input).unwrap(), recognized));
+        let result = render_cached_preview(
+            &input,
+            DynamicImage::new_rgb8(32, 32),
+            &Settings::default(),
+            false,
+            &mut analysis,
+        )
+        .unwrap();
+        assert!(result.analyzed_page.unwrap().analyzed);
+        let mut crop_changed = input;
+        crop_changed.crop.w = 0.5;
+        assert!(
+            render_cached_preview(
+                &crop_changed,
+                DynamicImage::new_rgb8(32, 32),
+                &Settings::default(),
+                false,
+                &mut analysis
+            )
+            .is_err(),
+            "Changed crop must require fresh OCR, not reuse stale boxes"
+        );
+    }
+    #[test]
+    fn review_keeps_source_detail_and_numeric_toggle_changes_only_the_target() {
+        use crate::model::{Kind, Region};
+        use image::{Rgb, RgbImage};
+        let mut rgb = RgbImage::from_pixel(2500, 1000, Rgb([217, 217, 217]));
+        for x in 0..2500 {
+            rgb.put_pixel(x, 250, Rgb([32, 32, 32]));
+        }
+        for y in 450..470 {
+            for x in 1010..1013 {
+                rgb.put_pixel(x, y, Rgb([32, 32, 32]));
+            }
+        }
+        let original = DynamicImage::ImageRgb8(rgb);
+        let mut page = page(0);
+        page.analyzed = true;
+        page.regions = vec![Region {
+            manual: true,
+            remove: true,
+            numeric_only: true,
+            number_bbox: None,
+            confidence: Some(1.0),
+            engines_agreed: true,
+            text: "12.5".into(),
+            rect: BoxN {
+                x: 0.4,
+                y: 0.4,
+                w: 0.04,
+                h: 0.1,
+            },
+            kind: Kind::Value,
+        }];
+        let settings = Settings {
+            sharpness: false,
+            remove_dynamic_status: false,
+            trim_system_chrome: false,
+            remove_colored_borders: false,
+            clean_experion_controls: false,
+            resolution: 0,
+            ..Settings::default()
+        };
+        let removed = render_preview(&page, original.clone(), &settings, false).unwrap();
+        let preserved = render_preview(
+            &page,
+            original,
+            &Settings {
+                remove_values: false,
+                ..settings
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            removed.normalized.width(),
+            2500,
+            "Review must never use the old 1000px proxy"
+        );
+        let removed = removed.normalized.to_rgb8();
+        let preserved = preserved.normalized.to_rgb8();
+        assert_eq!(removed.get_pixel(1011, 460).0, [217, 217, 217]);
+        assert_eq!(preserved.get_pixel(1011, 460).0, [32, 32, 32]);
+        for x in 0..2500 {
+            assert_eq!(removed.get_pixel(x, 250), preserved.get_pixel(x, 250));
+        }
+    }
     fn page(id: usize) -> Page {
         Page::new(id, format!("{id}"), Source::Image("fixture.jpg".into()))
     }

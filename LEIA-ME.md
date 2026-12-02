@@ -1,10 +1,10 @@
-# HMI MIgration Tool 3.0.1
+# HMI MIgration Tool 3.0.2
 
 Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Não mova somente o EXE: `pdfium.dll`, `models/` e as licenças precisam permanecer no pacote. O uso é offline e não exige Python, Word ou Acrobat.
 
 1. **Selecionar telas:** adicione PDF, imagens ou imagens incorporadas em DOCX. Marque as telas desejadas; nenhuma página de um documento é selecionada automaticamente.
 2. **Delimitar display:** ajuste o recorte automático/manual. Reconheça os valores numéricos e marque os que devem ser apagados. Confira unidades, tags e rótulos na origem.
-3. **Configurar e revisar:** execute **Extrair tags do lote (OCR)**. Confira as regiões e a imagem normalizada usando **Dois painéis**, **Comparação**, zoom e ampliação. Ajuste fundo, filtros e resolução conforme o destino.
+3. **Configurar e revisar:** o OCR da página aberta começa automaticamente. Use **Extrair tags do lote (OCR)** para analisar as demais selecionadas. Confira as regiões e a imagem normalizada usando **Dois painéis**, **Comparação**, zoom e ampliação. Ajuste fundo, filtros e resolução conforme o destino.
 4. **Exportar ZIP:** selecione as telas do lote, o formato JPG/PNG e os inventários TXT/XLSX. Use **Exportar N telas**. O resultado mostra telas solicitadas, exportadas e falhas; confira os avisos. O app não sobrescreve ZIP existente.
 
 Áreas genéricas antigas/manuais sem confirmação numérica bloqueiam a exportação. Refaça o OCR ou confirme/desmarque essas regiões. **Salvar sessão** preserva decisões e referências aos arquivos; mantenha os documentos originais disponíveis.

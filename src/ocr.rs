@@ -2099,6 +2099,7 @@ fn fuse_detections_with_verifier(
 
     // Apply contextual qualification & dual-engine consensus gating for automatic removal.
     let snapshot = regions.clone();
+    let value_pills = detect_indicator_pill_boxes(rgb);
     for reg in &mut regions {
         if reg.kind == Kind::Status {
             let cy = reg.rect.y + reg.rect.h * 0.5;
@@ -2263,10 +2264,47 @@ fn fuse_detections_with_verifier(
             });
 
         let in_top_chrome = reg.rect.y < 0.055 && short_integer;
+        // A valve/level-gauge stroke can look like "1" or "4" to both engines. A nearby tag
+        // alone is not evidence of a numeric readout. Require its actual row or value chamber.
+        let numeric_row = snapshot.iter().any(|other| {
+            let dy = ((other.rect.y + other.rect.h * 0.5) - cy).abs();
+            let h = reg.rect.h.max(other.rect.h);
+            let gap = other.rect.x - rx1;
+            (other.kind == Kind::Unit && dy <= h * 0.65 && (-0.003..=0.08).contains(&gap))
+                || (matches!(
+                    other.text.trim().to_uppercase().as_str(),
+                    "PV" | "OP" | "SP" | "SV" | "MV"
+                ) && dy <= h * 0.75
+                    && rx0 >= other.rect.x + other.rect.w
+                    && rx0 - (other.rect.x + other.rect.w) <= 0.12)
+        });
+        let center_x = (reg.rect.x + reg.rect.w * 0.5) * rgb.width() as f32;
+        let center_y = cy * rgb.height() as f32;
+        let in_value_pill = value_pills.iter().any(|&(x0, y0, x1, y1)| {
+            center_x > x0 as f32
+                && center_x < x1 as f32
+                && center_y > y0 as f32
+                && center_y < y1 as f32
+                && (y1 - y0) as f32 <= reg.rect.h * rgb.height() as f32 * 3.0
+        });
+        let anchor = snapshot
+            .iter()
+            .filter(|other| other.kind == Kind::Tag && other.confidence.unwrap_or(0.) >= 0.85)
+            .filter_map(|other| {
+                let dx = (other.rect.x + other.rect.w * 0.5 - center_x / rgb.width() as f32).abs();
+                let dy = (other.rect.y + other.rect.h * 0.5 - cy).abs();
+                (dx <= 0.16 && dy <= 0.14).then_some((dx * dx + dy * dy, other.rect.h))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        // A whole valve body "recognized" as a single 0/4 must not become a removal mask.
+        // Real readouts with unusually large fonts remain available for explicit review.
+        let oversized_integer = short_integer && anchor.is_some_and(|(_, h)| reg.rect.h > h * 2.2);
         let context_qualified = !in_top_chrome
             && !preceded_by_nav_or_header
             && !adjacent_to_pagination_arrow
-            && (near_unit || near_tag || near_indicator_cue);
+            && (near_unit || near_tag || near_indicator_cue)
+            && (!short_integer || numeric_row || in_value_pill)
+            && !oversized_integer;
         let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
         reg.remove = reg.numeric_only && reg.engines_agreed && context_qualified && conf_ok;
     }
@@ -2576,6 +2614,99 @@ pub fn recognize_manual_value_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matching_integer_strokes_near_a_tag_require_a_real_readout_row() {
+        let img = RgbImage::from_pixel(400, 200, image::Rgb([217, 217, 217]));
+        let mut dets = Vec::new();
+        for (text, rect) in [
+            (
+                "PT-201A",
+                BoxN {
+                    x: 0.5,
+                    y: 0.30,
+                    w: 0.18,
+                    h: 0.06,
+                },
+            ),
+            (
+                "4",
+                BoxN {
+                    x: 0.5,
+                    y: 0.5,
+                    w: 0.05,
+                    h: 0.1,
+                },
+            ),
+            (
+                "32",
+                BoxN {
+                    x: 0.20,
+                    y: 0.7,
+                    w: 0.06,
+                    h: 0.06,
+                },
+            ),
+            (
+                "DegC",
+                BoxN {
+                    x: 0.28,
+                    y: 0.7,
+                    w: 0.1,
+                    h: 0.06,
+                },
+            ),
+            (
+                "LV-302",
+                BoxN {
+                    x: 0.73,
+                    y: 0.50,
+                    w: 0.18,
+                    h: 0.04,
+                },
+            ),
+            (
+                "0",
+                BoxN {
+                    x: 0.74,
+                    y: 0.55,
+                    w: 0.07,
+                    h: 0.15,
+                },
+            ),
+            (
+                "%",
+                BoxN {
+                    x: 0.82,
+                    y: 0.55,
+                    w: 0.05,
+                    h: 0.15,
+                },
+            ),
+        ] {
+            for engine in [Engine::Paddle, Engine::Ocrs] {
+                dets.push(Detection {
+                    text: text.into(),
+                    rect,
+                    char_boxes: vec![],
+                    confidence: 0.99,
+                    engine,
+                });
+            }
+        }
+        let regions = fuse_detections(dets, &img);
+        assert!(
+            !regions.iter().find(|r| r.text == "4").unwrap().remove,
+            "A tag near a valve symbol must not authorize erasing its geometry"
+        );
+        assert!(
+            regions.iter().find(|r| r.text == "32").unwrap().remove,
+            "A genuine integer with an aligned engineering unit must remain removable"
+        );
+        assert!(
+            !regions.iter().find(|r| r.text == "0").unwrap().remove,
+            "An oversized valve-shaped integer must be reviewed even beside a percent sign"
+        );
+    }
 
     #[test]
     fn industrial_text_and_states_are_not_silently_erased() {
@@ -3250,7 +3381,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn validate_gas_dehydration_page_98() {
+    fn validate_gas_dehydration_page_93() {
         use crate::model::{Settings, Source};
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
             .map(PathBuf::from)
@@ -3258,14 +3389,14 @@ mod tests {
         if !pdf_path.is_file() {
             panic!("Missing PDF: {}", pdf_path.display());
         }
-        let out_dir = std::env::temp_dir().join(format!("hmi-page98-check-{}", std::process::id()));
+        let out_dir = std::env::temp_dir().join(format!("hmi-page93-check-{}", std::process::id()));
         std::fs::create_dir_all(&out_dir).unwrap();
 
         let source = Source::Pdf {
             path: pdf_path,
-            page: 97, // 1-based page 98
+            page: 92, // 1-based page 93
         };
-        let mut page = Page::new(0, "Page 98".into(), source.clone());
+        let mut page = Page::new(0, "Page 93".into(), source.clone());
         let thumb = ingest::load(&source, 1600).unwrap();
         let crop_box = ingest::largest_pdf_image_crop(&source)
             .ok()

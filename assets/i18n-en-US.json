@@ -78,7 +78,7 @@
   "Nitidez adaptativa de textos e linhas": "Adaptive text and line sharpening",
   "Detalhe": "Detail",
   "PDF em alta qualidade (até 600 DPI)": "High-quality PDF (up to 600 DPI)",
-  "Renderiza o PDF em maior resolução na exportação e reduz com Lanczos3. A grade de miniaturas continua leve.": "Renders the PDF at higher resolution on export and downsamples with Lanczos3. The thumbnail grid stays lightweight.",
+  "Renderiza o PDF em maior resolução na exportação e reduz com Lanczos3. A grade de miniaturas continua leve.": "Renders the PDF at higher resolution on export and downscales with Lanczos3. Thumbnail grid stays fast.",
   "Ajuste o detalhe e compare textos pequenos e linhas com o original.": "Adjust detail and compare small text and lines with the original.",
   "° inclinação": "° skew",
   "A qualidade depende da resolução original. Para preservar textos e linhas, use PNG sem perdas na exportação.": "Quality depends on the original resolution. Use lossless PNG on export to preserve text and lines.",
@@ -541,7 +541,6 @@
   "Suaviza granulação plana do fundo sem borrar linhas finas ou textos.": "Smooths flat background grain without blurring thin lines or texts.",
   "Reforça o contraste de traços e letras após o redimensionamento.": "Enhances stroke and text contrast after resizing.",
   "Intensidade do realce de nitidez (0 a 100)": "Sharpness enhancement strength (0 to 100)",
-  "Renderiza o PDF em maior resolução na exportação e reduz com Lanczos3. A grade de miniaturas continua leve.": "Renders the PDF at higher resolution on export and downscales with Lanczos3. Thumbnail grid stays fast.",
   "Ajuste manual fino de rotação em graus (-5° a +5°)": "Fine manual rotation adjustment in degrees (-5° to +5°)",
   "Exibe ou oculta as marcações coloridas de OCR sobre a imagem ORIGINAL.": "Shows or hides colored OCR overlays on the ORIGINAL image.",
   "Cada valor numérico confirmado pode ser incluído ou excluído individualmente antes da limpeza por pixel.": "Each confirmed numeric value can be included or excluded individually before pixel cleanup.",
@@ -684,5 +683,9 @@
   "Ajustes Avançados": "Advanced Settings",
   "O processamento em segundo plano foi interrompido e reiniciado.": "Background processing stopped unexpectedly and was restarted.",
   "Processamento cancelado. Resultados parciais foram mantidos.": "Processing cancelled. Partial results were kept.",
-  "Aguarde o término do processamento em andamento.": "Wait for the running processing to finish."
+  "Aguarde o término do processamento em andamento.": "Wait for the running processing to finish.",
+  "Prévia em alta definição, sem reduzir a tela antes da limpeza. OCR automático na primeira revisão da página.": "High-definition preview without downsampling before cleanup. OCR runs automatically on the first review of each page.",
+  "Reconhecendo valores e tags para aplicar a remoção…": "Recognizing values and tags before cleanup…",
+  "Atualizando prévia em alta definição…": "Updating high-definition preview…",
+  "{} valores marcados para remoção · {} candidatos para revisar": "{} values selected for removal · {} candidates to review"
 }

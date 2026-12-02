@@ -488,9 +488,55 @@ fn distance(a: [u8; 3], b: [u8; 3]) -> i32 {
         .unwrap()
 }
 
-fn region_is_removable(region: &crate::model::Region, settings: &Settings) -> bool {
+fn suspect_duplicate_unit(region: &crate::model::Region, page: &Page) -> bool {
+    if region.manual || region.kind != Kind::Unit {
+        return false;
+    }
+    let cy = region.rect.y + region.rect.h * 0.5;
+    let cx = region.rect.x + region.rect.w * 0.5;
+    let tag_height = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Tag && r.confidence.unwrap_or(0.) >= 0.85)
+        .filter_map(|r| {
+            let dx = r.rect.x + r.rect.w * 0.5 - cx;
+            let dy = r.rect.y + r.rect.h * 0.5 - cy;
+            (dx.abs() <= 0.16 && dy.abs() <= 0.14).then_some((dx * dx + dy * dy, r.rect.h))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    if tag_height.is_some_and(|(_, height)| region.rect.h > height * 2.2) {
+        return true;
+    }
+    let value = page
+        .regions
+        .iter()
+        .filter(|v| {
+            let gap = region.rect.x - v.rect.x - v.rect.w;
+            v.numeric_value()
+                && gap >= -0.003
+                && gap <= v.rect.h.max(region.rect.h) * 0.9
+                && (v.rect.y + v.rect.h * 0.5 - cy).abs() <= v.rect.h.max(region.rect.h) * 0.75
+        })
+        .min_by(|a, b| {
+            (region.rect.x - a.rect.x - a.rect.w).total_cmp(&(region.rect.x - b.rect.x - b.rect.w))
+        });
+    value.is_some_and(|v| {
+        page.regions.iter().any(|other| {
+            other.kind == Kind::Unit
+                && other.text == region.text
+                && other.rect.x >= v.rect.x + v.rect.w - 0.001
+                && other.rect.x < region.rect.x - 0.001
+                && (other.rect.y + other.rect.h * 0.5 - cy).abs()
+                    <= v.rect.h.max(other.rect.h) * 0.75
+        })
+    })
+}
+
+fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Settings) -> bool {
     (settings.remove_values && region.authorized_for_removal())
-        || (settings.remove_units && region.kind == Kind::Unit)
+        || (settings.remove_units
+            && region.kind == Kind::Unit
+            && !suspect_duplicate_unit(region, page))
         || (settings.remove_dynamic_status && region.kind == Kind::Status && region.remove)
 }
 
@@ -532,8 +578,18 @@ fn is_canvas_valve_percent_unit(
             && v.authorized_for_removal()
             && v.remove
             && (v.rect.y + v.rect.h * 0.5 - ucy).abs() <= unit_reg.rect.h.max(v.rect.h) * 0.75
-            && ux0 - (v.rect.x + v.rect.w) <= unit_reg.rect.h.max(v.rect.h) * 0.9
+            && ux0 - (v.rect.x + v.rect.w) <= v.rect.h * 0.9
             && ux0 >= v.rect.x + v.rect.w * 0.4
+            && unit_reg.rect.h <= v.rect.h * 1.65
+            // A second '%' farther right can be a valve actuator misread by OCR.
+            // Never jump over the real unit immediately adjacent to the number.
+            && !page.regions.iter().any(|other| {
+                other.kind == Kind::Unit
+                    && other.rect.x > v.rect.x + v.rect.w - 0.001
+                    && other.rect.x < ux0 - 0.001
+                    && (other.rect.y + other.rect.h * 0.5 - ucy).abs()
+                        <= v.rect.h.max(other.rect.h) * 0.75
+            })
     });
     if !has_removed_num {
         return false;
@@ -618,6 +674,16 @@ fn is_canvas_valve_percent_unit(
 }
 
 pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbImage {
+    clean_with_trace(original, page, settings, |_, _| {})
+}
+
+/// Optional local evidence for diagnosing the exact stage that changes a source pixel.
+pub(crate) fn clean_with_trace(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
+    mut trace: impl FnMut(&str, &RgbImage),
+) -> RgbImage {
     let mut img = crop(original, page.crop).to_rgb8();
 
     if settings.trim_system_chrome {
@@ -680,7 +746,9 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
         .iter()
         .enumerate()
         .filter(|(idx, r)| {
-            r.kind == Kind::Unit && !settings.remove_units && !canvas_valve_pct[*idx]
+            r.kind == Kind::Unit
+                && (!settings.remove_units || suspect_duplicate_unit(r, page))
+                && !canvas_valve_pct[*idx]
         })
         .map(|(_, r)| r.rect.local(page.crop))
         .collect();
@@ -688,7 +756,7 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
     // Step 1: Pixel-accurate ink removal and local indicator background infill
     // BEFORE colored border cleanup, monochrome conversion, or global background transfer.
     for (idx, region) in page.regions.iter().enumerate() {
-        let remove_this = region_is_removable(region, settings) || canvas_valve_pct[idx];
+        let remove_this = region_is_removable(region, page, settings) || canvas_valve_pct[idx];
         if !remove_this {
             continue;
         }
@@ -721,16 +789,19 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
         }
     }
 
+    trace("numeric-masks", &img);
     if settings.remove_colored_borders {
         crate::experion_theme::remove_colored_borders(&mut img, page, settings);
     }
 
+    trace("colored-borders", &img);
     if settings.remove_dynamic_status {
         crate::experion_theme::remove_warning_triangles(&mut img, page);
         crate::experion_theme::neutralize_red_active_states(&mut img, page);
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
     }
 
+    trace("dynamic-status", &img);
     if settings.remove_values || settings.remove_dynamic_status {
         clean_faceplate_residuals(
             &mut img,
@@ -742,6 +813,7 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
         );
         // Pipeline stage [Area Filter]: remove orphan specks (< 12 px) via connected-component
         // labelling around newly-cleaned OCR regions while preserving dashed lines & borders.
+        trace("faceplate-residuals", &img);
         apply_area_filter(
             &mut img,
             page,
@@ -752,6 +824,7 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
         );
     }
 
+    trace("area-filter", &img);
     if settings.clean_experion_controls {
         crate::experion_theme::clean_experion_top_right_controls(&mut img, page);
     }
@@ -1104,11 +1177,19 @@ fn mark_long_lines(
     let ext_y0 = sy0.saturating_sub((core_h * 2).max(16));
     let ext_y1 = (sy1 + (core_h * 2).max(16)).min(h);
     let min_vline = ((core_h as f32 * 1.45).round() as usize).max(18);
+    // A one-row gap between a heading and its value must not join their glyphs into a
+    // protected "pipe". Sample actual ink here, not color transitions across that gap.
+    let vertical_ink = |x: usize, y: usize| {
+        color_dist_f(
+            img.get_pixel(x as u32, y as u32).0,
+            bg_plane.eval(x as f32, y as f32),
+        ) >= ink_thresh * 0.72
+    };
 
     for x in sx0..sx1 {
         let mut y = ext_y0;
         while y < ext_y1 {
-            if !is_line_stroke(x, y) {
+            if !vertical_ink(x, y) {
                 y += 1;
                 continue;
             }
@@ -1117,12 +1198,12 @@ fn mark_long_lines(
             let mut gap = 0usize;
             let mut j = y + 1;
             while j < ext_y1 {
-                if is_line_stroke(x, j) {
+                if vertical_ink(x, j) {
                     r1 = j + 1;
                     gap = 0;
                 } else {
                     gap += 1;
-                    if gap > 1 {
+                    if gap > 0 {
                         break;
                     }
                 }
@@ -1437,9 +1518,25 @@ fn remove_ink_with_protection(
             let p = img.get_pixel((sx0 + lx) as u32, (sy0 + ly) as u32).0;
             let d = color_dist_f(p, bg_plane.eval((sx0 + lx) as f32, (sy0 + ly) as f32));
             delta_grid[idx] = d;
-            cand[idx] =
-                d >= ink_thresh && !line_protected[idx] && !hard_mask[idx] && !soft_mask[idx];
         }
+    }
+
+    // Seed from character ink, not from the lower-contrast transition between a bright
+    // readout and the surrounding gray canvas. Otherwise an oversized OCR box becomes
+    // an opaque rectangular patch. AA is recovered locally from these seeds below.
+    let mut peak = ink_thresh;
+    for gy in cy0..cy1 {
+        for gx in cx0..cx1 {
+            let i = (gy - sy0) * sw + gx - sx0;
+            if !hard_mask[i] && !soft_mask[i] && !line_protected[i] {
+                peak = peak.max(delta_grid[i]);
+            }
+        }
+    }
+    let seed_thresh = (peak * 0.45).max(ink_thresh);
+    for i in 0..cand.len() {
+        cand[i] =
+            delta_grid[i] >= seed_thresh && !line_protected[i] && !hard_mask[i] && !soft_mask[i];
     }
 
     // Extract 8-connected components of high-contrast candidate ink pixels.
@@ -2274,7 +2371,10 @@ fn clean_faceplate_residuals(
     let mut visited_right = vec![false; w * h];
 
     for (idx, reg) in page.regions.iter().enumerate() {
-        if reg.kind != Kind::Unit || canvas_valve_pct.get(idx).copied().unwrap_or(false) {
+        if reg.kind != Kind::Unit
+            || suspect_duplicate_unit(reg, page)
+            || canvas_valve_pct.get(idx).copied().unwrap_or(false)
+        {
             continue;
         }
         let ur = reg.rect.local(page.crop);
@@ -2415,7 +2515,11 @@ fn clean_faceplate_residuals(
                             continue;
                         }
                         let p = img.get_pixel(gx as u32, gy as u32).0;
-                        if color_dist(p, faceplate_bg) >= 22.0 {
+                        // A darker canvas next to an oversized unit box is a surface,
+                        // not residual text. Seed only from actual dark character ink.
+                        if luma(p).saturating_add(40) < luma(faceplate_bg)
+                            && color_dist(p, faceplate_bg) >= 22.0
+                        {
                             mask[ly * sw + lx] = true;
                         }
                     }
@@ -2465,7 +2569,16 @@ fn clean_faceplate_residuals(
                         let max_cw = (uh * 3).max(30);
                         let max_ch = uh + 6;
                         let max_area = (uh * uh * 2).max(260);
-                        if cw <= max_cw && ch <= max_ch && pts.len() <= max_area {
+                        // A frame or signal line clipped by this search window is not
+                        // an orphan glyph. It must never be repainted as faceplate fill.
+                        let touches_edge = bx0 == 0 || by0 == 0 || bx1 + 1 == sw || by1 + 1 == sh;
+                        let thin_line = (cw >= uh * 2 && ch <= 4) || (ch >= uh && cw <= 2);
+                        if !touches_edge
+                            && !thin_line
+                            && cw <= max_cw
+                            && ch <= max_ch
+                            && pts.len() <= max_area
+                        {
                             for &(px, py) in &pts {
                                 clear_mask[py * sw + px] = true;
                             }
@@ -3470,7 +3583,7 @@ pub fn apply_area_filter(
     }
 
     for (idx, reg) in page.regions.iter().enumerate() {
-        let rm = region_is_removable(reg, settings)
+        let rm = region_is_removable(reg, page, settings)
             || canvas_valve_pct.get(idx).copied().unwrap_or(false);
         if !rm {
             continue;
@@ -3934,6 +4047,123 @@ pub fn fit(img: &RgbImage, size: (u32, u32), bg: [u8; 3], settings: &Settings) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canvas_percent_cleanup_does_not_jump_past_the_real_unit_into_a_valve() {
+        let img = RgbImage::from_pixel(800, 600, Rgb([192; 3]));
+        let mut page = Page::new(0, "valve".into(), Source::Image("fixture".into()));
+        for (kind, text, x, y, w, h) in [
+            (Kind::Tag, "TV-2200-09", 0.17785, 0.45718, 0.03125, 0.01194),
+            (Kind::Value, "40", 0.16129, 0.47707, 0.00625, 0.01370),
+            (Kind::Unit, "%", 0.16785, 0.47707, 0.00750, 0.01370),
+            (Kind::Unit, "%", 0.18223, 0.47221, 0.00875, 0.02387),
+        ] {
+            page.regions.push(Region {
+                manual: false,
+                remove: kind == Kind::Value,
+                numeric_only: kind == Kind::Value,
+                number_bbox: None,
+                confidence: Some(0.99),
+                engines_agreed: true,
+                kind,
+                text: text.into(),
+                rect: BoxN { x, y, w, h },
+            });
+        }
+        assert!(is_canvas_valve_percent_unit(&page.regions[2], &page, &img));
+        assert!(!is_canvas_valve_percent_unit(&page.regions[3], &page, &img));
+        let settings = Settings {
+            remove_units: true,
+            ..Settings::default()
+        };
+        assert!(region_is_removable(&page.regions[2], &page, &settings));
+        assert!(!region_is_removable(&page.regions[3], &page, &settings));
+        let mut oversized = page.regions[3].clone();
+        oversized.rect.x = 0.20;
+        oversized.rect.h = 0.04;
+        assert!(suspect_duplicate_unit(&oversized, &page));
+    }
+    #[test]
+    fn oversized_numeric_box_does_not_paint_over_indicator_or_canvas() {
+        let mut img = RgbImage::from_pixel(400, 160, Rgb([192, 192, 192]));
+        for y in 70..96 {
+            for x in 100..240 {
+                img.put_pixel(x, y, Rgb([220, 220, 220]));
+            }
+        }
+        for x in 100..240 {
+            img.put_pixel(x, 70, Rgb([127, 127, 127]));
+            img.put_pixel(x, 95, Rgb([127, 127, 127]));
+        }
+        for y in 75..90 {
+            for x in 145..157 {
+                if !(148..154).contains(&x) || !(78..87).contains(&y) {
+                    img.put_pixel(x, y, Rgb([24, 24, 24]));
+                }
+            }
+        }
+        let rect = BoxN {
+            x: 140. / 400.,
+            y: 60. / 160.,
+            w: 30. / 400.,
+            h: 45. / 160.,
+        };
+        remove_ink_with_protection(&mut img, rect, &[], &[]);
+        assert_eq!(
+            img.get_pixel(150, 64).0,
+            [192, 192, 192],
+            "Outer canvas became a bright patch"
+        );
+        assert_eq!(
+            img.get_pixel(150, 70).0,
+            [127, 127, 127],
+            "Indicator frame was erased"
+        );
+        assert_eq!(
+            img.get_pixel(146, 82).0,
+            [220, 220, 220],
+            "Numeric ink was not removed"
+        );
+    }
+    #[test]
+    fn aligned_heading_and_number_do_not_leave_false_vertical_pipe_strokes() {
+        let mut img = RgbImage::from_pixel(400, 160, Rgb([217, 217, 217]));
+        // Heading stem, then a one-pixel blank row, then a numeric zero on the same columns.
+        for y in 40..69 {
+            for x in 110..113 {
+                img.put_pixel(x, y, Rgb([24, 24, 24]));
+            }
+        }
+        for y in 70..90 {
+            for x in 110..123 {
+                if !(113..120).contains(&x) || !(73..87).contains(&y) {
+                    img.put_pixel(x, y, Rgb([24, 24, 24]));
+                }
+            }
+        }
+        let number = BoxN {
+            x: 0.25,
+            y: 70. / 160.,
+            w: 0.15,
+            h: 20. / 160.,
+        };
+        let heading = BoxN {
+            x: 0.25,
+            y: 40. / 160.,
+            w: 0.15,
+            h: 29. / 160.,
+        };
+        remove_ink_with_protection(&mut img, number, &[heading], &[]);
+        for y in 70..90 {
+            for x in 110..123 {
+                assert_eq!(
+                    img.get_pixel(x, y).0,
+                    [217, 217, 217],
+                    "Digit residue at {x},{y}"
+                );
+            }
+        }
+        assert_eq!(img.get_pixel(111, 50).0, [24, 24, 24]);
+    }
     use crate::model::{Region, Source};
     #[test]
     fn background_transfer_preserves_faint_gray_lines() {
@@ -5007,6 +5237,17 @@ mod tests {
             }
         }
         // Stray ".." dark fragments left of unit at x=96..102, y=58..61
+        // Canvas exposed beside an irregular/oversized OCR readout must not be painted
+        // with the brighter faceplate background during residual cleanup.
+        for y in 46..65 {
+            for x in 78..91 {
+                img.put_pixel(x, y, Rgb([192, 192, 192]));
+            }
+        }
+        // A thin frame fragment reaching the search window edge is protected geometry.
+        for x in 41..90 {
+            img.put_pixel(x, 44, Rgb([130, 130, 130]));
+        }
         for y in 58..61 {
             for x in [96, 97, 100, 101] {
                 img.put_pixel(x, y, Rgb([20, 20, 20]));
@@ -5111,6 +5352,8 @@ mod tests {
         assert_eq!(img.get_pixel(196, 55).0, [221, 221, 221]);
         assert_eq!(img.get_pixel(220, 56).0, [192, 192, 192]);
         assert_eq!(img.get_pixel(111, 85).0, [192, 192, 192]);
+        assert_eq!(img.get_pixel(84, 55).0, [192, 192, 192]);
+        assert_eq!(img.get_pixel(80, 44).0, [130, 130, 130]);
         // Protected DAY, unit MMSCFD, and dashed signal line preserved
         assert_eq!(img.get_pixel(58, 55).0, [45, 45, 45]);
         assert_eq!(img.get_pixel(150, 55).0, [18, 18, 18]);

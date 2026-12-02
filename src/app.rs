@@ -830,12 +830,25 @@ impl App {
                     }
                     match result {
                         Ok(crate::worker::PreviewImages {
+                            analyzed_page,
                             original: a,
                             normalized: b,
                             warning,
                             qa_gate,
                             filters_applied,
                         }) => {
+                            // OCR and its pixels belong to this exact revision. Apply both together;
+                            // an independent Updated message would invalidate and discard the image.
+                            if let Some(page) = analyzed_page {
+                                if let Some(current) =
+                                    self.focus.and_then(|i| self.pages.get_mut(i))
+                                {
+                                    if current.id == page.id && current.source == page.source {
+                                        *current = *page;
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
                             if let Some(i) = self.focus {
                                 self.comparison_original = Some(texture(
                                     ctx,
@@ -1168,7 +1181,13 @@ impl App {
                     ui.add_sized(
                         [(ui.available_width() - actions_width).max(40.), 20.],
                         egui::Label::new(
-                            RichText::new(tr(&self.notice)).small().color(notice_color),
+                            RichText::new(tr(if self.preview_inflight {
+                                if self.step == 2 && self.focus.is_some_and(|i| !self.pages[i].analyzed) {
+                                    "Reconhecendo valores e tags para aplicar a remoção…"
+                                } else {
+                                    "Atualizando prévia em alta definição…"
+                                }
+                            } else { &self.notice })).small().color(notice_color),
                         )
                         .truncate(),
                     );
@@ -2506,6 +2525,30 @@ impl App {
             if rm_unit_resp.changed() || rm_val_resp.changed() {
                 self.settings.keep_units = !self.settings.remove_units;
             }
+            if let Some(page) = self
+                .focus
+                .and_then(|i| self.pages.get(i))
+                .filter(|p| p.analyzed)
+            {
+                let selected = page
+                    .regions
+                    .iter()
+                    .filter(|r| r.authorized_for_removal())
+                    .count();
+                let pending = page
+                    .regions
+                    .iter()
+                    .filter(|r| r.numeric_value() && !r.remove)
+                    .count();
+                ui.label(
+                    RichText::new(tr(format!(
+                        "{} valores marcados para remoção · {} candidatos para revisar",
+                        selected, pending
+                    )))
+                    .small()
+                    .color(palette().muted),
+                );
+            }
             ui.add_space(4.);
             ui_kit::section_heading_tip(
                 ui,
@@ -2703,7 +2746,7 @@ impl App {
                 });
             ui.label(
                 RichText::new(tr(
-                    "Preview em proxy (~1000 px) com resposta rápida; renderização em resolução cheia na exportação.",
+                    "Prévia em alta definição, sem reduzir a tela antes da limpeza. OCR automático na primeira revisão da página.",
                 ))
                 .small()
                 .color(palette().muted),
@@ -3535,7 +3578,12 @@ fn texture(ctx: &egui::Context, name: &str, img: image::DynamicImage) -> Texture
             [img.width() as usize, img.height() as usize],
             img.as_raw(),
         ),
-        egui::TextureOptions::LINEAR,
+        // Fit smoothly, but inspect magnified source pixels without bilinear blur.
+        egui::TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            minification: egui::TextureFilter::Linear,
+            ..egui::TextureOptions::default()
+        },
     )
 }
 fn fit_size(available: Vec2, image: Vec2) -> Vec2 {

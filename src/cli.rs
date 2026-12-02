@@ -9,8 +9,14 @@ use std::path::PathBuf;
 )]
 pub struct Cli {
     /// Run offline acceptance checks without opening the GUI; requires a new directory.
-    #[arg(long, conflicts_with_all = ["files", "session", "step", "ui_smoke", "screenshot"])]
+    #[arg(long, conflicts_with_all = ["files", "session", "step", "ui_smoke", "screenshot", "inspect", "page"])]
     pub self_test: Option<PathBuf>,
+    /// Inspect one real source page through the GUI's OCR and full-detail preview pipeline.
+    #[arg(long, requires = "files", conflicts_with_all = ["session", "step", "ui_smoke", "screenshot"])]
+    pub inspect: Option<PathBuf>,
+    /// One-based page number used with --inspect (defaults to 1).
+    #[arg(long, requires = "inspect", value_parser = clap::value_parser!(u16).range(1..))]
+    pub page: Option<u16>,
     /// Input files opened in the graphical workflow.
     pub files: Vec<PathBuf>,
     #[arg(long)]

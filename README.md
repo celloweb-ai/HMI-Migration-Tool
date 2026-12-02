@@ -1,6 +1,6 @@
 # HMI MIgration Tool
 
-Aplicativo desktop Rust para Windows 10/11 x64 que prepara fundos de telas industriais para o PI Vision. Importa PDF, imagens e imagens incorporadas em DOCX; permite recortar, reconhecer tags, limpar valores dinâmicos e exportar JPG/PNG com inventário TXT/XLSX em um ZIP. Versão atual: **3.0.1**.
+Aplicativo desktop Rust para Windows 10/11 x64 que prepara fundos de telas industriais para o PI Vision. Importa PDF, imagens e imagens incorporadas em DOCX; permite recortar, reconhecer tags, limpar valores dinâmicos e exportar JPG/PNG com inventário TXT/XLSX em um ZIP. Versão atual: **3.0.2**.
 
 O aplicativo distribuído funciona offline, sem Python, Word ou Acrobat. PDFium, Paddle PP-OCRv5, OCRS/RTen e ONNX Runtime acompanham o pacote. Não há conexão com PI Server ou ambiente OT.
 
@@ -10,7 +10,7 @@ Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Preserve `pdfium.dll
 
 1. **Selecionar telas:** importe documentos/imagens e marque as telas desejadas. Documentos começam sem páginas selecionadas.
 2. **Delimitar display:** detecte ou ajuste o recorte e confira os valores marcados para remoção.
-3. **Configurar e revisar:** execute o OCR do lote e confira tags, valores, unidades e filtros. Use dois painéis ou Comparação para avaliar a imagem normalizada.
+3. **Configurar e revisar:** a página aberta é analisada automaticamente. Para processar todas as selecionadas, use o OCR do lote. Confira tags, valores, unidades e filtros. Use dois painéis ou Comparação para avaliar a imagem normalizada.
 4. **Exportar ZIP:** escolha resolução/formato e selecione o lote. O resultado distingue telas exportadas e falhas; arquivos existentes são preservados.
 
 Saídas: JPG/PNG, inventários TXT/XLSX opcionais, `manifest.json` com parâmetros/regiões/avisos e instruções de importação. Resoluções: Full HD, QHD, 4K, 8K, PI Vision (3072×1806) e Experion (3702×1940). A saída é raster; não há exportação SVG, aprovação formal por elemento, lista mestra ou configuração `project.toml` nesta versão.
@@ -27,16 +27,18 @@ Rust **1.99.1**, Python **3.11+** somente para provisionamento/empacotamento, Wi
 python tools/fetch_assets.py
 python tools/fetch_assets.py --offline
 .\tools\build.ps1
-.\target\release\hmi-migration-tool.exe --self-test evidence\verified-3.0.1
-.\target\release\hmi-migration-tool.exe --ui-smoke evidence\interface-final-3.0.1
+.\target\release\hmi-migration-tool.exe --self-test evidence\verified-3.0.2
+.\target\release\hmi-migration-tool.exe --ui-smoke evidence\interface-final-3.0.2
 python tools/package.py
 ```
 
 Use uma pasta nova em cada autoteste. `--self-test` carrega os dois runtimes OCR, analisa a demonstração e um PDF sintético, exporta um lote e verifica PNG/TXT/XLSX/manifesto, bloqueio de áreas genéricas, cancelamento e preservação de ZIP existente. Os cinco testes opcionais de PDFs reais dependem de arquivos locais e não são executados no CI.
 
+`--inspect <pasta-nova> --page 93 <arquivo.pdf>` verifica uma página real, grava as imagens com remoção ligada/desligada e um relatório local. Também aceita uma sessão `.pivision` como entrada. Os documentos e as evidências do cliente permanecem fora do Git e dos pacotes distribuídos.
+
 `--ui-smoke` captura 20 estados reais em ambos os idiomas/temas sem salvar preferências. `--session`, `--step 0..3` e `--screenshot` também estão disponíveis; consulte `--help`. `HMI_MIGRATION_CACHE_DIR` permite isolar o cache; `PIVISION_CACHE_DIR` continua aceito para compatibilidade.
 
-`tools/package.py` compila os fontes atuais antes de empacotar, verifica os hashes dos modelos, reúne licenças/DLLs e executa o autoteste sobre o executável portátil. Confere dependências PE e gera `release/HMI_Migration_Tool_3.0.1_Windows_x64_Portatil.zip` com `self-test.json` e `SHA256SUMS.txt`. Modelos, caches, evidências e pacotes gerados ficam fora do Git. O manifesto de downloads está versionado em `runtime/asset-manifest.json`; os downloads acontecem somente no preparo, nunca no app distribuído.
+`tools/package.py` compila os fontes atuais antes de empacotar, verifica os hashes dos modelos, reúne licenças/DLLs e executa o autoteste sobre o executável portátil. Confere dependências PE e gera `release/HMI_Migration_Tool_3.0.2_Windows_x64_Portatil.zip` com `self-test.json` e `SHA256SUMS.txt`. Modelos, caches, evidências e pacotes gerados ficam fora do Git. O manifesto de downloads está versionado em `runtime/asset-manifest.json`; os downloads acontecem somente no preparo, nunca no app distribuído.
 
 O CI Windows executa provisionamento, formatação, Clippy, testes, auditoria de dependências/licenças, build, empacotamento e aceitação do executável portátil.
 

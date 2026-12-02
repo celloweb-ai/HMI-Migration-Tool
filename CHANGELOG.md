@@ -1,3 +1,12 @@
+# 3.0.2 — Qualidade da revisão e remoção automática
+
+- Preserva a resolução da origem durante a limpeza da prévia, com carregamento até 4096 px.
+- Executa OCR automaticamente na primeira revisão de cada página e aplica regiões e imagem na mesma revisão.
+- Evita interpretar traços de válvulas como inteiros e gerar manchas claras a partir do fundo dos indicadores.
+- Corrige a proteção de linhas para não preservar restos de dígitos alinhados a um rótulo.
+- Atualiza a versão do pipeline: sessões anteriores refazem o OCR e preservam decisões manuais.
+- Adiciona inspeção local de páginas reais para verificar o controle de remoção e registrar evidências.
+
 # 3.0.1 — HMI MIgration Tool
 
 - Renomeia aplicativo, executáveis, pacotes, cabeçalho e manifestos.

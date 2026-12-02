@@ -13,6 +13,7 @@ mod numeric;
 mod ocr;
 mod preferences;
 mod processing;
+mod quality;
 mod self_test;
 mod ui_kit;
 mod viewer;
@@ -21,6 +22,13 @@ mod worker;
 fn main() -> anyhow::Result<()> {
     use clap::Parser;
     let cli = cli::Cli::parse();
+    if let Some(directory) = cli.inspect {
+        anyhow::ensure!(
+            cli.files.len() == 1,
+            "Informe um único arquivo para inspeção"
+        );
+        return quality::inspect(&cli.files[0], cli.page.unwrap_or(1), &directory);
+    }
     if let Some(directory) = cli.self_test {
         return self_test::run(&directory);
     }
