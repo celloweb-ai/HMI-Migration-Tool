@@ -246,10 +246,10 @@ pub fn clean_popup_chrome(img: &mut RgbImage) {
 }
 
 /// Optionally trim dark/saturated HMI system header banner or bottom navigation strip.
-pub fn trim_system_banners(img: &RgbImage) -> RgbImage {
+fn system_banner_bounds(img: &RgbImage) -> (u32, u32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 100 || h < 120 {
-        return img.clone();
+        return (0, img.height());
     }
     let row_stats = |y: usize| -> (u8, u8) {
         let mut lum_sum = 0u32;
@@ -294,9 +294,9 @@ pub fn trim_system_banners(img: &RgbImage) -> RgbImage {
     }
 
     if y0 == 0 && y1 == h {
-        return img.clone();
+        return (0, img.height());
     }
-    imageops::crop_imm(img, 0, y0 as u32, w as u32, (y1 - y0).max(1) as u32).to_image()
+    (y0 as u32, y1.max(y0 + 1) as u32)
 }
 
 /// Detect the Y row where Experion Station top chrome (tabs, title banner, toolbar, pagination
@@ -367,23 +367,31 @@ pub fn detect_experion_chrome_top(img: &RgbImage) -> usize {
 
 /// Automatically crop the Experion Station top chrome (`title/tabs/toolbar/pagination`) and
 /// clean up residual 1–3 px white/black edge borders along bottom, left, and right margins.
+#[cfg(test)]
 pub fn trim_experion_station_chrome(img: &RgbImage) -> RgbImage {
+    let (x, y, w, h) = station_chrome_bounds(img);
+    imageops::crop_imm(img, x, y, w, h).to_image()
+}
+
+/// Exact source-pixel rectangle shared by both comparison layers.
+pub(crate) fn station_chrome_bounds(img: &RgbImage) -> (u32, u32, u32, u32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 100 || h < 120 {
-        return img.clone();
+        return (0, 0, img.width(), img.height());
     }
     let y0 = detect_experion_chrome_top(img);
-    let base = if y0 > 0 && y0 + 80 < h {
-        imageops::crop_imm(img, 0, y0 as u32, w as u32, (h - y0) as u32).to_image()
+    let (base_top, base_bottom) = if y0 > 0 && y0 + 80 < h {
+        (y0 as u32, h as u32)
     } else if h >= 900 {
-        trim_system_banners(img)
+        system_banner_bounds(img)
     } else {
-        img.clone()
+        (0, h as u32)
     };
+    let base = imageops::crop_imm(img, 0, base_top, w as u32, base_bottom - base_top).to_image();
 
     let (bw, bh) = (base.width() as usize, base.height() as usize);
     if bw < 32 || bh < 32 {
-        return base;
+        return (0, base_top, base.width(), base.height());
     }
     let is_edge_artifact = |p: [u8; 3]| -> bool {
         let s = sat(p);
@@ -443,16 +451,14 @@ pub fn trim_experion_station_chrome(img: &RgbImage) -> RgbImage {
     }
 
     if top == 0 && bot == bh && left == 0 && right == bw {
-        return base;
+        return (0, base_top, base.width(), base.height());
     }
-    imageops::crop_imm(
-        &base,
+    (
         left as u32,
-        top as u32,
+        base_top + top as u32,
         (right - left) as u32,
         (bot - top) as u32,
     )
-    .to_image()
 }
 
 fn hue_bucket(p: [u8; 3]) -> u8 {
@@ -1602,20 +1608,51 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                     break;
                 }
             }
-            let scan_x0 = wall_x0.saturating_sub(18);
+            let scan_x0 = wall_x0.saturating_sub(26);
             let scan_x1 = wall_x0;
             if scan_x1 > scan_x0 {
                 let sw_p = scan_x1 - scan_x0;
-                let sh_p = gy1 - gy0 + 1;
+                let pointer_y0 = gy0.saturating_sub(3);
+                let pointer_y1 = (gy1 + 3).min(h - 1);
+                let sh_p = pointer_y1 - pointer_y0 + 1;
+                // A level pointer can touch a vessel's horizontal wall. Separate that
+                // long thin wall before finding the pointer, and preserve its AA fringe.
+                let line_x0 = wall_x0.saturating_sub(42);
+                let line_span = wall_x0.saturating_sub(line_x0).max(1);
+                let mut static_rows = vec![false; sh_p];
+                for y in pointer_y0..=pointer_y1 {
+                    let hits = (line_x0..wall_x0)
+                        .filter(|&x| luma(src.get_pixel(x as u32, y as u32).0) <= 145)
+                        .count();
+                    if hits * 100 >= line_span * 85 {
+                        for yy in y.saturating_sub(2).max(pointer_y0)..=(y + 2).min(pointer_y1) {
+                            // Preserve only rows where the wall continues beyond the
+                            // pointer, not blank rows occupied by the pointer itself.
+                            let reference = line_x0..scan_x0;
+                            let count = reference.len().max(1);
+                            let wall_pixels = reference
+                                .filter(|&x| {
+                                    luma(src.get_pixel(x as u32, yy as u32).0)
+                                        < luma(vessel_bg).saturating_sub(8)
+                                })
+                                .count();
+                            if wall_pixels * 100 >= count * 85 {
+                                static_rows[yy - pointer_y0] = true;
+                            }
+                        }
+                    }
+                }
                 let mut p_vis = vec![false; sw_p * sh_p];
                 let mut pq: VecDeque<(usize, usize)> = VecDeque::new();
                 for py in 0..sh_p {
                     for px in 0..sw_p {
                         let pi = py * sw_p + px;
-                        if p_vis[pi] {
+                        if p_vis[pi] || static_rows[py] {
                             continue;
                         }
-                        let p = src.get_pixel((scan_x0 + px) as u32, (gy0 + py) as u32).0;
+                        let p = src
+                            .get_pixel((scan_x0 + px) as u32, (pointer_y0 + py) as u32)
+                            .0;
                         if luma(p) > 80 || sat(p) > 20 {
                             continue;
                         }
@@ -1648,9 +1685,12 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                                         let ux = nx as usize;
                                         let uy = ny as usize;
                                         let ni = uy * sw_p + ux;
-                                        if !p_vis[ni] {
+                                        if !p_vis[ni] && !static_rows[uy] {
                                             let np = src
-                                                .get_pixel((scan_x0 + ux) as u32, (gy0 + uy) as u32)
+                                                .get_pixel(
+                                                    (scan_x0 + ux) as u32,
+                                                    (pointer_y0 + uy) as u32,
+                                                )
                                                 .0;
                                             if luma(np) <= 80 && sat(np) <= 20 {
                                                 p_vis[ni] = true;
@@ -1663,11 +1703,17 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                         }
                         let pw_c = pmaxx - pminx + 1;
                         let ph_c = pmaxy - pminy + 1;
-                        if (5..=26).contains(&ph_c) && (4..=20).contains(&pw_c) && cpts.len() >= 20
+                        if (5..=26).contains(&ph_c)
+                            && (4..=20).contains(&pw_c)
+                            && cpts.len() >= 20
+                            && pminx > 0
+                            && pmaxx + 2 >= sw_p
+                            && cpts.len() * 100 >= pw_c * ph_c * 30
+                            && pw_c * 100 >= ph_c * 80
                         {
                             for &(cx, cy) in &cpts {
-                                for dy in -1i32..=1 {
-                                    for dx in -1i32..=1 {
+                                for dy in -3i32..=3 {
+                                    for dx in -3i32..=3 {
                                         let nx = cx as i32 + dx;
                                         let ny = cy as i32 + dy;
                                         if nx >= 0
@@ -1676,9 +1722,9 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                                             && (ny as usize) < sh_p
                                         {
                                             let ux = scan_x0 + nx as usize;
-                                            let uy = gy0 + ny as usize;
+                                            let uy = pointer_y0 + ny as usize;
                                             let p = src.get_pixel(ux as u32, uy as u32).0;
-                                            if luma(p) <= 170 {
+                                            if !static_rows[ny as usize] && luma(p) <= 190 {
                                                 img.put_pixel(ux as u32, uy as u32, Rgb(vessel_bg));
                                             }
                                         }
@@ -1707,7 +1753,7 @@ pub struct QaGateReport {
 
 /// Validate normalized output dimensions, residual saturated pixels (red/yellow/cyan), and
 /// absence of Experion Station top chrome.
-pub fn run_qa_gate(img: &RgbImage, expected_size: (u32, u32)) -> QaGateReport {
+pub fn run_qa_gate(img: &RgbImage, expected_size: (u32, u32), title_height: u32) -> QaGateReport {
     let dimensions = img.dimensions();
     let mut red_pixels = 0usize;
     let mut yellow_pixels = 0usize;
@@ -1724,7 +1770,21 @@ pub fn run_qa_gate(img: &RgbImage, expected_size: (u32, u32)) -> QaGateReport {
         }
     }
 
-    let experion_chrome_detected = detect_experion_chrome_top(img) > 0;
+    // Geometry identifies the intentionally retained process title. Inspect the canvas
+    // below it for leftover navigation chrome while checking colors on the whole image.
+    let experion_chrome_detected = if title_height > 0 && title_height < img.height() {
+        let canvas = imageops::crop_imm(
+            img,
+            0,
+            title_height,
+            img.width(),
+            img.height() - title_height,
+        )
+        .to_image();
+        detect_experion_chrome_top(&canvas) > 0
+    } else {
+        detect_experion_chrome_top(img) > 0
+    };
     let mut reasons = Vec::new();
     if dimensions != expected_size {
         reasons.push(format!(
@@ -2444,7 +2504,7 @@ mod tests {
         let fringe = img.get_pixel(25, 19).0;
         assert_eq!(fringe[0], fringe[1]);
         assert_eq!(fringe[1], fringe[2]);
-        let qa = run_qa_gate(&img, (100, 80));
+        let qa = run_qa_gate(&img, (100, 80), 0);
         assert_eq!(qa.red_pixels, 0);
     }
 
@@ -2470,10 +2530,15 @@ mod tests {
             img.put_pixel(x, 60, Rgb([45, 45, 45]));
         }
         // Dynamic black pointer `▸` at y=104..=114, x=59..69
-        for y in 104..=114 {
+        for y in 110..=120 {
             for x in 59..70 {
                 img.put_pixel(x, y, Rgb([20, 20, 20]));
             }
+        }
+        // Two-pixel antialiasing fringe must not remain as a blurred pointer ghost.
+        for x in 59..70 {
+            img.put_pixel(x, 121, Rgb([150; 3]));
+            img.put_pixel(x, 122, Rgb([180; 3]));
         }
         // Gauge 2: mostly filled (only 32px bright top out of 120px tall), x=115..=125, y=20..=140
         for y in 20..=140 {
@@ -2490,10 +2555,59 @@ mod tests {
             }
         }
 
+        // Static signal segment inside the pointer search strip, detached from the gauge wall.
+        for y in 74..90 {
+            for x in 53..57 {
+                img.put_pixel(x, y, Rgb([45; 3]));
+            }
+        }
+        // A clipped vessel curve at the left edge of that strip is not a pointer.
+        for y in 74..89 {
+            for x in 65..70 {
+                img.put_pixel(x, y, Rgb([45; 3]));
+            }
+        }
+        // A vessel wall crosses the top of the dynamic pointer.
+        for x in 30..110 {
+            img.put_pixel(x, 110, Rgb([45; 3]));
+        }
+        for y in 34..47 {
+            for x in 52..55 {
+                img.put_pixel(x, y, Rgb([45; 3]));
+            }
+        }
+        for x in 52..61 {
+            img.put_pixel(x, 46, Rgb([45; 3]));
+        }
         let page = Page::new(0, "vessel".into(), Source::Image("vessel.png".into()));
         clean_vessel_level_gauges(&mut img, &page);
 
-        assert_eq!(img.get_pixel(63, 108).0, [210, 210, 210]);
+        assert_eq!(
+            img.get_pixel(54, 80).0,
+            [45; 3],
+            "Static signal line erased"
+        );
+        assert_eq!(
+            img.get_pixel(55, 46).0,
+            [45; 3],
+            "Static vessel curve erased"
+        );
+        assert_eq!(
+            img.get_pixel(67, 80).0,
+            [45; 3],
+            "Signal beside gauge wall erased"
+        );
+        assert_eq!(
+            img.get_pixel(54, 110).0,
+            [45; 3],
+            "Vessel wall crossing pointer erased"
+        );
+        assert_eq!(img.get_pixel(63, 116).0, [210, 210, 210]);
+        assert_eq!(
+            img.get_pixel(63, 122).0,
+            [210; 3],
+            "Blurred pointer fringe remains"
+        );
         assert_eq!(img.get_pixel(76, 108).0, [221, 221, 221]);
         assert_eq!(img.get_pixel(70, 70).0, [45, 45, 45]);
         assert_eq!(img.get_pixel(65, 60).0, [45, 45, 45]);
@@ -2504,7 +2618,7 @@ mod tests {
     #[test]
     fn run_qa_gate_reports_pass_and_failure_reasons() {
         let mut clean_img = RgbImage::from_pixel(3072, 1806, Rgb([192, 192, 192]));
-        let pass = run_qa_gate(&clean_img, (3072, 1806));
+        let pass = run_qa_gate(&clean_img, (3072, 1806), 0);
         assert!(
             pass.passed,
             "expected clean image to pass: {:?}",
@@ -2516,7 +2630,7 @@ mod tests {
                 clean_img.put_pixel(x, y, Rgb([220, 30, 30]));
             }
         }
-        let fail = run_qa_gate(&clean_img, (1920, 1080));
+        let fail = run_qa_gate(&clean_img, (1920, 1080), 0);
         assert!(!fail.passed);
         assert!(fail.red_pixels >= 100);
         assert!(fail.reasons.len() >= 2);

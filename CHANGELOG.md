@@ -1,3 +1,15 @@
+# 3.0.3 — Comparação e preservação de detalhes
+
+- Preserva o título do processo ao retirar as barras do sistema.
+- Impede que os sliders expandam a coluna de ferramentas e elimina o espaço vazio até a área de imagens.
+- Alinha original e normalizada no mesmo recorte e rotação, sem esticar as camadas.
+- Corrige o arraste da divisória na imagem e mantém o comando visível durante zoom/navegação.
+- Permite mover a comparação arrastando a imagem e preserva os controles de zoom na área de imagens.
+- Redesenha os sliders com trilha espessa, degradê roxo/vermelho, botão circular e valores editáveis.
+- Preserva linhas de sinal e contornos dos vasos na limpeza dos ponteiros de nível.
+- Uniformiza o preenchimento de alertas em indicadores de fundo plano.
+- Evita aplicar nitidez automática de ampliação em uma prévia que não foi ampliada e melhora a redução de texturas para preservar linhas finas.
+
 # 3.0.2 — Qualidade da revisão e remoção automática
 
 - Preserva a resolução da origem durante a limpeza da prévia, com carregamento até 4096 px.

@@ -833,6 +833,7 @@ impl App {
                             analyzed_page,
                             original: a,
                             normalized: b,
+                            comparison_original,
                             warning,
                             qa_gate,
                             filters_applied,
@@ -849,13 +850,8 @@ impl App {
                                     }
                                 }
                             }
-                            if let Some(i) = self.focus {
-                                self.comparison_original = Some(texture(
-                                    ctx,
-                                    "comparison-before",
-                                    crate::processing::crop(&a, self.pages[i].crop),
-                                ));
-                            }
+                            self.comparison_original = comparison_original
+                                .map(|image| texture(ctx, "comparison-before", image));
                             self.pixels = Some(a.to_rgb8());
                             self.original = Some(texture(ctx, "preview-before", a));
                             self.cleaned = Some(texture(ctx, "preview-after", b));
@@ -2642,8 +2638,10 @@ impl App {
             self.resolution_selector(ui, true);
         });
         Self::section_card(ui, "PÓS-PROCESSAMENTO · AJUSTES AVANÇADOS", |ui| {
-            egui::CollapsingHeader::new(tr("Ajustes Avançados"))
+            let smoke_advanced = self.ui_smoke.as_ref().is_some_and(|smoke| smoke.stage == 9);
+            let advanced = egui::CollapsingHeader::new(tr("Ajustes Avançados"))
                 .default_open(false)
+                .open(smoke_advanced.then_some(true))
                 .show(ui, |ui| {
                     ui_kit::checkbox_tip(
                         ui,
@@ -2658,10 +2656,7 @@ impl App {
                             "Intensidade do filtro Bilateral antes da limpeza OCR (0 a 100%)",
                         );
                     });
-                    ui.add_enabled(
-                        self.settings.denoise,
-                        egui::Slider::new(&mut self.settings.denoise_strength, 0..=100).suffix("%"),
-                    );
+                    ui.add_enabled_ui(self.settings.denoise, |ui| ui_kit::percent_slider(ui, &mut self.settings.denoise_strength));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(tr("Reforço de escuros (Dark-Boost)")).small());
                         ui_kit::help_tip(
@@ -2669,7 +2664,7 @@ impl App {
                             "Escurece suavemente apenas traços e textos escuros (luminância < 110) sem alterar o fundo #C0C0C0 nem o interior dos faceplates.",
                         );
                     });
-                    ui.add(egui::Slider::new(&mut self.settings.dark_boost, 0..=100).suffix("%"));
+                    ui_kit::percent_slider(ui, &mut self.settings.dark_boost);
                     ui_kit::checkbox_tip(
                         ui,
                         &mut self.settings.sharpness,
@@ -2680,18 +2675,12 @@ impl App {
                         ui.label(RichText::new(tr("Força")).small());
                         ui_kit::help_tip(ui, "Força do Unsharp Mask (0 a 100%)");
                     });
-                    ui.add_enabled(
-                        self.settings.sharpness,
-                        egui::Slider::new(&mut self.settings.detail, 0..=100).suffix("%"),
-                    );
+                    ui.add_enabled_ui(self.settings.sharpness, |ui| ui_kit::percent_slider(ui, &mut self.settings.detail));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(tr("Raio (σ)")).small());
                         ui_kit::help_tip(ui, "Raio sigma do Unsharp Mask (0.5 a 2.0 px)");
                     });
-                    ui.add_enabled(
-                        self.settings.sharpness,
-                        egui::Slider::new(&mut self.settings.unsharp_radius, 0.5..=2.0).step_by(0.1),
-                    );
+                    ui.add_enabled_ui(self.settings.sharpness, |ui| ui_kit::gradient_value_slider(ui, &mut self.settings.unsharp_radius, 0.5..=2.0, 0.1, " px"));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(tr("Super-resolução (Real-ESRGAN 4×):"));
                         ui_kit::help_tip(
@@ -2727,7 +2716,7 @@ impl App {
                             ui_kit::help_tip(ui, "Ajuste manual fino de rotação em graus (-5° a +5°)");
                         });
                         let resp =
-                            ui.add_enabled(!self.busy, egui::Slider::new(&mut angle, -5.0..=5.0));
+                            ui.add_enabled_ui(!self.busy, |ui| ui_kit::gradient_value_slider(ui, &mut angle, -5.0..=5.0, 0.1, "°")).inner;
                         if resp.changed() {
                             self.snapshot_coalesced();
                             self.pages[i].angle = angle;
@@ -2744,6 +2733,11 @@ impl App {
                         self.settings.reset_post_filters();
                     }
                 });
+            if smoke_advanced {
+                advanced
+                    .header_response
+                    .scroll_to_me(Some(egui::Align::TOP));
+            }
             ui.label(
                 RichText::new(tr(
                     "Prévia em alta definição, sem reduzir a tela antes da limpeza. OCR automático na primeira revisão da página.",
@@ -3392,6 +3386,7 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.set_max_width(ui.available_width());
                     egui::ScrollArea::vertical()
+                        .max_width(ui.available_width())
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width());
@@ -3407,7 +3402,11 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(palette().background)
-                    .inner_margin(22.),
+                    .inner_margin(if self.step == 2 {
+                        egui::Margin::symmetric(10, 16)
+                    } else {
+                        egui::Margin::same(22)
+                    }),
             )
             .show(ctx, |ui| match self.step {
                 0 => self.selection(ui),
@@ -3582,6 +3581,7 @@ fn texture(ctx: &egui::Context, name: &str, img: image::DynamicImage) -> Texture
         egui::TextureOptions {
             magnification: egui::TextureFilter::Nearest,
             minification: egui::TextureFilter::Linear,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
             ..egui::TextureOptions::default()
         },
     )

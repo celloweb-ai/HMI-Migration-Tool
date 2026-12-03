@@ -1,4 +1,4 @@
-# HMI MIgration Tool 3.0.2
+# HMI MIgration Tool 3.0.3
 
 Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Não mova somente o EXE: `pdfium.dll`, `models/` e as licenças precisam permanecer no pacote. O uso é offline e não exige Python, Word ou Acrobat.
 

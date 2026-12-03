@@ -325,15 +325,18 @@ pub fn export(
                 let tag_rows = tags(&p);
                 let stem = display_stem(&p, *i);
                 let original = ingest::load_for_export(&p.source, settings_ref)?;
-                let clean = processing::clean(&original, &p, settings_ref);
+                let processed = processing::clean_with_geometry(&original, &p, settings_ref, |_, _| {});
+                let title_end = processed.fitted_title_end(settings_ref.size());
+                let clean = processed.image;
                 drop(original);
                 let bg = settings_ref
                     .background
                     .unwrap_or_else(|| processing::dominant(&clean));
                 let (output, post_report) =
                     processing::fit_with_report(&clean, settings_ref.size(), bg, settings_ref);
+                let size = settings_ref.size();
                 drop(clean);
-                let qa_gate = crate::experion_theme::run_qa_gate(&output, settings_ref.size());
+                let qa_gate = crate::experion_theme::run_qa_gate(&output, size, title_end);
 
                 let mut extra_warnings = vec![];
                 if !qa_gate.passed {

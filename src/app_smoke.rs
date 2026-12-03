@@ -285,7 +285,7 @@ impl App {
                     return;
                 }
             }
-        } else if smoke.frames >= 5
+        } else if smoke.frames >= (if smoke.stage == 9 { 12 } else { 5 })
             && !self.busy
             && !self.preview_inflight
             && self.preview_due.is_none()

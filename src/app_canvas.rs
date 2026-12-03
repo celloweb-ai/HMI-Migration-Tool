@@ -36,12 +36,16 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = 180.;
                     ui.label(RichText::new(tr("ORIGINAL")).small().strong());
-                    ui.add(
-                        egui::Slider::new(&mut self.comparison_split, 0.0..=1.0).show_value(false),
-                    );
+                    let mut normalized_amount = 1.0 - self.comparison_split;
+                    if ui_kit::gradient_slider(ui, &mut normalized_amount, 0.0..=1.0, 0.01)
+                        .on_hover_text(tr("0%: ORIGINAL · 100%: NORMALIZADA"))
+                        .changed()
+                    {
+                        self.comparison_split = 1.0 - normalized_amount;
+                    }
                     ui.label(RichText::new(tr("NORMALIZADA")).small().strong());
                     ui.label(
-                        RichText::new(format!("{:.0}%", self.comparison_split * 100.))
+                        RichText::new(format!("{:.0}%", normalized_amount * 100.))
                             .small()
                             .color(palette().muted),
                     );
@@ -155,22 +159,14 @@ impl App {
             let normalized = self.cleaned.clone().unwrap_or(original.clone());
             if self.review_comparison {
                 let before = self.comparison_original.clone().unwrap_or(original);
-                let mut image = crate::viewer::comparison(
+                ui.label(RichText::new(tr("Arraste a divisória para comparar · Arraste a imagem para mover · Ctrl+roda: zoom")).small().color(palette().muted));
+                crate::viewer::comparison(
                     ui,
                     &before,
                     &normalized,
                     &mut self.comparison_view,
                     &mut self.comparison_split,
                 );
-                image.clip = image.clip.intersect(Rect::from_min_max(
-                    image.rect.min,
-                    Pos2::new(
-                        image.rect.left() + self.comparison_split * image.rect.width(),
-                        image.rect.bottom(),
-                    ),
-                ));
-                let frame = self.focus.map(|i| self.pages[i].crop).unwrap_or_default();
-                self.original_interaction_in(ui, &image, review, frame);
                 return;
             }
             ui.columns(2, |columns| {

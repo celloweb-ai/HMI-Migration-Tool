@@ -687,5 +687,7 @@
   "Prévia em alta definição, sem reduzir a tela antes da limpeza. OCR automático na primeira revisão da página.": "High-definition preview without downsampling before cleanup. OCR runs automatically on the first review of each page.",
   "Reconhecendo valores e tags para aplicar a remoção…": "Recognizing values and tags before cleanup…",
   "Atualizando prévia em alta definição…": "Updating high-definition preview…",
-  "{} valores marcados para remoção · {} candidatos para revisar": "{} values selected for removal · {} candidates to review"
+  "{} valores marcados para remoção · {} candidatos para revisar": "{} values selected for removal · {} candidates to review",
+  "Arraste a divisória para comparar · Arraste a imagem para mover · Ctrl+roda: zoom": "Drag the divider to compare · Drag the image to pan · Ctrl+wheel: zoom",
+  "0%: ORIGINAL · 100%: NORMALIZADA": "0%: ORIGINAL · 100%: NORMALIZED"
 }

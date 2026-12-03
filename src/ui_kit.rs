@@ -156,3 +156,205 @@ pub fn section_heading_tip(ui: &mut egui::Ui, label: &str, tooltip: &str) {
         help_tip(ui, tooltip);
     });
 }
+
+/// Native slider interaction/accessibility with a visible gradient rail and circular thumb.
+pub fn gradient_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+) -> Response {
+    let start = *range.start();
+    let end = *range.end();
+    let width = ui.spacing().slider_width.min(ui.available_width()).max(48.);
+    let response = ui
+        .allocate_ui_with_layout(
+            egui::vec2(width, 28.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = 28.;
+                ui.spacing_mut().slider_width = width;
+                let visuals = ui.visuals_mut();
+                for widget in [
+                    &mut visuals.widgets.noninteractive,
+                    &mut visuals.widgets.inactive,
+                    &mut visuals.widgets.hovered,
+                    &mut visuals.widgets.active,
+                    &mut visuals.widgets.open,
+                ] {
+                    widget.bg_fill = Color32::TRANSPARENT;
+                    widget.weak_bg_fill = Color32::TRANSPARENT;
+                    widget.bg_stroke = Stroke::NONE;
+                    widget.fg_stroke = Stroke::NONE;
+                }
+                visuals.selection.bg_fill = Color32::TRANSPARENT;
+                visuals.selection.stroke = Stroke::NONE;
+                ui.add(
+                    egui::Slider::new(value, range)
+                        .show_value(false)
+                        .smart_aim(false)
+                        .step_by(step)
+                        .handle_shape(egui::style::HandleShape::Circle),
+                )
+            },
+        )
+        .inner;
+    if ui.is_rect_visible(response.rect) {
+        let rect = response.rect;
+        let radius = rect.height() / 2.5;
+        let left = rect.left() + radius;
+        let right = rect.right() - radius;
+        let fraction = ((*value - start) / (end - start)).clamp(0., 1.);
+        let x = egui::lerp(left..=right, fraction);
+        let y = rect.center().y;
+        let enabled = ui.is_enabled();
+        let tone = |c: Color32| {
+            if enabled {
+                c
+            } else {
+                lerp_color(palette().panel, c, 0.45)
+            }
+        };
+        let painter = ui.painter();
+        let rail = egui::Rect::from_min_max(
+            egui::pos2(left - 4., y - 5.),
+            egui::pos2(right + 4., y + 5.),
+        );
+        painter.rect_filled(rail.expand(1.), 6., tone(Color32::from_rgb(208, 219, 233)));
+        painter.rect_filled(rail, 5., tone(Color32::from_rgb(149, 173, 202)));
+        if x > left {
+            let purple = tone(Color32::from_rgb(121, 55, 163));
+            let red = tone(Color32::from_rgb(234, 48, 88));
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(egui::pos2(left, y - 4.), purple);
+            mesh.colored_vertex(egui::pos2(x, y - 4.), red);
+            mesh.colored_vertex(egui::pos2(x, y + 4.), red);
+            mesh.colored_vertex(egui::pos2(left, y + 4.), purple);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
+            painter.circle_filled(egui::pos2(left, y), 4., purple);
+        }
+        let center = egui::pos2(x, y);
+        painter.circle_filled(
+            center + egui::vec2(0., 1.),
+            11.5,
+            Color32::from_black_alpha(22),
+        );
+        painter.circle_filled(center, 11., tone(Color32::from_rgb(227, 238, 251)));
+        painter.circle_stroke(
+            center,
+            10.,
+            Stroke::new(1.6_f32, tone(Color32::from_rgb(157, 185, 219))),
+        );
+        painter.circle_filled(center, 7.4, tone(Color32::from_rgb(204, 222, 244)));
+        if response.has_focus() || response.hovered() || response.dragged() {
+            painter.circle_stroke(center, 12.5, Stroke::new(1.5_f32, palette().accent));
+        }
+    }
+    response
+}
+
+pub fn gradient_value_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    suffix: &str,
+) -> Response {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let number = ui.add_sized(
+            [58., 28.],
+            egui::DragValue::new(value)
+                .range(range.clone())
+                .speed(step)
+                .suffix(suffix),
+        );
+        ui.spacing_mut().slider_width = ui.available_width().max(48.);
+        let slider = gradient_slider(ui, value, range, step);
+        let changed = slider.changed() || number.changed();
+        let mut response = slider.union(number);
+        if changed {
+            response.mark_changed();
+        }
+        response
+    })
+    .inner
+}
+
+pub fn percent_slider(ui: &mut egui::Ui, value: &mut u8) -> Response {
+    let mut number = f32::from(*value);
+    let response = gradient_value_slider(ui, &mut number, 0.0..=100.0, 1.0, "%");
+    if response.changed() {
+        *value = number.round().clamp(0., 100.) as u8;
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn advanced_sliders_do_not_widen_the_tools_panel() {
+        let ctx = egui::Context::default();
+        let mut style = (*ctx.style()).clone();
+        style.spacing.item_spacing = egui::vec2(10., 10.);
+        style.spacing.button_padding = egui::vec2(13., 9.);
+        ctx.set_style(style);
+        let mut value = 40.0;
+        let mut radius = 1.1;
+        for _ in 0..12 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1120., 740.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let tools = egui::SidePanel::left("tools-test")
+                        .exact_width(316.)
+                        .frame(egui::Frame::new().inner_margin(16.))
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_width(ui.available_width())
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::Frame::new().inner_margin(10.).show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.indent("advanced", |ui| {
+                                            gradient_value_slider(
+                                                ui,
+                                                &mut value,
+                                                0.0..=100.0,
+                                                1.0,
+                                                "%",
+                                            );
+                                            gradient_value_slider(
+                                                ui,
+                                                &mut radius,
+                                                0.5..=2.0,
+                                                0.1,
+                                                " px",
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(1200.);
+                                });
+                        });
+                    let images = egui::CentralPanel::default().show(ctx, |_| {});
+                    assert!(
+                        tools.response.rect.width() <= 317.,
+                        "Slider enlarged the sidebar to {}px",
+                        tools.response.rect.width()
+                    );
+                    assert!(
+                        (images.response.rect.left() - tools.response.rect.right()).abs() < 1.,
+                        "Unused gap between tools and images"
+                    );
+                },
+            );
+        }
+    }
+}

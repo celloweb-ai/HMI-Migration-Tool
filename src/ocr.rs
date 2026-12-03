@@ -2939,7 +2939,9 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let after = processing::clean(&orig, &page, &settings);
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let title_end = processed.fitted_title_end(settings.size());
+        let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
         after.save(out_dir.join("after.png")).unwrap();
@@ -2949,7 +2951,7 @@ mod tests {
             processing::dominant(&after),
             &settings,
         );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size());
+        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
         println!("  qa_gate={qa:?}");
         fitted.save(out_dir.join("after_fitted.png")).unwrap();
         assert_eq!(qa.dimensions, (3072, 1806));
@@ -3076,7 +3078,9 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let after = processing::clean(&orig, &page, &settings);
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let title_end = processed.fitted_title_end(settings.size());
+        let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
         after.save(out_dir.join("after.png")).unwrap();
@@ -3086,7 +3090,7 @@ mod tests {
             processing::dominant(&after),
             &settings,
         );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size());
+        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
         println!("  qa_gate={qa:?}");
         fitted.save(out_dir.join("after_fitted.png")).unwrap();
         assert_eq!(qa.dimensions, (3072, 1806));
@@ -3193,7 +3197,9 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let after = processing::clean(&orig, &page, &settings);
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let title_end = processed.fitted_title_end(settings.size());
+        let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
         after.save(out_dir.join("after.png")).unwrap();
@@ -3203,7 +3209,7 @@ mod tests {
             processing::dominant(&after),
             &settings,
         );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size());
+        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
         println!("  qa_gate={qa:?}");
         fitted.save(out_dir.join("after_fitted.png")).unwrap();
         assert_eq!(qa.dimensions, (3072, 1806));
@@ -3324,7 +3330,9 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let after = processing::clean(&orig, &page, &settings);
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let title_end = processed.fitted_title_end(settings.size());
+        let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
         after.save(out_dir.join("after.png")).unwrap();
@@ -3334,7 +3342,7 @@ mod tests {
             processing::dominant(&after),
             &settings,
         );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size());
+        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
         println!("  qa_gate={qa:?}");
         fitted.save(out_dir.join("after_fitted.png")).unwrap();
         assert_eq!(qa.dimensions, (3072, 1806));
@@ -3417,7 +3425,9 @@ mod tests {
         let orig = ingest::load(&source, 3200).unwrap();
         let before = processing::crop(&orig, page.crop).to_rgb8();
         let settings = Settings::default();
-        let after = processing::clean(&orig, &page, &settings);
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let title_end = processed.fitted_title_end(settings.size());
+        let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
         after.save(out_dir.join("after.png")).unwrap();
@@ -3427,27 +3437,15 @@ mod tests {
             processing::dominant(&after),
             &settings,
         );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size());
+        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
         println!("  full_qa_gate={qa:?}");
         fitted.save(out_dir.join("after_fitted.png")).unwrap();
 
-        // Simulate current worker.rs proxy path (1600px -> 1000px pre-crop)
-        let proxy_orig = ingest::load(&source, 1600).unwrap();
-        let proxy_h = ((proxy_orig.height() as f64 * 1000.0) / proxy_orig.width().max(1) as f64)
-            .round()
-            .max(1.0) as u32;
-        let proxy_src = image::DynamicImage::ImageRgb8(image::imageops::resize(
-            &proxy_orig.to_rgb8(),
-            1000,
-            proxy_h,
-            image::imageops::FilterType::Triangle,
-        ));
-        let mut proxy_clean = processing::clean(&proxy_src, &page, &settings);
-        let bg = settings
-            .background
-            .unwrap_or_else(|| processing::dominant(&proxy_clean));
-        let _ = processing::apply_post_filters_proxy(&mut proxy_clean, bg, &settings, true);
-        let proxy_qa = crate::experion_theme::run_qa_gate(&proxy_clean, proxy_clean.dimensions());
+        // Exercise the actual source-resolution review path, including title geometry.
+        let preview_orig = ingest::load(&source, 4096).unwrap();
+        let preview = crate::worker::render_preview(&page, preview_orig, &settings, false).unwrap();
+        let proxy_clean = preview.normalized.to_rgb8();
+        let proxy_qa = preview.qa_gate.unwrap();
         println!(
             "  proxy_dims={:?} proxy_qa_gate={proxy_qa:?}",
             proxy_clean.dimensions()

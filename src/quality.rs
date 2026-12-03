@@ -51,6 +51,14 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         return Err(error.into());
     }
     preview.normalized.save(directory.join("normalized.png"))?;
+    if let Some(before) = &preview.comparison_original {
+        ensure!(
+            before.width() == preview.normalized.width()
+                && before.height() == preview.normalized.height(),
+            "Camadas de comparação desalinhadas"
+        );
+        before.save(directory.join("comparison-original.png"))?;
+    }
     let preserve = Settings {
         remove_values: false,
         ..settings.clone()
@@ -89,7 +97,7 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
             "source_page": match &page.source { Source::Pdf { page, .. } => u32::from(*page) + 1, _ => u32::from(number) }, "preview_dimensions": on.dimensions(),
             "tags": export::tags(&page).len(), "numeric_candidates": values,
             "selected_numeric_values": selected, "pixels_changed_by_value_control": changed,
-            "warnings": page.warnings, "regions": page.regions
+            "warnings": page.warnings, "regions": page.regions, "qa_gate": preview.qa_gate
         }))?,
     )?;
     ensure!(

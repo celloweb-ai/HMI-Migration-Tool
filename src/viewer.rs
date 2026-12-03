@@ -82,7 +82,7 @@ pub fn comparison(
         original,
         state,
         false,
-        true,
+        false,
         Some((normalized, split)),
     )
 }
@@ -98,6 +98,7 @@ fn show_layers(
     overlay: Option<(&TextureHandle, &mut f32)>,
 ) -> ImageView {
     ui.push_id(id, |ui| {
+        let comparing = overlay.is_some();
         let available = ui.available_size();
         let prev_scale = state.scale;
         let prev_scroll = state.scroll_offset;
@@ -206,7 +207,7 @@ fn show_layers(
                 }
                 let mut panning = false;
                 let mut pan_scroll: Option<Vec2> = None;
-                if editable && ui.rect_contains_pointer(ui.max_rect()) {
+                if (editable || comparing) && ui.rect_contains_pointer(ui.max_rect()) {
                     let (middle_down, primary_down, pointer_delta) = ui.input(|i| {
                         (
                             i.pointer.button_down(egui::PointerButton::Middle),
@@ -233,7 +234,7 @@ fn show_layers(
                     .max_width(viewport.x)
                     .max_height(viewport.y)
                     .scroll_source(egui::scroll_area::ScrollSource {
-                        drag: !editable,
+                        drag: !editable && !comparing,
                         scroll_bar: true,
                         mouse_wheel: !ctrl,
                     });
@@ -260,10 +261,21 @@ fn show_layers(
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                         Color32::WHITE,
                     );
+                    // Register the image first: the divider on top must win pointer capture.
+                    let response = ui.interact(
+                        rect,
+                        ui.id().with("image"),
+                        if editable || comparing {
+                            egui::Sense::click_and_drag()
+                        } else {
+                            egui::Sense::hover()
+                        },
+                    );
                     let mut divider_dragging = false;
                     if let Some((normalized, split)) = overlay {
-                        let right = comparison_right(rect, *split);
                         let clip = ui.clip_rect();
+                        let visible = rect.intersect(clip);
+                        let right = comparison_right(visible, *split);
                         ui.painter().with_clip_rect(right.intersect(clip)).image(
                             normalized.id(),
                             rect,
@@ -316,25 +328,32 @@ fn show_layers(
                         }
                         let split_x = right.left();
                         let hit = Rect::from_min_max(
-                            Pos2::new(split_x - 9., rect.top()),
-                            Pos2::new(split_x + 9., rect.bottom()),
+                            Pos2::new(split_x - 16., visible.top()),
+                            Pos2::new(split_x + 16., visible.bottom()),
                         )
                         .intersect(clip);
                         let handle_resp = ui.interact(
                             hit,
                             ui.id().with("comparison-handle"),
-                            egui::Sense::drag(),
+                            if space_pan {
+                                egui::Sense::hover()
+                            } else {
+                                egui::Sense::click_and_drag()
+                            },
                         );
                         if handle_resp.hovered() || handle_resp.dragged() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                         }
-                        if handle_resp.dragged() {
+                        if handle_resp.dragged() || handle_resp.clicked() {
+                            handle_resp.request_focus();
                             divider_dragging = true;
                             if let Some(pos) = handle_resp.interact_pointer_pos() {
-                                *split =
-                                    ((pos.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
+                                *split = ((pos.x - visible.left()) / visible.width().max(1.))
+                                    .clamp(0., 1.);
+                                ui.ctx().request_repaint();
                             }
                         }
+                        let split_x = comparison_right(visible, *split).left();
                         let vis_top = rect.top().max(clip.top());
                         let vis_bottom = rect.bottom().min(clip.bottom());
                         if vis_bottom > vis_top {
@@ -359,15 +378,13 @@ fn show_layers(
                             );
                         }
                     }
-                    let response = ui.interact(
-                        rect,
-                        ui.id().with("image"),
-                        if editable && !divider_dragging {
-                            egui::Sense::click_and_drag()
-                        } else {
-                            egui::Sense::hover()
-                        },
-                    );
+                    if comparing && response.dragged() && !divider_dragging && !space_pan {
+                        panning = true;
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        let delta = ui.input(|i| i.pointer.delta());
+                        state.force_scroll = Some((state.scroll_offset - delta).max(Vec2::ZERO));
+                        ui.ctx().request_repaint();
+                    }
                     (rect, response, ui.clip_rect(), divider_dragging)
                 });
                 state.scroll_offset = scroll_output.state.offset;
@@ -399,6 +416,120 @@ pub fn comparison_right(rect: Rect, split: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn comparison_frame(
+        ctx: &egui::Context,
+        textures: &[TextureHandle; 2],
+        state: &mut ViewState,
+        split: &mut f32,
+        events: Vec<egui::Event>,
+    ) -> ImageView {
+        let mut image = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800., 600.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    image = Some(comparison(ui, &textures[0], &textures[1], state, split));
+                });
+            },
+        );
+        image.unwrap()
+    }
+
+    #[test]
+    fn image_divider_captures_drag_and_background_pans_at_full_zoom() {
+        let ctx = egui::Context::default();
+        let textures = [
+            ctx.load_texture(
+                "before-test",
+                egui::ColorImage::filled([1200, 900], Color32::GRAY),
+                Default::default(),
+            ),
+            ctx.load_texture(
+                "after-test",
+                egui::ColorImage::filled([1200, 900], Color32::LIGHT_GRAY),
+                Default::default(),
+            ),
+        ];
+        let mut state = ViewState {
+            scale: Some(1.),
+            ..Default::default()
+        };
+        let mut split = 0.5;
+        let image = comparison_frame(&ctx, &textures, &mut state, &mut split, vec![]);
+        let visible = image.rect.intersect(image.clip);
+        let p = visible.center();
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        comparison_frame(
+            &ctx,
+            &textures,
+            &mut state,
+            &mut split,
+            vec![egui::Event::PointerMoved(p), press(p, true)],
+        );
+        let target = Pos2::new(visible.right() - 12., p.y);
+        comparison_frame(
+            &ctx,
+            &textures,
+            &mut state,
+            &mut split,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        let image = comparison_frame(
+            &ctx,
+            &textures,
+            &mut state,
+            &mut split,
+            vec![press(target, false)],
+        );
+        assert!(
+            split > 0.9,
+            "The image widget stole the divider drag: {split}"
+        );
+        assert_eq!(
+            state.scroll_offset,
+            Vec2::ZERO,
+            "Divider drag must not pan the image"
+        );
+        let v = image.rect.intersect(image.clip);
+        let p = egui::pos2(v.left() + v.width() * 0.4, v.center().y);
+        comparison_frame(
+            &ctx,
+            &textures,
+            &mut state,
+            &mut split,
+            vec![egui::Event::PointerMoved(p), press(p, true)],
+        );
+        let target = p - Vec2::new(90., 60.);
+        comparison_frame(
+            &ctx,
+            &textures,
+            &mut state,
+            &mut split,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        comparison_frame(
+            &ctx,
+            &textures,
+            &mut state,
+            &mut split,
+            vec![press(target, false)],
+        );
+        assert!(
+            state.scroll_offset.x > 50. && state.scroll_offset.y > 30.,
+            "Background drag must navigate the zoomed comparison: {:?}",
+            state.scroll_offset
+        );
+    }
+
     #[test]
     fn comparison_reveals_either_complete_image_at_the_ends() {
         let rect = Rect::from_min_size(Pos2::new(30., 40.), Vec2::new(600., 400.));

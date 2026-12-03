@@ -673,6 +673,7 @@ fn is_canvas_valve_percent_unit(
     med_lum <= 202
 }
 
+#[cfg(test)]
 pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbImage {
     clean_with_trace(original, page, settings, |_, _| {})
 }
@@ -682,8 +683,38 @@ pub(crate) fn clean_with_trace(
     original: &DynamicImage,
     page: &Page,
     settings: &Settings,
-    mut trace: impl FnMut(&str, &RgbImage),
+    trace: impl FnMut(&str, &RgbImage),
 ) -> RgbImage {
+    clean_with_geometry(original, page, settings, trace).image
+}
+
+pub(crate) struct Cleaned {
+    pub image: RgbImage,
+    pub trim: (u32, u32, u32, u32),
+    pub rotation: f32,
+    pub title_height: u32,
+}
+
+impl Cleaned {
+    pub(crate) fn fitted_title_end(&self, size: (u32, u32)) -> u32 {
+        if self.title_height == 0 {
+            return 0;
+        }
+        let scale = (size.0 as f64 / self.image.width() as f64)
+            .min(size.1 as f64 / self.image.height() as f64);
+        let content_height = (self.image.height() as f64 * scale)
+            .round()
+            .clamp(1., size.1 as f64) as u32;
+        size.1.saturating_sub(content_height) / 2 + (self.title_height as f64 * scale).ceil() as u32
+    }
+}
+
+pub(crate) fn clean_with_geometry(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
+    mut trace: impl FnMut(&str, &RgbImage),
+) -> Cleaned {
     let mut img = crop(original, page.crop).to_rgb8();
 
     if settings.trim_system_chrome {
@@ -861,13 +892,61 @@ pub(crate) fn clean_with_trace(
         }
     }
 
-    if settings.deskew && page.angle.abs() > 0.05 {
-        img = rotate(&img, -page.angle, bg);
+    let rotation = if settings.deskew && page.angle.abs() > 0.05 {
+        -page.angle
+    } else {
+        0.
+    };
+    if rotation != 0. {
+        img = rotate(&img, rotation, bg);
     }
-    if settings.trim_system_chrome {
-        img = crate::experion_theme::trim_experion_station_chrome(&img);
+    let mut trim = if settings.trim_system_chrome {
+        crate::experion_theme::station_chrome_bounds(&img)
+    } else {
+        (0, 0, img.width(), img.height())
+    };
+    let canvas_top = trim.1;
+    if trim.1 > 0 {
+        // A process title is part of the display, not Experion navigation chrome.
+        // Prefer the largest text line above the detected process canvas.
+        let title = page
+            .regions
+            .iter()
+            .filter_map(|region| {
+                let r = region.rect.local(page.crop);
+                let center_x = r.x + r.w * 0.5;
+                (matches!(region.kind, Kind::Label | Kind::Tag)
+                    && region.confidence.unwrap_or(1.) >= 0.5
+                    && region.text.chars().filter(|c| c.is_alphabetic()).count() >= 4
+                    && r.w >= 0.10
+                    && (0.10..=0.90).contains(&center_x)
+                    && r.y >= 0.
+                    && (r.y * img.height() as f32) < trim.1 as f32
+                    && r.h * img.height() as f32 >= 12.)
+                    .then_some(r)
+            })
+            .max_by(|a, b| a.h.total_cmp(&b.h));
+        if let Some(title) = title {
+            let old_bottom = trim.1 + trim.3;
+            let title_top = if rotation != 0. {
+                0
+            } else {
+                ((title.y - title.h * 0.25).max(0.) * img.height() as f32).floor() as u32
+            };
+            trim.1 = trim.1.min(title_top);
+            trim.3 = old_bottom - trim.1;
+        }
     }
-    img
+    let (x, y, w, h) = trim;
+    if trim != (0, 0, img.width(), img.height()) {
+        img = imageops::crop_imm(&img, x, y, w, h).to_image();
+    }
+    Cleaned {
+        image: img,
+        trim,
+        rotation,
+        title_height: canvas_top.saturating_sub(trim.1),
+    }
 }
 
 fn color_dist(a: [u8; 3], b: [u8; 3]) -> f32 {
@@ -2127,12 +2206,33 @@ fn remove_in_pill_alarm_icons(
             }
         }
     }
+    let mut background_samples = Vec::new();
+    for gy in inner_y0..inner_y1 {
+        for gx in ix0..cx1.min(w) {
+            let p = img.get_pixel(gx as u32, gy as u32).0;
+            if px_sat(p) <= 8 && (200..=245).contains(&luma(p)) {
+                background_samples.push(p);
+            }
+        }
+    }
+    let median = median_rgb_of(&background_samples, [221; 3]);
+    let flat_background = background_samples.len() >= 16
+        && background_samples
+            .iter()
+            .filter(|p| color_dist(**p, median) <= 6.)
+            .count()
+            * 100
+            >= background_samples.len() * 80;
     for ly in 0..ih {
         let gy = (inner_y0 + ly) as u32;
         for lx in 0..iw {
             if rm[ly * iw + lx] {
                 let gx = (ix0 + lx) as u32;
-                let bg_rgb = bg_plane.eval_u8(gx, gy);
+                let bg_rgb = if flat_background {
+                    median
+                } else {
+                    bg_plane.eval_u8(gx, gy)
+                };
                 img.put_pixel(gx, gy, Rgb(bg_rgb));
             }
         }

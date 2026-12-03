@@ -43,6 +43,7 @@ pub struct PreviewImages {
     pub analyzed_page: Option<Box<Page>>,
     pub original: DynamicImage,
     pub normalized: DynamicImage,
+    pub comparison_original: Option<DynamicImage>,
     pub warning: String,
     pub qa_gate: Option<crate::experion_theme::QaGateReport>,
     pub filters_applied: Vec<String>,
@@ -59,6 +60,7 @@ pub(crate) fn render_preview(
     if full {
         return Ok(PreviewImages {
             analyzed_page: None,
+            comparison_original: None,
             original: original.clone(),
             normalized: original,
             warning: String::new(),
@@ -71,18 +73,33 @@ pub(crate) fn render_preview(
     if needs_ocr {
         ocr::analyze(&mut page)?;
     }
-    let mut clean = processing::clean(&original, &page, settings);
+    let processed = processing::clean_with_geometry(&original, &page, settings, |_, _| {});
+    let mut comparison = processing::crop(&original, page.crop).to_rgb8();
+    if processed.rotation != 0. {
+        comparison = processing::rotate(
+            &comparison,
+            processed.rotation,
+            settings
+                .background
+                .unwrap_or_else(|| processing::dominant(&comparison)),
+        );
+    }
+    let (x, y, w, h) = processed.trim;
+    let comparison = image::imageops::crop_imm(&comparison, x, y, w, h).to_image();
+    let mut clean = processed.image;
     let bg = settings
         .background
         .unwrap_or_else(|| processing::dominant(&clean));
-    let was_upscaled = settings.size().0 > clean.width();
-    let report = processing::apply_post_filters_proxy(&mut clean, bg, settings, was_upscaled);
-    let qa = crate::experion_theme::run_qa_gate(&clean, clean.dimensions());
+    // This preview keeps source pixels; selecting a larger export size does not resize it.
+    // Automatic post-upscale sharpening belongs to the actual export resize only.
+    let report = processing::apply_post_filters_proxy(&mut clean, bg, settings, false);
+    let qa = crate::experion_theme::run_qa_gate(&clean, clean.dimensions(), processed.title_height);
     Ok(PreviewImages {
         warning: page.warnings.join(" · "),
         analyzed_page: needs_ocr.then(|| Box::new(page)),
         original,
         normalized: DynamicImage::ImageRgb8(clean),
+        comparison_original: Some(DynamicImage::ImageRgb8(comparison)),
         qa_gate: Some(qa),
         filters_applied: report.filters_applied,
     })
@@ -433,6 +450,115 @@ mod tests {
             "Changed crop must require fresh OCR, not reuse stale boxes"
         );
     }
+    #[test]
+    fn normalized_screen_keeps_the_process_title_above_the_canvas() {
+        use crate::model::{Kind, Region};
+        use image::{Rgb, RgbImage};
+        let mut rgb = RgbImage::from_pixel(2500, 1000, Rgb([192; 3]));
+        for y in 0..60 {
+            for x in 0..2500 {
+                rgb.put_pixel(x, y, Rgb([40; 3]));
+            }
+        }
+        for y in 60..115 {
+            for x in 0..2500 {
+                rgb.put_pixel(x, y, Rgb([235; 3]));
+            }
+        }
+        for y in 75..100 {
+            for x in 800..1300 {
+                rgb.put_pixel(x, y, Rgb([10; 3]));
+            }
+        }
+        let mut page = page(0);
+        page.analyzed = true;
+        page.regions.push(Region {
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            engines_agreed: true,
+            text: "OVERVIEW: GAS DEHYDRATION".into(),
+            kind: Kind::Label,
+            rect: BoxN {
+                x: 800. / 2500.,
+                y: 75. / 1000.,
+                w: 500. / 2500.,
+                h: 25. / 1000.,
+            },
+        });
+        let settings = Settings {
+            remove_values: false,
+            remove_dynamic_status: false,
+            remove_colored_borders: false,
+            clean_experion_controls: false,
+            remove_alerts_and_levels: false,
+            sharpness: false,
+            deskew: false,
+            ..Default::default()
+        };
+        let result = render_preview(&page, DynamicImage::ImageRgb8(rgb), &settings, false).unwrap();
+        let after = result.normalized.to_rgb8();
+        assert!(
+            !result.qa_gate.as_ref().unwrap().experion_chrome_detected,
+            "The retained process title must not be reported as leftover system chrome"
+        );
+        let title_rows = (0..after.height())
+            .filter(|&y| after.get_pixel(900, y)[0] < 60 && after.get_pixel(700, y)[0] > 150)
+            .count();
+        assert_eq!(
+            title_rows, 25,
+            "Process title was cropped out of the normalized display"
+        );
+        assert!(
+            result.comparison_original.unwrap().to_rgb8() == after,
+            "Title comparison must share the same geometry"
+        );
+    }
+
+    #[test]
+    fn comparison_uses_the_same_crop_as_normalized_pixels() {
+        use image::{Rgb, RgbImage};
+        let mut rgb = RgbImage::from_pixel(1600, 1100, Rgb([192; 3]));
+        for y in 0..80 {
+            for x in 0..1600 {
+                rgb.put_pixel(x, y, Rgb([40; 3]));
+            }
+        }
+        for (x0, y0) in [(400, 300), (1200, 800)] {
+            for y in y0..y0 + 12 {
+                for x in x0..x0 + 12 {
+                    rgb.put_pixel(x, y, Rgb([10; 3]));
+                }
+            }
+        }
+        let mut page = page(0);
+        page.analyzed = true;
+        let settings = Settings {
+            remove_values: false,
+            remove_dynamic_status: false,
+            remove_colored_borders: false,
+            clean_experion_controls: false,
+            remove_alerts_and_levels: false,
+            sharpness: false,
+            deskew: false,
+            ..Default::default()
+        };
+        let result = render_preview(&page, DynamicImage::ImageRgb8(rgb), &settings, false).unwrap();
+        let before = result.comparison_original.unwrap().to_rgb8();
+        let after = result.normalized.to_rgb8();
+        assert!(
+            after.height() < 1100,
+            "Fixture must exercise real toolbar trimming"
+        );
+        assert_eq!(before.dimensions(), after.dimensions());
+        assert!(
+            before == after,
+            "Static features shifted between comparison layers"
+        );
+    }
+
     #[test]
     fn review_keeps_source_detail_and_numeric_toggle_changes_only_the_target() {
         use crate::model::{Kind, Region};
