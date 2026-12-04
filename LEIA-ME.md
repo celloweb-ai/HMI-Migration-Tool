@@ -1,22 +1,40 @@
-# HMI Migration Tool 3.1.0
+# HMI Migration Tool 3.1.0 — Manual rápido
 
-Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Não mova somente o EXE: `pdfium.dll`, `models/` e as licenças precisam permanecer no pacote. O uso é offline e não exige Python, Word ou Acrobat.
+Revisado em **4 de dezembro de 2026**. Este manual descreve os fontes e o pacote local **3.1.0**. Confira a versão exibida no app: a última release pública verificada era a **3.0.3**. Veja o [estado da distribuição](docs/ESTADO_ATUAL.md#validação-e-distribuição).
 
-1. **Selecionar telas:** adicione PDF, imagens ou imagens incorporadas em DOCX. Marque as telas desejadas; nenhuma página de um documento é selecionada automaticamente.
-2. **Delimitar display:** ajuste o recorte automático/manual. Reconheça os valores numéricos e marque os que devem ser apagados. Confira unidades, tags e rótulos na origem.
-3. **Configurar e revisar:** o OCR da página aberta começa automaticamente. Use **Extrair tags do lote (OCR)** para analisar as demais selecionadas. Confira as regiões e a imagem normalizada usando **Dois painéis**, **Comparação**, zoom e ampliação. Ajuste fundo, filtros e resolução conforme o destino.
-4. **Exportar ZIP:** selecione as telas do lote, o formato JPG/PNG e os inventários TXT/XLSX. Use **Exportar N telas**. O resultado mostra telas solicitadas, exportadas e falhas; confira os avisos. O app não sobrescreve ZIP existente.
+Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Mantenha `pdfium.dll`, `models/` e as licenças junto ao EXE. O uso é offline e não exige Python, Word ou Acrobat.
 
-O reconhecimento é reaproveitado nas próximas aberturas da mesma tela. Alterações na imagem, no texto do PDF ou nos modelos iniciam uma nova análise; suas marcações manuais são preservadas.
+1. **Selecionar telas:** adicione PDF, PNG/JPG/BMP/TIFF ou DOCX com imagens raster incorporadas. Confira e marque as telas do lote.
+2. **Delimitar display:** revise o recorte automático/manual. Inclua o título do processo e exclua cabeçalhos/rodapés externos. Confira números, unidades, tags e áreas a preservar.
+3. **Configurar e revisar:** o OCR da página aberta começa automaticamente. Use **Extrair tags do lote (OCR)** para as demais selecionadas. Compare original e normalizada, ajuste os filtros e confirme as remoções.
+4. **Exportar ZIP:** escolha resolução, JPG/PNG e listas TXT/XLSX. Confira as telas exportadas, falhas e avisos no relatório.
 
-Áreas genéricas antigas/manuais sem confirmação numérica bloqueiam a exportação. Refaça o OCR ou confirme/desmarque essas regiões. **Salvar sessão** preserva decisões e referências aos arquivos; mantenha os documentos originais disponíveis.
+## Revisar a limpeza
 
-O ZIP inclui imagens raster, `manifest.json` com parâmetros/regiões/avisos e listas de tags opcionais. No PI Vision, insira a imagem como fundo e use os inventários para configurar os valores dinâmicos. A versão atual não gera SVG nem oferece aprovação formal por elemento ou lista mestra.
+Em **Dois painéis**, **Sincronizar zoom** acompanha a mesma área. Em **Comparação**, arraste a divisória dentro da imagem ou o slider superior. Com zoom, arraste a imagem para navegar. **100%**, **Ajustar** e ampliar ficam junto às imagens.
 
-Resoluções: Full HD, QHD, 4K, 8K, PI Vision (3072×1806) e Experion (3702×1940). Ampliar uma captura pequena não recupera detalhes perdidos. O pacote usa Lanczos3 quando o modelo opcional Real-ESRGAN não está instalado.
+Confira a 100% números removidos e preservados, unidades, título, linhas e símbolos. OCR, heurísticas e modelo podem deixar resíduos ou afetar contornos; o QA automático não substitui essa revisão.
 
-Abra **Ajuda** ou pressione **F1** para o passo a passo. Idioma e tema podem ser alterados no topo. As preferências da versão anterior são lidas para compatibilidade; novas preferências ficam na pasta do HMI Migration Tool.
+O reconhecimento automático pode ser reaproveitado em cache. Mudanças na origem, no texto PDF, nos modelos ou no pipeline podem exigir nova análise; as decisões manuais são reaplicadas. O tempo varia com o documento, a resolução e o computador.
 
-Consulte o [guia de uso](docs/GUIA_DE_USO.md). Valide limpeza e legibilidade com telas reais e no ambiente PI Vision do cliente antes da aplicação operacional.
+## Segmentação ONNX v10
 
-A versão 3.1.0 inclui segmentação colaborativa **ONNX v10**, quando o modelo local estiver instalado em `models/`. Em **Configurar e revisar**, escolha Automático (canvas Silver), Forçar Ativado ou Desativado e ajuste a confiança (padrão 65%). O modelo protege detalhes estáticos e complementa a limpeza; as marcações manuais de preservar regiões continuam prioritárias. A interface informa a disponibilidade e o app continua pelas heurísticas quando o modelo estiver ausente ou falhar. Consulte o README para reinstalar o pacote local e verificar os hashes.
+Na revisão, escolha **Automático (canvas Silver)**, **Forçar Ativado** ou **Desativado**. A confiança padrão é **65%**. O modelo auxilia na proteção de detalhes e na limpeza de valores, status e alarmes, respeitando as opções correspondentes.
+
+A interface mostra disponibilidade/carregamento/falha. Sem v10, o fluxo heurístico continua. A execução atual usa CPU e reutiliza o mapa recente nos ajustes de filtros. O título fica fora da área de inferência detectada; decisões manuais de preservar regiões continuam prioritárias. Veja a [integração do modelo](docs/SEGMENTACAO_ONNX_V10.md).
+
+## Salvar e reabrir
+
+**Salvar sessão** / `Ctrl+S` grava `.pivision`; **Abrir sessão** restaura configurações, regiões e referências às origens. Mantenha os documentos originais acessíveis: eles não são incorporados ao projeto. Idioma e tema são preferências separadas.
+
+Áreas genéricas antigas/manuais sem confirmação numérica bloqueiam a exportação. Refaça o OCR ou revise essas regiões no editor antes de exportar.
+
+## Escolher a saída
+
+O ZIP contém fundos raster, `manifest.json`, instruções e listas de tags opcionais. No PI Vision, o usuário insere o fundo e configura os objetos dinâmicos. O app não gera SVG, não vetoriza símbolos e não cria esses objetos.
+
+Prefira **PNG sem perdas** para avaliar textos pequenos e linhas finas. No modo somente JPG, uma imagem que continue acima de 2.000.000 bytes na qualidade mínima de 92 falha; escolha PNG ou reduza a resolução. Em **JPG + PNG**, o PNG é preservado mesmo quando o JPG excede esse limite. ZIPs existentes não são sobrescritos.
+
+Há presets Full HD, 2K/QHD, 4K, 8K, PI Vision (3072×1806) e Experion (3702×1940). Ampliar uma captura pequena não recupera detalhes perdidos. Real-ESRGAN é opcional e exige um modelo separado compatível; o redimensionamento padrão usa Lanczos3.
+
+Abra **Ajuda** / **F1** ou consulte o [guia completo](docs/GUIA_DE_USO.md) e o [estado atual](docs/ESTADO_ATUAL.md).

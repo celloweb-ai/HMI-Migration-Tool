@@ -1,66 +1,106 @@
 # HMI Migration Tool
 
-Aplicativo desktop Rust para Windows 10/11 x64 que prepara fundos de telas industriais para o PI Vision. Importa PDF, imagens e imagens incorporadas em DOCX; permite recortar, reconhecer tags, limpar valores dinâmicos e exportar JPG/PNG com inventário TXT/XLSX em um ZIP. Versão atual: **3.1.0**.
+Aplicativo desktop em Rust para Windows 10/11 x64 que prepara **imagens de fundo** de telas industriais para o PI Vision. A versão dos fontes é **3.1.0**. Documentação revisada em **4 de dezembro de 2026** contra o código e as validações disponíveis.
 
-O aplicativo distribuído funciona offline, sem Python, Word ou Acrobat. PDFium, Paddle PP-OCRv5, OCRS/RTen e ONNX Runtime acompanham o pacote. Não há conexão com PI Server ou ambiente OT.
+Importa PDF, imagens raster e imagens raster incorporadas em DOCX; permite selecionar telas, recortar o display, reconhecer tags, remover elementos dinâmicos e exportar JPG/PNG com inventários TXT/XLSX. O pacote funciona offline, sem Python, Word ou Acrobat. Não há conexão com PI Server nem configuração automática de objetos no PI Vision.
 
-## Uso
+O [estado atual](docs/ESTADO_ATUAL.md) distingue fontes, pacote local, release pública e CI. Na revisão, a última release pública era a **v3.0.3**; a **3.1.0** já estava nos fontes e validada localmente, sem uma nova release pública do ZIP.
 
-Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Preserve `pdfium.dll`, `models/` e as licenças. No checkout, `Abrir_HMI_Migration_Tool.cmd` consulta a versão do projeto e abre o pacote correspondente.
+## Começar a usar
 
-1. **Selecionar telas:** importe documentos/imagens e marque as telas desejadas. Documentos começam sem páginas selecionadas.
-2. **Delimitar display:** detecte ou ajuste o recorte e confira os valores marcados para remoção.
-3. **Configurar e revisar:** a página aberta é analisada automaticamente. Para processar todas as selecionadas, use o OCR do lote. Confira tags, valores, unidades e filtros. Use dois painéis ou Comparação para avaliar a imagem normalizada.
-4. **Exportar ZIP:** escolha resolução/formato e selecione o lote. O resultado distingue telas exportadas e falhas; arquivos existentes são preservados.
+Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Mantenha `pdfium.dll`, `models/` e as licenças junto ao EXE. No checkout, `Abrir_HMI_Migration_Tool.cmd` abre o pacote correspondente a `Cargo.toml`; é necessário gerar esse pacote antes de usar o atalho.
 
-Saídas: JPG/PNG, inventários TXT/XLSX opcionais, `manifest.json` com parâmetros/regiões/avisos e instruções de importação. Resoluções: Full HD, QHD, 4K, 8K, PI Vision (3072×1806) e Experion (3702×1940). A saída é raster; não há exportação SVG, aprovação formal por elemento, lista mestra ou configuração `project.toml` nesta versão.
+1. **Selecionar telas:** importe os arquivos e marque as páginas/imagens desejadas. Confira a seleção antes de iniciar o lote.
+2. **Delimitar display:** revise a moldura detectada ou ajuste o recorte. Inclua o título do processo que deve permanecer na saída.
+3. **Configurar e revisar:** a página aberta é analisada automaticamente. Use **Extrair tags do lote (OCR)** para as demais selecionadas. Confira regiões e limpeza em **Dois painéis** ou **Comparação**; divisória, zoom e navegação ficam disponíveis na área das imagens.
+4. **Exportar ZIP:** escolha resolução, JPG/PNG e inventários. Confira telas exportadas, falhas e avisos no relatório.
 
-Valores sem concordância suficiente entre motores exigem revisão. Áreas genéricas sem confirmação numérica bloqueiam a exportação. Revise visualmente a limpeza e valide o resultado no ambiente PI Vision do cliente. O pacote padrão usa Lanczos3; há suporte opcional a Real-ESRGAN quando um modelo local compatível é fornecido, mas esse modelo não acompanha a distribuição.
+**Salvar sessão** / `Ctrl+S` grava um projeto `.pivision` com configurações, regiões e referências às origens. Mantenha os documentos originais acessíveis: eles não são incorporados à sessão. A interface oferece pt-BR/en-US, temas claro/escuro e ajuda por **F1**.
 
-Consulte o [manual rápido](LEIA-ME.md) e o [guia detalhado](docs/GUIA_DE_USO.md). Pressione **F1** para a ajuda integrada. Interface pt-BR/en-US, temas claro/escuro, sessões locais e cache de miniaturas.
+Veja o [manual rápido](LEIA-ME.md) e o [guia de uso](docs/GUIA_DE_USO.md).
 
-## Desenvolvimento
+## Saídas e limites
 
-Rust **1.99.1**, Python **3.11+** somente para provisionamento/empacotamento, Windows x64. Prefira MSVC com C++ Build Tools. No host GNU, `python tools/setup_gnu_compiler.py` prepara o compilador Zig fixado por SHA256; `tools/build.ps1` configura o ambiente.
+- JPG, PNG ou ambos, com perfil sRGB; inventários TXT/XLSX opcionais, `manifest.json` e instruções no ZIP.
+- Full HD (1920×1080), 2K/QHD (2560×1440), 4K (3840×2160), 8K (7680×4320), PI Vision (3072×1806) e Experion (3702×1940).
+- JPG tenta qualidade entre a configurada (até 95) e 92 para ficar abaixo de 2.000.000 bytes. Se não couber, aquela tela falha no modo somente JPG; em JPG + PNG, o PNG é preservado e um aviso é registrado.
+- Falhas são informadas por tela; ZIPs existentes são preservados. Regiões genéricas sem confirmação numérica bloqueiam a exportação até revisão.
+- OCR, heurísticas e modelo podem deixar resíduos ou afetar contornos. O QA Gate verifica critérios automáticos, como dimensões e indicadores residuais; a revisão visual de números, unidades, linhas e símbolos continua necessária.
+
+Não há exportação SVG, vetorização de símbolos, aprovação formal por elemento, lista mestra ou configuração `project.toml`. Aumentar a resolução não recupera informação ausente na origem. O redimensionamento padrão usa Lanczos3; Real-ESRGAN exige um modelo local separado compatível, que não acompanha o provisionamento padrão.
+
+## OCR e segmentação ONNX v10
+
+Paddle PP-OCRv5, OCRS/RTen e o texto nativo de PDFs colaboram no reconhecimento. Resultados automáticos podem ser reutilizados em cache; mudanças na origem, no texto PDF, nos modelos ou no pipeline invalidam o reconhecimento correspondente. Decisões manuais são reaplicadas. O ganho de desempenho depende da página e do computador.
+
+O v10 é um **auxílio opcional** à proteção e à limpeza. Seus dois arquivos já estão versionados em `runtime/models/`; os demais modelos OCR/runtime são provisionados pelo manifesto. Opcional significa que ausência ou falha do v10 mantém o fluxo heurístico.
+
+Em **Configurar e revisar → Segmentação ONNX v10**:
+
+| Modo | Comportamento |
+|---|---|
+| Automático (canvas Silver) | Aplica o v10 quando a imagem atende à verificação de fundo Silver do app. |
+| Forçar Ativado | Tenta o v10 também em outros fundos, exigindo conferência do resultado fora do domínio Silver. |
+| Desativado | Usa OCR e heurísticas sem segmentação v10. |
+
+A confiança padrão é **65%**. A interface informa disponibilidade, carregamento ou falha. O backend atual é **CPU**. A inferência compartilha o ambiente ONNX Runtime do OCR e usa tiles de 512 px, overlap de 32 px e descarte de 16 px nas junções. A sessão e o mapa recente são reutilizados durante ajustes de filtros.
+
+Classes estáticas acrescentam proteção; classes dinâmicas complementam valores, badges e alarmes conforme as opções de remoção. Decisões manuais de preservar áreas e remoções confirmadas por OCR/limpezas geométricas têm prioridade nos conflitos tratados. O título é mantido fora da área de inferência detectada. Esses mecanismos não garantem a preservação perfeita de todo detalhe.
+
+Consulte o [contrato e a integração do modelo](docs/SEGMENTACAO_ONNX_V10.md). Para reinstalar a partir do bundle local:
+
+```powershell
+python tools/install_hmi_seg.py "C:\caminho\uaru_hmi_canvas_seg_v10_ort_bundle.zip"
+python tools/fetch_assets.py --verify-optional --offline
+```
+
+O instalador verifica os SHA-256 de ambos os arquivos. No pacote portátil, eles ficam em `models/` junto ao EXE. O empacotador inclui os arquivos presentes e válidos. O app não baixa o v10 durante o uso.
+
+Os atributos Git preservam os bytes dos assets v10, inclusive o JSON, sem conversão de quebras de linha no checkout Windows. O hash corresponde ao arquivo completo, não apenas aos valores do JSON.
+
+## Desenvolvimento e verificação
+
+Use Rust **1.99.1**, Python **3.11+** para os scripts e Windows x64. Prefira MSVC com C++ Build Tools. No host GNU, `python tools/setup_gnu_compiler.py` prepara o Zig fixado por hash; `tools/build.ps1` configura o compilador e o ambiente de build.
 
 ```powershell
 python tools/fetch_assets.py
 python tools/fetch_assets.py --offline
+python -m unittest discover -s tools -p test_optional_assets.py
 .\tools\build.ps1
-.\target\release\hmi-migration-tool.exe --self-test evidence\verified-3.1.0
-.\target\release\hmi-migration-tool.exe --ui-smoke evidence\interface-final-3.1.0
+cargo check --workspace --locked
+cargo test --locked real_model_contract_probabilities_and_cache -- --ignored
+.\target\release\hmi-migration-tool.exe --self-test evidence\acceptance-nova
+.\target\release\hmi-migration-tool.exe --ui-smoke evidence\interface-nova
 python tools/package.py
 ```
 
-Use uma pasta nova em cada autoteste. `--self-test` carrega os dois runtimes OCR, analisa a demonstração e um PDF sintético, exporta um lote e verifica PNG/TXT/XLSX/manifesto, bloqueio de áreas genéricas, cancelamento e preservação de ZIP existente. Os cinco testes opcionais de PDFs reais dependem de arquivos locais e não são executados no CI.
+Os comandos `cargo` pressupõem o ambiente/toolchain configurado. O build completo verifica formatação, Clippy sem avisos e testes comuns antes da versão otimizada. Cinco testes ignorados dependem de PDFs locais. O contrato real v10 também é ignorado na suíte comum; o CI o executa separadamente quando o modelo está instalado.
 
-`--inspect <pasta-nova> --page 93 <arquivo.pdf>` verifica uma página real, grava as imagens com remoção ligada/desligada e um relatório local. Também aceita uma sessão `.pivision` como entrada. Os documentos e as evidências do cliente permanecem fora do Git e dos pacotes distribuídos.
+Use uma pasta de saída nova em cada inspeção/autoteste. `--self-test` verifica runtimes OCR, imagem/PDF sintético, lote e saídas, bloqueios, cancelamento e preservação de ZIP existente. `--ui-smoke` captura 20 estados da interface sem gravar preferências.
 
-`--ui-smoke` captura 20 estados reais em ambos os idiomas/temas sem salvar preferências. `--session`, `--step 0..3` e `--screenshot` também estão disponíveis; consulte `--help`. `HMI_MIGRATION_CACHE_DIR` permite isolar o cache; `PIVISION_CACHE_DIR` continua aceito para compatibilidade.
+```powershell
+.\target\release\hmi-migration-tool.exe --inspect evidence\pagina-nova --page 93 "C:\documentos\origem.pdf"
+.\target\release\hmi-migration-tool.exe --inspect evidence\sessao-nova "C:\projetos\revisao.pivision"
+```
 
-`tools/package.py` compila os fontes atuais antes de empacotar, verifica os hashes dos modelos, reúne licenças/DLLs e executa o autoteste sobre o executável portátil. Confere dependências PE e gera `release/HMI_Migration_Tool_3.1.0_Windows_x64_Portatil.zip` com `self-test.json` e `SHA256SUMS.txt`. Modelos, caches, evidências e pacotes gerados ficam fora do Git. O manifesto de downloads está versionado em `runtime/asset-manifest.json`; os downloads acontecem somente no preparo, nunca no app distribuído.
+`--inspect` gera evidências locais de uma página, incluindo variantes com valores removidos/preservados, geometria, regiões e QA. Sua sessão de revisão corresponde à página inspecionada. Os traces `onnx_seg_mask` e `onnx_seg_cleanup` aparecem quando o v10 é aplicado. `--session`, `--step 0..3`, `--screenshot` e os demais argumentos constam de `--help`; não há flags CLI específicas do v10.
 
-O CI Windows executa provisionamento, formatação, Clippy, testes, auditoria de dependências/licenças, build, empacotamento e aceitação do executável portátil.
+`HMI_MIGRATION_CACHE_DIR` isola o cache; `PIVISION_CACHE_DIR` é aceito por compatibilidade. Documentos, sessões e evidências do cliente ficam fora dos commits e pacotes. `runtime/models/` é ignorado para novos assets gerados/provisionados, mas os arquivos v10 já rastreados continuam no Git.
+
+O empacotador compila os fontes atuais, valida modelos, copia documentos/licenças, executa a aceitação do EXE portátil, verifica dependências PE e gera `SHA256SUMS.txt`. O CI está configurado para provisionamento, formatação, Clippy, testes, auditorias e empacotamento. Consulte o [estado verificado](docs/ESTADO_ATUAL.md#validação-e-distribuição) para distinguir configuração de execução aprovada.
+
+## Documentação
+
+| Documento | Finalidade |
+|---|---|
+| [LEIA-ME](LEIA-ME.md) | Primeiros passos no executável portátil. |
+| [Guia de uso](docs/GUIA_DE_USO.md) | Controles, revisão, sessões, exportação e diagnóstico. |
+| [Estado atual](docs/ESTADO_ATUAL.md) | Escopo, limitações, evidências e distribuição. |
+| [Modelo v10](docs/SEGMENTACAO_ONNX_V10.md) | Contrato, execução e colaboração com as heurísticas. |
+| [Histórico](CHANGELOG.md) | Alterações por versão, preservando o contexto anterior. |
+
+`runtime/models/Prompt` é uma referência histórica identificada como tal. Não há manuais PDF, DOC/DOCX, ODT ou RTF versionados no repositório verificado; PDF/DOCX no fluxo são entradas do app. Licenças de terceiros mantêm seus textos originais.
 
 ## Licenças
 
-Código do aplicativo: [MIT](LICENSE). Crates OCRS/RTen: MIT/Apache-2.0. Pesos OCRS de Robert Knight: CC-BY-SA-4.0, com atribuição/licença incluídas. PP-OCRv5: Apache-2.0. ONNX Runtime: MIT. Noto Sans: OFL-1.1. PDFium e demais componentes preservam as respectivas licenças no pacote.
-
-## Segmentação colaborativa ONNX v10 (opcional)
-
-Instale o pacote local fornecido pelo usuário com:
-
-```powershell
-python tools/install_hmi_seg.py "C:\caminho\uaru_hmi_canvas_seg_v10_ort_bundle.zip"
-python tools/fetch_assets.py --offline
-```
-
-O instalador valida os SHA-256 de `uaru_hmi_canvas_seg_v10.onnx` e `uaru_hmi_canvas_seg_v10.json` contra `runtime/asset-manifest.json` e grava os arquivos em `runtime/models/`. Para um pacote portátil existente, coloque ambos em `models/`, ao lado dos demais modelos. A descoberta prioriza essa pasta junto ao executável. `tools/build.ps1` verifica os assets locais opcionais; `tools/package.py` inclui os arquivos presentes e validados. O fetch remoto dos modelos OCR permanece independente. O modelo local e os documentos do cliente ficam fora do Git.
-
-Em **Configurar e revisar → Segmentação ONNX v10**, escolha **Automático (canvas Silver)**, **Forçar Ativado** ou **Desativado**. Automático reconhece o fundo Silver do domínio de treinamento; Forçar aplica o modelo em outros fundos. A confiança mínima padrão é **0,65**. A interface indica disponibilidade, carregamento e fallback.
-
-O modelo complementa OCR e heurísticas: protege tubulações, rótulos e símbolos; complementa a limpeza de caixas de valores e alarmes; badges exigem confiança de pelo menos 0,75 ou confirmação por uma caixa candidata. Unidades, tags e decisões manuais de preservar áreas têm proteção adicional. Remoções numéricas confirmadas e limpezas geométricas validadas de alarmes, ponteiros e controles mantêm prioridade quando a classificação do modelo entra em conflito com elas. O título do processo continua na saída e fica fora da área de inferência. As opções globais de remover valores, status e alarmes continuam controlando suas respectivas classes.
-
-A inferência usa o mesmo ambiente ONNX Runtime do OCR, em tiles de 512 px com sobreposição de 32 px, descartando 16 px nas junções. A segmentação recente é reutilizada ao ajustar filtros. Ausência ou falha do modelo mantém o fluxo heurístico e registra um aviso local. O estágio de inspeção `onnx_seg_mask` mostra a classificação sobre a imagem; `onnx_seg_cleanup` mostra a limpeza complementar. As validações existentes de máscaras manuais e exportação continuam ativas.
-
-Teste real opcional: `cargo test --locked real_model_contract_probabilities_and_cache -- --ignored`. Os testes comuns usam fixtures sintéticas para segmentação e verificam o fluxo heurístico independentemente da presença do modelo.
+Código do app: [MIT](LICENSE). OCRS/RTen: MIT/Apache-2.0. Pesos OCRS de Robert Knight: CC-BY-SA-4.0, com atribuição/licença no pacote. PP-OCRv5: Apache-2.0. ONNX Runtime: MIT. Noto Sans: OFL-1.1. PDFium e demais componentes preservam suas licenças e avisos. Consulte `THIRD_PARTY.md` e `licenses/` no pacote gerado. As métricas do JSON v10 descrevem a avaliação de origem do modelo, não uma garantia de precisão ou desempenho do app.

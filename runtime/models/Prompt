@@ -1,4 +1,12 @@
-# Tarefa: Integrar o modelo ONNX `uaru_hmi_canvas_seg_v10.onnx` de forma colaborativa aos motores de normalização de telas do HMI Migration Tool
+# Referência histórica — solicitação de integração ONNX v10
+
+**Estado em 4 de dezembro de 2026:** a integração foi implementada na versão **3.1.0**. O texto abaixo preserva o pedido original, cujo contexto era a versão 3.0.3. Não é uma lista de trabalho pendente nem uma descrição completa do comportamento atual.
+
+Consulte [a integração atual](README_ORT_RUST_v10.md), o [estado do app](../../docs/ESTADO_ATUAL.md) e o código. A execução atual usa CPU, mantém o título fora da área de inferência detectada e dá prioridade às decisões manuais e às remoções confirmadas por OCR/limpezas geométricas nos conflitos tratados. O app não vetoriza símbolos. As validações locais passaram; o CI de referência falhou no provisionamento de assets, conforme registrado no estado atual.
+
+---
+
+# Solicitação original: integrar o modelo ONNX `uaru_hmi_canvas_seg_v10.onnx` de forma colaborativa aos motores de normalização de telas do HMI Migration Tool
 
 ## Contexto do Repositório e Objetivo
 Este repositório (`hmi-migration-tool` v3.0.3, Rust 2021) já utiliza `ort = "=2.0.0-rc.15"` (`load-dynamic`, `ndarray`, `api-23`) com `onnxruntime.dll` (1.23.2) inicializado via `shared_ort_environment` em `src/ocr.rs`.

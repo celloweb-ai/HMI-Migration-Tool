@@ -1,110 +1,134 @@
-# Guia de Uso — HMI Migration Tool
+# Guia de uso — HMI Migration Tool 3.1.0
 
-Aplicativo desktop 100% offline para extrair, recortar, limpar, ampliar e exportar fundos de displays industriais em **JPG** e **PNG** para o PI Vision a partir de arquivos PDF, DOCX e imagens raster.
+Revisado em **4 de dezembro de 2026**. O app prepara fundos raster JPG/PNG para displays industriais. Este guia corresponde aos fontes **3.1.0**; confirme a versão do executável. Consulte o [estado atual](ESTADO_ATUAL.md) para validação, limitações e distribuição.
 
----
+## Instalar e iniciar
 
-## Visão geral do fluxo
+Extraia o pacote completo e execute **HMI_Migration_Tool.exe**. Preserve `pdfium.dll`, `models/`, `licenses/` e os demais arquivos. Python, Word e Acrobat não são necessários para usar o pacote. No checkout, o atalho consulta `Cargo.toml` e exige o pacote local daquela versão.
 
-O aplicativo é organizado em **4 etapas sequenciais** na barra superior:
+O uso é offline, em Windows 10/11 x64. Escolha pt-BR/en-US e tema claro/escuro no topo. **Ajuda** / **F1** apresenta o fluxo dentro do app.
 
-1. **Selecionar telas** — Importação de arquivos e escolha exata das páginas/telas.
-2. **Delimitar display** — Recorte preciso da área de processo (automático e manual) e seleção de valores numéricos.
-3. **Configurar, filtros e revisar (QA Review)** — Presets rápidos, OCR duplo, limpeza Experion → PI Vision, filtros automáticos e manuais em prévia de alta definição (até 4096 px na origem) com validação QA Gate e comparação visual.
-4. **Exportar ZIP** — Escolha de resolução (`3072×1806` PI Vision padrão, Full HD, 2K, `3702×1940` Experion, 4K ou 8K), formato (**JPG compacto**, **PNG sem perdas** ou **JPG + PNG sem perdas**) e geração do pacote `.zip` com registro no `manifest.json`.
+## 1. Selecionar telas
 
-Pressione **`F1`** (ou clique em **Ajuda** no topo) a qualquer momento para abrir o resumo interativo dentro do aplicativo.
+Use **Adicionar arquivos** (`Ctrl+O`) ou arraste os arquivos para a janela. Entradas: PDF, PNG, JPG/JPEG, BMP, TIF/TIFF e DOCX com imagens raster incorporadas. DOCX é tratado como uma coleção de imagens; não há renderização completa das páginas do Word. DOC antigo e imagens WMF/EMF incorporadas não fazem parte desse suporte.
 
----
+Confira a seleção após importar. Use cartões, **Todas**, **Nenhuma**, filtro e intervalo, por exemplo `1, 3-5, 12`. Duplo clique em um cartão o seleciona e abre o recorte. Importar um documento não significa processar todas as páginas: confira o contador antes de iniciar um lote.
 
-## Etapa 1 — Selecionar telas
+## 2. Delimitar display
 
-1. **Importar documentos**
-   - Arraste arquivos **PDF**, **DOCX**, **PNG**, **JPG**, **BMP** ou **TIFF** para qualquer área da janela, ou clique em **+ Adicionar arquivos** (`Ctrl+O`).
-   - Você também pode abrir uma sessão salva (`.pivision`) via **Abrir sessão** ou testar o fluxo com **Abrir demonstração**.
-2. **Seleção inicial em `Nenhuma` (NONE)**
-   - Ao importar um PDF com dezenas ou centenas de páginas, **nenhuma página vem marcada por padrão** (`0 selecionadas`). Isso evita processamento acidental de páginas de capa, índice ou anexos.
-3. **Marcar as telas desejadas**
-   - Digite o intervalo no campo **Intervalo** (ex.: `1, 3-5, 12`), clique nos checkboxes individuais ou use **Todas** / **Nenhuma**.
-   - Use o filtro por nome/página para localizar rapidamente telas em documentos grandes.
-   - **Atalho rápido:** dê **duplo clique** na miniatura de uma tela para marcá-la automaticamente e avançar direto para a **Etapa 2**.
+Inclua a área de processo e o título desejado; exclua cabeçalhos, carimbos e rodapés externos. A detecção automática é um ponto de partida: revise as quatro bordas em cada tipo de documento.
 
----
+- Use **Detectar molduras do lote** nas telas selecionadas e confira o resultado.
+- Arraste as alças dos cantos ou dos meios das bordas. Guias, lupa e coordenadas ajudam durante o ajuste.
+- Use campos em pixels ou percentual, proporção 16:9, **Remover bordas brancas** e **Copiar recorte para selecionadas** conforme o layout. A cópia precisa de conferência quando as telas diferem.
+- Use zoom, **100%**, **Ajustar** e navegação para conferir os limites. A limpeza não recupera um título excluído manualmente do recorte.
 
-## Etapa 2 — Delimitar display (Recorte de alta precisão)
+Em **Valores numéricos**, reconheça o lote, marque números que devem desaparecer e desmarque os que devem permanecer. **Marcar valor** e **Preservar área** corrigem decisões automáticas. O reconhecimento de uma marcação manual roda em segundo plano; confira seu resultado antes de exportar.
 
-O objetivo desta etapa é isolar **apenas a área útil do display**, removendo cabeçalhos do documento, logos externos, carimbos de rodapé, marcas d'água verticais (como *"UNCONTROLLED WHEN PRINTED"*) e qualquer borda branca externa.
+## 3. Configurar e revisar
 
-1. **Detecção automática de moldura**
-   - Clique em **Detectar molduras do lote** na barra lateral direita.
-   - O algoritmo analisa objetos embutidos do PDF e a densidade visual da página para separar o display pelas calhas brancas e aparar as 4 bordas pixel a pixel, sem deixar margens brancas externas.
-2. **Ajuste manual com precisão de pixel**
-   - **8 alças arrastáveis:** passe o mouse sobre os **4 cantos** ou os **4 meios das bordas** do retângulo de recorte para redimensionar diretamente na tela.
-   - **Lupa 4× e guias ao vivo:** enquanto arrasta qualquer alça ou desenha um novo recorte, o programa exibe linhas-guia em cruz, uma **lupa ampliada 4×** centrada no cursor e a leitura exata em pixels (`X, Y · L×A px`).
-   - **Zoom e navegação:** use `Ctrl + roda do mouse` para aproximar da borda, `100%` para escala real pixel-a-pixel e `Space + arrastar` (ou botão do meio) para mover a imagem.
-   - **Entrada numérica em `px` ou `%`:** alterne entre `px` e `%` na barra lateral para ajustar coordenadas inteiras em pixels ou percentuais com precisão de `0,01%`.
-   - **Remover bordas brancas:** se desenhou um retângulo aproximado ao redor da tela, clique em **Remover bordas brancas** para encostar as 4 bordas exatamente no contorno do display.
-   - **Travar proporção em 16:9:** útil quando o destino no PI Vision exige proporção fixa.
-   - **Copiar recorte para selecionadas:** replica o enquadramento atual para todo o lote selecionado.
-3. **Valores numéricos (OCR opcional nesta etapa)**
-   - Expanda **VALORES NUMÉRICOS** e clique em **Reconhecer valores do lote (OCR)** para listar números dinâmicos detectados.
-   - Marque os valores que devem ser apagados e desmarque os que devem ser preservados (ou use **Marcar valor** / **Preservar área** manualmente).
+### OCR, regiões e decisões manuais
 
----
+A página aberta é analisada automaticamente. **Extrair tags do lote (OCR)** analisa as demais selecionadas. O reconhecimento combina Paddle PP-OCRv5, OCRS/RTen e, quando disponível, texto nativo do PDF.
 
-## Etapa 3 — Configurar e revisar
+O app diferencia tags, valores, unidades, rótulos, status e áreas protegidas. A limpeza numérica usa regiões confirmadas e o fundo local do indicador; candidatos sem confirmação suficiente precisam de revisão. Valores desmarcados e áreas protegidas representam decisões de preservação.
 
-1. **Extrair tags e limpar valores**
-   - A página aberta executa o reconhecimento automaticamente. Clique em **Extrair tags do lote (OCR)** para analisar as demais páginas pelo OCR duplo offline (**Paddle PP-OCRv5** + **OCRS**, além do texto nativo de PDFs) e gerar a prévia limpa.
-   - A remoção usa **máscara de tinta por pixel** sobre o fundo local do indicador: somente os dígitos numéricos confirmados são apagados, preservando unidades (`DegC`, `Bar`), estados (`OPEN`, `RUNNING`), tags, bordas, gradientes e tubulações.
-   - Candidatos sem concordância entre os dois motores ficam desmarcados (`revisar`) para confirmação manual.
-2. **Modos de visualização**
-   - **Dois painéis:** exibe **ORIGINAL** à esquerda e **NORMALIZADA** à direita. Com **Sincronizar zoom** ativo, dar zoom ou mover um painel acompanha o outro. Use `⛶` para expandir em tela cheia.
-   - **Comparação:** sobrepõe as duas imagens com uma divisória vertical interativa. As camadas usam exatamente o mesmo recorte e rotação. Arraste a alça central `↔` diretamente na imagem (ou use o controle deslizante no topo) para comparar pixel a pixel. Arraste o fundo para navegar quando houver zoom; a divisória permanece acessível na área visível. As marcações de OCR ficam nos dois painéis para manter a comparação limpa.
-3. **Configurações, Presets e Pós-Processamento**
-   - **Presets rápidos:** aplique em um clique **Padrão AVEVA PI Vision #C0C0C0**, **PDF Escaneado / JPG** ou **Original**.
-   - **Limpeza automática Experion → PI Vision:** remove barras de sistema do Experion preservando o título do processo, triângulos `▲`/`▼`, neutraliza selos vermelhos (`PSD`, `U`, `T`, `R`, `L`), limpa réguas de nível em vasos, timers (`02:00:00`), flags (`B`, `L`, `H`, `LL`, `HH`, `M`, `SI`, `MOS`, `MSUO`), `0%` de válvulas e controles superiores direitos (`SHOW FQI`, `CTRL : FPSO | IOC`), preservando tags, `MODULE 3P/4P`, `DAY/CUM` e unidades.
-   - **Ordem do pipeline e filtros:** `Recorte → Denoise Bilateral (se ativo) → Limpeza OCR/Inpainting → Area Filter → Real-ESRGAN / Lanczos3 → Background Snap → Dark-Boost → Unsharp Mask → Grayscale Guard`.
-   - **Ajustes Avançados & QA Gate:** calibre Bilateral Denoise (com slider de intensidade e valor editável), Dark-Boost (apenas pixels escuros `< 110`), Força/Raio (`σ`) do Unsharp Mask e modo de Super-resolução (`Automático <1400 px`, `Forçar Ativado` ou `Desativado`), com botão **Restaurar Padrão** e checagem ao vivo no painel **QA Review**.
-   - **Fundo e resolução:** escolha fundo **Original**, presets, código HEX ou **Conta-gotas** e selecione resoluções incluindo `3072×1806` (PI Vision padrão) e `3702×1940` (Experion).
-4. **Revisão de regiões, caixas manuais e sessões antigas**
-   - Cada categoria tem cor própria na legenda: **Tag**, **Remover** (valor), **Unidade**, **Proteger** e **Rótulo**.
-   - Áreas genéricas ou sessões antigas sem confirmação numérica (`numeric_only`) não apagam retângulos e bloqueiam a exportação até que o OCR seja reexecutado ou o número seja confirmado no editor de regiões.
-   - Passe o mouse sobre qualquer caixa para ver seu tipo, texto e estado; clique para editar no painel lateral ou pressione **`Delete`** para remover.
-   - Clique em **Salvar lista de tags…** para exportar a tabela de tags originais em `.xlsx` ou `.txt` a qualquer momento.
+As opções são independentes: remover números, unidades, status/alertas, bordas coloridas, controles do Experion e preenchimentos de nível. Preservar uma unidade ou um status depende também dessas opções. A segmentação v10 pode complementar regiões que o OCR não detectou.
 
----
+Clique em uma região para editar texto, tipo e estado. `Delete` remove a região selecionada quando o foco permite. Uma região genérica sem confirmação numérica não apaga um retângulo inteiro: ela bloqueia a exportação até ser revisada ou resolvida no editor.
 
-## Etapa 4 — Exportar ZIP (JPG e PNG)
+### Comparar e navegar
 
-1. **Escolha de resolução e formato**
-   - Selecione a resolução na tela principal ou na barra lateral direita.
-   - Escolha o **Formato das imagens**:
-     - **JPG compacto:** qualidade `92–95%`, perfil sRGB, otimizado abaixo de `2 MB`.
-     - **PNG sem perdas:** perfil sRGB, sem artefatos de compressão e sem limite de `2 MB` (ideal para textos pequenos e linhas finas).
-     - **JPG + PNG sem perdas:** inclui os dois arquivos no ZIP (se algum JPG exceder `2 MB`, o PNG sem perdas é mantido com aviso).
-2. **Lista de tags e lote**
-   - Escolha se deseja incluir `tags/Lista_Tags_Original.txt` e/ou `tags/Lista_Tags_Original.xlsx`.
-   - Clique em **Exportar N telas em um ZIP →**. O pacote gerado contém:
-     - `displays/Tela_0001_Clean.jpg` e/ou `displays/Tela_0001_Clean.png`
-     - `tags/Lista_Tags_Original.txt` e/ou `tags/Lista_Tags_Original.xlsx`
-     - `manifest.json` e `LEIA-ME.txt`
-
----
-
-## Atalhos de teclado e mouse
-
-| Atalho / Ação | Função |
+| Visualização | Uso |
 |---|---|
-| `Ctrl + O` | Adicionar arquivos |
-| `Ctrl + S` | Salvar sessão (`.pivision`) |
-| `Ctrl + Z` | Desfazer última alteração |
-| `Ctrl + 0` | Ajustar imagem à janela (`Ajustar`) |
-| `Ctrl + Roda` | Zoom centrado |
-| `Space + Arrastar` / `Botão do meio` | Mover imagem com zoom (pan) |
-| `Alt + ←` / `PgUp` | Tela selecionada anterior |
-| `Alt + →` / `PgDn` | Próxima tela selecionada |
-| `Delete` | Excluir caixa/região selecionada |
-| `Duplo clique` (Etapa 1) | Marcar cartão e abrir Etapa 2 |
-| `Esc` | Fechar modal / cancelar ferramenta ativa |
-| `F1` | Abrir ou fechar ajuda passo a passo |
+| **Dois painéis** | Original e normalizada completos, com proporção preservada. **Sincronizar zoom** acompanha a navegação entre eles. |
+| **Comparação** | Mesmo recorte e rotação nas camadas. Arraste a divisória `↔` na imagem ou o slider superior para revelar cada lado. |
+| **100% / Ajustar / ampliar** | Escala real, enquadramento completo ou janela ampliada, com comandos junto às imagens. |
+
+Na comparação ampliada, arraste o fundo para navegar; a divisória permanece acessível na área visível. Nos painéis de edição, use `Space+arrastar` ou o botão do meio para mover sem desenhar uma região. `Ctrl+roda` controla o zoom. As marcações de regiões ficam na visualização de edição, permitindo comparar sem caixas sobrepostas.
+
+Confira números removidos e preservados, unidades, título, linhas finas, vasos, válvulas e contornos de campos. O ajuste à janela pode esconder resíduos: revise também a 100% e no arquivo exportado.
+
+### Limpeza e pós-processamento
+
+Os presets **Padrão AVEVA PI Vision #C0C0C0**, **PDF Escaneado / JPG** e **Original** são configurações iniciais. Confira as opções ativas após trocar de preset.
+
+As heurísticas de Experion tratam barras de sistema, controles, alarmes, badges e preenchimentos de nível. O fluxo preserva o título do processo. A limpeza depende da geometria e dos pixels; nem todo estado, timer ou símbolo será identificado corretamente em todas as telas.
+
+O fluxo prepara o recorte/chrome, calcula a segmentação opcional, aplica denoise quando ativo, limpa regiões/controles e faz a limpeza complementar do v10 antes das conversões finais de fundo e geometria. No ajuste para a saída, entram redimensionamento, Background Snap, Dark-Boost, Unsharp Mask e Grayscale Guard, conforme suas condições/configurações. A implementação detalhada está em `processing.rs`.
+
+Os sliders ajustam denoise bilateral, reforço de escuros, intensidade/raio da nitidez e inclinação, com valores editáveis. **Restaurar Padrão** repõe os ajustes daquele grupo. Denoise ou nitidez excessivos podem piorar letras pequenas ou linhas; compare com o original ao calibrar.
+
+Escolha fundo original, presets, HEX ou conta-gotas e resolução de destino. Real-ESRGAN oferece Automático/Forçar/Desativado, mas exige um modelo separado compatível. Esse modelo de super-resolução não é o segmentador v10 e não integra o provisionamento padrão; na ausência dele, usa-se Lanczos3.
+
+### Segmentação ONNX v10
+
+O padrão é **Automático (canvas Silver)**, com confiança de **65%**. Automático verifica o fundo Silver; **Forçar Ativado** tenta outros fundos; **Desativado** mantém o fluxo sem v10.
+
+A execução usa CPU. Classes estáticas acrescentam proteção; classes dinâmicas complementam valores, modos e alarmes. As opções globais de remover esses elementos continuam válidas. Badges exigem confiança maior ou apoio de uma caixa candidata; decisões manuais e remoções já confirmadas têm prioridade nos conflitos tratados.
+
+A interface informa disponibilidade, carregamento ou falha. Ausência/erro mantém as heurísticas. O mapa recente é reutilizado nos ajustes de filtros; tiles sobrepostos tratam a imagem sem reduzir a resolução do recorte para a inferência. Isso não garante ausência de resíduos ou de contornos alterados.
+
+Veja [arquivos, classes, hashes e testes do v10](SEGMENTACAO_ONNX_V10.md).
+
+### QA e legibilidade
+
+O QA Gate verifica critérios automáticos, como dimensões e indicadores residuais. Um resultado aprovado não atesta todos os números, textos e símbolos. Confira seus avisos junto com a comparação visual.
+
+Se a imagem estiver borrada, confira a origem a 100%, reduza denoise/nitidez excessivos e compare com o preset Original. Se o v10 alterar um contorno, compare com Desativado e ajuste confiança ou preserve a área. Aumentar a saída não reconstrói informação ausente na origem.
+
+## 4. Exportar ZIP
+
+Escolha telas, resolução, formato e inventários TXT/XLSX. Resoluções: Full HD (1920×1080), 2K/QHD (2560×1440), 4K (3840×2160), 8K (7680×4320), PI Vision (3072×1806) e Experion (3702×1940).
+
+| Formato | Comportamento |
+|---|---|
+| **JPG compacto** | Tenta da qualidade configurada (até 95) até 92, para ficar abaixo de 2.000.000 bytes. Se não couber, a tela falha; escolha PNG ou reduza a resolução. |
+| **PNG sem perdas** | Preserva os pixels normalizados sem perdas por compressão e sem o limite do JPG. Não recupera detalhes perdidos na origem/limpeza. |
+| **JPG + PNG sem perdas** | Inclui ambos quando possível. Se o JPG exceder o limite, mantém o PNG e registra aviso. |
+
+O ZIP contém `displays/`, inventários opcionais em `tags/`, `manifest.json` e `LEIA-ME.txt`. Os nomes das imagens são derivados das telas. TXT reúne tags originais normalizadas; XLSX traz resumo único e detalhamento por tela, coordenadas e associações reconhecidas. Confira essas associações antes de configurar o PI Vision.
+
+O relatório distingue telas solicitadas, exportadas e falhas. Um lote pode terminar parcialmente. ZIP existente não é sobrescrito; escolha outro nome. Regiões genéricas bloqueantes precisam ser resolvidas antes da exportação.
+
+O usuário importa os fundos e configura os objetos dinâmicos no PI Vision. Não há SVG, vetorização de equipamentos, aprovação formal por elemento ou lista mestra nesta versão.
+
+## Salvar e reabrir uma sessão
+
+**Salvar sessão** / `Ctrl+S` grava `.pivision`; **Abrir sessão** retoma configurações, recortes, regiões, seleções e referências às origens. Mantenha os documentos acessíveis: copiar só o projeto não transporta PDFs/imagens.
+
+Sessões antigas recebem defaults para novas opções. Mudanças no pipeline podem exigir nova análise, reaplicando decisões manuais. Idioma e tema ficam separados do projeto.
+
+O cache de OCR guarda resultados automáticos para reduzir trabalho repetido, com invalidação conforme origem, texto PDF, modelos e pipeline. O ganho depende da página e do computador; a primeira análise e a segmentação de uma nova imagem ainda têm custo. Aguarde essas etapas e confira a revisão antes de exportar.
+
+## Atalhos
+
+Ao digitar em campos, os atalhos podem ficar reservados ao editor de texto.
+
+| Atalho | Ação |
+|---|---|
+| `Ctrl+O` | Adicionar arquivos. |
+| `Ctrl+S` | Salvar sessão. |
+| `Ctrl+Z` | Desfazer alteração disponível no histórico. |
+| `Ctrl+0` | Ajustar visualização à janela. |
+| `Ctrl+roda` | Zoom. |
+| `Space+arrastar` / botão do meio | Mover imagem nos painéis de edição. |
+| `Alt+←` / `PgUp` | Tela selecionada anterior nas etapas de recorte/revisão. |
+| `Alt+→` / `PgDn` | Próxima tela selecionada nessas etapas. |
+| `Delete` | Excluir região selecionada. |
+| Duplo clique em cartão | Selecionar e abrir o recorte. |
+| `Esc` | Fechar modal/cancelar ferramenta, conforme o contexto. |
+| `F1` | Abrir/fechar ajuda. |
+
+## Diagnóstico rápido
+
+| Situação | Conferência |
+|---|---|
+| Número permaneceu | Opção global de remoção, região/candidato, confirmação e decisão manual. |
+| Unidade/linha afetada | Remoção de unidades/status, filtros, área protegida e comparação v10 ligado/desligado. |
+| Título ausente | Inclusão no recorte e comparação com a origem. |
+| v10 indisponível | Arquivos em `models/` e mensagem da interface; as heurísticas continuam. |
+| Tela ausente no ZIP | Seleção, regiões bloqueantes, falhas/avisos e limite do JPG. |
+| Sessão não encontra origem | Disponibilidade dos documentos referenciados. |
+
+Veja o [manual rápido](../LEIA-ME.md), o [README técnico](../README.md) e o [estado atual](ESTADO_ATUAL.md).

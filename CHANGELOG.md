@@ -1,4 +1,8 @@
-# 3.1.0 — Segmentação colaborativa ONNX v10
+# Histórico — HMI Migration Tool
+
+A versão atual dos fontes é **3.1.0**. Este arquivo descreve alterações por versão; não implica que todas tenham uma release binária pública ou CI aprovado. Consulte o [estado atual](docs/ESTADO_ATUAL.md) para a distribuição e a validação verificadas em 4 de dezembro de 2026.
+
+## 3.1.0 — Segmentação colaborativa ONNX v10
 
 - Integra o modelo local opcional UARU v10 ao mesmo ambiente ONNX Runtime do OCR.
 - Processa tiles sobrepostos e reutiliza a segmentação durante ajustes de filtros.
@@ -7,8 +11,11 @@
 - Oferece Automático, Forçar e Desativado, com confiança ajustável e indicação de disponibilidade.
 - Valida os hashes do pacote local e o inclui na distribuição quando instalado.
 - Mantém fallback heurístico e adiciona testes de contrato, reconstrução, proteção e compatibilidade de sessões.
+- Executa a segmentação em CPU; os arquivos v10 estão versionados, mantendo a execução opcional no app.
+- Revisão documental: alinha guia, manual e contrato ao comportamento implementado; registra limitações, distingue evidências locais do CI e identifica o pedido original como histórico.
+- Preserva os bytes dos assets v10 no checkout Windows para evitar quebra de SHA-256 por conversão de quebras de linha do JSON.
 
-# 3.0.4 — Desempenho do OCR
+## 3.0.4 — Desempenho do OCR
 
 - Reaproveita confirmações independentes da página antes de repetir OCR em pequenos recortes.
 - Descarta verificações caras de candidatos sem contexto de leitura, preservando os critérios de remoção.
@@ -19,7 +26,7 @@
 - Executa o reconhecimento de seleções manuais em segundo plano.
 - Registra tempos por etapa nas inspeções locais de qualidade.
 
-# 3.0.3 — Comparação e preservação de detalhes
+## 3.0.3 — Comparação e preservação de detalhes
 
 - Preserva o título do processo ao retirar as barras do sistema.
 - Impede que os sliders expandam a coluna de ferramentas e elimina o espaço vazio até a área de imagens.
@@ -31,7 +38,7 @@
 - Uniformiza o preenchimento de alertas em indicadores de fundo plano.
 - Evita aplicar nitidez automática de ampliação em uma prévia que não foi ampliada e melhora a redução de texturas para preservar linhas finas.
 
-# 3.0.2 — Qualidade da revisão e remoção automática
+## 3.0.2 — Qualidade da revisão e remoção automática
 
 - Preserva a resolução da origem durante a limpeza da prévia, com carregamento até 4096 px.
 - Executa OCR automaticamente na primeira revisão de cada página e aplica regiões e imagem na mesma revisão.
@@ -40,7 +47,7 @@
 - Atualiza a versão do pipeline: sessões anteriores refazem o OCR e preservam decisões manuais.
 - Adiciona inspeção local de páginas reais para verificar o controle de remoção e registrar evidências.
 
-# 3.0.1 — HMI Migration Tool
+## 3.0.1 — HMI Migration Tool
 
 - Renomeia aplicativo, executáveis, pacotes, cabeçalho e manifestos.
 - Atalhos consultam a versão atual do projeto; o atalho antigo encaminha ao novo.
@@ -50,12 +57,10 @@
 - Compila os fontes antes de gerar o ZIP para evitar executável desatualizado.
 - Cache isolável por variável de ambiente e importação das preferências anteriores.
 
-# 3.0.0
+## 3.0.0
 
 - Aprimora limpeza numérica/Experion, OCR duplo, recorte, filtros, ajuda e inventários JPG/PNG.
 - A descrição anterior mencionava reconstrução SVG e aprovações formais que não integravam o executável distribuído. A documentação foi corrigida em 3.0.1.
-
-# Alterações
 
 ## 2.5.0
 
