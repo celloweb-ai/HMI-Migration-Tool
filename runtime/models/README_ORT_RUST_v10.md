@@ -1,6 +1,6 @@
 # UARU HMI Cropped-Canvas Semantic Segmentation (`uaru_hmi_canvas_seg_v10.onnx`)
 
-Modelo ONNX (Opset 13, 101,3 KB) treinado exclusivamente sobre a área útil Silver (`#C0C0C0`) das telas do projeto **MODEC / Honeywell UARU FPSO** (`4103-50-6200-G18-0007-001 Rev AB1` + `4103-50-6200-J25-0002-001 Rev AB`), alcançando **98,00% de acurácia por pixel** em 6 páginas inéditas (`1.011 ms` por tela inteira em CPU; compatível com DirectML em GPU integrada).
+Modelo ONNX (Opset 13, 101,3 KB) treinado exclusivamente sobre a área útil Silver (`#C0C0C0`) das telas do projeto **HMI Migration Tool** (`4103-50-6200-G18-0007-001 Rev AB1` + `4103-50-6200-J25-0002-001 Rev AB`), alcançando **98,00% de acurácia por pixel** em 6 páginas inéditas (`1.011 ms` por tela inteira em CPU; compatível com DirectML em GPU integrada).
 
 ## Contrato de Tensores (`ort`)
 - **Input**: `input` — `float32`, shape `[batch, 3, height, width]` (dinâmico), ordem **RGB**, normalizado em `[0.0, 1.0]` (`pixel_u8 as f32 / 255.0`).
