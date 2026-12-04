@@ -1,0 +1,76 @@
+# Tarefa: Integrar o modelo ONNX `uaru_hmi_canvas_seg_v10.onnx` de forma colaborativa aos motores de normalização de telas do HMI Migration Tool
+
+## Contexto do Repositório e Objetivo
+Este repositório (`hmi-migration-tool` v3.0.3, Rust 2021) já utiliza `ort = "=2.0.0-rc.15"` (`load-dynamic`, `ndarray`, `api-23`) com `onnxruntime.dll` (1.23.2) inicializado via `shared_ort_environment` em `src/ocr.rs`.
+
+Quero instalar o pacote local **`uaru_hmi_canvas_seg_v10.onnx`** (+ `uaru_hmi_canvas_seg_v10.json`) e integrá-lo ao pipeline de `src/processing.rs` para atuar **em colaboração** com os motores heurísticos existentes (sem substituí-los e com fallback silencioso caso o `.onnx` não esteja presente no diretório de modelos).
+
+---
+
+## Especificação do Modelo ONNX v10
+- **Arquivos do pacote** (colocar em `runtime/models/` e garantir cópia para `models/` junto ao executável nos scripts/workflows de build):
+  - `uaru_hmi_canvas_seg_v10.onnx` (101.267 bytes, Opset 13)  
+    SHA-256: `a3e56c59367ee39d7a5b23779b4b5b907f43a2e040abcd661649f5c0e12f0fca`
+  - `uaru_hmi_canvas_seg_v10.json`  
+    SHA-256: `707fa7bd5dd723063383fea6abc40823532503c4baebedd63508016a8d4deb7d`
+- **Contrato de tensores (`ort` + `ndarray`)**:
+  - **Input**: nome `"input"`, `f32`, shape dinâmico `[batch, 3, height, width]`, ordem **RGB**, normalizado em `[0.0, 1.0]` (`pixel_u8 as f32 / 255.0`).
+  - **Output**: nome `"probs"`, `f32`, shape `[batch, 7, height, width]` (probabilidades pós-Softmax).
+- **Mapa de 7 classes** (treinado exclusivamente na área útil da tela já recortada de margens PDF e barra superior do Experion):
+  - `0`: `background_canvas` — fundo Silver `#C0C0C0` (manter)
+  - `1`: `static_pipe_equip` — tubulações, vasos e contornos estáticos (proteger)
+  - `2`: `static_text_label` — tagnames `#808080`, unidades e textos estáticos (proteger / auxiliar OCR)
+  - `3`: `dynamic_value_box` — caixas de PV/SP/OP, totalizadores e timers (limpar para cor de fundo)
+  - `4`: `dynamic_mode_badge` — badges de modo/estado (`M`, `L`, `MOS`, `ASUO`, `PSD`, `PST`, `SBY`, `DTY`) (neutralizar)
+  - `5`: `alarm_indicator` — alarmes ativos `#EE3124`, `#FFC627`, `#00BFBF`, `#FF00FF` (remover/neutralizar)
+  - `6`: `process_symbol` — válvulas, bombas, motores e detectores FGS/SIS (proteger)
+
+---
+
+## Requisitos de Implementação
+
+### 1. Empacotamento e descoberta do modelo (`runtime/models/`, `src/ocr.rs`, `tools/` e CI)
+- Adicionar suporte à descoberta de `uaru_hmi_canvas_seg_v10.onnx` aproveitando a mesma lógica de `models_dir()` em `src/ocr.rs` (`<exe_dir>/models` e `CARGO_MANIFEST_DIR/runtime/models`), expondo uma função helper reutilizável (ex.: `pub fn hmi_seg_model_path() -> Option<PathBuf>`).
+- Verificar `runtime/asset-manifest.json`, `tools/fetch_assets.py` e `.github/workflows/`: não quebrar o fetch de assets remotos nem o `deny.toml`; tratar o `uaru_hmi_canvas_seg_v10.onnx` como asset local opcional/embutido no diretório `runtime/models/` (validando o SHA-256 quando presente).
+
+### 2. Novo módulo de inferência `src/hmi_seg.rs`
+- Criar `src/hmi_seg.rs` e registrá-lo em `src/main.rs` (ou `src/lib.rs`).
+- **Reutilizar `crate::ocr::shared_ort_environment(&models_dir)`** — nunca chamar `ort::init_from` novamente para evitar conflito com o PaddleOCR.
+- Manter a `ort::session::Session` em cache thread-safe (`OnceLock<Mutex<Session>>` ou equivalente compatível com `rayon`).
+- Implementar inferência **por tiles com sobreposição** (`tile_size = 512`, `overlap = 32`, descartando `16 px` de borda na junção) para suportar telas em alta resolução (até `3840×2160` / `MAX_PIXELS`) sem artefatos de costura e com baixo consumo de RAM em CPU/GPU integrada.
+- Retornar uma struct `HmiSegMap`:
+  - `width: u32`, `height: u32`
+  - `class_ids: Vec<u8>` (`argmax` por pixel)
+  - `confidences: Vec<f32>` (probabilidade máxima por pixel)
+  - Helpers de consulta rápida por pixel e por `BoxN`:
+    - `is_protected_static(x, y, min_conf) -> bool` (classes `1`, `2`, `6`)
+    - `class_coverage(rect: BoxN, class_id: u8, min_conf: f32) -> f32`
+    - `render_debug_overlay(&RgbImage) -> RgbImage` (para trace visual)
+
+### 3. Configurações em `src/model.rs` e UI
+- Em `Settings` (`src/model.rs`), adicionar de forma retrocompatível (`#[serde(default)]`):
+  - `pub onnx_seg_mode: OnnxSegMode` (`enum OnnxSegMode { #[default] Auto, ForceOn, Off }`, seguindo exatamente o padrão de `SuperResMode`)
+  - `pub onnx_seg_threshold: f32` (default `0.65`)
+- Expor o controle na interface (`egui`/`eframe`) na seção de normalização/limpeza de telas e, se aplicável, como flag opcional na CLI (`clap`), indicando claramente quando o modelo v10 está carregado ou indisponível.
+
+### 4. Operação Integrada e Colaborativa em `src/processing.rs`
+Dentro de `clean_with_geometry(original, page, settings, trace)` — **após** o `crop` e o `trim_system_chrome` (para que a rede receba apenas a área útil da tela HMI):
+1. Se `settings.onnx_seg_mode != OnnxSegMode::Off` e o modelo estiver disponível, executar a segmentação uma única vez sobre `img` obtendo `seg_map: Option<HmiSegMap>` e emitir `trace("onnx_seg_mask", &seg_map.render_debug_overlay(&img))`.
+2. **Proteção colaborativa de elementos estáticos**:
+   - Passar `seg_map.as_ref()` (ou uma máscara derivada de proteção) para `remove_ink_with_protection`, `clean_status_badge_box` e `clean_faceplate_residuals`.
+   - Pixels com alta confiança nas classes `1` (`static_pipe_equip`), `2` (`static_text_label`) ou `6` (`process_symbol`) devem atuar como **camada adicional de proteção**, reduzindo erosão acidental de linhas de processo, tags estáticos, válvulas e bombas durante a limpeza agressiva.
+3. **Reforço colaborativo na remoção de elementos dinâmicos**:
+   - **Alarmes (`settings.remove_alerts_and_levels` / `settings.remove_colored_borders`)**: usar pixels da classe `5` (`alarm_indicator`, confiança >= `settings.onnx_seg_threshold`) para complementar `remove_in_pill_alarm_icons` e neutralizar indicadores de alarme residuais (vermelho `#EE3124`, amarelo `#FFC627`, ciano `#00BFBF`, magenta `#FF00FF`) para a cor de fundo (`dominant(&img)`), respeitando a proteção de `static_pipe_equip` e `process_symbol`.
+   - **Valores dinâmicos (`settings.remove_values`)**: usar regiões conectadas da classe `3` (`dynamic_value_box`) de alta confiança para complementar regiões dinâmicas que o OCR eventualmente não detectou (ex.: números cortados, `NaN`, `-0 m3`, timers), limpando o interior para a cor de fundo sem apagar pixels marcados como `static_text_label` ou `process_symbol`.
+   - **Badges de modo (`settings.remove_dynamic_status` / `settings.clean_experion_controls`)**: usar a classe `4` (`dynamic_mode_badge`) apenas como **sinal auxiliar/confirmatório** (exigindo confiança >= `0.75` ou sobreposição com caixas candidatas do `clean_status_badge_box`), evitando falsos positivos em texto estático.
+4. **Fallback garantido**: se `seg_map` for `None` (ou se a inferência falhar por qualquer motivo), registrar log de aviso e seguir 100% pelo fluxo heurístico atual sem abortar o processamento da página.
+
+---
+
+## Critérios de Aceite e Validação
+1. `cargo check`, `cargo test` e `cargo clippy` passando sem erros nem regressões nos testes existentes de `processing.rs` e `ocr.rs`.
+2. Criar testes unitários em `src/hmi_seg.rs`:
+   - Teste de normalização RGB → tensor NCHW `[1, 3, H, W]` e reconstrução de tiles com overlap (`512×512`, `overlap = 32`).
+   - Teste de fallback gracioso quando `uaru_hmi_canvas_seg_v10.onnx` não existe.
+   - Teste de inferência real (ignorado ou condicional caso `onnxruntime.dll` / `.onnx` estejam presentes em `runtime/models/`) validando shape de saída `[1, 7, H, W]` e soma de probabilidades ≈ `1.0`.
+3. Atualizar `README.md` / `LEIA-ME.md` documentando onde colocar `uaru_hmi_canvas_seg_v10.onnx` e como funciona o modo colaborativo (`Auto` / `ForceOn` / `Off`).
