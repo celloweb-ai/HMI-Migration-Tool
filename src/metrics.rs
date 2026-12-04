@@ -1,5 +1,5 @@
 #[cfg(windows)]
-pub fn memory() -> (u64, u64) {
+pub fn memory() -> u64 {
     use windows::Win32::System::{
         ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
         Threading::GetCurrentProcess,
@@ -17,15 +17,12 @@ pub fn memory() -> (u64, u64) {
     }
     .is_ok()
     {
-        (
-            counters.WorkingSetSize as u64,
-            counters.PeakWorkingSetSize as u64,
-        )
+        counters.WorkingSetSize as u64
     } else {
-        (0, 0)
+        0
     }
 }
 #[cfg(not(windows))]
-pub fn memory() -> (u64, u64) {
-    (0, 0)
+pub fn memory() -> u64 {
+    0
 }

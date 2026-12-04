@@ -35,23 +35,36 @@ pub struct TagRow {
     pub h: f32,
 }
 pub fn tags(page: &Page) -> Vec<TagRow> {
-    page.regions
+    let tags_list: Vec<_> = page
+        .regions
         .iter()
         .filter(|r| r.kind == Kind::Tag)
+        .collect();
+    let units_list: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Unit && !r.text.trim().is_empty())
+        .collect();
+    let values_list: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Value && !r.text.trim().is_empty())
+        .collect();
+
+    tags_list
+        .iter()
         .filter_map(|r| {
             let tag = ocr::normalize_tag(&r.text)?;
-            let find = |kind| {
-                page.regions
+            let find = |candidates: &[&crate::model::Region]| {
+                candidates
                     .iter()
+                    .copied()
                     .filter(|v| {
-                        v.kind == kind
-                            && !v.text.trim().is_empty()
-                            && v.rect.x >= r.rect.x + r.rect.w - 0.005
+                        v.rect.x >= r.rect.x + r.rect.w - 0.005
                             && (v.rect.y - r.rect.y).abs() < r.rect.h.max(v.rect.h) * 0.7
                             && v.rect.x - r.rect.x < 0.5
-                            && !page.regions.iter().any(|other| {
-                                other.kind == Kind::Tag
-                                    && other.rect.x > r.rect.x
+                            && !tags_list.iter().any(|other| {
+                                other.rect.x > r.rect.x
                                     && other.rect.x < v.rect.x
                                     && (other.rect.y - r.rect.y).abs() < r.rect.h
                             })
@@ -63,8 +76,8 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
             Some(TagRow {
                 screen: page.label.clone(),
                 tag,
-                unit: find(Kind::Unit),
-                value: find(Kind::Value),
+                unit: find(&units_list),
+                value: find(&values_list),
                 x: r.rect.x,
                 y: r.rect.y,
                 w: r.rect.w,
@@ -74,6 +87,9 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .collect()
 }
 pub fn tags_text(rows: &[TagRow]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
     let unique: BTreeMap<_, _> = rows.iter().map(|r| (r.tag.clone(), ())).collect();
     unique.keys().cloned().collect::<Vec<_>>().join("\r\n") + "\r\n"
 }
@@ -223,12 +239,7 @@ pub fn display_stem(page: &Page, fallback_index: usize) -> String {
         .filter_map(|r| {
             let local = r.rect.local(page.crop);
             let txt = r.text.trim();
-            if local.valid()
-                && local.y < 0.14
-                && txt.len() >= 6
-                && !txt.starts_with("4103-")
-                && !txt.contains("..")
-            {
+            if local.valid() && local.y < 0.14 && txt.len() >= 6 && !txt.contains("..") {
                 Some((txt.len(), local.w, txt))
             } else {
                 None
@@ -245,9 +256,15 @@ pub fn display_stem(page: &Page, fallback_index: usize) -> String {
     }
 }
 
+fn partial_zip_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".partial");
+    PathBuf::from(os)
+}
+
 pub fn export(
     pages: Vec<Page>,
-    mut settings: Settings,
+    settings: Settings,
     path: &Path,
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(usize, usize, String),
@@ -265,8 +282,7 @@ pub fn export(
             blocked.join("; ")
         );
     }
-    settings.keep_units = true;
-    let partial = path.with_extension("zip.partial");
+    let partial = partial_zip_path(path);
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -313,30 +329,58 @@ pub fn export(
 
         let settings_ref = &settings;
         let icc: &[u8] = include_bytes!("../assets/sRGB.icc");
+        struct ThreadDocGuard;
+        impl Drop for ThreadDocGuard {
+            fn drop(&mut self) {
+                ingest::release_thread_documents();
+            }
+        }
         let results: Vec<Result<RenderedPage>> = chunk
             .par_iter()
             .map(|(i, page_ref)| {
+                let _doc_guard = ThreadDocGuard;
+                let check_cancel = || -> Result<()> {
+                    if cancel.load(Ordering::Relaxed) {
+                        bail!("Exportação cancelada");
+                    }
+                    Ok(())
+                };
+                check_cancel()?;
                 let mut p = page_ref.clone();
-                if !p.analyzed {
+                if !p.analyzed || p.pipeline_version < PIPELINE_VERSION {
                     ocr::analyze(&mut p).context(
                         "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
                     )?;
+                    let blocked_now = blocking_regions(&p);
+                    if blocked_now > 0 {
+                        bail!(
+                            "Página possui {blocked_now} região(ões) genérica(s) sem confirmação numérica após OCR"
+                        );
+                    }
                 }
+                check_cancel()?;
                 let tag_rows = tags(&p);
                 let stem = display_stem(&p, *i);
                 let original = ingest::load_for_export(&p.source, settings_ref)?;
+                check_cancel()?;
                 let processed = processing::clean_with_geometry(&original, &p, settings_ref, |_, _| {});
                 let title_end = processed.fitted_title_end(settings_ref.size());
                 let clean = processed.image;
                 drop(original);
-                let bg = settings_ref
-                    .background
-                    .unwrap_or_else(|| processing::dominant(&clean));
+                check_cancel()?;
+                let bg = if settings_ref.experion_monochrome {
+                    processing::dominant(&clean)
+                } else {
+                    settings_ref
+                        .background
+                        .unwrap_or_else(|| processing::dominant(&clean))
+                };
                 let (output, post_report) =
                     processing::fit_with_report(&clean, settings_ref.size(), bg, settings_ref);
                 let size = settings_ref.size();
                 drop(clean);
-                let qa_gate = crate::experion_theme::run_qa_gate(&output, size, title_end);
+                let qa_gate =
+                    crate::experion_theme::run_qa_gate_for_page(&output, &p, size, title_end);
 
                 let mut extra_warnings = vec![];
                 if !qa_gate.passed {
@@ -346,6 +390,7 @@ pub fn export(
                         qa_gate.reasons.join("; ")
                     ));
                 }
+                check_cancel()?;
                 let mut encoded_jpg = vec![];
                 if settings_ref.output_format.jpeg() {
                     for q in (92..=settings_ref.quality.clamp(92, 95)).rev() {
@@ -372,6 +417,7 @@ pub fn export(
                         ));
                     }
                 }
+                check_cancel()?;
                 let png_bytes = if settings_ref.output_format.png() {
                     let mut buf = Vec::new();
                     let mut encoder = PngEncoder::new(&mut buf);
@@ -413,6 +459,7 @@ pub fn export(
                     }
                     let mut files = vec![];
                     let mut jpeg_bytes = 0usize;
+                    let mut png_len = 0usize;
                     if let Some(jpeg) = rp.jpeg {
                         let name = format!("displays/{unique_stem}.jpg");
                         jpeg_bytes = jpeg.len();
@@ -422,14 +469,16 @@ pub fn export(
                     }
                     if let Some(png_raw) = rp.png_bytes {
                         let name = format!("displays/{unique_stem}.png");
+                        png_len = png_raw.len();
                         zip.start_file(&name, options)?;
                         zip.write_all(&png_raw)?;
                         files.push(name);
                     }
+                    let primary_bytes = if jpeg_bytes > 0 { jpeg_bytes } else { png_len };
                     manifest_pages.push(serde_json::json!({
                         "file": files.first().cloned().unwrap_or_default(),
                         "files": files,
-                        "bytes": jpeg_bytes,
+                        "bytes": primary_bytes,
                         "source": rp.page.source,
                         "label": rp.page.label,
                         "crop": rp.page.crop,
@@ -743,5 +792,14 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_zip_path_preserves_dots_and_empty_tags_text_is_empty() {
+        assert_eq!(
+            partial_zip_path(Path::new("display.v2.zip")),
+            PathBuf::from("display.v2.zip.partial")
+        );
+        assert_eq!(tags_text(&[]), "");
     }
 }

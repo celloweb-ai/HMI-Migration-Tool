@@ -3,7 +3,6 @@ pub struct ParsedNumeric {
     pub numeric_text: String,
     pub canonical_value: f64,
     pub unit_suffix: Option<String>,
-    pub numeric_char_count: usize,
     pub has_unit_suffix: bool,
     pub is_nan: bool,
 }
@@ -44,8 +43,6 @@ const KNOWN_UNITS: &[&str] = &[
     "deg f",
     "°c",
     "°f",
-    "ºc",
-    "ºf",
     "celsius",
     "fahrenheit",
     "rpm",
@@ -193,13 +190,21 @@ pub fn is_operational_state(raw: &str) -> bool {
     OPERATIONAL_STATES.contains(&upper.as_str())
 }
 
-fn normalize_minus(raw: &str) -> String {
+pub fn normalize_minus(raw: &str) -> String {
     raw.chars()
         .map(|c| match c {
             '−' | '–' | '—' | '﹣' | '－' => '-',
             other => other,
         })
         .collect()
+}
+
+fn valid_thousands_grouping(unsigned: &str, sep: char) -> Option<String> {
+    let parts: Vec<&str> = unsigned.split(sep).collect();
+    if parts[0].is_empty() || parts[0].len() > 3 || !parts[1..].iter().all(|p| p.len() == 3) {
+        return None;
+    }
+    Some(parts.concat())
 }
 
 fn parse_mantissa(mantissa: &str) -> Option<f64> {
@@ -232,24 +237,9 @@ fn parse_mantissa(mantissa: &str) -> Option<f64> {
         (0, 0) => unsigned.to_owned(),
         (1, 0) => unsigned.to_owned(),
         (0, 1) => unsigned.replace(',', "."),
-        (d, 0) if d >= 2 => {
-            // Multiple dots are only valid as 3-digit thousands grouping (rejects e.g. "1.2.3").
-            let parts: Vec<&str> = unsigned.split('.').collect();
-            if parts[0].is_empty() || parts[0].len() > 3 || !parts[1..].iter().all(|p| p.len() == 3)
-            {
-                return None;
-            }
-            parts.concat()
-        }
-        (0, c) if c >= 2 => {
-            // Multiple commas are only valid as 3-digit thousands grouping.
-            let parts: Vec<&str> = unsigned.split(',').collect();
-            if parts[0].is_empty() || parts[0].len() > 3 || !parts[1..].iter().all(|p| p.len() == 3)
-            {
-                return None;
-            }
-            parts.concat()
-        }
+        // Multiple identical separators are only valid as 3-digit thousands grouping (rejects e.g. "1.2.3").
+        (d, 0) if d >= 2 => valid_thousands_grouping(unsigned, '.')?,
+        (0, c) if c >= 2 => valid_thousands_grouping(unsigned, ',')?,
         (_, _) => {
             // Mixed '.' and ',': last separator must be decimal, preceding separator(s) must be valid 3-digit grouping.
             let last_dot = unsigned.rfind('.');
@@ -287,10 +277,10 @@ fn parse_mantissa(mantissa: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn is_scada_mode_badge(tok: &str) -> bool {
+pub fn is_scada_mode_badge(tok: &str) -> bool {
     matches!(
         tok.to_ascii_uppercase().as_str(),
-        "M" | "A" | "C" | "L" | "SI" | "LL" | "HH" | "H" | "MOS" | "MSUO"
+        "M" | "A" | "C" | "L" | "B" | "H" | "LL" | "HH" | "SI" | "M*" | "MOS" | "MSUO"
     )
 }
 
@@ -305,11 +295,17 @@ fn parse_unit_with_optional_mode_badge(rest_trimmed: &str) -> Option<String> {
         }
     }
     let parts: Vec<&str> = rest_trimmed.split_whitespace().collect();
-    if (2..=3).contains(&parts.len())
-        && is_known_unit(parts[0])
-        && parts[1..].iter().all(|p| is_scada_mode_badge(p))
-    {
-        return Some(parts[0].to_owned());
+    if parts.len() >= 2 {
+        for split_idx in (1..parts.len()).rev() {
+            if parts[split_idx..].len() <= 2
+                && parts[split_idx..].iter().all(|p| is_scada_mode_badge(p))
+            {
+                let unit_candidate = parts[..split_idx].join(" ");
+                if is_known_unit(&unit_candidate) {
+                    return Some(unit_candidate);
+                }
+            }
+        }
     }
     None
 }
@@ -419,7 +415,8 @@ pub fn parse_numeric_reading(raw: &str) -> Option<ParsedNumeric> {
                 }
             }
         }
-    } else if let Some(first_ch) = trimmed.chars().next() {
+    }
+    if let Some(first_ch) = trimmed.chars().next() {
         let mut buf = [0u8; 4];
         let first_s = first_ch.encode_utf8(&mut buf);
         if leading_char_ok(first_s) {
@@ -451,7 +448,6 @@ fn parse_numeric_reading_core(trimmed: &str) -> Option<ParsedNumeric> {
                 numeric_text: tok.to_owned(),
                 canonical_value: f64::NAN,
                 unit_suffix: None,
-                numeric_char_count: 3,
                 has_unit_suffix: false,
                 is_nan: true,
             });
@@ -464,7 +460,6 @@ fn parse_numeric_reading_core(trimmed: &str) -> Option<ParsedNumeric> {
                     numeric_text: tok.to_owned(),
                     canonical_value: f64::NAN,
                     unit_suffix: Some(unit),
-                    numeric_char_count: 3,
                     has_unit_suffix: true,
                     is_nan: true,
                 });
@@ -541,7 +536,6 @@ fn parse_numeric_reading_core(trimmed: &str) -> Option<ParsedNumeric> {
             numeric_text: num_slice.to_owned(),
             canonical_value,
             unit_suffix: None,
-            numeric_char_count: num_slice.chars().count(),
             has_unit_suffix: false,
             is_nan: false,
         });
@@ -550,16 +544,6 @@ fn parse_numeric_reading_core(trimmed: &str) -> Option<ParsedNumeric> {
     // Never accept identifiers, timestamps, ratios, or ranges glued directly to a number.
     let had_whitespace = rest_slice.starts_with(char::is_whitespace);
     let rest_trimmed = rest_slice.trim();
-    if rest_trimmed.is_empty() {
-        return Some(ParsedNumeric {
-            numeric_text: num_slice.to_owned(),
-            canonical_value,
-            unit_suffix: None,
-            numeric_char_count: num_slice.chars().count(),
-            has_unit_suffix: false,
-            is_nan: false,
-        });
-    }
 
     if matches!(
         rest_trimmed.as_bytes().first(),
@@ -581,7 +565,6 @@ fn parse_numeric_reading_core(trimmed: &str) -> Option<ParsedNumeric> {
         numeric_text: num_slice.to_owned(),
         canonical_value,
         unit_suffix: Some(unit_str),
-        numeric_char_count: num_slice.chars().count(),
         has_unit_suffix: true,
         is_nan: false,
     })
@@ -792,5 +775,16 @@ mod tests {
         ] {
             assert!(!is_dynamic_status_text(keep), "{keep}");
         }
+    }
+
+    #[test]
+    fn multiword_unit_with_mode_badge_and_compact_arrow_prefix_parse_correctly() {
+        let arrow = parse_numeric_reading("▼0.88 %").expect("compact triangle prefix");
+        assert_eq!(arrow.numeric_text, "0.88");
+        assert_eq!(arrow.unit_suffix.as_deref(), Some("%"));
+
+        let multi = parse_numeric_reading("28.5 Deg C M").expect("multiword unit with badge");
+        assert_eq!(multi.numeric_text, "28.5");
+        assert_eq!(multi.unit_suffix.as_deref(), Some("Deg C"));
     }
 }

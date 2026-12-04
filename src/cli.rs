@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     version,
     name = "hmi-migration-tool",
-    about = "HMI MIgration Tool — preparação offline de displays industriais (JPG e PNG)"
+    about = "HMI Migration Tool — preparação offline de displays industriais (JPG e PNG)"
 )]
 pub struct Cli {
     /// Run offline acceptance checks without opening the GUI; requires a new directory.

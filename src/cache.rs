@@ -14,7 +14,8 @@ use std::{
 pub const THUMB_WIDTH: u32 = 260;
 const DISK_LIMIT: u64 = 256 * 1024 * 1024;
 const FILE_LIMIT: usize = 5000;
-#[derive(Clone, Copy, Default, serde::Serialize)]
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
 pub struct CacheStats {
     pub hits: usize,
     pub renders: usize,
@@ -23,6 +24,7 @@ pub struct CacheStats {
 pub struct ThumbnailCache {
     root: PathBuf,
     limit: u64,
+    #[cfg(test)]
     pub stats: CacheStats,
     pub warning: Option<String>,
 }
@@ -32,6 +34,7 @@ impl ThumbnailCache {
         Self {
             root,
             limit: DISK_LIMIT,
+            #[cfg(test)]
             stats: CacheStats::default(),
             warning,
         }
@@ -42,11 +45,8 @@ impl ThumbnailCache {
         {
             return Self::new(PathBuf::from(root));
         }
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
         Self::new(
-            base.join(crate::branding::APP_NAME)
+            crate::preferences::app_data_dir()
                 .join("cache")
                 .join("thumbnails-v4"),
         )
@@ -67,14 +67,20 @@ impl ThumbnailCache {
     ) -> Result<DynamicImage> {
         let path = self.key(source)?;
         if let Ok(image) = read_thumbnail(&path) {
-            self.stats.hits += 1;
+            #[cfg(test)]
+            {
+                self.stats.hits += 1;
+            }
             if let Ok(file) = OpenOptions::new().write(true).open(&path) {
                 let _ = file.set_times(FileTimes::new().set_modified(SystemTime::now()));
             }
             return Ok(image);
         }
         let image = render()?;
-        self.stats.renders += 1;
+        #[cfg(test)]
+        {
+            self.stats.renders += 1;
+        }
         if let Err(error) = self.store(&path, &image) {
             self.warning=Some(format!("Não foi possível gravar o cache de miniaturas: {error}. As imagens continuam disponíveis nesta sessão."));
         }
@@ -82,8 +88,7 @@ impl ThumbnailCache {
     }
     fn store(&self, path: &Path, image: &DynamicImage) -> Result<()> {
         fs::create_dir_all(&self.root)?;
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        // The renderer has a single worker; PID suffix separates simultaneous app sessions.
+        let temporary = crate::preferences::unique_temp_path(path);
         let result = (|| -> Result<()> {
             let mut output = BufWriter::new(File::create(&temporary)?);
             image.write_to(&mut output, ImageFormat::Png)?;
@@ -101,8 +106,13 @@ impl ThumbnailCache {
         let mut files = vec![];
         for entry in fs::read_dir(&self.root)?.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e == "png") && entry.file_type()?.is_file() {
-                let metadata = entry.metadata()?;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if path.extension().is_some_and(|e| e == "png") && file_type.is_file() {
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
                 files.push((
                     metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                     metadata.len(),
@@ -143,9 +153,9 @@ mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
     fn fixture(name: &str) -> (PathBuf, Source) {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("evidence")
-            .join(format!("cache-test-{}-{name}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("hmi-cache-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let source = root.join("input.dat");
         fs::write(&source, b"original").unwrap();
@@ -171,6 +181,7 @@ mod tests {
         fs::write(source.path(), b"changed source with different length").unwrap();
         cache.load(&source, || Ok(image())).unwrap();
         assert_eq!(cache.stats.renders, 1);
+        let _ = fs::remove_dir_all(&root);
     }
     #[test]
     fn corrupt_cache_is_rebuilt_and_disk_budget_evicts_old_entries() {
@@ -187,5 +198,6 @@ mod tests {
         cache.load(&other, || Ok(image())).unwrap();
         assert!(!first.exists());
         assert!(cache.key(&other).unwrap().exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

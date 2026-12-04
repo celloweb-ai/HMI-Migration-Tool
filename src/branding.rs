@@ -1,4 +1,4 @@
-pub const APP_NAME: &str = "HMI MIgration Tool";
+pub const APP_NAME: &str = "HMI Migration Tool";
 pub const DEVELOPER: &str = "Marcus Vasconcellos";
 pub const LIBRARIES: &[(&str, &str)] = &[
     ("egui / eframe", "0.33.3"),

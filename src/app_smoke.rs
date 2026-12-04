@@ -5,6 +5,22 @@ pub(super) struct UiSmoke {
     pub(super) stage: usize,
     pub(super) frames: usize,
     pub(super) capture_sent: bool,
+    pub(super) initial_crop: BoxN,
+}
+
+pub(super) fn save_rgba_screenshot(
+    path: &std::path::Path,
+    image: &egui::ColorImage,
+) -> anyhow::Result<()> {
+    let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+    image::save_buffer(
+        path,
+        &pixels,
+        image.width() as u32,
+        image.height() as u32,
+        image::ColorType::Rgba8,
+    )?;
+    Ok(())
 }
 
 const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 20] = [
@@ -168,6 +184,7 @@ impl App {
                 p
             })
             .collect();
+        let initial_crop = self.pages[0].crop;
         self.range = range_text(&self.pages);
         self.set_focus(0);
         self.preferences_path = None;
@@ -176,18 +193,28 @@ impl App {
             stage: 0,
             frames: 0,
             capture_sent: false,
+            initial_crop,
         });
         self.configure_smoke_stage(ctx);
         Ok(())
     }
 
     pub(super) fn configure_smoke_stage(&mut self, ctx: &egui::Context) {
-        let stage = self.ui_smoke.as_ref().unwrap().stage;
+        let (stage, initial_crop) = {
+            let smoke = self.ui_smoke.as_ref().unwrap();
+            (smoke.stage, smoke.initial_crop)
+        };
         let (_, language, theme, about, step) = SMOKE_STAGES[stage];
         self.preferences = Preferences { language, theme };
         self.preferences.apply(ctx);
         self.show_about = about;
         self.show_help = stage == 19;
+        self.show_errors = false;
+        self.confirm_close = false;
+        self.thumb_zoom = None;
+        self.report = None;
+        self.errors.clear();
+        self.settings = Settings::default();
         self.go(step);
         self.normalized_view.fit();
         self.comparison_view.fit();
@@ -196,17 +223,24 @@ impl App {
         if stage == 10 {
             self.normalized_view.scale = Some(1.);
         }
-        if stage == 12 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(1120., 740.)));
-        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(if stage == 12 {
+            Vec2::new(1120., 740.)
+        } else {
+            Vec2::new(1360., 860.)
+        }));
         self.review_comparison = (13..=16).contains(&stage);
-        if stage == 13 {
-            self.pages[0].crop = BoxN {
+        let desired_crop = if stage == 13 {
+            BoxN {
                 x: 0.08,
                 y: 0.1,
                 w: 0.84,
                 h: 0.8,
-            };
+            }
+        } else {
+            initial_crop
+        };
+        if self.pages[0].crop != desired_crop {
+            self.pages[0].crop = desired_crop;
             self.invalidate();
         }
         self.comparison_split = if stage == 15 {
@@ -251,18 +285,10 @@ impl App {
         if smoke.capture_sent {
             for event in ctx.input(|i| i.events.clone()) {
                 if let egui::Event::Screenshot { image, .. } = event {
-                    let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
                     let path = smoke
                         .directory
                         .join(format!("{}.png", SMOKE_STAGES[smoke.stage].0));
-                    image::save_buffer(
-                        path,
-                        &pixels,
-                        image.width() as u32,
-                        image.height() as u32,
-                        image::ColorType::Rgba8,
-                    )
-                    .expect("Save UI screenshot");
+                    save_rgba_screenshot(&path, &image).expect("Save UI screenshot");
                     smoke.stage += 1;
                     smoke.frames = 0;
                     smoke.capture_sent = false;

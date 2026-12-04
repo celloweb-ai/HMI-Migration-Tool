@@ -57,10 +57,17 @@ for asset in manifest["assets"]:
         raise RuntimeError(f'Model/runtime integrity failure: {asset["name"]}')
     shutil.copy2(src_asset, DEST / "models" / asset["name"])
 shutil.copy2(models / "manifest.json", DEST / "models" / "manifest.json")
+local_manifest = json.loads((ROOT / "runtime/asset-manifest.json").read_text(encoding="utf-8"))
+for asset in local_manifest.get("local_optional_assets", []):
+    optional = models / asset["name"]
+    if optional.is_file():
+        if hashlib.sha256(optional.read_bytes()).hexdigest() != asset["sha256"]:
+            raise RuntimeError(f'Optional local model integrity failure: {asset["name"]}')
+        shutil.copy2(optional, DEST / "models" / asset["name"])
 shutil.copytree(ROOT / "docs", DEST / "docs", dirs_exist_ok=True)
 shutil.copy2(ROOT / "assets/Demo_Separacao.jpg", DEST / "Demo_Separacao.jpg")
 shutil.copy2(icon,DEST / "HMI_Migration_Tool.ico")
-(DEST / "Abrir_HMI_Migration_Tool.cmd").write_text('@echo off\r\nstart "HMI MIgration Tool" "%~dp0HMI_Migration_Tool.exe"\r\n', encoding="ascii")
+(DEST / "Abrir_HMI_Migration_Tool.cmd").write_text('@echo off\r\nstart "HMI Migration Tool" "%~dp0HMI_Migration_Tool.exe"\r\n', encoding="ascii")
 
 env = {**os.environ, "CARGO_HOME": str(CARGO_HOME)}
 host = next(line.split(": ", 1)[1] for line in subprocess.check_output(
@@ -114,11 +121,17 @@ result = subprocess.run([str(packaged_executable), "--self-test", str(acceptance
 if result.returncode:
     raise RuntimeError(f"Portable acceptance failed ({result.returncode}): {result.stderr}")
 report = json.loads((acceptance / "self-test.json").read_text(encoding="utf-8"))
-if not report.get("passed") or report.get("version") != VERSION or report.get("app") != "HMI MIgration Tool":
+if not report.get("passed") or report.get("version") != VERSION or report.get("app") != "HMI Migration Tool":
     raise RuntimeError("Portable acceptance report does not match this build")
 shutil.copy2(acceptance / "self-test.json", DEST / "self-test.json")
 benchmark=ROOT / "evidence" / f"benchmark-{VERSION}" / "benchmark.json"
 if benchmark.is_file():shutil.copy2(benchmark,DEST / "pdf-cache-benchmark.json")
+ocr_validation = ROOT / "evidence" / "ocr-performance" / f"validation-{VERSION}.json"
+if ocr_validation.is_file():
+    proof = json.loads(ocr_validation.read_text(encoding="utf-8"))
+    if not proof.get("passed") or proof.get("version") != VERSION:
+        raise RuntimeError("OCR performance validation does not match this build")
+    shutil.copy2(ocr_validation, DEST / "ocr-performance.json")
 ui_evidence=ROOT / "evidence" / f"interface-final-{VERSION}" / "ui-smoke.json"
 if ui_evidence.is_file():shutil.copy2(ui_evidence,DEST / "ui-smoke.json")
 for name in ("batch-check.json","real-pdf-check.json"):

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, sync::OnceLock};
+use std::{cell::Cell, collections::HashMap, sync::OnceLock};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
@@ -16,44 +16,113 @@ pub fn set_language(language: Language) {
 pub fn language() -> Language {
     LANGUAGE.with(Cell::get)
 }
-fn catalog() -> &'static Vec<(String, String)> {
-    static CATALOG: OnceLock<Vec<(String, String)>> = OnceLock::new();
+
+struct PatternEntry {
+    parts: Vec<String>,
+    target: String,
+}
+
+struct Catalog {
+    #[cfg(test)]
+    entries: Vec<(String, String)>,
+    pt_to_en: HashMap<String, String>,
+    en_to_pt: HashMap<String, String>,
+    pt_patterns: Vec<PatternEntry>,
+    en_patterns: Vec<PatternEntry>,
+}
+
+fn catalog() -> &'static Catalog {
+    static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let map: std::collections::BTreeMap<String, String> =
             serde_json::from_str(include_str!("../assets/i18n-en-US.json"))
                 .expect("Embedded translation catalog must be valid");
+        let mut pt_to_en = HashMap::with_capacity(map.len());
+        let mut en_to_pt = HashMap::with_capacity(map.len());
+        let mut pt_patterns: Vec<(usize, PatternEntry)> = Vec::new();
+        let mut en_patterns: Vec<(usize, PatternEntry)> = Vec::new();
+        #[cfg(test)]
+        let mut entries = Vec::with_capacity(map.len());
+        for (pt, en) in map {
+            if pt.contains("{}") {
+                let pt_parts: Vec<String> = pt.split("{}").map(str::to_owned).collect();
+                let pt_score: usize = pt_parts.iter().map(String::len).sum();
+                let en_parts: Vec<String> = en.split("{}").map(str::to_owned).collect();
+                let en_score: usize = en_parts.iter().map(String::len).sum();
+                pt_patterns.push((
+                    pt_score * 1024 + pt.len(),
+                    PatternEntry {
+                        parts: pt_parts,
+                        target: en.clone(),
+                    },
+                ));
+                en_patterns.push((
+                    en_score * 1024 + en.len(),
+                    PatternEntry {
+                        parts: en_parts,
+                        target: pt.clone(),
+                    },
+                ));
+            }
+            en_to_pt.entry(en.clone()).or_insert_with(|| pt.clone());
+            pt_to_en.insert(pt.clone(), en.clone());
+            #[cfg(test)]
+            entries.push((pt, en));
+        }
         // More specific patterns must precede generic error wrappers.
-        let mut entries: Vec<_> = map.into_iter().collect();
-        entries.sort_by_key(|(pt, _)| std::cmp::Reverse(pt.len()));
-        entries
+        pt_patterns.sort_by_key(|a| std::cmp::Reverse(a.0));
+        en_patterns.sort_by_key(|a| std::cmp::Reverse(a.0));
+        Catalog {
+            #[cfg(test)]
+            entries,
+            pt_to_en,
+            en_to_pt,
+            pt_patterns: pt_patterns.into_iter().map(|(_, p)| p).collect(),
+            en_patterns: en_patterns.into_iter().map(|(_, p)| p).collect(),
+        }
     })
 }
 pub fn tr(message: impl AsRef<str>) -> String {
     translate(language(), message.as_ref(), 0)
 }
 fn translate(language: Language, message: &str, depth: usize) -> String {
-    for (pt, en) in catalog() {
-        if message == pt || message == en {
-            return if language == Language::English {
-                en.clone()
-            } else {
-                pt.clone()
-            };
+    let cat = catalog();
+    match language {
+        Language::English => {
+            if let Some(en) = cat.pt_to_en.get(message) {
+                return en.clone();
+            }
+            if cat.en_to_pt.contains_key(message) {
+                return message.to_owned();
+            }
+        }
+        Language::Portuguese => {
+            if let Some(pt) = cat.en_to_pt.get(message) {
+                return pt.clone();
+            }
+            if cat.pt_to_en.contains_key(message) {
+                return message.to_owned();
+            }
         }
     }
     if depth < 4 {
-        for (pt, en) in catalog() {
-            if !pt.contains("{}") {
-                continue;
-            }
-            for pattern in [pt, en] {
-                if let Some(values) = capture(pattern, message) {
-                    let target = if language == Language::English {
-                        en
-                    } else {
-                        pt
-                    };
-                    let mut parts = target.split("{}");
+        let (primary, secondary) = match language {
+            Language::English => (&cat.pt_patterns, &cat.en_patterns),
+            Language::Portuguese => (&cat.en_patterns, &cat.pt_patterns),
+        };
+        for (patterns, already_target) in [(primary, false), (secondary, true)] {
+            for pat in patterns {
+                if let Some(values) = capture(&pat.parts, message) {
+                    if already_target {
+                        // Already in target language, just translate embedded arguments if needed.
+                        let mut out = pat.parts[0].clone();
+                        for (value, part) in values.into_iter().zip(&pat.parts[1..]) {
+                            out.push_str(&translate(language, value, depth + 1));
+                            out.push_str(part);
+                        }
+                        return out;
+                    }
+                    let mut parts = pat.target.split("{}");
                     let mut translated = parts.next().unwrap_or_default().to_owned();
                     for (value, part) in values.into_iter().zip(parts) {
                         translated.push_str(&translate(language, value, depth + 1));
@@ -83,23 +152,22 @@ fn translate(language: Language, message: &str, depth: usize) -> String {
     // OS/library details remain as returned; application text around them is translated.
     message.to_owned()
 }
-fn capture<'a>(pattern: &str, message: &'a str) -> Option<Vec<&'a str>> {
-    let parts: Vec<_> = pattern.split("{}").collect();
+fn capture<'a>(parts: &[String], message: &'a str) -> Option<Vec<&'a str>> {
     if parts.len() < 2 {
         return None;
     }
-    let mut rest = message.strip_prefix(parts[0])?;
-    let mut values = Vec::new();
+    let mut rest = message.strip_prefix(parts[0].as_str())?;
+    let mut values = Vec::with_capacity(parts.len() - 1);
     for (i, part) in parts.iter().enumerate().skip(1) {
         if i == parts.len() - 1 {
-            let value = rest.strip_suffix(part)?;
+            let value = rest.strip_suffix(part.as_str())?;
             values.push(value);
             return Some(values);
         }
         if part.is_empty() {
             return None;
         }
-        let end = rest.find(part)?;
+        let end = rest.find(part.as_str())?;
         values.push(&rest[..end]);
         rest = &rest[end + part.len()..];
     }
@@ -111,8 +179,8 @@ mod tests {
     use super::*;
     #[test]
     fn catalog_preserves_placeholders_and_has_both_languages() {
-        assert!(catalog().len() > 150);
-        for (pt, en) in catalog() {
+        assert!(catalog().entries.len() > 150);
+        for (pt, en) in &catalog().entries {
             assert!(!pt.trim().is_empty() && !en.trim().is_empty());
             assert_eq!(pt.matches("{}").count(), en.matches("{}").count(), "{pt}");
         }
@@ -131,6 +199,15 @@ mod tests {
         assert_eq!(
             translate(Language::English, "Tela 4 de 10", 0),
             "Screen 4 of 10"
+        );
+        assert_eq!(tr("Botão do meio"), "Botão do meio");
+        assert_eq!(
+            translate(Language::English, "Botão do meio", 0),
+            "Middle button"
+        );
+        assert_eq!(
+            translate(Language::English, "manifest.json + LEIA-ME.txt", 0),
+            "manifest.json + README.txt"
         );
     }
 }

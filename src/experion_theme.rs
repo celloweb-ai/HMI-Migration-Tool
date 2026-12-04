@@ -1,17 +1,20 @@
-use crate::model::{BoxN, Kind, Page, Settings};
-use image::{imageops, Rgb, RgbImage};
+use crate::{
+    model::{BoxN, Kind, Page, Settings},
+    processing::{luma, median_rgb_of, px_sat as sat},
+};
+use image::{Rgb, RgbImage};
 use std::collections::VecDeque;
-
-fn luma(p: [u8; 3]) -> u8 {
-    ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) >> 8) as u8
-}
-
-fn sat(p: [u8; 3]) -> u8 {
-    p.iter().copied().max().unwrap_or(0) - p.iter().copied().min().unwrap_or(0)
-}
 
 fn is_red_alert(p: [u8; 3]) -> bool {
     p[0] >= 150 && p[0] > p[1].saturating_add(55) && p[0] > p[2].saturating_add(55)
+}
+
+fn collect_protect_boxes(page: &Page) -> Vec<BoxN> {
+    page.regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect)
+        .map(|r| r.rect.local(page.crop))
+        .collect()
 }
 
 fn is_protected_pixel(x: usize, y: usize, w: usize, h: usize, protected_boxes: &[BoxN]) -> bool {
@@ -26,7 +29,7 @@ fn sample_ring_bg(img: &RgbImage, x0: usize, y0: usize, x1: usize, y1: usize) ->
     let ry0 = y0.saturating_sub(4);
     let rx1 = (x1 + 4).min(w);
     let ry1 = (y1 + 4).min(h);
-    let mut ch = [Vec::new(), Vec::new(), Vec::new()];
+    let mut samples = Vec::new();
     for y in ry0..ry1 {
         for x in rx0..rx1 {
             if x >= x0 && x < x1 && y >= y0 && y < y1 {
@@ -34,23 +37,11 @@ fn sample_ring_bg(img: &RgbImage, x0: usize, y0: usize, x1: usize, y1: usize) ->
             }
             let p = img.get_pixel(x as u32, y as u32).0;
             if sat(p) <= 22 && luma(p) >= 120 {
-                for c in 0..3 {
-                    ch[c].push(p[c]);
-                }
+                samples.push(p);
             }
         }
     }
-    if ch[0].is_empty() {
-        return [192, 192, 192];
-    }
-    for v in &mut ch {
-        v.sort_unstable();
-    }
-    [
-        ch[0][ch[0].len() / 2],
-        ch[1][ch[1].len() / 2],
-        ch[2][ch[2].len() / 2],
-    ]
+    median_rgb_of(&samples, [192, 192, 192])
 }
 
 /// Remove solid red active alarm squares / fault badges (`R [U][T]`, `E [E][E]`)
@@ -130,6 +121,11 @@ pub fn remove_alerts_and_level_fills(img: &mut RgbImage, page: &Page, _settings:
                 let py1 = (y1 + 2).min(h);
                 for yy in py0..py1 {
                     for xx in px0..px1 {
+                        if is_protected_pixel(xx, yy, w, h, &protected)
+                            || is_protected_pixel(xx, yy, w, h, &psd_boxes)
+                        {
+                            continue;
+                        }
                         let px = img.get_pixel(xx as u32, yy as u32).0;
                         if is_red_alert(px) || sat(px) >= 40 || luma(px) > 225 {
                             img.put_pixel(xx as u32, yy as u32, Rgb(bg));
@@ -162,7 +158,10 @@ pub fn remove_alerts_and_level_fills(img: &mut RgbImage, page: &Page, _settings:
     }
     for (i, &(lx, ly0, ly1)) in dark_col_runs.iter().enumerate() {
         for &(rx, ry0, ry1) in dark_col_runs.iter().skip(i + 1) {
-            if rx <= lx + 4 || rx - lx > 26 {
+            if rx <= lx + 4 {
+                continue;
+            }
+            if rx - lx > 26 {
                 break;
             }
             if ly0.abs_diff(ry0) <= 2 && ly1.abs_diff(ry1) <= 2 {
@@ -190,6 +189,9 @@ pub fn remove_alerts_and_level_fills(img: &mut RgbImage, page: &Page, _settings:
                     let fill_rgb = [221, 221, 221];
                     for yy in y0..y1 {
                         for xx in (lx + 2)..rx.saturating_sub(1) {
+                            if is_protected_pixel(xx, yy, w, h, &protected) {
+                                continue;
+                            }
                             let p = img.get_pixel(xx as u32, yy as u32).0;
                             if luma(p) < 165 || sat(p) >= 35 {
                                 img.put_pixel(xx as u32, yy as u32, Rgb(fill_rgb));
@@ -203,11 +205,12 @@ pub fn remove_alerts_and_level_fills(img: &mut RgbImage, page: &Page, _settings:
 }
 
 /// Remove outer background leakage and title-bar close `[X]` / icon on framed pop-up windows.
-pub fn clean_popup_chrome(img: &mut RgbImage) {
+pub fn clean_popup_chrome(img: &mut RgbImage, page: &Page) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 80 || h < 80 {
         return;
     }
+    let protect_boxes = collect_protect_boxes(page);
     // Check if image looks like a framed dialog (title bar band ~18..46 px at top with `[X]` button near top-right).
     let mut title_h = 0usize;
     let mid_x0 = w / 4;
@@ -219,27 +222,48 @@ pub fn clean_popup_chrome(img: &mut RgbImage) {
             .sum();
         *slot = sum / (mid_x1 - mid_x0).max(1) as u32;
     }
-    // Detect transition from darker/blue title bar (<150 or high sat) to lighter body (>175)
+    // Detect transition from darker/blue title bar (<155) across a coherent multi-row band to lighter body (>=175).
     let first_dark = row_luma.first().copied().unwrap_or(200) < 155;
     if first_dark {
         for (y, &lum) in row_luma.iter().enumerate().skip(14) {
             if lum >= 175 {
-                title_h = y;
+                let dark_rows = row_luma[..y].iter().filter(|&&l| l < 160).count();
+                if dark_rows * 100 >= y * 70 {
+                    title_h = y;
+                }
                 break;
             }
         }
     }
     if (16..=48).contains(&title_h) {
-        // Sample clean title-bar middle fill color and paint out small far-left icon and far-right [X] button.
-        let fill_rgb = img.get_pixel((w / 2) as u32, (title_h / 2) as u32).0;
+        // Sample clean title-bar middle fill color using median across rows/cols so text glyphs never poison it.
+        let mut samples = Vec::new();
+        for y in 2..title_h.saturating_sub(2) {
+            let mut x = w / 3;
+            while x < (w * 2) / 3 {
+                let p = img.get_pixel(x as u32, y as u32).0;
+                if luma(p) < 170 {
+                    samples.push(p);
+                }
+                x += 3;
+            }
+        }
+        let fill_rgb = median_rgb_of(
+            &samples,
+            img.get_pixel((w / 2) as u32, (title_h / 2) as u32).0,
+        );
         let x_left_end = (title_h + 6).min(w / 6);
         let x_right_start = w.saturating_sub(title_h + 10).max((w * 5) / 6);
         for y in 2..title_h.saturating_sub(2) {
             for x in 2..x_left_end {
-                img.put_pixel(x as u32, y as u32, Rgb(fill_rgb));
+                if !is_protected_pixel(x, y, w, h, &protect_boxes) {
+                    img.put_pixel(x as u32, y as u32, Rgb(fill_rgb));
+                }
             }
             for x in x_right_start..w.saturating_sub(2) {
-                img.put_pixel(x as u32, y as u32, Rgb(fill_rgb));
+                if !is_protected_pixel(x, y, w, h, &protect_boxes) {
+                    img.put_pixel(x as u32, y as u32, Rgb(fill_rgb));
+                }
             }
         }
     }
@@ -303,7 +327,12 @@ fn system_banner_bounds(img: &RgbImage) -> (u32, u32) {
 /// `<< < 1 > >>`) transitions into the uniform gray `#C0C0C0` process canvas (`>80%` pixels within
 /// `±3` of `RGB(192,192,192)` immediately after the title banner). Returns `0` when absent.
 pub fn detect_experion_chrome_top(img: &RgbImage) -> usize {
-    let (w, h) = (img.width() as usize, img.height() as usize);
+    detect_experion_chrome_top_from(img, 0)
+}
+
+fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
+    let w = img.width() as usize;
+    let h = (img.height() as usize).saturating_sub(y_offset);
     if w < 200 || h < 200 {
         return 0;
     }
@@ -318,7 +347,7 @@ pub fn detect_experion_chrome_top(img: &RgbImage) -> usize {
         let mut ban = 0usize;
         let mut x = 0usize;
         while x < w {
-            let p = img.get_pixel(x as u32, y as u32).0;
+            let p = img.get_pixel(x as u32, (y_offset + y) as u32).0;
             total += 1;
             if p[0].abs_diff(192) <= 3 && p[1].abs_diff(192) <= 3 && p[2].abs_diff(192) <= 3 {
                 c0 += 1;
@@ -370,7 +399,7 @@ pub fn detect_experion_chrome_top(img: &RgbImage) -> usize {
 #[cfg(test)]
 pub fn trim_experion_station_chrome(img: &RgbImage) -> RgbImage {
     let (x, y, w, h) = station_chrome_bounds(img);
-    imageops::crop_imm(img, x, y, w, h).to_image()
+    image::imageops::crop_imm(img, x, y, w, h).to_image()
 }
 
 /// Exact source-pixel rectangle shared by both comparison layers.
@@ -387,11 +416,10 @@ pub(crate) fn station_chrome_bounds(img: &RgbImage) -> (u32, u32, u32, u32) {
     } else {
         (0, h as u32)
     };
-    let base = imageops::crop_imm(img, 0, base_top, w as u32, base_bottom - base_top).to_image();
-
-    let (bw, bh) = (base.width() as usize, base.height() as usize);
+    let bw = w;
+    let bh = base_bottom.saturating_sub(base_top) as usize;
     if bw < 32 || bh < 32 {
-        return (0, base_top, base.width(), base.height());
+        return (0, base_top, w as u32, bh as u32);
     }
     let is_edge_artifact = |p: [u8; 3]| -> bool {
         let s = sat(p);
@@ -405,7 +433,7 @@ pub(crate) fn station_chrome_bounds(img: &RgbImage) -> (u32, u32, u32, u32) {
         let mut xx = 0usize;
         while xx < bw {
             tot += 1;
-            if is_edge_artifact(base.get_pixel(xx as u32, yy as u32).0) {
+            if is_edge_artifact(img.get_pixel(xx as u32, base_top + yy as u32).0) {
                 hit += 1;
             }
             xx += step;
@@ -419,7 +447,7 @@ pub(crate) fn station_chrome_bounds(img: &RgbImage) -> (u32, u32, u32, u32) {
         let mut yy = 0usize;
         while yy < bh {
             tot += 1;
-            if is_edge_artifact(base.get_pixel(xx as u32, yy as u32).0) {
+            if is_edge_artifact(img.get_pixel(xx as u32, base_top + yy as u32).0) {
                 hit += 1;
             }
             yy += step;
@@ -451,7 +479,7 @@ pub(crate) fn station_chrome_bounds(img: &RgbImage) -> (u32, u32, u32, u32) {
     }
 
     if top == 0 && bot == bh && left == 0 && right == bw {
-        return (0, base_top, base.width(), base.height());
+        return (0, base_top, bw as u32, bh as u32);
     }
     (
         left as u32,
@@ -487,12 +515,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
     if w < 24 || h < 24 {
         return;
     }
-    let protect_boxes: Vec<BoxN> = page
-        .regions
-        .iter()
-        .filter(|r| r.kind == Kind::Protect)
-        .map(|r| r.rect.local(page.crop))
-        .collect();
+    let protect_boxes = collect_protect_boxes(page);
 
     let src = img.clone();
     let mut sat_mask = vec![false; w * h];
@@ -602,23 +625,29 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         interior <= 0.25
     };
 
+    let mut cand_flag: Vec<bool> = comps.iter().map(is_merge_candidate).collect();
     loop {
+        let mut active: Vec<usize> = (0..comps.len()).filter(|&i| cand_flag[i]).collect();
+        active.sort_unstable_by_key(|&i| comps[i].minx);
         let mut merged_any = false;
-        for i in 0..comps.len() {
-            if !is_merge_candidate(&comps[i]) {
+        for pos_i in 0..active.len() {
+            let i = active[pos_i];
+            if !cand_flag[i] {
                 continue;
             }
-            for j in (i + 1)..comps.len() {
-                if comps[i].hue != comps[j].hue || !is_merge_candidate(&comps[j]) {
+            for &j in active.iter().skip(pos_i + 1) {
+                if !cand_flag[j] {
+                    continue;
+                }
+                if comps[j].minx > comps[i].maxx + 3 {
+                    break;
+                }
+                if comps[i].hue != comps[j].hue {
                     continue;
                 }
                 let a = &comps[i];
                 let b = &comps[j];
-                let overlap = !(a.maxx + 3 < b.minx
-                    || b.maxx + 3 < a.minx
-                    || a.maxy + 3 < b.miny
-                    || b.maxy + 3 < a.miny);
-                if !overlap {
+                if a.maxy + 3 < b.miny || b.maxy + 3 < a.miny {
                     continue;
                 }
                 let u_minx = a.minx.min(b.minx);
@@ -630,12 +659,17 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
                 }
                 let moved_pts = std::mem::take(&mut comps[j].pts);
                 comps[j].alive = false;
+                cand_flag[j] = false;
                 comps[i].minx = u_minx;
                 comps[i].miny = u_miny;
                 comps[i].maxx = u_maxx;
                 comps[i].maxy = u_maxy;
                 comps[i].pts.extend(moved_pts);
+                cand_flag[i] = is_merge_candidate(&comps[i]);
                 merged_any = true;
+                if !cand_flag[i] {
+                    break;
+                }
             }
         }
         if !merged_any {
@@ -1226,7 +1260,9 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                     let is_seed = local_mask.get_pixel(lx as u32, ly as u32)[0] == 255;
                     let in_dilated = dilated.get_pixel(lx as u32, ly as u32)[0] == 255;
                     let in_connected_rim = dist[li] <= 4;
-                    if is_seed || (in_dilated && in_connected_rim) || in_connected_rim {
+                    if (is_seed || (in_dilated && in_connected_rim))
+                        && !is_protected_pixel(px0 + lx, py0 + ly, w, h, &protect_boxes)
+                    {
                         img.put_pixel((px0 + lx) as u32, (py0 + ly) as u32, Rgb(bg_rgb));
                     }
                 }
@@ -1506,7 +1542,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
             }
 
             // Sample vessel interior fill median from 14..=24px outside left & right gauge walls.
-            let mut v_ch = [Vec::new(), Vec::new(), Vec::new()];
+            let mut samples = Vec::new();
             for y in gy0..=gy1 {
                 for dx in 14usize..=24 {
                     for px in [gx0.checked_sub(dx), (gx1 + dx < w).then_some(gx1 + dx)]
@@ -1515,49 +1551,23 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                     {
                         let p = src.get_pixel(px as u32, y as u32).0;
                         if sat(p) <= 14 && luma(p) >= 175 {
-                            for c in 0..3 {
-                                v_ch[c].push(p[c]);
-                            }
+                            samples.push(p);
                         }
                     }
                 }
             }
-            let vessel_bg = if v_ch[0].is_empty() {
-                [210, 210, 210]
-            } else {
-                for v in &mut v_ch {
-                    v.sort_unstable();
-                }
-                [
-                    v_ch[0][v_ch[0].len() / 2],
-                    v_ch[1][v_ch[1].len() / 2],
-                    v_ch[2][v_ch[2].len() / 2],
-                ]
-            };
+            let vessel_bg = median_rgb_of(&samples, [210, 210, 210]);
 
-            let mut g_ch = [Vec::new(), Vec::new(), Vec::new()];
+            samples.clear();
             for y in miny..=maxy {
                 for x in (minx + 1)..maxx {
                     let p = src.get_pixel(x as u32, y as u32).0;
                     if luma(p) >= 195 && sat(p) <= 14 {
-                        for c in 0..3 {
-                            g_ch[c].push(p[c]);
-                        }
+                        samples.push(p);
                     }
                 }
             }
-            let gauge_bg = if g_ch[0].is_empty() {
-                [221, 221, 221]
-            } else {
-                for v in &mut g_ch {
-                    v.sort_unstable();
-                }
-                [
-                    g_ch[0][g_ch[0].len() / 2],
-                    g_ch[1][g_ch[1].len() / 2],
-                    g_ch[2][g_ch[2].len() / 2],
-                ]
-            };
+            let gauge_bg = median_rgb_of(&samples, [221, 221, 221]);
             let gauge_lum = luma(gauge_bg);
 
             // Clear dynamic dark/gray interior bar fills (runs >= 3 rows) while preserving 1-2px ticks.
@@ -1589,7 +1599,9 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                         for r in rs..ry {
                             let y = gy0 + r;
                             for x in in_x0..in_x1 {
-                                img.put_pixel(x as u32, y as u32, Rgb(gauge_bg));
+                                if !is_protected_pixel(x, y, w, h, &protect_boxes) {
+                                    img.put_pixel(x as u32, y as u32, Rgb(gauge_bg));
+                                }
                             }
                         }
                     }
@@ -1628,15 +1640,23 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                         for yy in y.saturating_sub(2).max(pointer_y0)..=(y + 2).min(pointer_y1) {
                             // Preserve only rows where the wall continues beyond the
                             // pointer, not blank rows occupied by the pointer itself.
-                            let reference = line_x0..scan_x0;
-                            let count = reference.len().max(1);
-                            let wall_pixels = reference
-                                .filter(|&x| {
-                                    luma(src.get_pixel(x as u32, yy as u32).0)
-                                        < luma(vessel_bg).saturating_sub(8)
-                                })
-                                .count();
-                            if wall_pixels * 100 >= count * 85 {
+                            let reference = if scan_x0 > line_x0 {
+                                line_x0..scan_x0
+                            } else {
+                                (gx1 + 4).min(w)..(gx1 + 24).min(w)
+                            };
+                            let count = reference.len();
+                            let wall_pixels = if count > 0 {
+                                reference
+                                    .filter(|&x| {
+                                        luma(src.get_pixel(x as u32, yy as u32).0)
+                                            < luma(vessel_bg).saturating_sub(8)
+                                    })
+                                    .count()
+                            } else {
+                                0
+                            };
+                            if count > 0 && wall_pixels * 100 >= count * 85 {
                                 static_rows[yy - pointer_y0] = true;
                             }
                         }
@@ -1724,7 +1744,10 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                                             let ux = scan_x0 + nx as usize;
                                             let uy = pointer_y0 + ny as usize;
                                             let p = src.get_pixel(ux as u32, uy as u32).0;
-                                            if !static_rows[ny as usize] && luma(p) <= 190 {
+                                            if !static_rows[ny as usize]
+                                                && luma(p) <= 190
+                                                && !is_protected_pixel(ux, uy, w, h, &protect_boxes)
+                                            {
                                                 img.put_pixel(ux as u32, uy as u32, Rgb(vessel_bg));
                                             }
                                         }
@@ -1753,13 +1776,41 @@ pub struct QaGateReport {
 
 /// Validate normalized output dimensions, residual saturated pixels (red/yellow/cyan), and
 /// absence of Experion Station top chrome.
+#[cfg(test)]
 pub fn run_qa_gate(img: &RgbImage, expected_size: (u32, u32), title_height: u32) -> QaGateReport {
+    run_qa_gate_with_protect(img, &[], expected_size, title_height)
+}
+
+pub(crate) fn run_qa_gate_for_page(
+    img: &RgbImage,
+    page: &Page,
+    expected_size: (u32, u32),
+    title_height: u32,
+) -> QaGateReport {
+    let protect = collect_protect_boxes(page);
+    run_qa_gate_with_protect(img, &protect, expected_size, title_height)
+}
+
+fn run_qa_gate_with_protect(
+    img: &RgbImage,
+    protect_boxes: &[BoxN],
+    expected_size: (u32, u32),
+    title_height: u32,
+) -> QaGateReport {
     let dimensions = img.dimensions();
+    let (w, h) = (dimensions.0 as usize, dimensions.1 as usize);
     let mut red_pixels = 0usize;
     let mut yellow_pixels = 0usize;
     let mut cyan_pixels = 0usize;
 
-    for px in img.pixels() {
+    for (idx, px) in img.pixels().enumerate() {
+        if !protect_boxes.is_empty() && w > 0 && h > 0 {
+            let x = idx % w;
+            let y = idx / w;
+            if is_protected_pixel(x, y, w, h, protect_boxes) {
+                continue;
+            }
+        }
         let [r, g, b] = px.0;
         if r > 135 && g < 95 && b < 95 && r > g.saturating_add(45) {
             red_pixels += 1;
@@ -1771,20 +1822,13 @@ pub fn run_qa_gate(img: &RgbImage, expected_size: (u32, u32), title_height: u32)
     }
 
     // Geometry identifies the intentionally retained process title. Inspect the canvas
-    // below it for leftover navigation chrome while checking colors on the whole image.
-    let experion_chrome_detected = if title_height > 0 && title_height < img.height() {
-        let canvas = imageops::crop_imm(
-            img,
-            0,
-            title_height,
-            img.width(),
-            img.height() - title_height,
-        )
-        .to_image();
-        detect_experion_chrome_top(&canvas) > 0
+    // below it for leftover navigation chrome without copying the image.
+    let y_off = if title_height > 0 && title_height < img.height() {
+        title_height as usize
     } else {
-        detect_experion_chrome_top(img) > 0
+        0
     };
+    let experion_chrome_detected = detect_experion_chrome_top_from(img, y_off) > 0;
     let mut reasons = Vec::new();
     if dimensions != expected_size {
         reasons.push(format!(
@@ -1876,18 +1920,10 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
         .regions
         .iter()
         .enumerate()
-        .filter(|&(idx, r)| !matched_indices[idx] && r.rect.local(page.crop).valid())
+        .filter(|&(idx, _)| !matched_indices[idx])
         .map(|(_, r)| {
-            let lr = r.rect.local(page.crop);
-            let x0 = (lr.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-            let y0 = (lr.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-            let x1 = ((lr.x + lr.w) * w as f32)
-                .ceil()
-                .clamp((x0 + 1) as f32, w as f32) as usize;
-            let y1 = ((lr.y + lr.h) * h as f32)
-                .ceil()
-                .clamp((y0 + 1) as f32, h as f32) as usize;
-            (x0, y0, x1, y1)
+            let (x0, y0, x1, y1) = r.rect.local(page.crop).to_pixel_rect(w as u32, h as u32);
+            (x0 as usize, y0 as usize, x1 as usize, y1 as usize)
         })
         .collect();
 
@@ -1916,18 +1952,11 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
         let mut sx1 = 0usize;
         let mut sy1 = 0usize;
         for b in &group_boxes {
-            let x0 = (b.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-            let y0 = (b.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-            let x1 = ((b.x + b.w) * w as f32)
-                .ceil()
-                .clamp((x0 + 1) as f32, w as f32) as usize;
-            let y1 = ((b.y + b.h) * h as f32)
-                .ceil()
-                .clamp((y0 + 1) as f32, h as f32) as usize;
-            sx0 = sx0.min(x0);
-            sy0 = sy0.min(y0);
-            sx1 = sx1.max(x1);
-            sy1 = sy1.max(y1);
+            let (x0, y0, x1, y1) = b.to_pixel_rect(w as u32, h as u32);
+            sx0 = sx0.min(x0 as usize);
+            sy0 = sy0.min(y0 as usize);
+            sx1 = sx1.max(x1 as usize);
+            sy1 = sy1.max(y1 as usize);
         }
         if sx1 <= sx0 || sy1 <= sy0 {
             continue;
@@ -1959,7 +1988,7 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
         }
 
         // Sample quiet canvas color from 3..=10px ring outside window.
-        let mut bg_ch = [Vec::new(), Vec::new(), Vec::new()];
+        let mut samples = Vec::new();
         let rx0 = wx0.saturating_sub(10);
         let ry0 = wy0.saturating_sub(10);
         let rx1 = (wx1 + 10).min(w);
@@ -1971,21 +2000,12 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
                 }
                 let p = img.get_pixel(gx as u32, gy as u32).0;
                 if sat(p) <= 16 && (160..=220).contains(&luma(p)) {
-                    for c in 0..3 {
-                        bg_ch[c].push(p[c]);
-                    }
+                    samples.push(p);
                 }
             }
         }
-        let canvas_bg = if bg_ch[0].len() >= 12 {
-            for v in &mut bg_ch {
-                v.sort_unstable();
-            }
-            [
-                bg_ch[0][bg_ch[0].len() / 2],
-                bg_ch[1][bg_ch[1].len() / 2],
-                bg_ch[2][bg_ch[2].len() / 2],
-            ]
+        let canvas_bg = if samples.len() >= 12 {
+            median_rgb_of(&samples, [192, 192, 192])
         } else {
             [192, 192, 192]
         };
@@ -2000,6 +2020,7 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
         let ww = wx1 - wx0;
         let wh = wy1 - wy0;
         let mut fg = vec![false; ww * wh];
+        let mut mask = image::GrayImage::new(ww as u32, wh as u32);
         let mut q = VecDeque::new();
         for gy in wy0..wy1 {
             for gx in wx0..wx1 {
@@ -2013,18 +2034,18 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
                     // Seed flood-fill from the entire horizontally aligned button/selector row inside
                     // the clipped window so separated outer bevel edges and `CTRL :` prefixes clear cleanly.
                     if gy >= sy0.saturating_sub(3) && gy < (sy1 + 3).min(wy1) {
-                        q.push_back((gx - wx0, gy - wy0));
+                        let lx = (gx - wx0) as u32;
+                        let ly = (gy - wy0) as u32;
+                        if mask.get_pixel(lx, ly)[0] == 0 {
+                            mask.put_pixel(lx, ly, image::Luma([255]));
+                            q.push_back((gx - wx0, gy - wy0));
+                        }
                     }
                 }
             }
         }
         // Bridge small bevel gaps up to ±5px horizontally and ±2px vertically within the clipped window.
-        let mut mask = image::GrayImage::new(ww as u32, wh as u32);
         while let Some((lx, ly)) = q.pop_front() {
-            if mask.get_pixel(lx as u32, ly as u32)[0] == 255 {
-                continue;
-            }
-            mask.put_pixel(lx as u32, ly as u32, image::Luma([255]));
             for dy in -2i32..=2 {
                 for dx in -5i32..=5 {
                     if dx == 0 && dy == 0 {
@@ -2035,6 +2056,7 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
                     if nx >= 0 && ny >= 0 && (nx as usize) < ww && (ny as usize) < wh {
                         let (ux, uy) = (nx as usize, ny as usize);
                         if fg[uy * ww + ux] && mask.get_pixel(ux as u32, uy as u32)[0] == 0 {
+                            mask.put_pixel(ux as u32, uy as u32, image::Luma([255]));
                             q.push_back((ux, uy));
                         }
                     }
@@ -2063,12 +2085,7 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, _settings: &Se
     if w == 0 || h == 0 {
         return;
     }
-    let protect_boxes: Vec<BoxN> = page
-        .regions
-        .iter()
-        .filter(|r| r.kind == Kind::Protect)
-        .map(|r| r.rect.local(page.crop))
-        .collect();
+    let protect_boxes = collect_protect_boxes(page);
 
     // Estimate dominant canvas background pixel to normalize canvas to Experion `#C0C0C0`.
     let mut hist = vec![0u32; 4096];
@@ -2188,25 +2205,36 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, _settings: &Se
     }
 
     // Pass 2: White/very bright anti-aliased text sitting inside originally saturated blue/dark fills -> dark readable text!
+    // Uses a 2D integral image over saturated/blue anchor pixels so 9x9 neighborhood checks run in O(1) per pixel.
+    let stride = w + 1;
+    let mut pref = vec![0u32; stride * (h + 1)];
+    for yy in 0..h {
+        let mut row_acc = 0u32;
+        for xx in 0..w {
+            let np = src.get_pixel(xx as u32, yy as u32).0;
+            let is_sat_anchor =
+                (sat(np) >= 35 && luma(np) < 175) || (np[0] < 90 && np[1] < 95 && np[2] > 125);
+            if is_sat_anchor {
+                row_acc += 1;
+            }
+            pref[(yy + 1) * stride + (xx + 1)] = pref[yy * stride + (xx + 1)] + row_acc;
+        }
+    }
     let mut white_on_saturated = vec![false; w * h];
     for yy in 1..h.saturating_sub(1) {
+        let y0 = yy.saturating_sub(4);
+        let y1 = (yy + 5).min(h);
         for xx in 1..w.saturating_sub(1) {
+            if is_protected_pixel(xx, yy, w, h, &protect_boxes) {
+                continue;
+            }
             let p = src.get_pixel(xx as u32, yy as u32).0;
             if luma(p) >= 225 && sat(p) <= 22 {
-                // Check if surrounded within radius 4 by dark/blue/saturated fill (button/vessel/indicator)
-                let mut sat_nbrs = 0usize;
-                for dy in -4i32..=4 {
-                    for dx in -4i32..=4 {
-                        let nx = (xx as i32 + dx).clamp(0, w as i32 - 1) as u32;
-                        let ny = (yy as i32 + dy).clamp(0, h as i32 - 1) as u32;
-                        let np = src.get_pixel(nx, ny).0;
-                        if (sat(np) >= 35 && luma(np) < 175)
-                            || (np[0] < 90 && np[1] < 95 && np[2] > 125)
-                        {
-                            sat_nbrs += 1;
-                        }
-                    }
-                }
+                let x0 = xx.saturating_sub(4);
+                let x1 = (xx + 5).min(w);
+                let sat_nbrs = pref[y1 * stride + x1] + pref[y0 * stride + x0]
+                    - pref[y0 * stride + x1]
+                    - pref[y1 * stride + x0];
                 if sat_nbrs >= 10 {
                     white_on_saturated[yy * w + xx] = true;
                 }
@@ -2215,7 +2243,8 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, _settings: &Se
     }
     for yy in 0..h {
         for xx in 0..w {
-            if white_on_saturated[yy * w + xx] {
+            if white_on_saturated[yy * w + xx] && !is_protected_pixel(xx, yy, w, h, &protect_boxes)
+            {
                 let lum = luma(src.get_pixel(xx as u32, yy as u32).0) as f32;
                 let shade = ((255.0 - lum) * 1.4).clamp(18.0, 90.0) as u8;
                 img.put_pixel(xx as u32, yy as u32, Rgb([shade, shade, shade]));
@@ -2750,5 +2779,46 @@ mod tests {
         assert_eq!(img.get_pixel(465, 24).0, [192, 192, 192]);
         // Static MODULE 4P label preserved!
         assert_eq!(img.get_pixel(445, 44).0, [70, 70, 70]);
+    }
+
+    #[test]
+    fn protect_regions_shield_monochrome_alerts_and_qa_gate() {
+        let mut page = Page::new(
+            0,
+            "prot".into(),
+            crate::model::Source::Image("p.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            manual: true,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: None,
+            engines_agreed: false,
+            text: "KEEP".into(),
+            kind: Kind::Protect,
+            rect: BoxN {
+                x: 0.2,
+                y: 0.2,
+                w: 0.2,
+                h: 0.2,
+            },
+        });
+        let mut img = RgbImage::from_pixel(100, 100, Rgb([192, 192, 192]));
+        // Bright red pixel strictly inside Protect region
+        img.put_pixel(30, 30, Rgb([230, 20, 20]));
+        // Saturated blue pixel strictly inside Protect region
+        img.put_pixel(25, 25, Rgb([20, 70, 220]));
+        let mut mono = img.clone();
+        apply_experion_monochrome(&mut mono, &page, &Settings::default());
+        assert_eq!(mono.get_pixel(30, 30).0, [230, 20, 20]);
+        assert_eq!(mono.get_pixel(25, 25).0, [20, 70, 220]);
+
+        let qa = run_qa_gate_for_page(&img, &page, (100, 100), 0);
+        assert!(
+            qa.passed,
+            "Protected saturated pixels must not fail QA gate: {:?}",
+            qa.reasons
+        );
     }
 }

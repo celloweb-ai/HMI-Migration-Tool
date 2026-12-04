@@ -99,5 +99,17 @@
       "sha256": "e025a66d31f327ba0c232e03f407ae8d105e1e709e7ccb3f408aa778c24e70d6",
       "license": "Apache-2.0"
     }
+  ],
+  "local_optional_assets": [
+    {
+      "name": "uaru_hmi_canvas_seg_v10.onnx",
+      "sha256": "a3e56c59367ee39d7a5b23779b4b5b907f43a2e040abcd661649f5c0e12f0fca",
+      "source": "local-optional"
+    },
+    {
+      "name": "uaru_hmi_canvas_seg_v10.json",
+      "sha256": "707fa7bd5dd723063383fea6abc40823532503c4baebedd63508016a8d4deb7d",
+      "source": "local-optional"
+    }
   ]
 }

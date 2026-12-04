@@ -1,4 +1,4 @@
-# Guia de Uso — HMI MIgration Tool
+# Guia de Uso — HMI Migration Tool
 
 Aplicativo desktop 100% offline para extrair, recortar, limpar, ampliar e exportar fundos de displays industriais em **JPG** e **PNG** para o PI Vision a partir de arquivos PDF, DOCX e imagens raster.
 

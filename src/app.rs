@@ -33,7 +33,6 @@ use std::{
 };
 
 const TEAL: Color32 = Color32::from_rgb(13, 112, 119);
-const INK: Color32 = Color32::from_rgb(22, 45, 51);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum NoticeKind {
@@ -139,6 +138,12 @@ pub struct App {
     confirm_close: bool,
     screenshot: Option<PathBuf>,
     capture_sent: bool,
+    content_rev: u64,
+    cached_blocked: Option<(u64, Vec<String>)>,
+    cached_has_tags: Option<(u64, bool)>,
+    source_exists_cache: HashMap<PathBuf, (bool, Instant)>,
+    text_edit_session: Option<(usize, usize)>,
+    demo_temp_paths: Vec<PathBuf>,
 }
 impl App {
     pub fn new(
@@ -155,18 +160,7 @@ impl App {
                 Some(format!("Não foi possível ler as preferências: {error}")),
             ),
         };
-        let mut style = egui::Style {
-            visuals: egui::Visuals::light(),
-            ..Default::default()
-        };
-        style.visuals.override_text_color = Some(INK);
-        style.visuals.panel_fill = Color32::WHITE;
-        style.visuals.window_fill = Color32::WHITE;
-        style.visuals.selection.bg_fill = TEAL;
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(241, 246, 246);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(217, 239, 238);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(194, 229, 226);
+        let mut style = egui::Style::default();
         style.spacing.item_spacing = Vec2::new(10., 10.);
         style.spacing.button_padding = Vec2::new(13., 9.);
         style
@@ -283,6 +277,12 @@ impl App {
             confirm_close: false,
             screenshot,
             capture_sent: false,
+            content_rev: 0,
+            cached_blocked: None,
+            cached_has_tags: None,
+            source_exists_cache: HashMap::new(),
+            text_edit_session: None,
+            demo_temp_paths: Vec::new(),
         };
         if !paths.is_empty() {
             app.import(paths);
@@ -383,10 +383,6 @@ impl App {
     }
     fn about(&mut self, ctx: &egui::Context) {
         if !self.show_about || self.confirm_close {
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.show_about = false;
             return;
         }
         egui::Modal::new(egui::Id::new("startup-about"))
@@ -517,6 +513,197 @@ impl App {
         self.rev += 1;
         self.preview_due = Some(Instant::now() + Duration::from_millis(120));
         self.dirty = true;
+        self.bump_content();
+    }
+    fn bump_content(&mut self) {
+        self.content_rev = self.content_rev.wrapping_add(1);
+    }
+    fn snapshot_settings_coalesced(&mut self, before: &Settings) {
+        let recent = self
+            .snap_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+        self.snap_at = Some(Instant::now());
+        if recent {
+            self.dirty = true;
+            self.bump_content();
+        } else {
+            self.snapshot_settings_discrete(before);
+        }
+    }
+    fn blocked_pages_cached(&mut self) -> &[String] {
+        let rev = self.content_rev;
+        if self.cached_blocked.as_ref().is_none_or(|(r, _)| *r != rev) {
+            let blocked = export::validate_for_export(&self.selected());
+            self.cached_blocked = Some((rev, blocked));
+        }
+        self.cached_blocked
+            .as_ref()
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[])
+    }
+    fn has_selected_tags_cached(&mut self) -> bool {
+        let rev = self.content_rev;
+        if self.cached_has_tags.is_none_or(|(r, _)| r != rev) {
+            let has = self
+                .pages
+                .iter()
+                .filter(|p| p.selected)
+                .any(|p| !export::tags(p).is_empty());
+            self.cached_has_tags = Some((rev, has));
+        }
+        self.cached_has_tags.map(|(_, v)| v).unwrap_or(false)
+    }
+    fn source_exists_cached(&mut self, path: &std::path::Path) -> bool {
+        let now = Instant::now();
+        if let Some((exists, at)) = self.source_exists_cache.get(path) {
+            if now.duration_since(*at) < Duration::from_secs(2) {
+                return *exists;
+            }
+        }
+        if self.source_exists_cache.len() > 256 {
+            self.source_exists_cache.clear();
+        }
+        let exists = path.exists();
+        self.source_exists_cache
+            .insert(path.to_path_buf(), (exists, now));
+        exists
+    }
+    fn restore_default_filters(&mut self) {
+        self.snapshot();
+        self.settings.reset_post_filters();
+        self.report = None;
+        self.invalidate();
+        self.set_notice(
+            tr("Filtros de pós-processamento restaurados para o padrão."),
+            NoticeKind::Info,
+        );
+    }
+    /// Applies an OCR-confirmed manual numeric patch (value + optional unit) to a placeholder
+    /// `Kind::Value` region.
+    fn apply_manual_numeric_patch(
+        &mut self,
+        page_id: usize,
+        region_idx: usize,
+        text: String,
+        number_box: BoxN,
+        unit: Option<(String, BoxN)>,
+    ) {
+        let Some(page) = self.pages.get_mut(page_id) else {
+            return;
+        };
+        let Some(region) = page.regions.get_mut(region_idx) else {
+            return;
+        };
+        region.text = text;
+        region.rect = number_box;
+        region.number_bbox = Some(number_box);
+        region.numeric_only = true;
+        region.remove = true;
+        region.manual = true;
+        if let Some((unit_text, unit_rect)) = unit {
+            page.regions.push(Region {
+                manual: true,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: None,
+                engines_agreed: false,
+                text: unit_text,
+                rect: unit_rect,
+                kind: Kind::Unit,
+            });
+        }
+        if self.focus == Some(page_id) {
+            self.highlighted_bbox = Some(number_box);
+            self.invalidate();
+        } else {
+            self.dirty = true;
+            self.bump_content();
+        }
+    }
+    /// Turns an existing OCR region that already parses as a number into a confirmed value.
+    fn promote_existing_numeric_region(
+        &mut self,
+        page_idx: usize,
+        reg_idx: usize,
+        reg_rect: BoxN,
+        parsed: crate::numeric::ParsedNumeric,
+    ) -> bool {
+        if parsed.has_unit_suffix {
+            let (Some(pixels), Some(unit_str)) = (&self.pixels, parsed.unit_suffix.clone()) else {
+                return false;
+            };
+            let count = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+            let Some((nb, ub)) = crate::processing::split_number_unit_by_ink_projection(
+                pixels,
+                reg_rect,
+                count(&parsed.numeric_text),
+                count(&unit_str),
+            ) else {
+                return false;
+            };
+            let page = &mut self.pages[page_idx];
+            let reg = &mut page.regions[reg_idx];
+            reg.kind = Kind::Value;
+            reg.text = parsed.numeric_text;
+            reg.rect = nb;
+            reg.number_bbox = Some(nb);
+            reg.numeric_only = true;
+            reg.remove = true;
+            reg.manual = true;
+            page.regions.push(Region {
+                manual: true,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: None,
+                engines_agreed: false,
+                text: unit_str,
+                rect: ub,
+                kind: Kind::Unit,
+            });
+        } else {
+            let reg = &mut self.pages[page_idx].regions[reg_idx];
+            let rect = reg.rect;
+            reg.kind = Kind::Value;
+            reg.text = parsed.numeric_text;
+            reg.number_bbox = Some(rect);
+            reg.numeric_only = true;
+            reg.remove = true;
+            reg.manual = true;
+        }
+        self.selected_region = Some(reg_idx);
+        self.scroll_to_region_editor = true;
+        true
+    }
+    /// Adds an empty manual `Kind::Value` placeholder and asks the worker to recognise it.
+    fn enqueue_manual_value_patch(&mut self, page_idx: usize, rect: BoxN) -> usize {
+        self.pages[page_idx].regions.push(Region {
+            manual: true,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: None,
+            engines_agreed: false,
+            text: String::new(),
+            rect,
+            kind: Kind::Value,
+        });
+        let idx = self.pages[page_idx].regions.len() - 1;
+        self.busy = true;
+        self.cancel.store(false, Ordering::Relaxed);
+        self.progress = (0, 1, tr("Reconhecendo valor…"));
+        let _ = self.tx.send(Task::RecognizeManualPatch {
+            page_id: self.pages[page_idx].id,
+            source: self.pages[page_idx].source.clone(),
+            region_idx: idx,
+            rect,
+        });
+        self.set_notice(
+            tr("Reconhecendo o valor da área marcada…"),
+            NoticeKind::Info,
+        );
+        idx
     }
     fn set_focus(&mut self, i: usize) {
         if i >= self.pages.len() {
@@ -555,6 +742,11 @@ impl App {
             self.normalized_view.fit();
             self.comparison_view.fit();
             self.cleaned = None;
+            self.comparison_original = None;
+            self.preview_qa = None;
+            self.preview_filters.clear();
+            self.selected_region = None;
+            self.highlighted_bbox = None;
             self.pending_zoom = None;
             self.invalidate();
             self.dirty = dirty;
@@ -723,6 +915,8 @@ impl App {
                     self.range = range_text(&self.pages);
                     self.range_error.clear();
                     self.busy = false;
+                    self.visible_thumbs.clear();
+                    self.bump_content();
                     if self.focus.is_none() && !self.pages.is_empty() {
                         self.set_focus(old.min(self.pages.len() - 1));
                     }
@@ -846,7 +1040,7 @@ impl App {
                                 {
                                     if current.id == page.id && current.source == page.source {
                                         *current = *page;
-                                        self.dirty = true;
+                                        self.bump_content();
                                     }
                                 }
                             }
@@ -870,11 +1064,44 @@ impl App {
                         }
                     }
                 }
+                Message::ManualPatchRecognized {
+                    page_id,
+                    source,
+                    region_idx,
+                    rect,
+                    result,
+                } => {
+                    self.busy = false;
+                    let valid = self
+                        .pages
+                        .get(page_id)
+                        .filter(|p| p.source == source)
+                        .and_then(|p| p.regions.get(region_idx))
+                        .is_some_and(|r| {
+                            r.kind == Kind::Value && r.rect == rect && r.text.trim().is_empty()
+                        });
+                    if !valid {
+                        continue;
+                    }
+                    if let Some((text, number_box, unit)) = result {
+                        self.apply_manual_numeric_patch(
+                            page_id, region_idx, text, number_box, unit,
+                        );
+                        self.selected_region = Some(region_idx);
+                        self.set_notice(
+                            tr("Área confirmada por OCR local e marcada para remoção."),
+                            NoticeKind::Success,
+                        );
+                    } else {
+                        self.set_notice(tr("Nenhum número reconhecido nessa caixa. Digite o valor manualmente."), NoticeKind::Warning);
+                    }
+                }
                 Message::Updated(page) => {
                     let id = page.id;
                     if let Some(p) = self.pages.get_mut(id) {
                         if p.source == page.source {
                             *p = *page;
+                            self.bump_content();
                             if self.focus == Some(id) {
                                 self.selected_region = None;
                                 self.highlighted_bbox = None;
@@ -966,6 +1193,14 @@ impl App {
         }
     }
     fn request_thumbnails(&mut self, visible: Vec<usize>, prefetch: Vec<usize>) {
+        let visible: Vec<usize> = visible
+            .into_iter()
+            .filter(|i| *i < self.pages.len())
+            .collect();
+        let prefetch: Vec<usize> = prefetch
+            .into_iter()
+            .filter(|i| *i < self.pages.len())
+            .collect();
         if self.busy || self.visible_thumbs == visible {
             return;
         }
@@ -1159,7 +1394,7 @@ impl App {
                     ui.label(
                         RichText::new(format!(
                             "RAM {:.0} MiB",
-                            crate::metrics::memory().0 as f64 / 1048576.
+                            crate::metrics::memory() as f64 / 1048576.
                         ))
                         .small()
                         .color(palette().muted),
@@ -1189,7 +1424,7 @@ impl App {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let export_blocked =
-                            !export::validate_for_export(&self.selected()).is_empty();
+                            self.step == 3 && !self.blocked_pages_cached().is_empty();
                         if self.step == 3
                             && ui
                                 .add_enabled(
@@ -1248,13 +1483,7 @@ impl App {
                                 ))
                                 .clicked()
                         {
-                            self.snapshot();
-                            self.settings.reset_post_filters();
-                            self.invalidate();
-                            self.set_notice(
-                                tr("Filtros de pós-processamento restaurados para o padrão."),
-                                NoticeKind::Info,
-                            );
+                            self.restore_default_filters();
                         }
                         if !self.errors.is_empty()
                             && ui
@@ -1485,7 +1714,12 @@ impl App {
                                     &path,
                                     include_bytes!("../assets/Demo_Separacao.jpg"),
                                 ) {
-                                    Ok(()) => self.import(vec![path]),
+                                    Ok(()) => {
+                                        if !self.demo_temp_paths.contains(&path) {
+                                            self.demo_temp_paths.push(path.clone());
+                                        }
+                                        self.import(vec![path]);
+                                    }
                                     Err(e) => self.error(e.to_string()),
                                 }
                             }
@@ -1509,11 +1743,13 @@ impl App {
             if r.changed() {
                 match parse_range(&self.range, self.pages.len()) {
                     Ok(ids) => {
+                        self.snapshot_coalesced();
                         for (i, p) in self.pages.iter_mut().enumerate() {
                             p.selected = ids.contains(&i);
                         }
                         self.range_error.clear();
                         self.dirty = true;
+                        self.bump_content();
                     }
                     Err(e) => self.range_error = e.to_string(),
                 }
@@ -1533,12 +1769,14 @@ impl App {
                 .inner
                 .clicked()
             {
+                self.snapshot();
                 for p in &mut self.pages {
                     p.selected = true;
                 }
                 self.range = range_text(&self.pages);
                 self.range_error.clear();
                 self.dirty = true;
+                self.bump_content();
             }
             if ui
                 .add_enabled_ui(!self.busy, |ui| {
@@ -1555,12 +1793,14 @@ impl App {
                 .inner
                 .clicked()
             {
+                self.snapshot();
                 for p in &mut self.pages {
                     p.selected = false;
                 }
                 self.range.clear();
                 self.range_error.clear();
                 self.dirty = true;
+                self.bump_content();
             }
             if self.count() == 0 {
                 ui.label(
@@ -1665,14 +1905,17 @@ impl App {
                 self.search_last_query.clear();
                 self.search_matches.clear();
                 self.search_pos = 0;
+                self.search_busy = false;
+                self.search_rev = self.search_rev.wrapping_add(1);
             }
         });
 
+        let filter_lc = self.filter.to_lowercase();
         let ids: Vec<_> = self
             .pages
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.label.to_lowercase().contains(&self.filter.to_lowercase()))
+            .filter(|(_, p)| p.label.to_lowercase().contains(&filter_lc))
             .map(|(i, _)| i)
             .collect();
         ui.horizontal(|ui| {
@@ -1711,10 +1954,10 @@ impl App {
         if let Some(target_id) = self.scroll_to_page.take() {
             if let Some(pos) = ids.iter().position(|&id| id == target_id) {
                 let row_idx = pos / cols;
-                scroll_area = scroll_area.vertical_scroll_offset((row_idx as f32 * 204.0).max(0.0));
+                scroll_area = scroll_area.vertical_scroll_offset((row_idx as f32 * 208.0).max(0.0));
             }
         }
-        scroll_area.show_rows(ui, 198., rows, |ui, rows| {
+        scroll_area.show_rows(ui, 208., rows, |ui, rows| {
                 let visible = ids
                     [(rows.start * cols).min(ids.len())..(rows.end * cols).min(ids.len())]
                     .to_vec();
@@ -1854,9 +2097,11 @@ impl App {
                                             self.pending_zoom = None;
                                             self.thumb_zoom = None;
                                             if !self.pages[i].selected {
+                                                self.snapshot();
                                                 self.pages[i].selected = true;
                                                 self.range = range_text(&self.pages);
                                                 self.dirty = true;
+                                                self.bump_content();
                                             }
                                             self.set_focus(i);
                                             self.go(1);
@@ -1884,9 +2129,11 @@ impl App {
                                             )
                                             .changed()
                                         {
+                                            self.snapshot();
                                             self.pages[i].selected = selected;
                                             self.range = range_text(&self.pages);
                                             self.dirty = true;
+                                            self.bump_content();
                                             self.set_focus(i);
                                         }
                                         ui.add(
@@ -1909,10 +2156,6 @@ impl App {
             return;
         };
         if id >= self.pages.len() || self.show_about || self.show_help || self.confirm_close {
-            return;
-        }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.thumb_zoom = None;
             return;
         }
         let tex_opt = self
@@ -1972,16 +2215,20 @@ impl App {
                         }
                         let mut sel = self.pages[id].selected;
                         if ui
-                            .checkbox(&mut sel, tr("Selecionar esta tela"))
+                            .add_enabled(
+                                !self.busy,
+                                egui::Checkbox::new(&mut sel, tr("Selecionar esta tela")),
+                            )
                             .on_hover_text(tr(
                                 "Inclui ou remove esta página no lote de processamento",
                             ))
                             .changed()
-                            && !self.busy
                         {
+                            self.snapshot();
                             self.pages[id].selected = sel;
                             self.range = range_text(&self.pages);
                             self.dirty = true;
+                            self.bump_content();
                         }
                         if ui
                             .add_enabled(
@@ -2025,9 +2272,11 @@ impl App {
         } else if jump_to_crop && !self.busy {
             self.thumb_zoom = None;
             if !self.pages[id].selected {
+                self.snapshot();
                 self.pages[id].selected = true;
                 self.range = range_text(&self.pages);
                 self.dirty = true;
+                self.bump_content();
             }
             self.set_focus(id);
             self.go(1);
@@ -2186,12 +2435,12 @@ impl App {
             if let Some(i) = self.focus {
                 let old = self.pages[i].crop;
                 let mut b = old;
-                let (img_w, img_h) = self
+                let dims = self
                     .original
                     .as_ref()
-                    .map(|t| (t.size()[0].max(1) as f32, t.size()[1].max(1) as f32))
-                    .unwrap_or((1920., 1080.));
-                if self.crop_in_pixels {
+                    .map(|t| (t.size()[0].max(1) as f32, t.size()[1].max(1) as f32));
+                let (img_w, img_h) = dims.unwrap_or((1., 1.));
+                if self.crop_in_pixels && dims.is_some() {
                     let mut px_x = (b.x * img_w).round();
                     let mut px_y = (b.y * img_h).round();
                     let mut px_w = (b.w * img_w).round().max(1.);
@@ -2263,7 +2512,26 @@ impl App {
                         });
                 }
                 if b != old {
-                    // Keep the box inside the page whichever field (X/Y/W/H, px or %) was edited.
+                    // Keep 16:9 when locked, then keep the box inside the page whichever
+                    // field (X/Y/W/H, px or %) was edited.
+                    if self.lock_aspect && dims.is_some() {
+                        let ratio = (img_w / img_h) * 9. / 16.;
+                        if (b.w - old.w).abs() > f32::EPSILON {
+                            b.w = b.w.min((1.0 - b.x).max(0.001));
+                            b.h = b.w * ratio;
+                        } else if (b.h - old.h).abs() > f32::EPSILON {
+                            b.h = b.h.min((1.0 - b.y).max(0.001));
+                            b.w = b.h / ratio;
+                        }
+                        if b.x + b.w > 1.0 {
+                            b.w = (1.0 - b.x).max(0.001);
+                            b.h = b.w * ratio;
+                        }
+                        if b.y + b.h > 1.0 {
+                            b.h = (1.0 - b.y).max(0.001);
+                            b.w = b.h / ratio;
+                        }
+                    }
                     b.w = b.w.min((1.0 - b.x).max(0.001));
                     b.h = b.h.min((1.0 - b.y).max(0.001));
                 }
@@ -2365,12 +2633,7 @@ impl App {
     }
     fn review_controls(&mut self, ui: &mut egui::Ui) {
         self.page_nav(ui);
-        let all_rows: Vec<_> = self
-            .pages
-            .iter()
-            .filter(|p| p.selected)
-            .flat_map(export::tags)
-            .collect();
+        let has_tags = self.has_selected_tags_cached();
         Self::section_card(ui, "Análise e tags", |ui| {
             if ui
                 .add_enabled(
@@ -2388,11 +2651,17 @@ impl App {
             }
             if ui
                 .add_enabled(
-                    !all_rows.is_empty() && !self.busy,
+                    has_tags && !self.busy,
                     egui::Button::new(tr("Salvar lista de tags…")),
                 )
                 .clicked()
             {
+                let all_rows: Vec<_> = self
+                    .pages
+                    .iter()
+                    .filter(|p| p.selected)
+                    .flat_map(export::tags)
+                    .collect();
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(tr("Planilha Excel"), &["xlsx"])
                     .add_filter(tr("Texto UTF-8"), &["txt"])
@@ -2421,6 +2690,8 @@ impl App {
                 }
             }
             if let Some(i) = self.focus {
+                let src_path = self.pages[i].source.path().to_path_buf();
+                let src_exists = self.source_exists_cached(&src_path);
                 let p = &self.pages[i];
                 ui.label(
                     RichText::new(tr(format!(
@@ -2434,7 +2705,7 @@ impl App {
                 if !p.analyzed {
                     ui.colored_label(palette().warning, tr("OCR / revisão ainda pendente"));
                 }
-                if !p.source.path().exists() {
+                if !src_exists {
                     ui.colored_label(palette().warning, tr("Arquivo de origem não encontrado"));
                 }
                 for w in &p.warnings {
@@ -2518,9 +2789,7 @@ impl App {
                 "Remover bordas coloridas de alarme (azul/ciano, amarelo, vermelho)",
                 "Apaga molduras coloridas de destaque/alarme ao redor de indicadores, válvulas, barras de nível e abas, preservando bordas cinzas, tubulações e selos estáticos.",
             );
-            if rm_unit_resp.changed() || rm_val_resp.changed() {
-                self.settings.keep_units = !self.settings.remove_units;
-            }
+            let _ = (rm_unit_resp, rm_val_resp);
             if let Some(page) = self
                 .focus
                 .and_then(|i| self.pages.get(i))
@@ -2576,6 +2845,35 @@ impl App {
                 "Remove botões e seletores exclusivos do Experion no canto superior direito (como SHOW FQI e CTRL: FPSO | IOC), evitando estados ativos no fundo do PI Vision.",
             );
             ui.separator();
+            ui_kit::section_heading_tip(ui, "SEGMENTAÇÃO ONNX v10", "Protege elementos estáticos e complementa a limpeza. O OCR e as heurísticas continuam ativos.");
+            ui.horizontal_wrapped(|ui| {
+                for mode in [
+                    crate::model::OnnxSegMode::Auto,
+                    crate::model::OnnxSegMode::ForceOn,
+                    crate::model::OnnxSegMode::Off,
+                ] {
+                    ui.selectable_value(&mut self.settings.onnx_seg_mode, mode, tr(mode.name()));
+                }
+            });
+            ui.label(
+                RichText::new(tr(crate::hmi_seg::status_label()))
+                    .small()
+                    .color(palette().muted),
+            );
+            ui.label(RichText::new(tr("Confiança mínima do modelo")).small());
+            ui.add_enabled_ui(
+                self.settings.onnx_seg_mode != crate::model::OnnxSegMode::Off,
+                |ui| {
+                    ui_kit::gradient_value_slider(
+                        ui,
+                        &mut self.settings.onnx_seg_threshold,
+                        0.5..=0.95,
+                        0.01,
+                        "",
+                    );
+                },
+            );
+            ui.separator();
             ui_kit::section_heading_tip(
                 ui,
                 "FUNDO DO DISPLAY",
@@ -2583,7 +2881,7 @@ impl App {
             );
             let current = self.settings.background;
             egui::ComboBox::from_id_salt("background")
-                .selected_text(bg_name(current))
+                .selected_text(tr(bg_name(current)))
                 .width(240.)
                 .show_ui(ui, |ui| {
                     for (label, color) in [
@@ -2795,21 +3093,17 @@ impl App {
             }
         });
         if self.settings != before {
-            // A slider drag edits the settings every frame: keep it as ONE undo step.
-            let recent = self
-                .snap_at
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
-            self.snap_at = Some(Instant::now());
-            if !recent {
-                self.history.push_back(Session {
-                    version: PIPELINE_VERSION,
-                    pages: self.pages.clone(),
-                    settings: before.clone(),
-                    session_path: self.session_path.clone(),
-                });
-                if self.history.len() > 20 {
-                    self.history.pop_front();
-                }
+            // Slider drags edit the settings every frame: coalesce them into ONE undo step, but
+            // every discrete change (checkbox, preset, combo) gets its own entry.
+            let mut discrete_probe = self.settings.clone();
+            discrete_probe.denoise_strength = before.denoise_strength;
+            discrete_probe.dark_boost = before.dark_boost;
+            discrete_probe.detail = before.detail;
+            discrete_probe.unsharp_radius = before.unsharp_radius;
+            if discrete_probe == before {
+                self.snapshot_settings_coalesced(&before);
+            } else {
+                self.snapshot_settings_discrete(&before);
             }
             if self.settings.background != before.background {
                 if let Some(rgb) = self.settings.background {
@@ -2960,6 +3254,7 @@ impl App {
         });
     }
     pub(super) fn resolution_selector(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let before_settings = self.settings.clone();
         let before = self.settings.resolution;
         let opts = if compact {
             [
@@ -2992,7 +3287,7 @@ impl App {
                 .color(palette().muted),
         );
         if self.settings.resolution != before {
-            self.dirty = true;
+            self.snapshot_settings_discrete(&before_settings);
             self.report = None;
         }
     }
@@ -3030,7 +3325,12 @@ impl App {
                         let prev_kind = reg.kind;
                         let mut changed = false;
                         let mut close_after = false;
-                        changed |= ui.text_edit_singleline(&mut reg.text).changed();
+                        let text_resp = ui.text_edit_singleline(&mut reg.text);
+                        let text_changed = text_resp.changed();
+                        if text_resp.lost_focus() {
+                            self.text_edit_session = None;
+                        }
+                        changed |= text_changed;
                         egui::ComboBox::from_id_salt("region-kind")
                             .selected_text(tr(reg.kind.name()))
                             .show_ui(ui, |ui| {
@@ -3142,52 +3442,25 @@ impl App {
                                             }
                                         }
                                     }
-                                } else if reg.text.trim().is_empty() {
-                                    if let Some(pixels) = &self.pixels {
-                                        if ui
-                                            .button(tr("Reconhecer texto (OCR)"))
-                                            .on_hover_text(tr(
-                                                "Executa OCR local na caixa selecionada para preencher e validar o valor.",
-                                            ))
-                                            .clicked()
-                                        {
-                                            if let Some((num_txt, nb, opt_unit)) =
-                                                crate::ocr::recognize_manual_value_patch(
-                                                    pixels, reg.rect,
-                                                )
-                                            {
-                                                self.snapshot();
-                                                reg.text = num_txt;
-                                                reg.rect = nb;
-                                                reg.number_bbox = Some(nb);
-                                                reg.numeric_only = true;
-                                                reg.remove = true;
-                                                reg.manual = true;
-                                                self.pages[i].regions[r] = reg.clone();
-                                                if let Some((unit_txt, ub)) = opt_unit {
-                                                    self.pages[i].regions.push(Region {
-                                                        manual: true,
-                                                        remove: false,
-                                                        numeric_only: false,
-                                                        number_bbox: None,
-                                                        confidence: None,
-                                                        engines_agreed: false,
-                                                        text: unit_txt,
-                                                        rect: ub,
-                                                        kind: Kind::Unit,
-                                                    });
-                                                }
-                                                self.highlighted_bbox = Some(nb);
-                                                self.invalidate();
-                                                changed = false;
-                                            } else {
-                                                self.set_notice(
-                                                    tr("Nenhum número reconhecido nessa caixa. Digite o valor manualmente."),
-                                                    NoticeKind::Warning,
-                                                );
-                                            }
-                                        }
-                                    }
+                                } else if reg.text.trim().is_empty()
+                                    && ui
+                                        .add_enabled(
+                                            !self.busy,
+                                            egui::Button::new(tr("Reconhecer texto (OCR)")),
+                                        )
+                                        .on_hover_text(tr(
+                                            "Executa OCR local na caixa selecionada para preencher e validar o valor.",
+                                        ))
+                                        .clicked()
+                                {
+                                    self.busy = true;
+                                    self.cancel.store(false, Ordering::Relaxed);
+                                    let _ = self.tx.send(Task::RecognizeManualPatch {
+                                        page_id: self.pages[i].id,
+                                        source: self.pages[i].source.clone(),
+                                        region_idx: r,
+                                        rect: reg.rect,
+                                    });
                                 }
                             }
                         } else if reg.kind == Kind::Status {
@@ -3219,7 +3492,14 @@ impl App {
                         if changed {
                             reg.manual = true;
                             reg.refresh_numeric_confirmation();
-                            self.snapshot();
+                            let text_only = text_changed && reg.kind == prev_kind;
+                            if text_only && self.text_edit_session == Some((i, r)) {
+                                self.dirty = true;
+                                self.bump_content();
+                            } else {
+                                self.snapshot();
+                                self.text_edit_session = if text_only { Some((i, r)) } else { None };
+                            }
                             self.pages[i].regions[r] = reg;
                             self.invalidate();
                         }
@@ -3248,6 +3528,14 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        for path in &self.demo_temp_paths {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         crate::localization::set_language(self.preferences.language);
@@ -3263,7 +3551,18 @@ impl eframe::App for App {
             || self.show_help
             || self.confirm_close
             || self.thumb_zoom.is_some()
+            || self.show_errors
             || self.expanded.is_some();
+        if !ctx.wants_keyboard_input()
+            && (matches!(self.step, 1 | 2) || modal_open)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0))
+        {
+            self.original_view.fit();
+            self.normalized_view.fit();
+            self.comparison_view.fit();
+            self.expanded_view.fit();
+            self.thumb_zoom_view.fit();
+        }
         if let Some((pending, due)) = self.pending_zoom {
             if Instant::now() >= due {
                 self.pending_zoom = None;
@@ -3280,19 +3579,15 @@ impl eframe::App for App {
             {
                 self.undo();
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)) {
+            if !self.pages.is_empty()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
+            {
                 self.save();
             }
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O)) {
                 self.dialog_import();
             }
             if !ctx.wants_keyboard_input() && matches!(self.step, 1 | 2) {
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0)) {
-                    self.original_view.fit();
-                    self.normalized_view.fit();
-                    self.comparison_view.fit();
-                    self.expanded_view.fit();
-                }
                 if ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft)
                         || i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)
@@ -3422,7 +3717,7 @@ impl eframe::App for App {
                         });
                 }
             });
-        if !self.busy && !self.show_about && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        if !self.busy && !modal_open && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let screen = ctx.content_rect();
             egui::Area::new(egui::Id::new("drop-overlay"))
                 .order(egui::Order::Foreground)
@@ -3556,14 +3851,12 @@ impl eframe::App for App {
             }
             for event in ctx.input(|i| i.events.clone()) {
                 if let egui::Event::Screenshot { image, .. } = event {
-                    let pixels: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
-                    let _ = image::save_buffer(
-                        &path,
-                        &pixels,
-                        image.width() as u32,
-                        image.height() as u32,
-                        image::ColorType::Rgba8,
-                    );
+                    if let Err(error) = app_smoke::save_rgba_screenshot(&path, &image) {
+                        self.error(format!("Falha ao salvar captura de tela: {error}"));
+                    }
+                    self.screenshot = None;
+                    self.capture_sent = false;
+                    break;
                 }
             }
         }
@@ -3622,6 +3915,8 @@ fn bg_name(c: Option<[u8; 3]>) -> String {
         None => "Original".into(),
         Some([217, 217, 217]) => "ISA-101 · #D9D9D9".into(),
         Some([30, 30, 30]) => "PI Vision Dark · #1E1E1E".into(),
+        Some([0, 0, 0]) => "Preto".into(),
+        Some([255, 255, 255]) => "Branco".into(),
         Some(c) => format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
     }
 }

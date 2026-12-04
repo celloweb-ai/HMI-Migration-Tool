@@ -17,9 +17,16 @@ jobs:
       - name: Provision offline assets
         run: python tools/fetch_assets.py
       - run: python tools/fetch_assets.py --offline
+      - run: python -m unittest discover -s tools -p test_optional_assets.py
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Accept optional local segmentation model when installed
+        run: |
+          if (Test-Path -LiteralPath 'runtime/models/uaru_hmi_canvas_seg_v10.onnx') {
+            cargo test --locked real_model_contract_probabilities_and_cache -- --ignored
+            exit $LASTEXITCODE
+          }
       - name: Dependency and license audit
         run: |
           cargo install cargo-audit --version 0.23.0 --locked
@@ -37,7 +44,7 @@ jobs:
           $manifest = Get-Content Cargo.toml -Raw
           $appVersion = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
           $result = Get-Content "release/HMI_Migration_Tool_${appVersion}_Windows_x64/self-test.json" -Raw | ConvertFrom-Json
-          if (-not $result.passed -or $result.app -cne 'HMI MIgration Tool' -or $result.version -ne $appVersion) { throw 'Invalid acceptance report' }
+          if (-not $result.passed -or $result.app -cne 'HMI Migration Tool' -or $result.version -ne $appVersion) { throw 'Invalid acceptance report' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: HMI-Migration-Tool-Windows-x64

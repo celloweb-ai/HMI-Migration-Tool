@@ -32,10 +32,6 @@ impl App {
         if !self.show_help || self.confirm_close {
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.show_help = false;
-            return;
-        }
         let shots = [
             self.help_shot(ctx, 0),
             self.help_shot(ctx, 1),
@@ -200,7 +196,7 @@ impl App {
             &[
                 "Clique em Extrair tags do lote (OCR) para reconhecer tags, unidades, valores dinâmicos, timers (02:00:00) e flags (M/L/SI/MOS/MSUO) gerando a prévia limpa.",
                 "Escolha um preset rápido (Padrão AVEVA PI Vision #C0C0C0, PDF Escaneado / JPG ou Original) e abra Ajustes Avançados se precisar calibrar Bilateral Denoise, Dark-Boost, Unsharp Mask ou Super-resolução.",
-                "A prévia roda em proxy (~1000 px) com debounce para resposta imediata e exibe o painel QA Review (QA Gate), permitindo clicar nos alertas para comparar Original vs. Normalizada.",
+                "A prévia roda em proxy HD (até 4096 px) com debounce para resposta imediata e exibe o painel QA Review (QA Gate), permitindo clicar nos alertas para comparar Original vs. Normalizada.",
             ],
             shots[2].as_ref(),
         );
@@ -306,7 +302,7 @@ impl App {
                     ("F1", "Abrir ou fechar esta ajuda"),
                 ] {
                     ui.label(
-                        RichText::new(key)
+                        RichText::new(tr(key))
                             .monospace()
                             .strong()
                             .color(palette().accent),

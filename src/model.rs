@@ -90,6 +90,28 @@ impl BoxN {
             h: self.h * parent.h,
         }
     }
+    /// Converts normalized coordinates into bounded pixel bounds `(x0, y0, x1, y1)`.
+    pub fn to_pixel_rect(self, width: u32, height: u32) -> (u32, u32, u32, u32) {
+        if width == 0 || height == 0 {
+            return (0, 0, 0, 0);
+        }
+        let wf = width as f32;
+        let hf = height as f32;
+        let x0 = (self.x * wf).floor().clamp(0., wf.saturating_sub_pixel()) as u32;
+        let y0 = (self.y * hf).floor().clamp(0., hf.saturating_sub_pixel()) as u32;
+        let x1 = ((self.x + self.w) * wf).ceil().clamp((x0 + 1) as f32, wf) as u32;
+        let y1 = ((self.y + self.h) * hf).ceil().clamp((y0 + 1) as f32, hf) as u32;
+        (x0, y0, x1, y1)
+    }
+}
+
+trait SubOnePixel {
+    fn saturating_sub_pixel(self) -> Self;
+}
+impl SubOnePixel for f32 {
+    fn saturating_sub_pixel(self) -> Self {
+        (self - 1.0).max(0.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,7 +176,10 @@ impl Region {
     pub fn refresh_numeric_confirmation(&mut self) {
         if self.kind == Kind::Value && crate::numeric::is_standalone_numeric(&self.text) {
             self.numeric_only = true;
-            if self.number_bbox.is_none() {
+            let keep = self.number_bbox.filter(|nb| {
+                nb.valid() && (self.rect.contains_center(*nb) || nb.iou(self.rect) >= 0.35)
+            });
+            if keep.is_none() {
                 self.number_bbox = Some(self.rect);
             }
         } else {
@@ -162,6 +187,14 @@ impl Region {
             self.number_bbox = None;
         }
     }
+}
+
+fn matches_manual_value(region: &Region, area: BoxN) -> bool {
+    region.kind == Kind::Value
+        && region.numeric_only
+        && (area.contains_center(region.rect)
+            || area.iou(region.rect) >= 0.35
+            || region.rect.contains_center(area))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -208,12 +241,7 @@ impl Page {
     pub fn match_manual_value_area(&mut self, rect: BoxN, remove: bool) -> usize {
         let mut matched = 0usize;
         for region in &mut self.regions {
-            if region.kind == Kind::Value
-                && region.numeric_only
-                && (rect.contains_center(region.rect)
-                    || rect.iou(region.rect) >= 0.35
-                    || region.rect.contains_center(rect))
-            {
+            if matches_manual_value(region, rect) {
                 region.remove = remove;
                 region.manual = true;
                 matched += 1;
@@ -242,7 +270,9 @@ impl Page {
     pub fn set_crop(&mut self, crop: BoxN) {
         if crop.valid() && self.crop != crop {
             self.crop = crop;
-            self.regions.retain(|region| region.manual);
+            self.regions.retain(|region| {
+                region.manual && (crop.contains_center(region.rect) || crop.iou(region.rect) > 0.)
+            });
             self.analyzed = false;
             self.angle = 0.;
         }
@@ -256,12 +286,7 @@ impl Page {
             if m.kind == Kind::Value && !m.numeric_only {
                 let mut resolved_any = false;
                 for r in &mut detected {
-                    if r.kind == Kind::Value
-                        && r.numeric_only
-                        && (m.rect.contains_center(r.rect)
-                            || m.rect.iou(r.rect) >= 0.35
-                            || r.rect.contains_center(m.rect))
-                    {
+                    if matches_manual_value(r, m.rect) {
                         r.remove = m.remove;
                         r.manual = true;
                         resolved_any = true;
@@ -332,6 +357,27 @@ fn yes() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnnxSegMode {
+    #[default]
+    Auto,
+    ForceOn,
+    Off,
+}
+impl OnnxSegMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Automático (canvas Silver)",
+            Self::ForceOn => "Forçar Ativado",
+            Self::Off => "Desativado",
+        }
+    }
+}
+
+fn default_onnx_seg_threshold() -> f32 {
+    0.65
+}
+
 fn default_denoise_strength() -> u8 {
     35
 }
@@ -343,8 +389,11 @@ fn default_unsharp_radius() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub onnx_seg_mode: OnnxSegMode,
+    #[serde(default = "default_onnx_seg_threshold")]
+    pub onnx_seg_threshold: f32,
     pub background: Option<[u8; 3]>,
-    pub keep_units: bool,
     #[serde(default = "yes")]
     pub remove_values: bool,
     #[serde(default)]
@@ -384,8 +433,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            onnx_seg_mode: OnnxSegMode::Auto,
+            onnx_seg_threshold: default_onnx_seg_threshold(),
             background: None,
-            keep_units: true,
             remove_values: true,
             remove_units: false,
             remove_dynamic_status: true,
@@ -437,7 +487,6 @@ impl Settings {
 
     pub fn apply_preset_pi_vision(&mut self) {
         self.background = None;
-        self.keep_units = true;
         self.remove_values = true;
         self.remove_units = false;
         self.remove_dynamic_status = true;
@@ -470,11 +519,11 @@ impl Settings {
     }
 
     pub fn applied_filters_summary(&self, upscaled: bool, esrgan_used: bool) -> Vec<String> {
-        let mut list = vec![
-            "Background Snap (#C0C0C0 / paleta ±4)".to_owned(),
-            "Area Filter (<12 px órfãos)".to_owned(),
-            "Grayscale Guard (AA neutro)".to_owned(),
-        ];
+        let mut list = vec!["Background Snap (#C0C0C0 / paleta ±4)".to_owned()];
+        if self.remove_values || self.remove_dynamic_status {
+            list.push("Area Filter (<12 px órfãos)".to_owned());
+        }
+        list.push("Grayscale Guard (AA neutro)".to_owned());
         if self.denoise && self.denoise_strength > 0 {
             list.push(format!("Denoise Bilateral ({}%)", self.denoise_strength));
         }
@@ -494,10 +543,12 @@ impl Settings {
             } else {
                 "Unsharp Mask"
             };
-            list.push(format!(
-                "{mode} (força {strength}%, σ={:.1})",
+            let sigma = if self.unsharp_radius.is_finite() {
                 self.unsharp_radius.clamp(0.5, 2.0)
-            ));
+            } else {
+                default_unsharp_radius()
+            };
+            list.push(format!("{mode} (força {strength}%, σ={sigma:.1})"));
         }
         let sr = match (self.super_res, esrgan_used, upscaled) {
             (_, true, _) => "Real-ESRGAN 4× + Lanczos3",
@@ -515,6 +566,9 @@ pub fn parse_range(text: &str, count: usize) -> Result<BTreeSet<usize>> {
     if text.trim().is_empty() {
         return Ok(out);
     }
+    if count == 0 {
+        bail!("Nenhuma tela carregada.");
+    }
     for token in text.split(',') {
         let parts: Vec<_> = token.trim().split('-').collect();
         let a: usize = parts[0]
@@ -524,7 +578,10 @@ pub fn parse_range(text: &str, count: usize) -> Result<BTreeSet<usize>> {
         let b = if parts.len() == 1 {
             a
         } else if parts.len() == 2 {
-            parts[1].trim().parse()?
+            parts[1]
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Intervalo inválido: {token}"))?
         } else {
             bail!("Intervalo inválido: {token}")
         };
@@ -566,6 +623,26 @@ pub fn selected_pages(pages: &[Page]) -> Vec<Page> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_sessions_receive_optional_segmentation_defaults() {
+        let settings: super::Settings = serde_json::from_str(r#"{"remove_values":false}"#).unwrap();
+        assert_eq!(settings.onnx_seg_mode, super::OnnxSegMode::Auto);
+        assert_eq!(settings.onnx_seg_threshold, 0.65);
+        assert!(!settings.remove_values);
+        for mode in [
+            super::OnnxSegMode::Auto,
+            super::OnnxSegMode::ForceOn,
+            super::OnnxSegMode::Off,
+        ] {
+            let settings = super::Settings {
+                onnx_seg_mode: mode,
+                ..super::Settings::default()
+            };
+            let loaded: super::Settings =
+                serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(loaded.onnx_seg_mode, mode);
+        }
+    }
     use super::*;
     #[test]
     fn match_manual_value_area_never_adds_placeholder_regions() {

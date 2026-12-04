@@ -4,7 +4,26 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the per-user application data directory under `%LOCALAPPDATA%` (or temp dir fallback).
+pub fn app_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(crate::branding::APP_NAME)
+}
+
+/// Generates a process- and thread-unique temporary path alongside `target`.
+pub fn unique_temp_path(target: &Path) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = target.as_os_str().to_os_string();
+    os.push(format!(".{}.{seq}.tmp", std::process::id()));
+    PathBuf::from(os)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
@@ -22,20 +41,18 @@ pub struct Preferences {
 }
 impl Preferences {
     pub fn path() -> PathBuf {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(crate::branding::APP_NAME)
-            .join("preferences.json")
+        app_data_dir().join("preferences.json")
     }
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
             // Import the previous app's preferences without overwriting the old file.
             if path == Self::path() {
                 if let Some(base) = path.parent().and_then(Path::parent) {
-                    let legacy = base.join("PI Vision Display Extractor/preferences.json");
-                    if legacy.is_file() {
-                        return Self::load(&legacy);
+                    for prev in ["HMI MIgration Tool", "PI Vision Display Extractor"] {
+                        let legacy = base.join(prev).join("preferences.json");
+                        if legacy.is_file() {
+                            return Self::load(&legacy);
+                        }
                     }
                 }
             }
@@ -50,10 +67,16 @@ impl Preferences {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(temporary, path)?;
-        Ok(())
+        let temporary = unique_temp_path(path);
+        let result = (|| -> anyhow::Result<()> {
+            std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+            std::fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
     pub fn apply(&self, ctx: &egui::Context) {
         localization::set_language(self.language);
@@ -186,8 +209,9 @@ mod tests {
     use super::*;
     #[test]
     fn preferences_roundtrip_and_corruption_is_reported() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("evidence/preferences-{}.json", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hmi-prefs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("preferences.json");
         let prefs = Preferences {
             language: Language::English,
             theme: Theme::Dark,
@@ -198,6 +222,7 @@ mod tests {
         assert_eq!(Preferences::load(&path).unwrap(), Preferences::default());
         std::fs::write(&path, b"not json").unwrap();
         assert!(Preferences::load(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn both_themes_apply_and_text_has_readable_contrast() {

@@ -9,10 +9,14 @@ pub struct ViewState {
     reset_scroll: bool,
     force_scroll: Option<Vec2>,
     target_scroll_norm: Option<Vec2>,
+    target_scroll_frac: Option<Vec2>,
     /// Suppresses one frame's `changed` signal after a programmatic `sync_from` / `focus_on` so
     /// scroll clamping on a smaller normalized panel never bounces `original_view` back.
     just_synced: bool,
     last_fit: f32,
+    last_size: Vec2,
+    last_viewport: Vec2,
+    pan_active: bool,
 }
 impl ViewState {
     pub fn fit(&mut self) {
@@ -21,6 +25,7 @@ impl ViewState {
         self.reset_scroll = true;
         self.force_scroll = None;
         self.target_scroll_norm = None;
+        self.target_scroll_frac = None;
         self.just_synced = false;
     }
     pub fn set_100(&mut self) {
@@ -31,11 +36,39 @@ impl ViewState {
         self.scale = Some((base * factor).clamp(0.01, 8.));
     }
     pub fn sync_from(&mut self, other: &Self) {
-        self.scale = other.scale;
-        self.scroll_offset = other.scroll_offset;
-        self.force_scroll = Some(other.scroll_offset);
+        let Some(other_scale) = other.scale else {
+            self.scale = None;
+            self.scroll_offset = Vec2::ZERO;
+            self.reset_scroll = true;
+            self.force_scroll = None;
+            self.target_scroll_norm = None;
+            self.target_scroll_frac = None;
+            self.just_synced = true;
+            return;
+        };
+        if other.last_fit > 0. && self.last_fit > 0. {
+            let rel = other_scale / other.last_fit;
+            self.scale = Some((rel * self.last_fit).clamp(0.01, 8.));
+        } else {
+            self.scale = Some(other_scale);
+        }
+        let max_other = (other.last_size - other.last_viewport).max(Vec2::ZERO);
+        let frac = Vec2::new(
+            if max_other.x > 1. {
+                (other.scroll_offset.x / max_other.x).clamp(0., 1.)
+            } else {
+                0.
+            },
+            if max_other.y > 1. {
+                (other.scroll_offset.y / max_other.y).clamp(0., 1.)
+            } else {
+                0.
+            },
+        );
+        self.force_scroll = None;
         self.reset_scroll = false;
         self.target_scroll_norm = None;
+        self.target_scroll_frac = Some(frac);
         self.just_synced = true;
     }
     pub fn focus_on(&mut self, center_norm: Vec2) {
@@ -189,6 +222,7 @@ fn show_layers(
                 }
                 ui.separator();
                 let viewport = ui.available_size().max(Vec2::splat(1.));
+                let scroll_origin = ui.cursor().min;
                 let fit = fit_scale(
                     (viewport - Vec2::splat(16.)).max(Vec2::splat(1.)),
                     image.size_vec2(),
@@ -198,43 +232,60 @@ fn show_layers(
                     ui.input(|i| i.key_down(egui::Key::Space)) && !ui.ctx().wants_keyboard_input();
                 state.last_fit = fit;
                 if ctrl && ui.rect_contains_pointer(ui.max_rect()) {
-                    let delta = ui.input(|i| i.smooth_scroll_delta.y);
+                    let (delta, pointer_pos) =
+                        ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
                     if delta != 0. {
-                        state.scale = Some(
-                            (state.scale.unwrap_or(fit) * (delta * 0.002).exp()).clamp(0.01, 8.),
-                        );
+                        let old_scale = state.scale.unwrap_or(fit);
+                        let new_scale = (old_scale * (delta * 0.002).exp()).clamp(0.01, 8.);
+                        let min_area = (viewport - Vec2::splat(16.)).max(Vec2::splat(1.));
+                        let old_size = image.size_vec2() * old_scale;
+                        let old_area = old_size.max(min_area);
+                        let new_size = image.size_vec2() * new_scale;
+                        let new_area = new_size.max(min_area);
+                        if let Some(ptr) = pointer_pos {
+                            let rel_vp = (ptr - scroll_origin).clamp(Vec2::ZERO, viewport);
+                            let pos_in_old_img =
+                                state.scroll_offset + rel_vp - (old_area - old_size) * 0.5;
+                            let norm = pos_in_old_img / old_size.max(Vec2::splat(1.));
+                            let new_pos_in_area = (new_area - new_size) * 0.5 + norm * new_size;
+                            state.force_scroll = Some((new_pos_in_area - rel_vp).max(Vec2::ZERO));
+                        }
+                        state.scale = Some(new_scale);
                     }
                 }
                 let mut panning = false;
                 let mut pan_scroll: Option<Vec2> = None;
-                if (editable || comparing) && ui.rect_contains_pointer(ui.max_rect()) {
-                    let (middle_down, primary_down, pointer_delta) = ui.input(|i| {
-                        (
-                            i.pointer.button_down(egui::PointerButton::Middle),
-                            i.pointer.primary_down(),
-                            i.pointer.delta(),
-                        )
-                    });
-                    if space_pan {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                let (middle_down, primary_down, pointer_delta) = ui.input(|i| {
+                    (
+                        i.pointer.button_down(egui::PointerButton::Middle),
+                        i.pointer.primary_down(),
+                        i.pointer.delta(),
+                    )
+                });
+                let pan_trigger = middle_down || (space_pan && primary_down);
+                if space_pan && (ui.rect_contains_pointer(ui.max_rect()) || state.pan_active) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                if pan_trigger && (state.pan_active || ui.rect_contains_pointer(ui.max_rect())) {
+                    state.pan_active = true;
+                    panning = true;
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    if pointer_delta != Vec2::ZERO {
+                        pan_scroll = Some((state.scroll_offset - pointer_delta).max(Vec2::ZERO));
                     }
-                    if middle_down || (space_pan && primary_down) {
-                        panning = true;
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        if pointer_delta != Vec2::ZERO {
-                            pan_scroll =
-                                Some((state.scroll_offset - pointer_delta).max(Vec2::ZERO));
-                        }
-                    }
+                } else {
+                    state.pan_active = false;
                 }
                 let size = image.size_vec2() * state.scale.unwrap_or(fit);
+                state.last_size = size;
+                state.last_viewport = viewport;
                 let mut scroll = egui::ScrollArea::both()
                     .id_salt("image-scroll")
                     .auto_shrink([false, false])
                     .max_width(viewport.x)
                     .max_height(viewport.y)
                     .scroll_source(egui::scroll_area::ScrollSource {
-                        drag: !editable && !comparing,
+                        drag: !editable && !comparing && !panning && !space_pan,
                         scroll_bar: true,
                         mouse_wheel: !ctrl,
                     });
@@ -242,6 +293,9 @@ fn show_layers(
                     scroll = scroll.scroll_offset(next);
                 } else if let Some(forced) = state.force_scroll.take() {
                     scroll = scroll.scroll_offset(forced);
+                } else if let Some(frac) = state.target_scroll_frac.take() {
+                    let max_scroll = (size - viewport).max(Vec2::ZERO);
+                    scroll = scroll.scroll_offset(frac * max_scroll);
                 } else if let Some(center) = state.target_scroll_norm.take() {
                     let offset = (center * size - viewport * 0.5).max(Vec2::ZERO);
                     scroll = scroll.scroll_offset(offset);

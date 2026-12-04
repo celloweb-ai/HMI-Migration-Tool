@@ -1,3 +1,24 @@
+# 3.1.0 — Segmentação colaborativa ONNX v10
+
+- Integra o modelo local opcional UARU v10 ao mesmo ambiente ONNX Runtime do OCR.
+- Processa tiles sobrepostos e reutiliza a segmentação durante ajustes de filtros.
+- Adiciona proteção de tubulações, texto estático e símbolos e limpeza complementar de valores, badges e alarmes.
+- Preserva o título, as decisões manuais e os controles globais de remoção.
+- Oferece Automático, Forçar e Desativado, com confiança ajustável e indicação de disponibilidade.
+- Valida os hashes do pacote local e o inclui na distribuição quando instalado.
+- Mantém fallback heurístico e adiciona testes de contrato, reconstrução, proteção e compatibilidade de sessões.
+
+# 3.0.4 — Desempenho do OCR
+
+- Reaproveita confirmações independentes da página antes de repetir OCR em pequenos recortes.
+- Descarta verificações caras de candidatos sem contexto de leitura, preservando os critérios de remoção.
+- Otimiza os kernels de CPU do OCRS, preservando o tamanho de lote de reconhecimento Paddle.
+- Limita os grupos de threads dos modelos leves e evita disputa de CPU entre os motores.
+- Mantém um cache local de reconhecimento, invalidado por alterações na imagem, texto do PDF ou modelos.
+- Reaplica as decisões manuais ao carregar o reconhecimento em cache.
+- Executa o reconhecimento de seleções manuais em segundo plano.
+- Registra tempos por etapa nas inspeções locais de qualidade.
+
 # 3.0.3 — Comparação e preservação de detalhes
 
 - Preserva o título do processo ao retirar as barras do sistema.
@@ -19,7 +40,7 @@
 - Atualiza a versão do pipeline: sessões anteriores refazem o OCR e preservam decisões manuais.
 - Adiciona inspeção local de páginas reais para verificar o controle de remoção e registrar evidências.
 
-# 3.0.1 — HMI MIgration Tool
+# 3.0.1 — HMI Migration Tool
 
 - Renomeia aplicativo, executáveis, pacotes, cabeçalho e manifestos.
 - Atalhos consultam a versão atual do projeto; o atalho antigo encaminha ao novo.

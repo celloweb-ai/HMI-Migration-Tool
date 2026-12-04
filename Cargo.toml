@@ -1,8 +1,8 @@
 [package]
 name = "hmi-migration-tool"
-version = "3.0.3"
+version = "3.1.0"
 edition = "2021"
-description = "HMI MIgration Tool: preparação offline de displays industriais para PI Vision"
+description = "HMI Migration Tool: preparação offline de displays industriais para PI Vision"
 license = "MIT"
 
 [dependencies]
@@ -35,3 +35,27 @@ opt-level = "s"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.release.package.ocrs]
+opt-level = 3
+
+[profile.release.package.rten]
+opt-level = 3
+
+[profile.release.package.rten-base]
+opt-level = 3
+
+[profile.release.package.rten-gemm]
+opt-level = 3
+
+[profile.release.package.rten-imageproc]
+opt-level = 3
+
+[profile.release.package.rten-simd]
+opt-level = 3
+
+[profile.release.package.rten-tensor]
+opt-level = 3
+
+[profile.release.package.rten-vecmath]
+opt-level = 3

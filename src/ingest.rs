@@ -9,10 +9,7 @@ use std::{
     fs::File,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex, OnceLock,
-    },
+    sync::{Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -20,8 +17,6 @@ pub const MAX_PIXELS: u64 = 36_000_000;
 const MAX_MEMBER: u64 = 80 * 1024 * 1024;
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 static PDFIUM_INIT: Mutex<()> = Mutex::new(());
-static DOCUMENT_OPENS: AtomicUsize = AtomicUsize::new(0);
-static PAGE_RENDERS: AtomicUsize = AtomicUsize::new(0);
 
 pub fn pdfium() -> Result<&'static Pdfium> {
     if let Some(pdf) = PDFIUM.get() {
@@ -33,7 +28,11 @@ pub fn pdfium() -> Result<&'static Pdfium> {
     if let Some(pdf) = PDFIUM.get() {
         return Ok(pdf);
     }
-    let exe = std::env::current_exe()?.parent().unwrap().to_path_buf();
+    let exe_path = std::env::current_exe()?;
+    let exe = exe_path
+        .parent()
+        .context("Diretório do executável inválido")?
+        .to_path_buf();
     let candidates = [
         exe.join("pdfium.dll"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/pdfium.dll"),
@@ -73,6 +72,10 @@ struct OpenDocument {
 }
 thread_local! { static DOCUMENTS: RefCell<Vec<OpenDocument>> = const { RefCell::new(Vec::new()) }; }
 
+pub fn release_thread_documents() {
+    DOCUMENTS.with(|cache| cache.borrow_mut().clear());
+}
+
 pub fn with_document<T>(
     path: &Path,
     read: impl FnOnce(&PdfDocument<'static>) -> Result<T>,
@@ -95,7 +98,6 @@ pub fn with_document<T>(
             let document = pdfium()?
                 .load_pdf_from_file(path, None)
                 .context("Não foi possível abrir PDF (protegido, em uso ou inválido)")?;
-            DOCUMENT_OPENS.fetch_add(1, Ordering::Relaxed);
             cache.push(OpenDocument {
                 path: path.to_path_buf(),
                 length: meta.len(),
@@ -105,6 +107,72 @@ pub fn with_document<T>(
         }
         read(&cache.last().unwrap().document)
     })
+}
+
+fn open_docx_archive(path: &Path) -> Result<zip::ZipArchive<File>> {
+    if path.metadata()?.len() > 512 * 1024 * 1024 {
+        bail!("Arquivo excede 512 MiB");
+    }
+    let ar = zip::ZipArchive::new(File::open(path)?)?;
+    if ar.len() > 20000 {
+        bail!("DOCX contém mais de 20.000 membros");
+    }
+    Ok(ar)
+}
+
+fn read_docx_relationships(ar: &mut zip::ZipArchive<File>) -> Result<HashMap<String, String>> {
+    let mut targets = HashMap::new();
+    if let Ok(xml) = member_bytes(ar, "word/_rels/document.xml.rels") {
+        let mut reader = Reader::from_reader(xml.as_slice());
+        loop {
+            match reader.read_event()? {
+                Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"Relationship" => {
+                    let mut id = String::new();
+                    let mut target = String::new();
+                    let mut external = false;
+                    for a in e.attributes().flatten() {
+                        let v = a
+                            .decoded_and_normalized_value(
+                                quick_xml::XmlVersion::Implicit1_0,
+                                reader.decoder(),
+                            )?
+                            .into_owned();
+                        match a.key.as_ref() {
+                            b"Id" => id = v,
+                            b"Target" => target = v,
+                            b"TargetMode" => external = v == "External",
+                            _ => (),
+                        }
+                    }
+                    if !external {
+                        if let Some(normalized) = normalize_docx_media_target(&target) {
+                            targets.insert(id, normalized);
+                        }
+                    }
+                }
+                Event::Eof => break,
+                _ => (),
+            }
+        }
+    }
+    Ok(targets)
+}
+
+fn blip_embed_target<'a>(
+    e: &quick_xml::events::BytesStart<'_>,
+    decoder: quick_xml::Decoder,
+    targets: &'a HashMap<String, String>,
+) -> Result<Option<&'a String>> {
+    for a in e.attributes().flatten() {
+        if a.key.local_name().as_ref() == b"embed" {
+            let val =
+                a.decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, decoder)?;
+            if let Some(m) = targets.get(val.as_ref()) {
+                return Ok(Some(m));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn member_bytes(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
@@ -166,64 +234,16 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
             }
         }
         "docx" => {
-            let mut ar = zip::ZipArchive::new(File::open(path)?)?;
-            if ar.len() > 20000 {
-                bail!("DOCX contém mais de 20.000 membros");
-            }
-            let mut targets = HashMap::new();
-            if let Ok(xml) = member_bytes(&mut ar, "word/_rels/document.xml.rels") {
-                let mut reader = Reader::from_reader(xml.as_slice());
-                loop {
-                    match reader.read_event()? {
-                        Event::Empty(e) | Event::Start(e)
-                            if e.local_name().as_ref() == b"Relationship" =>
-                        {
-                            let mut id = String::new();
-                            let mut target = String::new();
-                            let mut external = false;
-                            for a in e.attributes().flatten() {
-                                let v = a
-                                    .decoded_and_normalized_value(
-                                        quick_xml::XmlVersion::Implicit1_0,
-                                        reader.decoder(),
-                                    )?
-                                    .into_owned();
-                                match a.key.as_ref() {
-                                    b"Id" => id = v,
-                                    b"Target" => target = v,
-                                    b"TargetMode" => external = v == "External",
-                                    _ => (),
-                                }
-                            }
-                            if !external {
-                                if let Some(normalized) = normalize_docx_media_target(&target) {
-                                    targets.insert(id, normalized);
-                                }
-                            }
-                        }
-                        Event::Eof => break,
-                        _ => (),
-                    }
-                }
-            }
+            let mut ar = open_docx_archive(path)?;
+            let targets = read_docx_relationships(&mut ar)?;
             let mut names = vec![];
             if let Ok(xml) = member_bytes(&mut ar, "word/document.xml") {
                 let mut r = Reader::from_reader(xml.as_slice());
                 loop {
                     match r.read_event()? {
                         Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"blip" => {
-                            for a in e.attributes().flatten() {
-                                if a.key.local_name().as_ref() == b"embed" {
-                                    if let Some(n) = targets.get(
-                                        a.decoded_and_normalized_value(
-                                            quick_xml::XmlVersion::Implicit1_0,
-                                            r.decoder(),
-                                        )?
-                                        .as_ref(),
-                                    ) {
-                                        names.push(n.clone());
-                                    }
-                                }
+                            if let Some(n) = blip_embed_target(&e, r.decoder(), &targets)? {
+                                names.push(n.clone());
                             }
                         }
                         Event::Eof => break,
@@ -305,10 +325,9 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
                 .min(max_side)
                 .max(1);
             let height = (((page_h / page_w) * width as f32).ceil() as u64).max(1);
-            let width = if height * u64::from(width) > MAX_PIXELS {
-                ((width as f64 * (MAX_PIXELS as f64 / (height * u64::from(width)) as f64).sqrt())
-                    as u32)
-                    .max(1)
+            let total_pixels = height.saturating_mul(u64::from(width));
+            let width = if total_pixels > MAX_PIXELS {
+                ((width as f64 * (MAX_PIXELS as f64 / total_pixels as f64).sqrt()) as u32).max(1)
             } else {
                 width
             };
@@ -317,12 +336,11 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
                     .set_target_width(width as i32)
                     .set_maximum_height(max_side as i32),
             )?;
-            PAGE_RENDERS.fetch_add(1, Ordering::Relaxed);
             Ok(bitmap.as_image())
         })?,
         Source::Image(path) => decode(ImageReader::open(path)?.with_guessed_format()?)?,
         Source::Docx { path, member } => {
-            let mut ar = zip::ZipArchive::new(File::open(path)?)?;
+            let mut ar = open_docx_archive(path)?;
             let b = member_bytes(&mut ar, member)?;
             decode(ImageReader::new(Cursor::new(b)).with_guessed_format()?)?
         }
@@ -330,8 +348,8 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
     if img.width() == 0 || img.height() == 0 {
         bail!("Imagem vazia");
     }
-    if img.width() > max_width {
-        Ok(img.resize(max_width, 6500, image::imageops::FilterType::Triangle))
+    if img.width() > max_width || img.height() > max_side {
+        Ok(img.resize(max_width, max_side, image::imageops::FilterType::Triangle))
     } else {
         Ok(img)
     }
@@ -371,7 +389,15 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
     with_document(path, |doc| {
         let pdf = doc.pages().get(*index)?;
         let (width, height) = (pdf.width().value, pdf.height().value);
-        if width <= 0. || height <= 0. || crop.w <= 0. || crop.h <= 0. {
+        if !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.
+            || height <= 0.
+            || !crop.w.is_finite()
+            || !crop.h.is_finite()
+            || crop.w <= 0.
+            || crop.h <= 0.
+        {
             return Ok(vec![]);
         }
         let text_page = pdf.text()?;
@@ -440,11 +466,17 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
                 flush(&mut cur_text, &mut cur_chars, &mut tokens);
                 continue;
             }
+            let cx0 = gx0.clamp(crop.x, crop.x + crop.w);
+            let cx1 = gx1.clamp(cx0, crop.x + crop.w);
+            let cy0 = gy0.clamp(crop.y, crop.y + crop.h);
+            let cy1 = gy1.clamp(cy0, crop.y + crop.h);
+            let lx = ((cx0 - crop.x) / crop.w).clamp(0., 1. - 0.0001);
+            let ly = ((cy0 - crop.y) / crop.h).clamp(0., 1. - 0.0001);
             let local_box = BoxN {
-                x: ((gx0 - crop.x) / crop.w).clamp(0., 1.),
-                y: ((gy0 - crop.y) / crop.h).clamp(0., 1.),
-                w: ((gx1 - gx0) / crop.w).clamp(0.0001, 1.),
-                h: ((gy1 - gy0) / crop.h).clamp(0.0001, 1.),
+                x: lx,
+                y: ly,
+                w: ((cx1 - cx0) / crop.w).clamp(0.0001, 1. - lx),
+                h: ((cy1 - cy0) / crop.h).clamp(0.0001, 1. - ly),
             };
             if let Some((_, prev)) = cur_chars.last() {
                 let prev_cy = prev.y + prev.h * 0.5;
@@ -484,112 +516,74 @@ pub fn extract_pdf_page_texts(path: &Path) -> Result<Vec<String>> {
     })
 }
 
+fn parse_docx_paragraphs(
+    xml: &[u8],
+    targets: &HashMap<String, String>,
+) -> Result<Vec<(String, Vec<String>)>> {
+    let mut paragraphs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut reader = Reader::from_reader(xml);
+    let mut p_stack: Vec<(String, Vec<String>, bool)> = Vec::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                b"p" => p_stack.push((String::new(), Vec::new(), false)),
+                b"t" => {
+                    if let Some(top) = p_stack.last_mut() {
+                        top.2 = true;
+                    }
+                }
+                b"blip" => {
+                    if let Some(top) = p_stack.last_mut() {
+                        if let Some(m) = blip_embed_target(&e, reader.decoder(), targets)? {
+                            top.1.push(m.clone());
+                        }
+                    }
+                }
+                _ => (),
+            },
+            Event::Empty(e) if e.local_name().as_ref() == b"blip" => {
+                if let Some(top) = p_stack.last_mut() {
+                    if let Some(m) = blip_embed_target(&e, reader.decoder(), targets)? {
+                        top.1.push(m.clone());
+                    }
+                }
+            }
+            Event::Text(e) => {
+                if let Some((text, _, true)) = p_stack.last_mut() {
+                    text.push_str(&e.xml10_content()?);
+                }
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                b"t" => {
+                    if let Some(top) = p_stack.last_mut() {
+                        top.2 = false;
+                    }
+                }
+                b"p" => {
+                    if let Some((text, media, _)) = p_stack.pop() {
+                        if !text.trim().is_empty() || !media.is_empty() {
+                            paragraphs.push((text, media));
+                        }
+                    }
+                }
+                _ => (),
+            },
+            Event::Eof => break,
+            _ => (),
+        }
+    }
+    Ok(paragraphs)
+}
+
 /// Extract contextual paragraph text for each embedded `word/media/*` figure in a DOCX file.
 pub fn extract_docx_figure_texts(path: &Path) -> Result<HashMap<String, String>> {
-    let mut ar = zip::ZipArchive::new(File::open(path)?)?;
-    let mut targets = HashMap::new();
-    if let Ok(xml) = member_bytes(&mut ar, "word/_rels/document.xml.rels") {
-        let mut reader = Reader::from_reader(xml.as_slice());
-        loop {
-            match reader.read_event()? {
-                Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"Relationship" => {
-                    let mut id = String::new();
-                    let mut target = String::new();
-                    let mut external = false;
-                    for a in e.attributes().flatten() {
-                        let v = a
-                            .decoded_and_normalized_value(
-                                quick_xml::XmlVersion::Implicit1_0,
-                                reader.decoder(),
-                            )?
-                            .into_owned();
-                        match a.key.as_ref() {
-                            b"Id" => id = v,
-                            b"Target" => target = v,
-                            b"TargetMode" => external = v == "External",
-                            _ => (),
-                        }
-                    }
-                    if !external {
-                        if let Some(normalized) = normalize_docx_media_target(&target) {
-                            targets.insert(id, normalized);
-                        }
-                    }
-                }
-                Event::Eof => break,
-                _ => (),
-            }
-        }
-    }
-
-    let mut paragraphs: Vec<(String, Vec<String>)> = Vec::new();
-    if let Ok(xml) = member_bytes(&mut ar, "word/document.xml") {
-        let mut reader = Reader::from_reader(xml.as_slice());
-        let mut in_p = false;
-        let mut in_t = false;
-        let mut p_text = String::new();
-        let mut p_media = Vec::new();
-        loop {
-            match reader.read_event()? {
-                Event::Start(e) => match e.local_name().as_ref() {
-                    b"p" => {
-                        in_p = true;
-                        p_text.clear();
-                        p_media.clear();
-                    }
-                    b"t" if in_p => in_t = true,
-                    b"blip" if in_p => {
-                        for a in e.attributes().flatten() {
-                            if a.key.local_name().as_ref() == b"embed" {
-                                if let Some(m) = targets.get(
-                                    a.decoded_and_normalized_value(
-                                        quick_xml::XmlVersion::Implicit1_0,
-                                        reader.decoder(),
-                                    )?
-                                    .as_ref(),
-                                ) {
-                                    p_media.push(m.clone());
-                                }
-                            }
-                        }
-                    }
-                    _ => (),
-                },
-                Event::Empty(e) if in_p && e.local_name().as_ref() == b"blip" => {
-                    for a in e.attributes().flatten() {
-                        if a.key.local_name().as_ref() == b"embed" {
-                            if let Some(m) = targets.get(
-                                a.decoded_and_normalized_value(
-                                    quick_xml::XmlVersion::Implicit1_0,
-                                    reader.decoder(),
-                                )?
-                                .as_ref(),
-                            ) {
-                                p_media.push(m.clone());
-                            }
-                        }
-                    }
-                }
-                Event::Text(e) if in_p && in_t => {
-                    p_text.push_str(&e.xml10_content()?);
-                }
-                Event::End(e) => match e.local_name().as_ref() {
-                    b"t" => in_t = false,
-                    b"p" if in_p => {
-                        in_p = false;
-                        in_t = false;
-                        if !p_text.trim().is_empty() || !p_media.is_empty() {
-                            paragraphs
-                                .push((std::mem::take(&mut p_text), std::mem::take(&mut p_media)));
-                        }
-                    }
-                    _ => (),
-                },
-                Event::Eof => break,
-                _ => (),
-            }
-        }
-    }
+    let mut ar = open_docx_archive(path)?;
+    let targets = read_docx_relationships(&mut ar)?;
+    let paragraphs = if let Ok(xml) = member_bytes(&mut ar, "word/document.xml") {
+        parse_docx_paragraphs(xml.as_slice(), &targets)?
+    } else {
+        Vec::new()
+    };
 
     let mut by_member: HashMap<String, String> = HashMap::new();
     for (idx, (_, media)) in paragraphs.iter().enumerate() {
@@ -626,7 +620,7 @@ pub fn largest_pdf_image_crop(source: &Source) -> Result<Option<BoxN>> {
     with_document(path, |doc| {
         let pdf = doc.pages().get(*index)?;
         let (width, height) = (pdf.width().value, pdf.height().value);
-        if width <= 0. || height <= 0. {
+        if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
             return Ok(None);
         }
         let mut best: Option<(f32, BoxN)> = None;
@@ -748,5 +742,36 @@ mod tests {
         );
         assert!(normalize_docx_media_target("../secrets.txt").is_none());
         assert!(normalize_docx_media_target("embeddings/data.bin").is_none());
+    }
+
+    #[test]
+    fn docx_figure_text_extraction_separates_paragraphs() {
+        use std::{fs, io::Write};
+        let dir = std::env::temp_dir().join(format!("pivision_docx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.docx");
+        let file = fs::File::create(&path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/_rels/document.xml.rels", opts)
+            .unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId5" Target="media/fig1.png"/></Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("word/document.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><w:body><w:p><w:r><w:t>PT-101A</w:t></w:r><w:drawing><a:blip r:embed="rId5"/></w:drawing></w:p><w:p><w:r><w:t>FT-202B</w:t></w:r></w:p></w:body></w:document>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let texts = extract_docx_figure_texts(&path).unwrap();
+        let combined = texts.get("word/media/fig1.png").expect("figure text");
+        assert!(combined.contains("PT-101A"));
+        assert!(combined.contains('\n'));
+        assert!(combined.contains("FT-202B"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

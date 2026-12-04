@@ -215,13 +215,18 @@ pub fn gradient_slider(
                 lerp_color(palette().panel, c, 0.45)
             }
         };
+        let p = palette();
         let painter = ui.painter();
         let rail = egui::Rect::from_min_max(
             egui::pos2(left - 4., y - 5.),
             egui::pos2(right + 4., y + 5.),
         );
-        painter.rect_filled(rail.expand(1.), 6., tone(Color32::from_rgb(208, 219, 233)));
-        painter.rect_filled(rail, 5., tone(Color32::from_rgb(149, 173, 202)));
+        painter.rect_filled(
+            rail.expand(1.),
+            6.,
+            tone(lerp_color(p.subtle, p.border, 0.55)),
+        );
+        painter.rect_filled(rail, 5., tone(lerp_color(p.inactive, p.border, 0.35)));
         if x > left {
             let purple = tone(Color32::from_rgb(121, 55, 163));
             let red = tone(Color32::from_rgb(234, 48, 88));
@@ -239,15 +244,15 @@ pub fn gradient_slider(
         painter.circle_filled(
             center + egui::vec2(0., 1.),
             11.5,
-            Color32::from_black_alpha(22),
+            Color32::from_black_alpha(if ui.visuals().dark_mode { 64 } else { 22 }),
         );
-        painter.circle_filled(center, 11., tone(Color32::from_rgb(227, 238, 251)));
+        painter.circle_filled(center, 11., tone(lerp_color(p.panel, p.hover, 0.7)));
         painter.circle_stroke(
             center,
             10.,
-            Stroke::new(1.6_f32, tone(Color32::from_rgb(157, 185, 219))),
+            Stroke::new(1.6_f32, tone(lerp_color(p.border, p.accent, 0.45))),
         );
-        painter.circle_filled(center, 7.4, tone(Color32::from_rgb(204, 222, 244)));
+        painter.circle_filled(center, 7.4, tone(lerp_color(p.panel, p.accent, 0.25)));
         if response.has_focus() || response.hovered() || response.dragged() {
             painter.circle_stroke(center, 12.5, Stroke::new(1.5_f32, palette().accent));
         }

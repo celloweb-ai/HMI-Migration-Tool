@@ -20,7 +20,10 @@ pub fn run(directory: &Path) -> Result<()> {
     ocr::verify_runtime()?;
     let image_path = directory.join("Demo_Separacao.jpg");
     fs::write(&image_path, include_bytes!("../assets/Demo_Separacao.jpg"))?;
-    let mut image_page = ingest::import(&image_path, 0)?.remove(0);
+    let mut image_page = ingest::import(&image_path, 0)?
+        .into_iter()
+        .next()
+        .context("Imagem de demonstração sem página")?;
     image_page.selected = true;
     ocr::analyze(&mut image_page)?;
     let tag_rows = export::tags(&image_page);
@@ -33,7 +36,10 @@ pub fn run(directory: &Path) -> Result<()> {
 
     let pdf_path = directory.join("native-text.pdf");
     write_pdf(&pdf_path)?;
-    let mut pdf_page = ingest::import(&pdf_path, 1)?.remove(0);
+    let mut pdf_page = ingest::import(&pdf_path, 1)?
+        .into_iter()
+        .next()
+        .context("PDF sintético sem página")?;
     pdf_page.selected = true;
     let native = ingest::extract_pdf_text_tokens(&pdf_page.source, BoxN::default())?;
     ensure!(!native.is_empty(), "PDFium não extraiu o texto nativo");
@@ -147,8 +153,10 @@ pub fn run(directory: &Path) -> Result<()> {
         .is_err(),
         "Cancelamento não foi respeitado"
     );
+    let mut cancelled_partial = cancelled.as_os_str().to_os_string();
+    cancelled_partial.push(".partial");
     ensure!(
-        !cancelled.exists() && !cancelled.with_extension("zip.partial").exists(),
+        !cancelled.exists() && !Path::new(&cancelled_partial).exists(),
         "Cancelamento deixou arquivos parciais"
     );
     fs::write(

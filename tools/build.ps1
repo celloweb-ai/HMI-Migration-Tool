@@ -15,6 +15,8 @@ if ($rustHost -like '*windows-gnu') {
     $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $PWD '.dev/zig-cache'
 }
 $env:CARGO_INCREMENTAL = '0'
+python (Join-Path $PSScriptRoot 'fetch_assets.py') --verify-optional --offline
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if (-not $ReleaseOnly) {
     cargo fmt --all -- --check
     if ($LASTEXITCODE) { exit $LASTEXITCODE }

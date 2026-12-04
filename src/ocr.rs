@@ -12,8 +12,12 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+mod recognition_cache;
+mod timing;
+pub(crate) use timing::last_report as last_timing_report;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Engine {
+pub(crate) enum Engine {
     Paddle,
     Ocrs,
     PdfNative,
@@ -38,11 +42,25 @@ fn tag_re() -> &'static Regex {
 }
 
 pub fn normalize_tag(text: &str) -> Option<String> {
-    let t = text.replace(['–', '—', '−'], "-").replace(' ', "");
+    let trimmed = text.trim();
+    if trimmed.contains(" - ") || trimmed.contains(" – ") || trimmed.contains(" — ") {
+        // Avoid joining separated prose phrases like "STAGE 1 - PUMP A" into "STAGE1-PUMPA".
+        let normalized_only = trimmed.replace(['–', '—', '−'], "-");
+        if numeric::parse_numeric_reading(&normalized_only).is_some() {
+            return None;
+        }
+        return tag_re().find_iter(&normalized_only).find_map(|m| {
+            let cand = m.as_str().to_uppercase().replace('_', "-");
+            (cand.chars().any(|c| c.is_ascii_alphabetic())
+                && cand.chars().any(|c| c.is_ascii_digit()))
+            .then_some(cand)
+        });
+    }
+    let t = trimmed.replace(['–', '—', '−'], "-").replace(' ', "");
     if numeric::parse_numeric_reading(&t).is_some() {
         return None;
     }
-    tag_re().find(&t).and_then(|m| {
+    tag_re().find_iter(&t).find_map(|m| {
         let cand = m.as_str().to_uppercase().replace('_', "-");
         // Exclude pure numeric ranges like `1042-17` or dates: require at least 1 letter and 1 digit.
         if cand.chars().any(|c| c.is_ascii_alphabetic()) && cand.chars().any(|c| c.is_ascii_digit())
@@ -54,30 +72,52 @@ pub fn normalize_tag(text: &str) -> Option<String> {
     })
 }
 
-pub fn classify(s: &str) -> Kind {
-    let clean = s.trim_matches(|c: char| matches!(c, ';' | ',' | '(' | ')'));
-    if clean.is_empty() {
+pub(crate) fn classify(s: &str) -> Kind {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
         return Kind::Label;
     }
-    if numeric::parse_numeric_reading(clean).is_some() {
+    let clean = trimmed
+        .trim_matches(|c: char| matches!(c, ';' | ','))
+        .trim();
+    let unparen = clean
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .map(str::trim)
+        .unwrap_or(clean);
+    if unparen.is_empty() {
+        return Kind::Label;
+    }
+    if numeric::parse_numeric_reading(unparen).is_some() {
         return Kind::Value;
     }
-    if numeric::is_dynamic_status_text(clean) {
+    if numeric::is_dynamic_status_text(unparen) {
         return Kind::Status;
     }
-    if normalize_tag(clean).is_some() {
+    if normalize_tag(unparen).is_some() {
         return Kind::Tag;
     }
-    if numeric::is_operational_state(clean) {
+    if numeric::is_operational_state(unparen) {
         return Kind::Label;
     }
-    if numeric::is_known_unit(clean) {
+    if numeric::is_known_unit(clean) || numeric::is_known_unit(unparen) {
         return Kind::Unit;
     }
     Kind::Label
 }
 
 pub fn models_dir() -> Option<PathBuf> {
+    model_directories().into_iter().find(|d| {
+        d.join("onnxruntime.dll").is_file()
+            && d.join("pp-ocrv5_mobile_det.onnx").is_file()
+            && d.join("en_pp-ocrv5_mobile_rec.onnx").is_file()
+            && d.join("ppocrv5_en_dict.txt").is_file()
+            && d.join("ocrs-detection.rten").is_file()
+            && d.join("ocrs-recognition.rten").is_file()
+    })
+}
+
+fn model_directories() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -85,12 +125,14 @@ pub fn models_dir() -> Option<PathBuf> {
         }
     }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/models"));
-    candidates.into_iter().find(|d| {
-        d.join("onnxruntime.dll").is_file()
-            && d.join("pp-ocrv5_mobile_det.onnx").is_file()
-            && d.join("en_pp-ocrv5_mobile_rec.onnx").is_file()
-            && d.join("ppocrv5_en_dict.txt").is_file()
-    })
+    candidates
+}
+
+pub fn hmi_seg_model_path() -> Option<PathBuf> {
+    model_directories()
+        .into_iter()
+        .map(|dir| dir.join("uaru_hmi_canvas_seg_v10.onnx"))
+        .find(|path| path.is_file())
 }
 
 pub fn verify_runtime() -> Result<()> {
@@ -133,6 +175,19 @@ fn paddle_engine(models: &Path) -> Result<&'static Mutex<oar_ocr::oarocr::OAROCR
                 models.join("ppocrv5_en_dict.txt"),
             )
             .return_word_box(true)
+            // These mobile models process many tiny value patches. Large default thread
+            // pools spend more time synchronizing and spinning than doing useful work,
+            // and contend with OCRS. Keep inference bounded while the UI stays responsive.
+            .ort_session(
+                oar_ocr::core::config::OrtSessionConfig::new()
+                    .with_intra_threads(
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(2)),
+                    )
+                    .with_inter_threads(1)
+                    .with_parallel_execution(false)
+                    .add_config_entry("session.intra_op.allow_spinning", "0")
+                    .add_config_entry("session.inter_op.allow_spinning", "0"),
+            )
             .build()
             .map_err(|e| anyhow::anyhow!("Falha ao inicializar Paddle PP-OCRv5: {e}"))?;
             Ok(Mutex::new(ocr))
@@ -166,6 +221,7 @@ fn ocrs_engine(models: &Path) -> Result<&'static ocrs::OcrEngine> {
 }
 
 fn run_paddle_single(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
+    let _timing = timing::stage("paddle_inference");
     let engine = paddle_engine(models)?;
     let (w, h) = (rgb.width().max(1) as f32, rgb.height().max(1) as f32);
     let results = {
@@ -316,21 +372,23 @@ fn prepare_clean_ocr_patch(
     }
     let top_band = up_h / 5;
     let bot_band = up_h.saturating_sub(up_h / 5);
-    for y in 0..up_h {
-        if y < top_band || y >= bot_band {
-            let border_px = (0..up_w)
-                .filter(|&x| {
-                    let p = upscaled.get_pixel(x, y).0;
-                    let d = (p[0] as f32 - quiet[0] as f32)
-                        .abs()
-                        .max((p[1] as f32 - quiet[1] as f32).abs())
-                        .max((p[2] as f32 - quiet[2] as f32).abs());
-                    d >= 28.0
-                })
-                .count();
-            if border_px * 100 >= (up_w as usize) * 65 {
-                for x in 0..up_w {
-                    upscaled.put_pixel(x, y, image::Rgb(quiet));
+    if up_h >= 24 && up_w >= up_h * 2 {
+        for y in 0..up_h {
+            if y < top_band || y >= bot_band {
+                let border_px = (0..up_w)
+                    .filter(|&x| {
+                        let p = upscaled.get_pixel(x, y).0;
+                        let d = (p[0] as f32 - quiet[0] as f32)
+                            .abs()
+                            .max((p[1] as f32 - quiet[1] as f32).abs())
+                            .max((p[2] as f32 - quiet[2] as f32).abs());
+                        d >= 28.0
+                    })
+                    .count();
+                if border_px * 100 >= (up_w as usize) * 65 {
+                    for x in 0..up_w {
+                        upscaled.put_pixel(x, y, image::Rgb(quiet));
+                    }
                 }
             }
         }
@@ -354,12 +412,24 @@ fn prepare_clean_ocr_patch(
 }
 
 fn rescue_low_conf_paddle_detections(models: &Path, rgb: &RgbImage, dets: &mut [Detection]) {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (w_u32, h_u32) = rgb.dimensions();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
     if w < 32 || h < 32 {
         return;
     }
     for d in dets.iter_mut() {
         let trimmed = d.text.trim();
+        let has_label_word = trimmed.split_whitespace().any(|tok| {
+            let clean = tok.trim_matches(|c: char| matches!(c, ':' | '.' | '-' | '(' | ')' | '#'));
+            is_header_or_nav_keyword(clean)
+                || (clean.chars().count() >= 3
+                    && clean.chars().all(|c| c.is_ascii_alphabetic())
+                    && !numeric::is_known_unit(clean)
+                    && !numeric::is_dynamic_status_text(clean))
+        });
+        if has_label_word {
+            continue;
+        }
         let suspicious_num = trimmed.chars().any(|c| c.is_ascii_digit())
             && numeric::parse_numeric_reading(trimmed).is_none()
             && (trimmed.contains('/') || trimmed.contains('|') || trimmed.contains(' '));
@@ -367,14 +437,8 @@ fn rescue_low_conf_paddle_detections(models: &Path, rgb: &RgbImage, dets: &mut [
         if !(low_conf_small || suspicious_num) || d.rect.h > 0.08 || d.rect.w > 0.25 {
             continue;
         }
-        let rx0 = (d.rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-        let ry0 = (d.rect.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-        let rx1 = ((d.rect.x + d.rect.w) * w as f32)
-            .ceil()
-            .clamp((rx0 + 1) as f32, w as f32) as usize;
-        let ry1 = ((d.rect.y + d.rect.h) * h as f32)
-            .ceil()
-            .clamp((ry0 + 1) as f32, h as f32) as usize;
+        let (rx0, ry0, rx1, ry1) = d.rect.to_pixel_rect(w_u32, h_u32);
+        let (rx0, ry0, rx1, ry1) = (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize);
         let bh = (ry1 - ry0).max(4);
         let pad_x = (bh * 3 / 4).clamp(4, 24);
         let pad_y = (bh / 3).clamp(3, 12);
@@ -397,7 +461,9 @@ fn rescue_low_conf_paddle_detections(models: &Path, rgb: &RgbImage, dets: &mut [
         {
             if detection_score(&best) > detection_score(d) {
                 if let Some(mapped) = xform.map(best.rect) {
-                    if overlaps(mapped, d.rect) {
+                    if overlaps(mapped, d.rect)
+                        && (!trimmed.contains(' ') || mapped.w >= d.rect.w * 0.70)
+                    {
                         d.text = best.text;
                         d.confidence = best.confidence.max(d.confidence);
                         d.rect = mapped;
@@ -417,12 +483,8 @@ fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, usize, usiz
     if w < 120 || h < 80 {
         return Vec::new();
     }
-    let luma = |p: [u8; 3]| -> u8 {
-        ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) >> 8) as u8
-    };
-    let sat = |p: [u8; 3]| -> u8 {
-        p.iter().copied().max().unwrap_or(0) - p.iter().copied().min().unwrap_or(0)
-    };
+    let luma = processing::luma;
+    let sat = processing::px_sat;
 
     let mut lums = Vec::new();
     let mut sy = 0usize;
@@ -537,22 +599,19 @@ fn rescue_scada_variable_boxes(
     rgb: &RgbImage,
     dets: &mut Vec<Detection>,
     win_corroborators: &[Detection],
+    pills: &[(usize, usize, usize, usize)],
 ) {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (w_u32, h_u32) = rgb.dimensions();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
     if w < 120 || h < 80 {
         return;
     }
-    let luma = |p: [u8; 3]| -> u8 {
-        ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) >> 8) as u8
-    };
-    let sat = |p: [u8; 3]| -> u8 {
-        p.iter().copied().max().unwrap_or(0) - p.iter().copied().min().unwrap_or(0)
-    };
-    let pills = detect_indicator_pill_boxes(rgb);
+    let luma = processing::luma;
+    let sat = processing::px_sat;
 
     // 1) Indicator pill interior 3x zoomed OCR rescue (recovers missed/merged pill readings and removes
     // saturated left-side alarm triangles in the scratch crop so they never corrupt leading digits).
-    for &(bx0, by0, bx1, by1) in &pills {
+    for &(bx0, by0, bx1, by1) in pills {
         let pill_rect = BoxN {
             x: bx0 as f32 / w as f32,
             y: by0 as f32 / h as f32,
@@ -710,7 +769,7 @@ fn rescue_scada_variable_boxes(
             }
         }
     };
-    for &(bx0, by0, _bx1, by1) in &pills {
+    for &(bx0, by0, _bx1, by1) in pills {
         let bh = by1 - by0;
         if !(20..=44).contains(&bh) {
             continue;
@@ -827,7 +886,7 @@ fn rescue_scada_variable_boxes(
                         }
                         if let Some(mapped) = xform.map(ld.rect) {
                             ld.rect = mapped;
-                            ld.engine = Engine::Ocrs;
+                            ld.engine = Engine::WindowsFallback;
                             ld.char_boxes.clear();
                             dets.push(ld);
                             found_in_win = true;
@@ -855,14 +914,8 @@ fn rescue_scada_variable_boxes(
         {
             continue;
         }
-        let rx0 = (wd.rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-        let ry0 = (wd.rect.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-        let rx1 = ((wd.rect.x + wd.rect.w) * w as f32)
-            .ceil()
-            .clamp((rx0 + 1) as f32, w as f32) as usize;
-        let ry1 = ((wd.rect.y + wd.rect.h) * h as f32)
-            .ceil()
-            .clamp((ry0 + 1) as f32, h as f32) as usize;
+        let (rx0, ry0, rx1, ry1) = wd.rect.to_pixel_rect(w_u32, h_u32);
+        let (rx0, ry0, rx1, ry1) = (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize);
         let bh = (ry1 - ry0).max(4);
         let x0 = rx0.saturating_sub((bh * 2).clamp(8, 60));
         let y0 = ry0.saturating_sub((bh / 2).clamp(3, 14));
@@ -876,6 +929,15 @@ fn rescue_scada_variable_boxes(
         let (canvas, xform) = prepare_clean_ocr_patch(rgb, (x0, y0, cw, ch), 3, 18, (760, 240));
         if let Ok(local_dets) = run_paddle_single(models, &canvas) {
             for mut ld in local_dets {
+                let compact_ld: String = ld
+                    .text
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if compact_ld.eq_ignore_ascii_case("O%") {
+                    ld.text = "0%".into();
+                }
                 if numeric::parse_numeric_reading(ld.text.trim()).is_none() {
                     continue;
                 }
@@ -890,6 +952,7 @@ fn rescue_scada_variable_boxes(
 }
 
 fn run_paddle_ocr(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
+    let _timing = timing::stage("paddle_page");
     let mut out = run_paddle_single(models, rgb)?;
     let (w, h) = (rgb.width(), rgb.height());
     // 2x2 overlapping tile pass on high-res SCADA screens improves recall on small pill readouts.
@@ -962,6 +1025,7 @@ fn run_paddle_ocr(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
 }
 
 fn run_ocrs(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
+    let _timing = timing::stage("ocrs_page");
     use ocrs::TextItem;
     let engine = ocrs_engine(models)?;
     let (w, h) = (rgb.width().max(1) as f32, rgb.height().max(1) as f32);
@@ -987,11 +1051,15 @@ fn run_ocrs(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
                 continue;
             }
             let b = word.bounding_rect();
+            let x0 = (b.left() as f32 / w).clamp(0., 1.);
+            let y0 = (b.top() as f32 / h).clamp(0., 1.);
+            let x1 = (b.right() as f32 / w).clamp(x0, 1.);
+            let y1 = (b.bottom() as f32 / h).clamp(y0, 1.);
             let rect = BoxN {
-                x: (b.left() as f32 / w).clamp(0., 1.),
-                y: (b.top() as f32 / h).clamp(0., 1.),
-                w: ((b.right() - b.left()) as f32 / w).clamp(0.0002, 1.),
-                h: ((b.bottom() - b.top()) as f32 / h).clamp(0.0002, 1.),
+                x: x0.min(1. - 0.0002),
+                y: y0.min(1. - 0.0002),
+                w: (x1 - x0).max(0.0002).min(1. - x0.min(1. - 0.0002)),
+                h: (y1 - y0).max(0.0002).min(1. - y0.min(1. - 0.0002)),
             };
             if !rect.valid()
                 || (text.chars().count() <= 4 && rect.w > rect.h * 8.0 && rect.w > 0.08)
@@ -1004,11 +1072,17 @@ fn run_ocrs(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
                 .filter(|tc| !tc.char.is_whitespace())
                 .filter_map(|tc| {
                     let cb = tc.rect;
+                    let cx0 = (cb.left() as f32 / w).clamp(0., 1.);
+                    let cy0 = (cb.top() as f32 / h).clamp(0., 1.);
+                    let cx1 = (cb.right() as f32 / w).clamp(cx0, 1.);
+                    let cy1 = (cb.bottom() as f32 / h).clamp(cy0, 1.);
+                    let cx = cx0.min(1. - 0.0001);
+                    let cy = cy0.min(1. - 0.0001);
                     let r = BoxN {
-                        x: (cb.left() as f32 / w).clamp(0., 1.),
-                        y: (cb.top() as f32 / h).clamp(0., 1.),
-                        w: ((cb.right() - cb.left()) as f32 / w).clamp(0.0001, 1.),
-                        h: ((cb.bottom() - cb.top()) as f32 / h).clamp(0.0001, 1.),
+                        x: cx,
+                        y: cy,
+                        w: (cx1 - cx0).max(0.0001).min(1. - cx),
+                        h: (cy1 - cy0).max(0.0001).min(1. - cy),
                     };
                     r.valid().then_some(r)
                 })
@@ -1028,6 +1102,7 @@ fn run_ocrs(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
 
 #[cfg(windows)]
 fn run_windows_ocr(img: &DynamicImage) -> Result<(Vec<Detection>, f32)> {
+    let _timing = timing::stage("windows_inference");
     use std::sync::{mpsc, OnceLock};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
     use windows::{
@@ -1045,10 +1120,16 @@ fn run_windows_ocr(img: &DynamicImage) -> Result<(Vec<Detection>, f32)> {
         mpsc::SyncSender<Result<(Vec<Detection>, f32)>>,
     );
 
-    static WORKER: OnceLock<Mutex<mpsc::SyncSender<WinOcrReq>>> = OnceLock::new();
-    let tx_lock = WORKER.get_or_init(|| {
+    enum WinWorkerInit {
+        Ready(Mutex<mpsc::SyncSender<WinOcrReq>>, u32),
+        Err(String),
+    }
+
+    static WORKER: OnceLock<WinWorkerInit> = OnceLock::new();
+    let (tx_lock, max_dim) = match WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<WinOcrReq>(4);
-        std::thread::Builder::new()
+        let (dim_tx, dim_rx) = mpsc::sync_channel::<Result<u32>>(1);
+        match std::thread::Builder::new()
             .name("win-ocr-mta".into())
             .spawn(move || {
                 // Initialize MTA COM + OcrEngine once on a dedicated persistent thread so
@@ -1066,13 +1147,17 @@ fn run_windows_ocr(img: &DynamicImage) -> Result<(Vec<Detection>, f32)> {
                     Ok((eng, max_dim))
                 })()
                 .map_err(|e: anyhow::Error| format!("{e:#}"));
+                let _ = dim_tx.send(match &engine_res {
+                    Ok((_, d)) => Ok(*d),
+                    Err(msg) => Err(anyhow::anyhow!("{msg}")),
+                });
 
                 while let Ok((bgra, w, h, reply)) = rx.recv() {
                     let res = (|| -> Result<(Vec<Detection>, f32)> {
                         if !com_ok {
                             bail!("Falha ao inicializar COM MTA para Windows OCR");
                         }
-                        let (engine, _max) = match &engine_res {
+                        let (engine, _) = match &engine_res {
                             Ok(v) => v,
                             Err(msg) => bail!("{msg}"),
                         };
@@ -1094,11 +1179,17 @@ fn run_windows_ocr(img: &DynamicImage) -> Result<(Vec<Detection>, f32)> {
                             for word in line.Words()? {
                                 let text = word.Text()?.to_string();
                                 let b = word.BoundingRect()?;
+                                let x0 = (b.X / w as f32).clamp(0., 1.);
+                                let y0 = (b.Y / h as f32).clamp(0., 1.);
+                                let x1 = ((b.X + b.Width) / w as f32).clamp(x0, 1.);
+                                let y1 = ((b.Y + b.Height) / h as f32).clamp(y0, 1.);
+                                let rx = x0.min(1. - 0.0002);
+                                let ry = y0.min(1. - 0.0002);
                                 let rect = BoxN {
-                                    x: (b.X / w as f32).clamp(0., 1.),
-                                    y: (b.Y / h as f32).clamp(0., 1.),
-                                    w: (b.Width / w as f32).clamp(0.0002, 1.),
-                                    h: (b.Height / h as f32).clamp(0.0002, 1.),
+                                    x: rx,
+                                    y: ry,
+                                    w: (x1 - x0).max(0.0002).min(1. - rx),
+                                    h: (y1 - y0).max(0.0002).min(1. - ry),
                                 };
                                 if rect.valid() && !text.trim().is_empty() {
                                     out.push(Detection {
@@ -1115,17 +1206,29 @@ fn run_windows_ocr(img: &DynamicImage) -> Result<(Vec<Detection>, f32)> {
                     })();
                     let _ = reply.send(res);
                 }
-            })
-            .expect("spawn win-ocr-mta thread");
-        Mutex::new(tx)
-    });
-
-    let scaled = if img.width() > 2600 || img.height() > 2600 {
-        img.resize(2600, 2600, image::imageops::FilterType::Lanczos3)
-    } else {
-        img.clone()
+            }) {
+            Ok(_) => {
+                let max_dim = dim_rx
+                    .recv()
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(2600)
+                    .clamp(1, 2600);
+                WinWorkerInit::Ready(Mutex::new(tx), max_dim)
+            }
+            Err(e) => WinWorkerInit::Err(format!("Falha ao iniciar thread Windows OCR: {e}")),
+        }
+    }) {
+        WinWorkerInit::Ready(lock, d) => (lock, *d),
+        WinWorkerInit::Err(msg) => bail!("{msg}"),
     };
-    let mut rgba = scaled.to_rgba8();
+
+    let mut rgba = if img.width() > max_dim || img.height() > max_dim {
+        img.resize(max_dim, max_dim, image::imageops::FilterType::Lanczos3)
+            .to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
     let (w, h) = (rgba.width(), rgba.height());
     for p in rgba.pixels_mut() {
         p.0.swap(0, 2);
@@ -1201,25 +1304,50 @@ fn split_number_unit_with_upscale_fallback(
         num_non_ws,
         unit_non_ws,
     )?;
-    let map_x = |fx: f32| -> f32 { ((x0 as f32 + fx * cw as f32) / w as f32).clamp(0., 0.9999) };
-    let map_y = |fy: f32| -> f32 { ((y0 as f32 + fy * ch as f32) / h as f32).clamp(0., 0.9999) };
+    let map_x = |fx: f32| -> f32 { ((x0 as f32 + fx * cw as f32) / w as f32).clamp(0., 0.999) };
+    let map_y = |fy: f32| -> f32 { ((y0 as f32 + fy * ch as f32) / h as f32).clamp(0., 0.999) };
+    let nb_x = map_x(nb_up.x);
+    let nb_y = map_y(nb_up.y);
+    let ub_x = map_x(ub_up.x);
+    let ub_y = map_y(ub_up.y);
     let nb = BoxN {
-        x: map_x(nb_up.x),
-        y: map_y(nb_up.y),
-        w: (nb_up.w * cw as f32 / w as f32).max(0.0004),
-        h: (nb_up.h * ch as f32 / h as f32).max(0.0004),
+        x: nb_x,
+        y: nb_y,
+        w: (nb_up.w * cw as f32 / w as f32)
+            .max(0.0004)
+            .min((ub_x - nb_x).max(0.0001))
+            .min(1.0 - nb_x),
+        h: (nb_up.h * ch as f32 / h as f32).max(0.0004).min(1.0 - nb_y),
     };
     let ub = BoxN {
-        x: map_x(ub_up.x),
-        y: map_y(ub_up.y),
-        w: (ub_up.w * cw as f32 / w as f32).max(0.0004),
-        h: (ub_up.h * ch as f32 / h as f32).max(0.0004),
+        x: ub_x,
+        y: ub_y,
+        w: (ub_up.w * cw as f32 / w as f32).max(0.0004).min(1.0 - ub_x),
+        h: (ub_up.h * ch as f32 / h as f32).max(0.0004).min(1.0 - ub_y),
     };
-    if nb.valid() && ub.valid() && nb.x + nb.w <= ub.x {
+    if nb.valid() && ub.valid() && nb.x + nb.w <= ub.x + 0.0005 {
         Some((nb, ub))
     } else {
         None
     }
+}
+
+fn find_non_ws_char_range(
+    haystack: &str,
+    needle: &str,
+    min_start: usize,
+) -> Option<(usize, usize)> {
+    let h_nws: Vec<char> = haystack.chars().filter(|c| !c.is_whitespace()).collect();
+    let n_nws: Vec<char> = needle.chars().filter(|c| !c.is_whitespace()).collect();
+    if n_nws.is_empty() || h_nws.len() < min_start + n_nws.len() {
+        return None;
+    }
+    for i in min_start..=(h_nws.len() - n_nws.len()) {
+        if h_nws[i..i + n_nws.len()] == n_nws[..] {
+            return Some((i, i + n_nws.len()));
+        }
+    }
+    None
 }
 
 /// Separate a numeric prefix and unit suffix ONLY when backed by real character boxes
@@ -1230,68 +1358,85 @@ fn split_number_and_unit_geometry(
     parsed: &ParsedNumeric,
 ) -> Option<(BoxN, BoxN)> {
     let unit_text = parsed.unit_suffix.as_deref()?;
-    let num_non_ws = parsed
-        .numeric_text
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .count();
-    let unit_non_ws = unit_text.chars().filter(|c| !c.is_whitespace()).count();
-    let text_non_ws = det.text.chars().filter(|c| !c.is_whitespace()).count();
-
+    let norm_full = numeric::normalize_minus(det.text.trim());
+    let text_non_ws = norm_full.chars().filter(|c| !c.is_whitespace()).count();
+    let (num_start, num_end) = find_non_ws_char_range(&norm_full, &parsed.numeric_text, 0)?;
+    let (unit_start, unit_end) = find_non_ws_char_range(&norm_full, unit_text, num_end)?;
+    let num_non_ws = num_end - num_start;
+    let unit_non_ws = unit_end - unit_start;
     if num_non_ws == 0 || unit_non_ws == 0 {
         return None;
     }
 
-    // For raster OCR detections, prefer the exact geometric ink-column valley from the rendered image
-    // so approximate CTC character grids never trim adjacent unit glyphs (e.g., `0.0 MMSCFD`).
-    if det.engine != Engine::PdfNative {
-        if let Some(split) =
-            split_number_unit_with_upscale_fallback(rgb, det.rect, num_non_ws, unit_non_ws)
-        {
-            return Some(split);
+    // Exact character-box or word-box boundary when prefix/badge was trimmed or PDF native.
+    let split_by_char_boxes = || -> Option<(BoxN, BoxN)> {
+        if det.char_boxes.is_empty() {
+            return None;
         }
-    }
-
-    // Exact character-box or word-box boundary (primary for PDFium native text, fallback for raster OCR).
-    if !det.char_boxes.is_empty() {
-        let mut sorted = det.char_boxes.clone();
-        sorted.sort_by(|a, b| a.x.total_cmp(&b.x));
-        let full_trimmed = det.text.trim();
-        let full_char_len = full_trimmed.chars().count();
-        if sorted.len() == text_non_ws && num_non_ws + unit_non_ws <= sorted.len() {
+        let full_char_len = norm_full.chars().count();
+        if det.char_boxes.len() == text_non_ws && unit_end <= det.char_boxes.len() {
             if let (Some(nb), Some(ub)) = (
-                union_boxes(&sorted[..num_non_ws]),
-                union_boxes(&sorted[num_non_ws..]),
+                union_boxes(&det.char_boxes[num_start..num_end]),
+                union_boxes(&det.char_boxes[unit_start..unit_end]),
             ) {
                 if nb.x + nb.w <= ub.x + 0.002 {
                     return Some((nb, ub));
                 }
             }
-        } else if sorted.len() == full_char_len {
-            let non_ws_boxes: Vec<BoxN> = full_trimmed
+        } else if det.char_boxes.len() == full_char_len {
+            let non_ws_boxes: Vec<BoxN> = norm_full
                 .chars()
-                .zip(sorted.iter())
+                .zip(det.char_boxes.iter())
                 .filter(|(c, _)| !c.is_whitespace())
                 .map(|(_, b)| *b)
                 .collect();
-            if non_ws_boxes.len() >= num_non_ws + unit_non_ws {
+            if unit_end <= non_ws_boxes.len() {
                 if let (Some(nb), Some(ub)) = (
-                    union_boxes(&non_ws_boxes[..num_non_ws]),
-                    union_boxes(&non_ws_boxes[num_non_ws..]),
+                    union_boxes(&non_ws_boxes[num_start..num_end]),
+                    union_boxes(&non_ws_boxes[unit_start..unit_end]),
                 ) {
                     if nb.x + nb.w <= ub.x + 0.002 {
                         return Some((nb, ub));
                     }
                 }
             }
-        } else if sorted.len() == 2 && sorted[0].x + sorted[0].w <= sorted[1].x + 0.002 {
-            // Word-level boxes when text had space e.g. `["28", "DegC"]`.
-            return Some((sorted[0], sorted[1]));
+        } else if det.char_boxes.len() == 2 {
+            let mut sorted = det.char_boxes.clone();
+            sorted.sort_by(|a, b| a.x.total_cmp(&b.x));
+            let ws_parts: Vec<&str> = norm_full.split_whitespace().collect();
+            if ws_parts.len() == 2
+                && ws_parts[0] == parsed.numeric_text
+                && ws_parts[1] == unit_text
+                && sorted[0].x + sorted[0].w <= sorted[1].x + 0.002
+            {
+                return Some((sorted[0], sorted[1]));
+            }
+        }
+        None
+    };
+
+    if num_start > 0 {
+        // A leading icon/prefix was stripped; only character boxes know where the number starts.
+        return split_by_char_boxes();
+    }
+
+    // For raster OCR detections without a stripped prefix, prefer the exact geometric ink-column
+    // valley from the rendered image so CTC grids never trim adjacent unit glyphs (`0.0 MMSCFD`).
+    let right_chars = text_non_ws.saturating_sub(num_non_ws);
+    if det.engine != Engine::PdfNative {
+        if let Some(split) =
+            split_number_unit_with_upscale_fallback(rgb, det.rect, num_non_ws, right_chars)
+        {
+            return Some(split);
         }
     }
 
+    if let Some(split) = split_by_char_boxes() {
+        return Some(split);
+    }
+
     if det.engine == Engine::PdfNative {
-        return split_number_unit_with_upscale_fallback(rgb, det.rect, num_non_ws, unit_non_ws);
+        return split_number_unit_with_upscale_fallback(rgb, det.rect, num_non_ws, right_chars);
     }
     None
 }
@@ -1403,12 +1548,9 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
         .and_then(|(head, tail)| {
             let tail_trimmed = tail.trim();
             let all_badges = !tail_trimmed.is_empty()
-                && tail_trimmed.split_whitespace().all(|tok| {
-                    matches!(
-                        tok.to_ascii_uppercase().as_str(),
-                        "MSUO" | "MOS" | "LL" | "HH" | "H" | "L" | "M" | "A" | "C" | "SI"
-                    )
-                });
+                && tail_trimmed
+                    .split_whitespace()
+                    .all(numeric::is_scada_mode_badge);
             all_badges.then_some((head.trim(), tail_trimmed))
         })
         .or_else(|| {
@@ -1539,43 +1681,59 @@ fn merge_split_tags(regions: &mut Vec<Region>) {
             .total_cmp(&b.rect.y)
             .then_with(|| a.rect.x.total_cmp(&b.rect.x))
     });
-    let mut i = 0usize;
-    while i < regions.len() {
-        let mut merged = None;
+    let mut consumed = vec![false; regions.len()];
+    let mut out = Vec::with_capacity(regions.len());
+    for i in 0..regions.len() {
+        if consumed[i] {
+            continue;
+        }
+        if regions[i].kind != Kind::Label {
+            out.push(regions[i].clone());
+            continue;
+        }
+        let first = &regions[i];
+        let y_tol = first.rect.h * 0.65;
+        let mut row: Vec<usize> = (i..regions.len())
+            .filter(|&j| {
+                !consumed[j]
+                    && regions[j].kind == Kind::Label
+                    && (regions[j].rect.y - first.rect.y).abs() < y_tol
+            })
+            .collect();
+        row.sort_by(|&a, &b| regions[a].rect.x.total_cmp(&regions[b].rect.x));
+        let Some(pos) = row.iter().position(|&idx| idx == i) else {
+            out.push(regions[i].clone());
+            continue;
+        };
+        let mut merged_region = None;
         for n in (2..=3).rev() {
-            if i + n > regions.len() {
+            if pos + n > row.len() {
                 continue;
             }
-            let slice = &regions[i..i + n];
-            // Never swallow standalone numbers, engineering units, or already-resolved tags.
-            if slice.iter().any(|r| r.kind != Kind::Label) {
-                continue;
-            }
-            let first = &slice[0];
-            let consecutive_close = slice.windows(2).all(|w| {
-                let gap = w[1].rect.x - (w[0].rect.x + w[0].rect.w);
-                gap >= -first.rect.h * 0.35 && gap <= first.rect.h * 1.15
+            let ids = &row[pos..pos + n];
+            let base_h = regions[ids[0]].rect.h;
+            let consecutive_close = ids.windows(2).all(|w| {
+                let gap = regions[w[1]].rect.x - (regions[w[0]].rect.x + regions[w[0]].rect.w);
+                gap >= -base_h * 0.35 && gap <= base_h * 1.15
             });
-            if slice
-                .iter()
-                .all(|r| (r.rect.y - first.rect.y).abs() < first.rect.h * 0.65)
-                && consecutive_close
-            {
-                let joined = slice.iter().map(|r| r.text.as_str()).collect::<String>();
+            if consecutive_close {
+                let joined: String = ids.iter().map(|&id| regions[id].text.as_str()).collect();
+                let joined_norm = numeric::normalize_minus(joined.trim()).replace('_', "-");
                 if let Some(tag) = normalize_tag(&joined) {
-                    if tag.len() == joined.len() {
-                        if let Some(rect) =
-                            union_boxes(&slice.iter().map(|r| r.rect).collect::<Vec<_>>())
-                        {
-                            merged = Some((
-                                n,
+                    if tag.eq_ignore_ascii_case(&joined_norm) {
+                        let rects: Vec<BoxN> = ids.iter().map(|&id| regions[id].rect).collect();
+                        if let Some(rect) = union_boxes(&rects) {
+                            merged_region = Some((
+                                ids.to_vec(),
                                 Region {
                                     manual: false,
                                     remove: false,
                                     numeric_only: false,
                                     number_bbox: None,
-                                    confidence: first.confidence,
-                                    engines_agreed: slice.iter().any(|r| r.engines_agreed),
+                                    confidence: regions[ids[0]].confidence,
+                                    engines_agreed: ids
+                                        .iter()
+                                        .any(|&id| regions[id].engines_agreed),
                                     text: tag,
                                     rect,
                                     kind: Kind::Tag,
@@ -1587,15 +1745,22 @@ fn merge_split_tags(regions: &mut Vec<Region>) {
                 }
             }
         }
-        if let Some((n, r)) = merged {
-            regions.splice(i..i + n, [r]);
+        if let Some((ids, reg)) = merged_region {
+            for id in ids {
+                consumed[id] = true;
+            }
+            out.push(reg);
+        } else {
+            consumed[i] = true;
+            out.push(regions[i].clone());
         }
-        i += 1;
     }
+    *regions = out;
 }
 
 fn patch_token_agrees(expected: &ParsedNumeric, raw: &str, allow_extensions: bool) -> bool {
-    let trimmed = raw
+    let norm_raw = numeric::normalize_minus(raw);
+    let trimmed = norm_raw
         .trim()
         .trim_matches(|c: char| matches!(c, ':' | ';' | ','));
     if let Some(p) = numeric::parse_numeric_reading(trimmed) {
@@ -1620,9 +1785,9 @@ fn patch_token_agrees(expected: &ParsedNumeric, raw: &str, allow_extensions: boo
                 && !after_o.contains('-')
                 && !after_o.contains(':')
                 && (numeric::is_known_unit(after_o)
-                    || after_o.chars().all(|c| {
-                        c.is_ascii_alphabetic() || matches!(c, '%' | '/' | '°' | 'º' | '²' | '³')
-                    }))
+                    || matches!(after_o, "%" | "°" | "º")
+                    || (after_o.starts_with('%')
+                        && after_o[1..].chars().all(|c| c.is_ascii_alphabetic())))
             {
                 return true;
             }
@@ -1672,6 +1837,7 @@ fn run_ocrs_patch_check(
     pad_ratio: (f32, f32),
     allow_extensions: bool,
 ) -> bool {
+    let _timing = timing::stage("ocrs_patch");
     let (pad_y_ratio, pad_x_ratio) = pad_ratio;
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let rx0 = (rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
@@ -1886,22 +2052,18 @@ fn verify_patch_with_ocrs(
 
 #[cfg(test)]
 fn fuse_detections(detections: Vec<Detection>, rgb: &RgbImage) -> Vec<Region> {
-    fuse_detections_with_verifier(detections, rgb, None, None, &[])
+    let pills = detect_indicator_pill_boxes(rgb);
+    fuse_detections_with_verifier(detections, rgb, None, None, &[], &pills)
 }
 
 fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (w_u32, h_u32) = rgb.dimensions();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
     if w < 16 || h < 16 || !rect.valid() {
         return false;
     }
-    let rx0 = (rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-    let ry0 = (rect.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-    let rx1 = ((rect.x + rect.w) * w as f32)
-        .ceil()
-        .clamp((rx0 + 1) as f32, w as f32) as usize;
-    let ry1 = ((rect.y + rect.h) * h as f32)
-        .ceil()
-        .clamp((ry0 + 1) as f32, h as f32) as usize;
+    let (rx0, ry0, rx1, ry1) = rect.to_pixel_rect(w_u32, h_u32);
+    let (rx0, ry0, rx1, ry1) = (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize);
     let bh = (ry1 - ry0).max(4);
     let cy = (ry0 + ry1) / 2;
     let pad_y = (bh * 2).clamp(8, 32);
@@ -1913,20 +2075,18 @@ fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
         return false;
     }
 
-    let luma = |x: usize, y: usize| -> u8 {
-        let p = rgb.get_pixel(x as u32, y as u32).0;
-        ((54 * p[0] as u32 + 183 * p[1] as u32 + 19 * p[2] as u32 + 128) >> 8) as u8
-    };
+    let px_lum =
+        |x: usize, y: usize| -> u8 { processing::luma(rgb.get_pixel(x as u32, y as u32).0) };
     let req_cols = ((span_x1 - span_x0) * 75) / 100;
     let has_top_border = (y_top..ry0.max(y_top + 1))
-        .any(|y| (span_x0..span_x1).filter(|&x| luma(x, y) <= 95).count() >= req_cols);
+        .any(|y| (span_x0..span_x1).filter(|&x| px_lum(x, y) <= 95).count() >= req_cols);
     let has_bot_border = (ry1.min(y_bot)..y_bot)
-        .any(|y| (span_x0..span_x1).filter(|&x| luma(x, y) <= 95).count() >= req_cols);
+        .any(|y| (span_x0..span_x1).filter(|&x| px_lum(x, y) <= 95).count() >= req_cols);
     // Also check cell interior background just beside text is darker status fill (~90..175) or bright box
     let mut bg_lums = Vec::new();
     for y in ry0..ry1 {
         for x in [rx0.saturating_sub(4), (rx1 + 3).min(w - 1)] {
-            let l = luma(x, y);
+            let l = px_lum(x, y);
             if l >= 75 {
                 bg_lums.push(l);
             }
@@ -1947,6 +2107,7 @@ fn fuse_detections_with_verifier(
     ocrs_verifier: Option<&ocrs::OcrEngine>,
     paddle_models: Option<&Path>,
     win_corroborators: &[Detection],
+    value_pills: &[(usize, usize, usize, usize)],
 ) -> Vec<Region> {
     let mut expanded = Vec::new();
     for det in &detections {
@@ -2025,53 +2186,22 @@ fn fuse_detections_with_verifier(
                         }
                     }
                 }
-                if !reg.engines_agreed
-                    && primary.engine == Engine::Paddle
-                    && reg.confidence.unwrap_or(0.0) >= 0.60
-                {
-                    if let Some(verifier) = ocrs_verifier {
-                        if verify_patch_with_ocrs(verifier, rgb, reg.rect, primary.parent_rect, p_i)
-                        {
-                            reg.engines_agreed = true;
-                            reg.confidence = Some(reg.confidence.unwrap_or(0.60).max(0.80));
-                        }
-                    }
-                }
+                // Reuse independent full-page confirmation before running up to seven
+                // additional OCR passes over this same number. The acceptance rule stays
+                // identical to the Windows corroboration previously checked after them.
                 if !reg.engines_agreed
                     && has_primary
                     && matches!(primary.engine, Engine::Paddle | Engine::Ocrs)
                     && reg.confidence.unwrap_or(0.0) >= 0.60
-                {
-                    let corroborated = win_corroborators.iter().any(|wd| {
-                        let same_area = overlaps(reg.rect, wd.rect)
-                            || primary.parent_rect.is_some_and(|pr| overlaps(pr, wd.rect));
-                        same_area
+                    && win_corroborators.iter().any(|wd| {
+                        (overlaps(reg.rect, wd.rect)
+                            || primary.parent_rect.is_some_and(|pr| overlaps(pr, wd.rect)))
                             && numeric::parse_numeric_reading(wd.text.trim())
                                 .is_some_and(|pw| numeric::numbers_agree(p_i, &pw))
-                    });
-                    let allow_heavy_patch =
-                        primary.engine != Engine::Ocrs || reg.text.len() >= 2 || reg.text == "0";
-                    if corroborated
-                        || (allow_heavy_patch
-                            && (verify_patch_with_windows_ocr(
-                                rgb,
-                                reg.rect,
-                                primary.parent_rect,
-                                p_i,
-                            ) || (primary.engine == Engine::Ocrs
-                                && paddle_models.is_some_and(|m| {
-                                    verify_patch_with_paddle(
-                                        m,
-                                        rgb,
-                                        reg.rect,
-                                        primary.parent_rect,
-                                        p_i,
-                                    )
-                                }))))
-                    {
-                        reg.engines_agreed = true;
-                        reg.confidence = Some(reg.confidence.unwrap_or(0.60).max(0.80));
-                    }
+                    })
+                {
+                    reg.engines_agreed = true;
+                    reg.confidence = Some(reg.confidence.unwrap_or(0.60).max(0.80));
                 }
             }
         } else {
@@ -2099,32 +2229,22 @@ fn fuse_detections_with_verifier(
 
     // Apply contextual qualification & dual-engine consensus gating for automatic removal.
     let snapshot = regions.clone();
-    let value_pills = detect_indicator_pill_boxes(rgb);
+    let mut patch_budget = 48usize;
     for reg in &mut regions {
         if reg.kind == Kind::Status {
             let cy = reg.rect.y + reg.rect.h * 0.5;
             let rx0 = reg.rect.x;
             let rx1 = reg.rect.x + reg.rect.w;
-            let trimmed = reg.text.trim();
-            let norm_up = trimmed.to_ascii_uppercase();
-            let long_state = matches!(
-                norm_up.as_str(),
-                "OFFLINE"
-                    | "OFFLINE FAILED"
-                    | "OFFLINE - START PROHIBITED"
-                    | "MAINTENANCE"
-                    | "ERROR"
-                    | "SIM"
-            ) || trimmed.len() >= 5;
+            let trimmed = numeric::normalize_minus(reg.text.trim());
+            let trimmed = trimmed.trim();
+            let norm_up = trimmed.trim_end_matches(':').to_ascii_uppercase();
+            let long_state = norm_up == "SIM" || trimmed.len() >= 5;
             let is_timer = numeric::is_dynamic_timer_text(&reg.text);
             let inline_prose = !is_timer
                 && snapshot.iter().any(|other| {
                     other.rect != reg.rect
                         && other.kind == Kind::Label
-                        && !matches!(
-                            other.text.trim().to_ascii_uppercase().as_str(),
-                            "M" | "M*" | "L" | "H" | "LL" | "HH" | "B" | "SI" | "MOS" | "MSUO"
-                        )
+                        && !numeric::is_scada_mode_badge(other.text.trim())
                         && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
                             <= reg.rect.h.max(other.rect.h) * 0.65
                         && ((other.rect.x + other.rect.w <= rx0
@@ -2155,8 +2275,10 @@ fn fuse_detections_with_verifier(
                 && rx0 - (other.rect.x + other.rect.w) <= 0.14
         });
 
+        let is_nan_value =
+            numeric::parse_numeric_reading(&reg.text).is_some_and(|parsed| parsed.is_nan);
         let short_integer =
-            !reg.text.contains('.') && !reg.text.contains(',') && reg.text.len() <= 3;
+            !is_nan_value && !reg.text.contains(['.', ',', 'e', 'E']) && reg.text.len() <= 3;
         let adjacent_to_pagination_arrow = short_integer
             && snapshot.iter().any(|other| {
                 let t = other.text.trim();
@@ -2196,8 +2318,6 @@ fn fuse_detections_with_verifier(
             (dx <= 0.09 && dy <= max_h * 5.2) || (dy <= max_h * 2.5 && dx <= 0.30)
         });
 
-        let is_nan_value =
-            numeric::parse_numeric_reading(&reg.text).is_some_and(|parsed| parsed.is_nan);
         let is_decimal_scada = (reg.text.contains('.') || reg.text.contains(','))
             && reg.rect.y >= 0.08
             && snapshot.iter().any(|other| {
@@ -2305,6 +2425,69 @@ fn fuse_detections_with_verifier(
             && (near_unit || near_tag || near_indicator_cue)
             && (!short_integer || numeric_row || in_value_pill)
             && !oversized_integer;
+        // Context is independent of patch recognition. Do not spend model passes on
+        // valve outlines, gauge strokes, navigation numbers or other candidates that
+        // cannot qualify for automatic removal even if a recognizer reads a digit.
+        if context_qualified && !reg.engines_agreed && reg.confidence.unwrap_or(0.0) >= 0.60 {
+            if let Some(primary) = expanded
+                .iter()
+                .find(|d| d.region.kind == Kind::Value && d.region.rect == reg.rect)
+            {
+                if let Some(p_i) = primary.parsed.as_ref() {
+                    if !reg.engines_agreed
+                        && patch_budget > 0
+                        && primary.engine == Engine::Paddle
+                        && reg.confidence.unwrap_or(0.0) >= 0.60
+                    {
+                        if let Some(verifier) = ocrs_verifier {
+                            patch_budget -= 1;
+                            if verify_patch_with_ocrs(
+                                verifier,
+                                rgb,
+                                reg.rect,
+                                primary.parent_rect,
+                                p_i,
+                            ) {
+                                reg.engines_agreed = true;
+                                reg.confidence = Some(reg.confidence.unwrap_or(0.60).max(0.80));
+                            }
+                        }
+                    }
+                    if !reg.engines_agreed
+                        && has_primary
+                        && matches!(primary.engine, Engine::Paddle | Engine::Ocrs)
+                        && reg.confidence.unwrap_or(0.0) >= 0.60
+                    {
+                        let allow_heavy_patch = patch_budget > 0
+                            && (primary.engine != Engine::Ocrs
+                                || reg.text.len() >= 2
+                                || reg.text == "0");
+                        if allow_heavy_patch {
+                            patch_budget -= 1;
+                            if verify_patch_with_windows_ocr(
+                                rgb,
+                                reg.rect,
+                                primary.parent_rect,
+                                p_i,
+                            ) || (primary.engine == Engine::Ocrs
+                                && paddle_models.is_some_and(|m| {
+                                    verify_patch_with_paddle(
+                                        m,
+                                        rgb,
+                                        reg.rect,
+                                        primary.parent_rect,
+                                        p_i,
+                                    )
+                                }))
+                            {
+                                reg.engines_agreed = true;
+                                reg.confidence = Some(reg.confidence.unwrap_or(0.60).max(0.80));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
         reg.remove = reg.numeric_only && reg.engines_agreed && context_qualified && conf_ok;
     }
@@ -2312,29 +2495,18 @@ fn fuse_detections_with_verifier(
     // Promote faceplate-adjacent mode/limit/interlock flags (`B`, `L`, `H`, `LL`, `HH`, `M`, `M*`,
     // `SI`, `MOS`, `MSUO`) for removal, skipping letters inside red interlock squares and trimming
     // merged `Tag + MOS` boxes so protected tags never shield trailing `MOS` badges.
-    let (img_w, img_h) = (rgb.width() as usize, rgb.height() as usize);
+    let (img_w, img_h) = rgb.dimensions();
     let inside_red_badge = |rect: BoxN| -> bool {
         if img_w < 8 || img_h < 8 || !rect.valid() {
             return false;
         }
-        let x0 = (rect.x * img_w as f32)
-            .floor()
-            .clamp(0., (img_w - 1) as f32) as usize;
-        let y0 = (rect.y * img_h as f32)
-            .floor()
-            .clamp(0., (img_h - 1) as f32) as usize;
-        let x1 = ((rect.x + rect.w) * img_w as f32)
-            .ceil()
-            .clamp((x0 + 1) as f32, img_w as f32) as usize;
-        let y1 = ((rect.y + rect.h) * img_h as f32)
-            .ceil()
-            .clamp((y0 + 1) as f32, img_h as f32) as usize;
+        let (x0, y0, x1, y1) = rect.to_pixel_rect(img_w, img_h);
         let mut total = 0usize;
         let mut red = 0usize;
         for py in y0..y1 {
             for px in x0..x1 {
                 total += 1;
-                let [r, g, b] = rgb.get_pixel(px as u32, py as u32).0;
+                let [r, g, b] = rgb.get_pixel(px, py).0;
                 if r > 135 && g < 95 && b < 95 && r > g.saturating_add(45) {
                     red += 1;
                 }
@@ -2357,7 +2529,8 @@ fn fuse_detections_with_verifier(
             if reg.rect.w > 0.032
                 || reg.rect.h > 0.028
                 || reg.confidence.unwrap_or(0.0) < 0.55
-                || (matches!(up.as_str(), "L" | "H" | "M" | "B") && inside_red_badge(reg.rect))
+                || (matches!(up.as_str(), "L" | "H" | "LL" | "HH" | "M" | "B" | "SI")
+                    && inside_red_badge(reg.rect))
             {
                 continue;
             }
@@ -2433,15 +2606,23 @@ fn fuse_detections_with_verifier(
     regions
 }
 
-pub fn recognize_with_pdf(
+pub(crate) fn recognize_with_pdf(
     img: &DynamicImage,
     pdf_tokens: Vec<PdfTextToken>,
 ) -> Result<(Vec<Region>, f32)> {
+    let _session = timing::start();
     let rgb = img.to_rgb8();
+    let models = models_dir();
+    let cache = models
+        .as_deref()
+        .and_then(|m| recognition_cache::Entry::for_input(&rgb, &pdf_tokens, m));
+    if let Some(result) = cache.as_ref().and_then(|entry| entry.load()) {
+        timing::cache_hit();
+        return Ok(result);
+    }
     let mut all_detections = Vec::new();
     let mut errors = Vec::new();
 
-    let models = models_dir();
     if let Some(ref m) = models {
         match run_paddle_ocr(m, &rgb) {
             Ok(d) => all_detections.extend(d),
@@ -2468,29 +2649,47 @@ pub fn recognize_with_pdf(
 
     let mut angle = 0.0_f32;
     let mut win_corroborators = Vec::new();
-    if let Ok((win_dets, win_angle)) = run_windows_ocr(img) {
-        angle = win_angle;
-        if all_detections.is_empty() {
-            all_detections.extend(win_dets);
-        } else {
-            win_corroborators = win_dets;
+    match run_windows_ocr(img) {
+        Ok((win_dets, win_angle)) => {
+            angle = win_angle;
+            if all_detections.is_empty() {
+                all_detections.extend(win_dets);
+            } else {
+                win_corroborators = win_dets;
+            }
         }
-    } else if all_detections.is_empty() && !errors.is_empty() {
-        bail!("{}", errors.join(" | "));
+        Err(win_err) => {
+            if all_detections.is_empty() {
+                if errors.is_empty() {
+                    return Err(win_err).context("Modelos OCR locais ausentes");
+                }
+                bail!("{}", errors.join(" | "));
+            }
+        }
     }
 
+    let pills = detect_indicator_pill_boxes(&rgb);
     if let Some(ref m) = models {
-        rescue_scada_variable_boxes(m, &rgb, &mut all_detections, &win_corroborators);
+        let _timing = timing::stage("scada_rescue");
+        rescue_scada_variable_boxes(m, &rgb, &mut all_detections, &win_corroborators, &pills);
     }
 
     let verifier = models.as_deref().and_then(|m| ocrs_engine(m).ok());
+    let _timing = timing::stage("fusion");
     let regions = fuse_detections_with_verifier(
         all_detections,
         &rgb,
         verifier,
         models.as_deref(),
         &win_corroborators,
+        &pills,
     );
+    // Never persist a degraded fallback result if a local model failed in this run.
+    if errors.is_empty() {
+        if let Some(cache) = cache {
+            cache.store(&regions, angle);
+        }
+    }
     Ok((regions, angle))
 }
 
@@ -2524,18 +2723,13 @@ pub fn recognize_manual_value_patch(
     rgb: &RgbImage,
     rect: BoxN,
 ) -> Option<(String, BoxN, Option<ManualUnitMatch>)> {
-    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let (w_u32, h_u32) = rgb.dimensions();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
     if w < 16 || h < 16 || !rect.valid() {
         return None;
     }
-    let rx0 = (rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-    let ry0 = (rect.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-    let rx1 = ((rect.x + rect.w) * w as f32)
-        .ceil()
-        .clamp((rx0 + 1) as f32, w as f32) as usize;
-    let ry1 = ((rect.y + rect.h) * h as f32)
-        .ceil()
-        .clamp((ry0 + 1) as f32, h as f32) as usize;
+    let (rx0, ry0, rx1, ry1) = rect.to_pixel_rect(w_u32, h_u32);
+    let (rx0, ry0, rx1, ry1) = (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize);
     let pad_x = (((rx1 - rx0) as f32) * 0.08).round().clamp(2.0, 10.0) as usize;
     let pad_y = (((ry1 - ry0) as f32) * 0.15).round().clamp(2.0, 10.0) as usize;
     let x0 = rx0.saturating_sub(pad_x);
@@ -2548,72 +2742,93 @@ pub fn recognize_manual_value_patch(
         return None;
     }
 
-    let sub = image::imageops::crop_imm(rgb, x0 as u32, y0 as u32, cw, ch).to_image();
-    let scale = 3u32;
-    let up_w = (cw * scale).min(960);
-    let up_h = (ch * scale).min(360);
-    let upscaled = image::imageops::resize(&sub, up_w, up_h, image::imageops::FilterType::Lanczos3);
-
-    let margin = 24u32;
-    let bg = *upscaled.get_pixel(0, 0);
-    let mut canvas = RgbImage::from_pixel(up_w + margin * 2, up_h + margin * 2, bg);
-    image::imageops::replace(&mut canvas, &upscaled, margin as i64, margin as i64);
-
+    let (canvas, xform) = prepare_clean_ocr_patch(rgb, (x0, y0, cw, ch), 3, 24, (960, 360));
     let models = models_dir()?;
-    let mut dets = run_paddle_ocr(&models, &canvas).unwrap_or_default();
-    if dets.is_empty() {
-        dets = run_ocrs(&models, &canvas).unwrap_or_default();
+    let mut dets = run_paddle_single(&models, &canvas).unwrap_or_default();
+    if !dets
+        .iter()
+        .any(|d| numeric::parse_numeric_reading(d.text.trim()).is_some())
+    {
+        dets.extend(run_ocrs(&models, &canvas).unwrap_or_default());
     }
 
-    let (canv_w, canv_h) = (canvas.width() as f32, canvas.height() as f32);
-    let map_box = |b: BoxN| -> Option<BoxN> {
-        let cx0 = b.x * canv_w - margin as f32;
-        let cy0 = b.y * canv_h - margin as f32;
-        let cx1 = (b.x + b.w) * canv_w - margin as f32;
-        let cy1 = (b.y + b.h) * canv_h - margin as f32;
-        let fx0 = (x0 as f32 + cx0 * cw as f32 / up_w as f32) / w as f32;
-        let fy0 = (y0 as f32 + cy0 * ch as f32 / up_h as f32) / h as f32;
-        let fx1 = (x0 as f32 + cx1 * cw as f32 / up_w as f32) / w as f32;
-        let fy1 = (y0 as f32 + cy1 * ch as f32 / up_h as f32) / h as f32;
-        let mapped = BoxN {
-            x: fx0.clamp(0., 0.999),
-            y: fy0.clamp(0., 0.999),
-            w: (fx1 - fx0).clamp(0.0002, 1. - fx0.clamp(0., 0.999)),
-            h: (fy1 - fy0).clamp(0.0002, 1. - fy0.clamp(0., 0.999)),
-        };
-        mapped.valid().then_some(mapped)
-    };
-
-    for det in dets {
-        let Some(parsed) = numeric::parse_numeric_reading(det.text.trim()) else {
-            continue;
-        };
-        let Some(full_box) = map_box(det.rect) else {
-            continue;
-        };
-        if parsed.has_unit_suffix {
-            let num_chars = parsed
-                .numeric_text
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .count();
-            let unit_str = parsed.unit_suffix?;
-            let unit_chars = unit_str.chars().filter(|c| !c.is_whitespace()).count();
-            if let Some((nb, ub)) = processing::split_number_unit_by_ink_projection(
-                rgb, full_box, num_chars, unit_chars,
-            ) {
-                return Some((parsed.numeric_text, nb, Some((unit_str, ub))));
+    let (_, best_det, parsed, full_box) = dets
+        .into_iter()
+        .filter_map(|det| {
+            let parsed = numeric::parse_numeric_reading(det.text.trim())?;
+            let full_box = xform.map(det.rect)?;
+            if !overlaps(full_box, rect) {
+                return None;
             }
-            continue;
+            let score = detection_score(&det);
+            Some((score, det, parsed, full_box))
+        })
+        .max_by_key(|(score, ..)| *score)?;
+
+    if parsed.has_unit_suffix {
+        let mapped_det = Detection {
+            rect: full_box,
+            char_boxes: best_det
+                .char_boxes
+                .into_iter()
+                .filter_map(|b| xform.map(b))
+                .collect(),
+            ..best_det
+        };
+        if let (Some(unit_str), Some((nb, ub))) = (
+            parsed.unit_suffix.clone(),
+            split_number_and_unit_geometry(&mapped_det, rgb, &parsed),
+        ) {
+            return Some((parsed.numeric_text, nb, Some((unit_str, ub))));
         }
-        return Some((parsed.numeric_text, full_box, None));
+        return None;
     }
-    None
+    Some((parsed.numeric_text, full_box, None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unqualified_valve_strokes_do_not_trigger_expensive_patch_recognition() {
+        let image = RgbImage::from_pixel(400, 200, image::Rgb([217; 3]));
+        let detections = vec![
+            Detection {
+                text: "LV-302".into(),
+                rect: BoxN {
+                    x: 0.5,
+                    y: 0.3,
+                    w: 0.18,
+                    h: 0.03,
+                },
+                char_boxes: vec![],
+                confidence: 0.99,
+                engine: Engine::Paddle,
+            },
+            Detection {
+                text: "1".into(),
+                rect: BoxN {
+                    x: 0.5,
+                    y: 0.4,
+                    w: 0.05,
+                    h: 0.16,
+                },
+                char_boxes: vec![],
+                confidence: 0.99,
+                engine: Engine::Paddle,
+            },
+        ];
+        let _session = timing::start();
+        let regions = fuse_detections(detections, &image);
+        assert!(!regions.iter().find(|r| r.text == "1").unwrap().remove);
+        assert!(
+            !last_timing_report()
+                .unwrap()
+                .stages
+                .contains_key("windows_inference"),
+            "A valve outline cannot qualify as a readout and must not schedule OCR patches"
+        );
+    }
     #[test]
     fn matching_integer_strokes_near_a_tag_require_a_real_readout_row() {
         let img = RgbImage::from_pixel(400, 200, image::Rgb([217, 217, 217]));
@@ -3451,5 +3666,20 @@ mod tests {
             proxy_clean.dimensions()
         );
         proxy_clean.save(out_dir.join("preview_after.png")).unwrap();
+    }
+
+    #[test]
+    fn stage_label_not_joined_as_tag_and_zero_never_agrees_with_off_or_open() {
+        assert_eq!(normalize_tag("STAGE 1 - PUMP A"), None);
+        assert_eq!(
+            normalize_tag("4103-PT-101 A").as_deref(),
+            Some("4103-PT-101A")
+        );
+        assert_eq!(classify("bar(g)"), Kind::Unit);
+
+        let zero = crate::numeric::parse_numeric_reading("0").unwrap();
+        assert!(!patch_token_agrees(&zero, "OFF", true));
+        assert!(!patch_token_agrees(&zero, "OPEN", true));
+        assert!(patch_token_agrees(&zero, "0.0", true));
     }
 }

@@ -5,6 +5,7 @@ mod cache;
 mod cli;
 mod experion_theme;
 mod export;
+mod hmi_seg;
 mod ingest;
 mod localization;
 mod metrics;
@@ -19,7 +20,23 @@ mod ui_kit;
 mod viewer;
 mod worker;
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    if std::env::args_os().len() > 1 {
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(windows, not(debug_assertions)))]
+    attach_parent_console();
     use clap::Parser;
     let cli = cli::Cli::parse();
     if let Some(directory) = cli.inspect {

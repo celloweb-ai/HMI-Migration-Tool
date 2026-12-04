@@ -55,11 +55,12 @@ impl App {
                     );
                     ui.label(report.path.display().to_string());
                     if !report.filters_applied.is_empty() {
+                        let translated: Vec<_> = report.filters_applied.iter().map(tr).collect();
                         ui.label(
                             RichText::new(format!(
                                 "{}: {}",
                                 tr("Filtros aplicados"),
-                                report.filters_applied.join(" · ")
+                                translated.join(" · ")
                             ))
                             .small()
                             .color(palette().muted),
@@ -98,7 +99,11 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             stat(ui, tr("TELAS SELECIONADAS"), &n.to_string());
             stat(ui, tr("RESOLUÇÃO"), &format!("{} × {}", size.0, size.1));
-            stat(ui, tr("COR DE FUNDO"), &bg_name(self.settings.background));
+            stat(
+                ui,
+                tr("COR DE FUNDO"),
+                &tr(bg_name(self.settings.background)),
+            );
             stat(ui, tr("FORMATO"), &tr(self.settings.output_format.name()));
         });
         ui.add_space(12.);
@@ -122,35 +127,9 @@ impl App {
                 "Exporte em JPG compacto (<= 2 MB) e/ou PNG sem perdas (alta nitidez para textos e linhas).",
             );
         });
-        let before_fmt = self.settings.output_format;
-        ui.horizontal_wrapped(|ui| {
-            for (format, label, tip) in [
-                (
-                    OutputFormat::Jpeg,
-                    "JPG compacto",
-                    "Menor tamanho em disco (qualidade 92–95%, limite de 2 MB por imagem)",
-                ),
-                (
-                    OutputFormat::Png,
-                    "PNG sem perdas",
-                    "Máxima nitidez sem artefatos de compressão (sem limite de 2 MB)",
-                ),
-                (
-                    OutputFormat::Both,
-                    "JPG + PNG sem perdas",
-                    "Gera as duas versões de cada tela no mesmo pacote ZIP",
-                ),
-            ] {
-                ui.selectable_value(&mut self.settings.output_format, format, tr(label))
-                    .on_hover_text(tr(tip));
-            }
-        });
-        if self.settings.output_format != before_fmt {
-            self.dirty = true;
-            self.report = None;
-        }
+        self.output_format_selector(ui, false);
         ui.add_space(12.);
-        let blocked_pages = export::validate_for_export(&self.selected());
+        let blocked_pages = self.blocked_pages_cached().to_vec();
         if !blocked_pages.is_empty() {
             egui::Frame::new()
                 .fill(palette().panel)
@@ -229,7 +208,7 @@ impl App {
                     );
                 }
                 ui.label(
-                    RichText::new("manifest.json + LEIA-ME.txt")
+                    RichText::new(tr("manifest.json + LEIA-ME.txt"))
                         .monospace()
                         .small(),
                 );
@@ -248,9 +227,26 @@ impl App {
                     .small()
                     .color(palette().muted),
                 );
+                let target_size = self.settings.size();
+                let upscaled_hint = self.pixels.as_ref().is_some_and(|px| {
+                    let (_, _, cw, ch) = self
+                        .focus
+                        .and_then(|i| self.pages.get(i))
+                        .map(|p| p.crop.to_pixel_rect(px.width(), px.height()))
+                        .unwrap_or((0, 0, px.width(), px.height()));
+                    target_size.0 > cw || target_size.1 > ch
+                });
+                let esrgan_hint = matches!(
+                    self.settings.super_res,
+                    crate::model::SuperResMode::ForceOn
+                ) && crate::ocr::models_dir()
+                    .is_some_and(|d| d.join("realesrgan_x4.onnx").is_file());
                 let active_filters = self
                     .settings
-                    .applied_filters_summary(true, false)
+                    .applied_filters_summary(upscaled_hint, esrgan_hint)
+                    .into_iter()
+                    .map(tr)
+                    .collect::<Vec<_>>()
                     .join(" · ");
                 ui.add_space(4.);
                 ui.label(
@@ -289,6 +285,47 @@ impl App {
         }
     }
 
+    pub(super) fn output_format_selector(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let before = self.settings.clone();
+        let options = [
+            (
+                OutputFormat::Jpeg,
+                "JPG compacto",
+                "Menor tamanho em disco (qualidade 92–95%, limite de 2 MB por imagem)",
+            ),
+            (
+                OutputFormat::Png,
+                "PNG sem perdas",
+                "Máxima nitidez sem artefatos de compressão (sem limite de 2 MB)",
+            ),
+            (
+                OutputFormat::Both,
+                "JPG + PNG sem perdas",
+                "Gera as duas versões de cada tela no mesmo pacote ZIP",
+            ),
+        ];
+        if compact {
+            egui::ComboBox::from_id_salt("output_format")
+                .selected_text(tr(self.settings.output_format.name()))
+                .show_ui(ui, |ui| {
+                    for (format, label, _) in options {
+                        ui.selectable_value(&mut self.settings.output_format, format, tr(label));
+                    }
+                });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for (format, label, tip) in options {
+                    ui.selectable_value(&mut self.settings.output_format, format, tr(label))
+                        .on_hover_text(tr(tip));
+                }
+            });
+        }
+        if self.settings.output_format != before.output_format {
+            self.snapshot_settings_discrete(&before);
+            self.report = None;
+        }
+    }
+
     pub(super) fn export_controls(&mut self, ui: &mut egui::Ui) {
         Self::section_card(ui, "Saída", |ui| {
             ui.horizontal(|ui| {
@@ -303,31 +340,16 @@ impl App {
                 ui.label(tr("Formato das imagens"));
                 ui_kit::help_tip(ui, "Escolha JPG compacto, PNG sem perdas ou ambos");
             });
-            let before_fmt = self.settings.output_format;
-            egui::ComboBox::from_id_salt("output_format")
-                .selected_text(tr(self.settings.output_format.name()))
-                .show_ui(ui, |ui| {
-                    for (format, label) in [
-                        (OutputFormat::Jpeg, "JPG compacto"),
-                        (OutputFormat::Png, "PNG sem perdas"),
-                        (OutputFormat::Both, "JPG + PNG sem perdas"),
-                    ] {
-                        ui.selectable_value(&mut self.settings.output_format, format, tr(label));
-                    }
-                });
-            if self.settings.output_format != before_fmt {
-                self.dirty = true;
-                self.report = None;
-            }
+            self.output_format_selector(ui, true);
             ui.horizontal(|ui| {
-                let before_quality = self.settings.quality;
+                let before_settings = self.settings.clone();
                 ui.add_enabled(
                     self.settings.output_format.jpeg(),
                     egui::Slider::new(&mut self.settings.quality, 92..=95)
                         .text(tr("Qualidade JPG")),
                 );
-                if self.settings.quality != before_quality {
-                    self.dirty = true;
+                if self.settings.quality != before_settings.quality {
+                    self.snapshot_settings_coalesced(&before_settings);
                     self.report = None;
                 }
                 ui_kit::help_tip(ui, "Qualidade alvo entre 92 e 95 para saída JPG");
@@ -364,11 +386,15 @@ impl App {
             });
             let mut changed = false;
             if let Some(selected) = choose {
-                for page in &mut self.pages {
-                    changed |= page.selected != selected;
-                    page.selected = selected;
+                if self.pages.iter().any(|p| p.selected != selected) {
+                    self.snapshot();
+                    for page in &mut self.pages {
+                        page.selected = selected;
+                    }
+                    changed = true;
                 }
             }
+            let mut toggled_idx = None;
             egui::CollapsingHeader::new(tr("Telas incluídas no lote"))
                 .default_open(self.pages.len() <= 6)
                 .show(ui, |ui| {
@@ -376,19 +402,26 @@ impl App {
                         .id_salt("export-pages")
                         .max_height(145.)
                         .show(ui, |ui| {
-                            for page in &mut self.pages {
+                            for (idx, page) in self.pages.iter().enumerate() {
                                 let badge = if page.analyzed { "●" } else { "○" };
-                                changed |= ui
-                                    .checkbox(
-                                        &mut page.selected,
-                                        format!("{badge}  {}", tr(&page.label)),
-                                    )
-                                    .changed();
+                                let mut sel = page.selected;
+                                if ui
+                                    .checkbox(&mut sel, format!("{badge}  {}", tr(&page.label)))
+                                    .changed()
+                                {
+                                    toggled_idx = Some((idx, sel));
+                                }
                             }
                         });
                 });
+            if let Some((idx, sel)) = toggled_idx {
+                self.snapshot();
+                self.pages[idx].selected = sel;
+                changed = true;
+            }
             if changed {
                 self.range = range_text(&self.pages);
+                self.bump_content();
                 self.dirty = true;
                 self.report = None;
             }
@@ -408,7 +441,7 @@ impl App {
                 "Inclui planilha .xlsx estruturada com tags originais e resumo por tela",
             );
             if self.settings != before_lists {
-                self.dirty = true;
+                self.snapshot_settings_discrete(&before_lists);
                 self.report = None;
             }
         });

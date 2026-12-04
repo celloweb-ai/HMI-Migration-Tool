@@ -23,16 +23,32 @@ pub enum Task {
     LoadZoom(usize, Source),
     SearchText(Vec<Page>, String, u64),
     Preview(Box<Page>, Settings, u64, bool),
+    RecognizeManualPatch {
+        page_id: usize,
+        source: Source,
+        region_idx: usize,
+        rect: BoxN,
+    },
     Analyze(Vec<Page>),
     AutoCrop(Vec<Page>),
     Export(Vec<Page>, Settings, PathBuf),
+    ReleaseDocuments,
 }
+pub type ManualPatchResult = Option<(String, BoxN, Option<(String, BoxN)>)>;
+
 pub enum Message {
     Imported(Vec<Page>, Vec<String>),
     Thumbnail(usize, Source, Result<DynamicImage, String>),
     ZoomLoaded(usize, Source, Result<DynamicImage, String>),
     SearchResults(String, Vec<usize>, u64),
     Preview(u64, Result<PreviewImages, String>),
+    ManualPatchRecognized {
+        page_id: usize,
+        source: Source,
+        region_idx: usize,
+        rect: BoxN,
+        result: ManualPatchResult,
+    },
     Updated(Box<Page>),
     Progress(usize, usize, String),
     Finished,
@@ -87,13 +103,22 @@ pub(crate) fn render_preview(
     let (x, y, w, h) = processed.trim;
     let comparison = image::imageops::crop_imm(&comparison, x, y, w, h).to_image();
     let mut clean = processed.image;
-    let bg = settings
-        .background
-        .unwrap_or_else(|| processing::dominant(&clean));
+    let bg = if settings.experion_monochrome {
+        processing::dominant(&clean)
+    } else {
+        settings
+            .background
+            .unwrap_or_else(|| processing::dominant(&clean))
+    };
     // This preview keeps source pixels; selecting a larger export size does not resize it.
     // Automatic post-upscale sharpening belongs to the actual export resize only.
     let report = processing::apply_post_filters_proxy(&mut clean, bg, settings, false);
-    let qa = crate::experion_theme::run_qa_gate(&clean, clean.dimensions(), processed.title_height);
+    let qa = crate::experion_theme::run_qa_gate_for_page(
+        &clean,
+        &page,
+        clean.dimensions(),
+        processed.title_height,
+    );
     Ok(PreviewImages {
         warning: page.warnings.join(" · "),
         analyzed_page: needs_ocr.then(|| Box::new(page)),
@@ -129,14 +154,41 @@ fn render_cached_preview(
     }
     Ok(result)
 }
+pub(crate) fn compute_auto_crop(source: &Source, img: &DynamicImage) -> BoxN {
+    let raster_box = processing::auto_crop(img);
+    let pdf_box = ingest::largest_pdf_image_crop(source)
+        .ok()
+        .flatten()
+        .map(|b| processing::trim_margin(img, b));
+    match (pdf_box, raster_box) {
+        (Some(pb), rb) if rb != BoxN::default() => {
+            let ix0 = pb.x.max(rb.x);
+            let iy0 = pb.y.max(rb.y);
+            let ix1 = (pb.x + pb.w).min(rb.x + rb.w);
+            let iy1 = (pb.y + pb.h).min(rb.y + rb.h);
+            let inter = (ix1 - ix0).max(0.) * (iy1 - iy0).max(0.);
+            if rb.w * rb.h > pb.w * pb.h && inter >= pb.w * pb.h * 0.70 {
+                rb
+            } else {
+                pb
+            }
+        }
+        (Some(pb), _) => pb,
+        (None, rb) => rb,
+    }
+}
+
 pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Receiver<Message>) {
     let (tx, rx) = mpsc::channel();
     let (out, input) = mpsc::channel();
     std::thread::spawn(move || {
         let mut thumbnails = ThumbnailCache::local();
         type TextKey = (PathBuf, u64, Option<std::time::SystemTime>);
+        const TEXT_CACHE_CAP: usize = 16;
         let mut pdf_text_cache: HashMap<TextKey, Vec<String>> = HashMap::new();
+        let mut pdf_text_order: VecDeque<TextKey> = VecDeque::new();
         let mut docx_text_cache: HashMap<TextKey, HashMap<String, String>> = HashMap::new();
+        let mut docx_text_order: VecDeque<TextKey> = VecDeque::new();
         let mut preview_analysis: AnalysisCache = None;
         let mut original_preview: Option<(
             Source,
@@ -185,6 +237,9 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                     let mut pages = vec![];
                     let mut errors = vec![];
                     for path in paths {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
                         match ingest::import(&path, start + pages.len()) {
                             Ok(p) => pages.extend(p),
                             Err(e) => errors.push(format!("{}: {e:#}", path.display())),
@@ -218,20 +273,29 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                                             let key =
                                                 (path.clone(), meta.len(), meta.modified().ok());
                                             if !pdf_text_cache.contains_key(&key) {
-                                                if pdf_text_cache.len() >= 8 {
-                                                    pdf_text_cache.clear();
-                                                }
                                                 if let Ok(texts) =
                                                     ingest::extract_pdf_page_texts(path)
                                                 {
-                                                    pdf_text_cache.insert(key.clone(), texts);
+                                                    if pdf_text_cache.len() >= TEXT_CACHE_CAP {
+                                                        if let Some(evict) =
+                                                            pdf_text_order.pop_front()
+                                                        {
+                                                            pdf_text_cache.remove(&evict);
+                                                        }
+                                                    }
+                                                    let lowered: Vec<String> = texts
+                                                        .into_iter()
+                                                        .map(|t| t.to_lowercase())
+                                                        .collect();
+                                                    pdf_text_order.push_back(key.clone());
+                                                    pdf_text_cache.insert(key.clone(), lowered);
                                                 }
                                             }
                                             if let Some(text) = pdf_text_cache
                                                 .get(&key)
                                                 .and_then(|texts| texts.get(*idx as usize))
                                             {
-                                                hit = text.to_lowercase().contains(&needle);
+                                                hit = text.contains(&needle);
                                             }
                                         }
                                     }
@@ -240,20 +304,29 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                                             let key =
                                                 (path.clone(), meta.len(), meta.modified().ok());
                                             if !docx_text_cache.contains_key(&key) {
-                                                if docx_text_cache.len() >= 8 {
-                                                    docx_text_cache.clear();
-                                                }
                                                 if let Ok(map) =
                                                     ingest::extract_docx_figure_texts(path)
                                                 {
-                                                    docx_text_cache.insert(key.clone(), map);
+                                                    if docx_text_cache.len() >= TEXT_CACHE_CAP {
+                                                        if let Some(evict) =
+                                                            docx_text_order.pop_front()
+                                                        {
+                                                            docx_text_cache.remove(&evict);
+                                                        }
+                                                    }
+                                                    let lowered: HashMap<String, String> = map
+                                                        .into_iter()
+                                                        .map(|(k, v)| (k, v.to_lowercase()))
+                                                        .collect();
+                                                    docx_text_order.push_back(key.clone());
+                                                    docx_text_cache.insert(key.clone(), lowered);
                                                 }
                                             }
                                             if let Some(text) = docx_text_cache
                                                 .get(&key)
                                                 .and_then(|map| map.get(member))
                                             {
-                                                hit = text.to_lowercase().contains(&needle);
+                                                hit = text.contains(&needle);
                                             }
                                         }
                                     }
@@ -300,6 +373,37 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                     })();
                     send(Message::Preview(rev, result.map_err(|e| format!("{e:#}"))));
                 }
+                Task::RecognizeManualPatch {
+                    page_id,
+                    source,
+                    region_idx,
+                    rect,
+                } => {
+                    let result = (|| -> ManualPatchResult {
+                        let metadata = source.path().metadata().ok()?;
+                        let modified = metadata.modified().ok();
+                        let original = if let Some((_, _, _, image)) =
+                            original_preview.as_ref().filter(|(s, length, time, _)| {
+                                s == &source && *length == metadata.len() && *time == modified
+                            }) {
+                            image.clone()
+                        } else {
+                            let image = ingest::load(&source, 4096).ok()?;
+                            preview_analysis = None;
+                            original_preview =
+                                Some((source.clone(), metadata.len(), modified, image.clone()));
+                            image
+                        };
+                        ocr::recognize_manual_value_patch(&original.to_rgb8(), rect)
+                    })();
+                    send(Message::ManualPatchRecognized {
+                        page_id,
+                        source,
+                        region_idx,
+                        rect,
+                        result,
+                    });
+                }
                 Task::Analyze(pages) => {
                     let total = pages.len();
                     for (i, mut p) in pages.into_iter().enumerate() {
@@ -332,35 +436,20 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                         ));
                         match ingest::load(&p.source, 1600) {
                             Ok(img) => {
-                                let raster_box = processing::auto_crop(&img);
-                                let pdf_box = ingest::largest_pdf_image_crop(&p.source)
-                                    .ok()
-                                    .flatten()
-                                    .map(|b| processing::trim_margin(&img, b));
-                                let b = match (pdf_box, raster_box) {
-                                    (Some(pb), rb) if rb != BoxN::default() => {
-                                        let ix0 = pb.x.max(rb.x);
-                                        let iy0 = pb.y.max(rb.y);
-                                        let ix1 = (pb.x + pb.w).min(rb.x + rb.w);
-                                        let iy1 = (pb.y + pb.h).min(rb.y + rb.h);
-                                        let inter = (ix1 - ix0).max(0.) * (iy1 - iy0).max(0.);
-                                        if rb.w * rb.h > pb.w * pb.h && inter >= pb.w * pb.h * 0.70
-                                        {
-                                            rb
-                                        } else {
-                                            pb
-                                        }
-                                    }
-                                    (Some(pb), _) => pb,
-                                    (None, rb) => rb,
-                                };
+                                let b = compute_auto_crop(&p.source, &img);
                                 p.set_crop(b);
+                                let low_conf =
+                                    "Moldura não identificada com confiança. Ajuste o recorte manualmente.";
                                 if b == BoxN::default() {
-                                    p.warnings.push("Moldura não identificada com confiança. Ajuste o recorte manualmente.".into());
+                                    if !p.warnings.iter().any(|w| w == low_conf) {
+                                        p.warnings.push(low_conf.into());
+                                    }
+                                } else {
+                                    p.warnings.retain(|w| w != low_conf);
                                 }
                                 send(Message::Updated(Box::new(p)));
                             }
-                            Err(e) => send(Message::Error(format!("{e:#}"))),
+                            Err(e) => send(Message::Error(format!("{}: {e:#}", p.label))),
                         }
                     }
                     send(Message::Finished);
@@ -371,6 +460,15 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                             send(Message::Progress(i, n, s))
                         });
                     send(Message::Exported(result.map_err(|e| format!("{e:#}"))));
+                }
+                Task::ReleaseDocuments => {
+                    pdf_text_cache.clear();
+                    pdf_text_order.clear();
+                    docx_text_cache.clear();
+                    docx_text_order.clear();
+                    original_preview = None;
+                    preview_analysis = None;
+                    ingest::release_thread_documents();
                 }
             }
         }
@@ -394,6 +492,10 @@ impl Scheduler {
             Task::Thumbnails(visible, prefetch) => {
                 self.visible = visible.into();
                 self.prefetch = prefetch.into();
+            }
+            Task::SearchText(..) => {
+                self.jobs.retain(|t| !matches!(t, Task::SearchText(..)));
+                self.jobs.push_back(task);
             }
             task => self.jobs.push_back(task),
         }
@@ -421,6 +523,13 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn heuristic_settings() -> Settings {
+        Settings {
+            onnx_seg_mode: crate::model::OnnxSegMode::Off,
+            ..Settings::default()
+        }
+    }
+
     #[test]
     fn filter_changes_reuse_pending_ocr_but_crop_changes_do_not() {
         let input = page(0);
@@ -430,7 +539,7 @@ mod tests {
         let result = render_cached_preview(
             &input,
             DynamicImage::new_rgb8(32, 32),
-            &Settings::default(),
+            &heuristic_settings(),
             false,
             &mut analysis,
         )
@@ -442,7 +551,7 @@ mod tests {
             render_cached_preview(
                 &crop_changed,
                 DynamicImage::new_rgb8(32, 32),
-                &Settings::default(),
+                &heuristic_settings(),
                 false,
                 &mut analysis
             )
@@ -598,7 +707,7 @@ mod tests {
             remove_colored_borders: false,
             clean_experion_controls: false,
             resolution: 0,
-            ..Settings::default()
+            ..heuristic_settings()
         };
         let removed = render_preview(&page, original.clone(), &settings, false).unwrap();
         let preserved = render_preview(
@@ -634,7 +743,7 @@ mod tests {
         queue.enqueue(Task::Thumbnails(vec![page(100)], vec![page(99), page(101)]));
         queue.enqueue(Task::Preview(
             Box::new(page(200)),
-            Settings::default(),
+            heuristic_settings(),
             1,
             true,
         ));

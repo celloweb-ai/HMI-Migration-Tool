@@ -224,6 +224,9 @@ impl App {
     }
 
     pub(super) fn expanded_image(&mut self, ctx: &egui::Context) {
+        if self.confirm_close || self.show_about || self.show_help {
+            return;
+        }
         let Some(normalized) = self.expanded else {
             return;
         };
@@ -232,6 +235,7 @@ impl App {
         } else {
             self.original.clone()
         }) else {
+            self.expanded = None;
             return;
         };
         egui::Modal::new(egui::Id::new("expanded-image")).show(ctx, |ui| {
@@ -270,9 +274,6 @@ impl App {
                 self.original_interaction(ui, &image, self.step == 2);
             }
         });
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.expanded = None;
-        }
     }
 
     pub(super) fn original_interaction(
@@ -281,24 +282,14 @@ impl App {
         image: &crate::viewer::ImageView,
         review: bool,
     ) {
-        self.original_interaction_in(ui, image, review, BoxN::default());
-    }
-
-    pub(super) fn original_interaction_in(
-        &mut self,
-        ui: &egui::Ui,
-        image: &crate::viewer::ImageView,
-        review: bool,
-        frame: BoxN,
-    ) {
         let (rect, response) = (image.rect, &image.response);
         let Some(i) = self.focus else {
             return;
         };
-        let page = self.pages[i].clone();
+        let page_crop = self.pages[i].crop;
         let painter = ui.painter().with_clip_rect(image.clip.intersect(rect));
-        let crop = box_rect(page.crop.local(frame), rect);
-        if page.crop != BoxN::default() && frame == BoxN::default() {
+        let crop = box_rect(page_crop, rect);
+        if page_crop != BoxN::default() {
             let scrim = Color32::from_black_alpha(105);
             let clipped_crop = crop.intersect(rect);
             if clipped_crop.top() > rect.top() {
@@ -342,7 +333,7 @@ impl App {
             Stroke::new(1.5_f32, palette().accent),
             StrokeKind::Inside,
         );
-        if page.crop != BoxN::default() && frame == BoxN::default() {
+        if page_crop != BoxN::default() {
             let bracket = 12.0_f32.min(crop.width() * 0.25).min(crop.height() * 0.25);
             let stroke = Stroke::new(3.0_f32, palette().accent);
             if bracket > 2. {
@@ -363,17 +354,14 @@ impl App {
             .filter(|p| image.clip.contains(*p) && rect.contains(*p))
             .map(|position| {
                 (
-                    frame.x
-                        + ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.)
-                            * frame.w,
-                    frame.y
-                        + ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.)
-                            * frame.h,
+                    ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.),
+                    ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.),
                 )
             });
         let hovered_region = if self.show_boxes {
             hover_norm.and_then(|(x, y)| {
-                page.regions
+                self.pages[i]
+                    .regions
                     .iter()
                     .enumerate()
                     .filter(|(_, r)| {
@@ -389,7 +377,7 @@ impl App {
             None
         };
         if self.show_boxes {
-            for (j, region) in page.regions.iter().enumerate() {
+            for (j, region) in self.pages[i].regions.iter().enumerate() {
                 if !review && !matches!(region.kind, Kind::Value | Kind::Protect) {
                     continue;
                 }
@@ -398,7 +386,7 @@ impl App {
                 } else {
                     kind_color(region.kind)
                 };
-                let bounds = box_rect(region.rect.local(frame), rect);
+                let bounds = box_rect(region.rect, rect);
                 if bounds.intersects(rect) {
                     let is_selected = self.selected_region == Some(j);
                     let is_hovered = hovered_region == Some(j);
@@ -424,7 +412,7 @@ impl App {
             }
         }
         if let Some(hl) = self.highlighted_bbox {
-            let bounds = box_rect(hl.local(frame), rect);
+            let bounds = box_rect(hl, rect);
             if bounds.intersects(rect) {
                 let expanded = bounds.expand(3.);
                 painter.rect_stroke(
@@ -441,7 +429,7 @@ impl App {
                 );
             }
         }
-        let cropping_mode = !review && self.draw.is_none() && frame == BoxN::default();
+        let cropping_mode = !review && self.draw.is_none();
         let handles = crop_handles(crop);
         let hovered_handle = if cropping_mode && !self.busy {
             response
@@ -490,7 +478,9 @@ impl App {
         }
         if let Some(j) = hovered_region {
             if !image.panning && self.drag.is_none() && self.crop_drag.is_none() {
-                let region = &page.regions[j];
+                let region = self.pages[i].regions[j].clone();
+                let remove_status = self.settings.remove_dynamic_status;
+                let remove_units = self.settings.remove_units;
                 response.clone().on_hover_ui(|ui| {
                     ui.label(RichText::new(tr(region.kind.name())).strong());
                     if !region.text.is_empty() {
@@ -514,14 +504,14 @@ impl App {
                             },
                         ));
                     } else if region.kind == Kind::Status {
-                        let status = if region.remove && self.settings.remove_dynamic_status {
+                        let status = if region.remove && remove_status {
                             "Status dinâmico (removido)"
                         } else {
                             "Status preservado"
                         };
                         ui.label(RichText::new(tr(status)).small().color(palette().muted));
                     } else if region.kind == Kind::Unit {
-                        let status = if self.settings.remove_units {
+                        let status = if remove_units {
                             "Unidade (removida)"
                         } else {
                             "Unidade (preservada)"
@@ -547,7 +537,7 @@ impl App {
                     if let Some((h, _, _)) =
                         handles.iter().find(|(_, hp, _)| pos.distance(*hp) <= 10.0)
                     {
-                        self.crop_drag = Some((*h, page.crop));
+                        self.crop_drag = Some((*h, page_crop));
                         self.drag = None;
                     } else {
                         self.drag = Some(pos);
@@ -559,16 +549,18 @@ impl App {
                 }
             }
         }
-        if self.crop_drag.is_some()
-            && !response.dragged()
+        let pointer_released = !response.dragged()
             && !response.drag_stopped()
-            && !ui.input(|input| input.pointer.primary_down())
-        {
+            && !ui.input(|input| input.pointer.primary_down());
+        if self.crop_drag.is_some() && pointer_released {
             // The drag ended without a release event reaching us (window focus loss, etc.):
             // restore the crop so the canvas never stays frozen in drag mode.
             if let Some((_, init)) = self.crop_drag.take() {
                 self.pages[i].crop = init;
             }
+        }
+        if self.drag.is_some() && pointer_released {
+            self.drag = None;
         }
         if let Some((handle, init)) = self.crop_drag {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -612,7 +604,9 @@ impl App {
         }
         if let (Some(start), Some(end)) = (self.drag, response.interact_pointer_pos()) {
             if response.dragged() && !self.busy {
-                let preview = Rect::from_two_pos(start, end).intersect(rect);
+                let preview = Rect::from_two_pos(start, end)
+                    .intersect(rect)
+                    .intersect(image.clip);
                 let accent = palette().accent;
                 painter.rect_filled(
                     preview,
@@ -654,10 +648,15 @@ impl App {
                     if cropping && self.lock_aspect {
                         if let Some(original) = self.original.as_ref() {
                             let size = original.size_vec2();
-                            b.h = b.w * size.x / size.y.max(1.) * 9. / 16.;
-                            if b.y + b.h > 1. {
-                                b.h = 1. - b.y;
-                                b.w = b.h * size.y / size.x.max(1.) * 16. / 9.;
+                            let ratio = (size.x / size.y.max(1.)) * 9. / 16.;
+                            if ratio > 0.0 {
+                                b.w = b.w.min((1. - b.x).max(0.001));
+                                b.h = b.w * ratio;
+                                if b.y + b.h > 1. {
+                                    b.h = (1. - b.y).max(0.001);
+                                    b.w = (b.h / ratio).min((1. - b.x).max(0.001));
+                                    b.h = b.w * ratio;
+                                }
                             }
                         }
                     }
@@ -670,7 +669,7 @@ impl App {
                             self.invalidate();
                         } else if let Some(kind) = self.draw {
                             self.snapshot();
-                            let global_rect = b.global(frame);
+                            let global_rect = b;
                             if kind == Kind::Value {
                                 let matched =
                                     self.pages[i].match_manual_value_area(global_rect, true);
@@ -686,6 +685,8 @@ impl App {
                                         })
                                         .or_else(|| self.pages[i].regions.len().checked_sub(1));
                                     self.scroll_to_region_editor = true;
+                                    self.highlighted_bbox = Some(global_rect);
+                                    self.invalidate();
                                     self.set_notice(
                                         tr(format!(
                                             "Área resolvida em {} valor(es) numérico(s) do OCR.",
@@ -694,141 +695,41 @@ impl App {
                                         NoticeKind::Success,
                                     );
                                 } else {
-                                    let existing_idx = self.pages[i].regions.iter().position(|r| {
-                                        crate::numeric::parse_numeric_reading(&r.text).is_some()
-                                            && (global_rect.contains_center(r.rect)
-                                                || r.rect.contains_center(global_rect)
-                                                || global_rect.iou(r.rect) >= 0.35)
-                                    });
-                                    let promoted = if let Some(idx) = existing_idx {
-                                        let r = &self.pages[i].regions[idx];
-                                        let parsed =
-                                            crate::numeric::parse_numeric_reading(&r.text).unwrap();
-                                        if parsed.has_unit_suffix {
-                                            if let (Some(pixels), Some(unit_str)) =
-                                                (&self.pixels, parsed.unit_suffix.clone())
-                                            {
-                                                let num_c = parsed
-                                                    .numeric_text
-                                                    .chars()
-                                                    .filter(|c| !c.is_whitespace())
-                                                    .count();
-                                                let unit_c = unit_str
-                                                    .chars()
-                                                    .filter(|c| !c.is_whitespace())
-                                                    .count();
-                                                if let Some((nb, ub)) =
-                                                    crate::processing::split_number_unit_by_ink_projection(
-                                                        pixels, r.rect, num_c, unit_c,
-                                                    )
-                                                {
-                                                    let reg = &mut self.pages[i].regions[idx];
-                                                    reg.kind = Kind::Value;
-                                                    reg.text = parsed.numeric_text;
-                                                    reg.rect = nb;
-                                                    reg.number_bbox = Some(nb);
-                                                    reg.numeric_only = true;
-                                                    reg.remove = true;
-                                                    reg.manual = true;
-                                                    self.pages[i].regions.push(Region {
-                                                        manual: true,
-                                                        remove: false,
-                                                        numeric_only: false,
-                                                        number_bbox: None,
-                                                        confidence: None,
-                                                        engines_agreed: false,
-                                                        text: unit_str,
-                                                        rect: ub,
-                                                        kind: Kind::Unit,
-                                                    });
-                                                    self.selected_region = Some(idx);
-                                                    self.scroll_to_region_editor = true;
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            } else {
-                                                false
-                                            }
+                                    let existing =
+                                        self.pages[i].regions.iter().enumerate().find_map(
+                                            |(idx, r)| {
+                                                let parsed =
+                                                    crate::numeric::parse_numeric_reading(&r.text)?;
+                                                (global_rect.contains_center(r.rect)
+                                                    || r.rect.contains_center(global_rect)
+                                                    || global_rect.iou(r.rect) >= 0.35)
+                                                    .then_some((idx, r.rect, parsed))
+                                            },
+                                        );
+                                    if let Some((idx, reg_rect, parsed)) = existing {
+                                        if self.promote_existing_numeric_region(
+                                            i, idx, reg_rect, parsed,
+                                        ) {
+                                            self.set_notice(
+                                                tr("Região confirmada como valor numérico para remoção."),
+                                                NoticeKind::Success,
+                                            );
+                                            self.invalidate();
                                         } else {
-                                            let reg = &mut self.pages[i].regions[idx];
-                                            let rect = reg.rect;
-                                            reg.kind = Kind::Value;
-                                            reg.text = parsed.numeric_text;
-                                            reg.number_bbox = Some(rect);
-                                            reg.numeric_only = true;
-                                            reg.remove = true;
-                                            reg.manual = true;
-                                            self.selected_region = Some(idx);
+                                            let new_idx =
+                                                self.enqueue_manual_value_patch(i, global_rect);
+                                            self.selected_region = Some(new_idx);
                                             self.scroll_to_region_editor = true;
-                                            true
+                                            self.highlighted_bbox = Some(global_rect);
+                                            self.invalidate();
                                         }
                                     } else {
-                                        false
-                                    };
-                                    if promoted {
-                                        self.set_notice(
-                                            tr("Região confirmada como valor numérico para remoção."),
-                                            NoticeKind::Success,
-                                        );
-                                    } else if let Some((num_txt, nb, opt_unit)) =
-                                        self.pixels.as_ref().and_then(|px| {
-                                            crate::ocr::recognize_manual_value_patch(
-                                                px,
-                                                global_rect,
-                                            )
-                                        })
-                                    {
-                                        self.pages[i].regions.push(Region {
-                                            manual: true,
-                                            remove: true,
-                                            numeric_only: true,
-                                            number_bbox: Some(nb),
-                                            confidence: None,
-                                            engines_agreed: false,
-                                            text: num_txt,
-                                            rect: nb,
-                                            kind: Kind::Value,
-                                        });
-                                        let new_idx = self.pages[i].regions.len() - 1;
-                                        if let Some((unit_txt, ub)) = opt_unit {
-                                            self.pages[i].regions.push(Region {
-                                                manual: true,
-                                                remove: false,
-                                                numeric_only: false,
-                                                number_bbox: None,
-                                                confidence: None,
-                                                engines_agreed: false,
-                                                text: unit_txt,
-                                                rect: ub,
-                                                kind: Kind::Unit,
-                                            });
-                                        }
+                                        let new_idx =
+                                            self.enqueue_manual_value_patch(i, global_rect);
                                         self.selected_region = Some(new_idx);
                                         self.scroll_to_region_editor = true;
-                                        self.set_notice(
-                                            tr("Área confirmada por OCR local e marcada para remoção."),
-                                            NoticeKind::Success,
-                                        );
-                                    } else {
-                                        self.pages[i].regions.push(Region {
-                                            manual: true,
-                                            remove: true,
-                                            numeric_only: false,
-                                            number_bbox: None,
-                                            confidence: None,
-                                            engines_agreed: false,
-                                            text: String::new(),
-                                            rect: global_rect,
-                                            kind: Kind::Value,
-                                        });
-                                        self.selected_region =
-                                            Some(self.pages[i].regions.len() - 1);
-                                        self.scroll_to_region_editor = true;
-                                        self.set_notice(
-                                            tr("Área manual sem confirmação numérica: execute o OCR ou informe o número no editor."),
-                                            NoticeKind::Warning,
-                                        );
+                                        self.highlighted_bbox = Some(global_rect);
+                                        self.invalidate();
                                     }
                                 }
                             } else {
@@ -850,9 +751,9 @@ impl App {
                                     kind,
                                 });
                                 self.selected_region = Some(self.pages[i].regions.len() - 1);
+                                self.highlighted_bbox = Some(global_rect);
+                                self.invalidate();
                             }
-                            self.highlighted_bbox = Some(global_rect);
-                            self.invalidate();
                         }
                     }
                 }
@@ -863,10 +764,8 @@ impl App {
                 .interact_pointer_pos()
                 .filter(|p| image.clip.contains(*p))
             {
-                let x = frame.x
-                    + ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.) * frame.w;
-                let y = frame.y
-                    + ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.) * frame.h;
+                let x = ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
+                let y = ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
                 if self.eyedropper {
                     if let Some(pixels) = self
                         .pixels
@@ -890,7 +789,7 @@ impl App {
                         self.invalidate();
                     }
                 } else if self.show_boxes {
-                    self.selected_region = page
+                    self.selected_region = self.pages[i]
                         .regions
                         .iter()
                         .enumerate()
@@ -904,7 +803,7 @@ impl App {
                         .map(|(j, _)| j);
                     self.highlighted_bbox = self
                         .selected_region
-                        .and_then(|j| page.regions.get(j).map(|r| r.rect));
+                        .and_then(|j| self.pages[i].regions.get(j).map(|r| r.rect));
                     if self.selected_region.is_some() {
                         self.scroll_to_region_editor = true;
                     }
@@ -992,65 +891,58 @@ fn apply_crop_handle(
         }
         _ => {}
     }
-    if lock_aspect
-        && matches!(
-            handle,
-            CropHandle::N | CropHandle::S | CropHandle::E | CropHandle::W
-        )
-    {
-        // Edge handles keep 16:9 too: the perpendicular axis follows, centred on the box.
+    if lock_aspect {
+        // h = w * ratio in normalised units; keep both axes inside the page at the same time.
         let ratio = (img_aspect * 9. / 16.).max(0.0001);
-        if matches!(handle, CropHandle::E | CropHandle::W) {
-            let h = ((x1 - x0) * ratio).clamp(min_span, 1.);
-            let cy = (y0 + y1) * 0.5;
-            y0 = (cy - h * 0.5).clamp(0., 1. - h);
-            y1 = y0 + h;
-        } else {
-            let w = ((y1 - y0) / ratio).clamp(min_span, 1.);
-            let cx = (x0 + x1) * 0.5;
-            x0 = (cx - w * 0.5).clamp(0., 1. - w);
-            x1 = x0 + w;
-        }
-    }
-    if lock_aspect
-        && matches!(
-            handle,
-            CropHandle::Nw | CropHandle::Ne | CropHandle::Sw | CropHandle::Se
-        )
-    {
-        let mut w = (x1 - x0).max(min_span);
-        let mut h = w * img_aspect * 9. / 16.;
-        if matches!(handle, CropHandle::Nw | CropHandle::Ne) {
-            if y1 - h < 0. {
-                h = y1;
-                w = h / (img_aspect * 9. / 16.);
-                if matches!(handle, CropHandle::Nw) {
-                    x0 = (x1 - w).max(0.);
-                } else {
+        match handle {
+            CropHandle::E | CropHandle::W => {
+                let w = (x1 - x0).clamp(min_span, (1. / ratio).min(1.));
+                if matches!(handle, CropHandle::E) {
                     x1 = (x0 + w).min(1.);
+                    x0 = x1 - w;
+                } else {
+                    x0 = (x1 - w).max(0.);
+                    x1 = x0 + w;
+                }
+                let h = w * ratio;
+                let cy = (y0 + y1) * 0.5;
+                y0 = (cy - h * 0.5).clamp(0., (1. - h).max(0.));
+                y1 = y0 + h;
+            }
+            CropHandle::N | CropHandle::S => {
+                let h = (y1 - y0).clamp(min_span * ratio, 1.);
+                let w = (h / ratio).min(1.);
+                let h = w * ratio;
+                if matches!(handle, CropHandle::S) {
+                    y1 = (y0 + h).min(1.);
+                    y0 = y1 - h;
+                } else {
+                    y0 = (y1 - h).max(0.);
+                    y1 = y0 + h;
+                }
+                let cx = (x0 + x1) * 0.5;
+                x0 = (cx - w * 0.5).clamp(0., (1. - w).max(0.));
+                x1 = x0 + w;
+            }
+            CropHandle::Nw | CropHandle::Ne | CropHandle::Sw | CropHandle::Se => {
+                let west = matches!(handle, CropHandle::Nw | CropHandle::Sw);
+                let north = matches!(handle, CropHandle::Nw | CropHandle::Ne);
+                let avail_w = if west { x1 } else { 1. - x0 };
+                let avail_h = if north { y1 } else { 1. - y0 };
+                let max_w = avail_w.min(avail_h / ratio);
+                let w = (x1 - x0).max(min_span).min(max_w.max(0.001));
+                let h = w * ratio;
+                if west {
+                    x0 = x1 - w;
+                } else {
+                    x1 = x0 + w;
+                }
+                if north {
+                    y0 = y1 - h;
+                } else {
+                    y1 = y0 + h;
                 }
             }
-            y0 = (y1 - h).max(0.);
-        } else {
-            if y0 + h > 1. {
-                h = 1. - y0;
-                w = h / (img_aspect * 9. / 16.);
-                if matches!(handle, CropHandle::Sw) {
-                    x0 = (x1 - w).max(0.);
-                } else {
-                    x1 = (x0 + w).min(1.);
-                }
-            }
-            y1 = (y0 + h).min(1.);
-        }
-        let _ = w;
-        // After clamping at the page border the width may have shrunk: re-derive the height
-        // from the final width so the 16:9 ratio always holds.
-        let want_h = ((x1 - x0) * img_aspect * 9. / 16.).max(min_span);
-        if matches!(handle, CropHandle::Nw | CropHandle::Ne) {
-            y0 = (y1 - want_h).max(0.);
-        } else {
-            y1 = (y0 + want_h).min(1.);
         }
     }
     BoxN {
