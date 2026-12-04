@@ -1,0 +1,130 @@
+{
+  "model_name": "uaru_hmi_canvas_seg_v10",
+  "onnx_opset": 13,
+  "architecture": "2-Stage Cascade Dilated FCN: Stage-1 Strip+Pyramid Context (v9) + Stage-2 Spatial Probability Refinement Head (10->20->24->20->7)",
+  "source_specs": {
+    "hmi_standard": "4103-50-6200-G18-0007-001 Rev AB1 (MODEC / Honeywell UARU FPSO)",
+    "process_graphics": "4103-50-6200-J25-0002-001 Rev AB (124 training pages, 6 held-out test pages)"
+  },
+  "preprocessing_rust": {
+    "step_1_auto_crop": "Find largest connected component of Silver RGB (192,192,192) +/- 6 tolerance",
+    "step_2_strip_experion_bar": "Trim top 85 px (at 150 DPI, ~6.8% of page height) and 2 px inner border",
+    "step_3_normalize": "RGB float32 NCHW, pixel_u8 as f32 / 255.0 (range [0.0, 1.0])"
+  },
+  "tensor_contract": {
+    "input_name": "input",
+    "input_dtype": "float32",
+    "input_shape": [
+      "batch",
+      3,
+      "height",
+      "width"
+    ],
+    "color_order": "RGB",
+    "normalization": "pixel_u8 / 255.0 (range [0.0, 1.0])",
+    "output_name": "probs",
+    "output_dtype": "float32",
+    "output_shape": [
+      "batch",
+      7,
+      "height",
+      "width"
+    ],
+    "postprocessing": "argmax(axis=1) for class_id; probs[:, c, :, :] for confidence"
+  },
+  "classes": [
+    {
+      "id": 0,
+      "name": "background_canvas",
+      "action": "keep_silver",
+      "rgb_ref": [
+        192,
+        192,
+        192
+      ]
+    },
+    {
+      "id": 1,
+      "name": "static_pipe_equip",
+      "action": "preserve_static",
+      "rgb_ref": [
+        220,
+        220,
+        220
+      ]
+    },
+    {
+      "id": 2,
+      "name": "static_text_label",
+      "action": "preserve_and_ocr",
+      "rgb_ref": [
+        128,
+        128,
+        128
+      ]
+    },
+    {
+      "id": 3,
+      "name": "dynamic_value_box",
+      "action": "inpaint_to_silver",
+      "rgb_ref": [
+        221,
+        221,
+        221
+      ]
+    },
+    {
+      "id": 4,
+      "name": "dynamic_mode_badge",
+      "action": "neutralize_to_silver",
+      "rgb_ref": [
+        192,
+        192,
+        192
+      ]
+    },
+    {
+      "id": 5,
+      "name": "alarm_indicator",
+      "action": "remove_active_alarm",
+      "rgb_ref": [
+        238,
+        49,
+        36
+      ]
+    },
+    {
+      "id": 6,
+      "name": "process_symbol",
+      "action": "detect_and_vectorize",
+      "rgb_ref": [
+        128,
+        128,
+        128
+      ]
+    }
+  ],
+  "evaluation_metrics": {
+    "test_pages_1based": [
+      66,
+      96,
+      121,
+      161,
+      256,
+      283
+    ],
+    "overall_pixel_accuracy_pct": 98.0,
+    "mean_iou_pct": 68.97,
+    "per_class_iou_pct": {
+      "background_canvas": 99.02,
+      "static_pipe_equip": 74.85,
+      "static_text_label": 67.78,
+      "dynamic_value_box": 88.24,
+      "dynamic_mode_badge": 38.31,
+      "alarm_indicator": 80.18,
+      "process_symbol": 34.43
+    },
+    "cropped_canvas_cpu_ms": 1010.8,
+    "tile_512x512_cpu_ms": 241.4
+  }
+}
