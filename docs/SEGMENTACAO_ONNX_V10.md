@@ -2,6 +2,8 @@
 
 Integração implementada, revisada em **5 de dezembro de 2026**. O modelo classifica pixels da área útil da tela HMI para auxiliar OCR e heurísticas. Não reconstrói objetos vetoriais nem configura o PI Vision.
 
+O contrato real e a aceitação do pacote foram aprovados no [CI da 3.1.1](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127), referente ao commit `2e6ffe5`. O [pacote validado](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127/artifacts/15934887372) inclui os dois assets abaixo; veja o [estado da distribuição](ESTADO_ATUAL.md#validação-e-distribuição).
+
 ## Arquivos e integridade
 
 Os dois arquivos v10 estão versionados em `runtime/models/`. Sua presença no Git não os torna obrigatórios para executar o app: ausência ou falha mantém as heurísticas.
@@ -70,6 +72,8 @@ A classe 3 segue **Remover valores**; a 4 segue status/controles; a 5 segue alar
 
 Classes 1/2/6 acrescentam proteção estática. Tags/unidades conhecidas e decisões manuais de preservar áreas também são consideradas. Remoções numéricas confirmadas pelo OCR e limpezas geométricas validadas têm prioridade nos conflitos tratados, evitando repintar números e indicadores removidos. A limpeza complementar da classe 3 remove componentes de tinta e sua franja, preservando fundos neutros e traços estruturais. A restauração estática usa os pixels após o denoise e respeita as limpezas já confirmadas, incluindo o filtro de pequenos resíduos. Candidatos numéricos não são automaticamente promovidos a badges.
 
+A limpeza de resíduos mantém os pixels estáticos na análise da conectividade das bordas. A proteção semântica é aplicada na decisão de alterar os pixels; assim, uma linha parcialmente protegida não é fragmentada em um falso resíduo. A regressão específica e a comparação ampliada da tela real estão descritas na [auditoria 3.1.1](AUDITORIA_3.1.1.md#qualidade-e-conflitos-de-processamento).
+
 A classificação pode falhar: fundo, escala e origem influenciam o resultado. Confira símbolos, badges e contornos; ajuste confiança, preserve áreas ou compare com `Off`.
 
 ## Validação e métricas
@@ -80,7 +84,7 @@ Testes unitários verificam RGB/NCHW, tiles/junções, consultas, fallback e rej
 cargo test --locked real_model_contract_probabilities_and_cache -- --ignored
 ```
 
-Requer runtime e modelo; verifica probabilidades em 512×512, tiles parciais de 513×513 e cache. Aprovar esse contrato não mede a precisão em todas as telas.
+Requer runtime e modelo; verifica probabilidades em 512×512, tiles parciais de 513×513 e cache. Foi executado separadamente e aprovado tanto localmente quanto no CI de referência. Aprovar esse contrato não mede a precisão em todas as telas.
 
 `evaluation_metrics` no JSON contém **metadados da avaliação de origem**, não resultados reproduzidos pelo app nem garantia de latência. A integração não sustenta a promessa anterior de 98% de precisão do aplicativo ou cerca de um segundo por tela. Veja o escopo das [validações disponíveis](ESTADO_ATUAL.md#validação-e-distribuição).
 

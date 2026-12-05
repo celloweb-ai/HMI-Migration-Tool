@@ -4,7 +4,15 @@ Aplicativo desktop em Rust para Windows 10/11 x64 que prepara **imagens de fundo
 
 Importa PDF, imagens raster e imagens raster incorporadas em DOCX; permite selecionar telas, recortar o display, reconhecer tags, remover elementos dinâmicos e exportar JPG/PNG com inventários TXT/XLSX. O pacote funciona offline, sem Python, Word ou Acrobat. Não há conexão com PI Server nem configuração automática de objetos no PI Vision.
 
-O [estado atual](docs/ESTADO_ATUAL.md) distingue fontes, pacote local, release pública e CI. Na revisão, a última release pública era a **v3.0.3**; a **3.1.1** corresponde à auditoria atual, sem uma nova release pública do ZIP.
+A **3.1.1** foi validada no commit [`2e6ffe5`](https://github.com/celloweb-ai/HMI-Migration-Tool/commit/2e6ffe550e3b9f59a4cf0b80b3cc397b77a1ad0a), com [CI Windows aprovado em todas as etapas](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127) e pacote portátil disponível como artefato do GitHub Actions. A última publicação em **Releases**, conferida em 5 de dezembro de 2026, continua sendo a [v3.0.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v3.0.3). Veja a distinção entre esses canais no [estado atual](docs/ESTADO_ATUAL.md#validação-e-distribuição).
+
+## Obter o pacote 3.1.1
+
+1. Abra o [artefato HMI-Migration-Tool-Windows-x64](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127/artifacts/15934887372) da execução aprovada. O download de artefatos exige uma sessão no GitHub.
+2. Extraia o arquivo baixado e depois o ZIP portátil contido nele, `HMI_Migration_Tool_3.1.1_Windows_x64_Portatil.zip`.
+3. Na pasta extraída do aplicativo, execute **HMI_Migration_Tool.exe**, mantendo os demais arquivos juntos.
+
+O artefato foi conferido como disponível em 5 de dezembro de 2026, com expiração informada pelo GitHub em **5 de março de 2027**. Depois da expiração, consulte [execuções posteriores](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml) ou gere o pacote pelos comandos de desenvolvimento abaixo. O pacote contém `SHA256SUMS.txt` e `self-test.json`.
 
 ## Começar a usar
 
@@ -45,7 +53,7 @@ Em **Configurar e revisar → Segmentação ONNX v10**:
 
 A confiança padrão é **65%**. A interface informa disponibilidade, carregamento ou falha. O backend atual é **CPU**. A inferência compartilha o ambiente ONNX Runtime do OCR e usa tiles de 512 px, overlap de 32 px e descarte de 16 px nas junções. A sessão e o mapa recente são reutilizados durante ajustes de filtros.
 
-Classes estáticas acrescentam proteção; classes dinâmicas complementam valores, badges e alarmes conforme as opções de remoção. Decisões manuais de preservar áreas e remoções confirmadas por OCR/limpezas geométricas têm prioridade nos conflitos tratados. O título é mantido fora da área de inferência detectada. Esses mecanismos não garantem a preservação perfeita de todo detalhe.
+Classes estáticas acrescentam proteção; classes dinâmicas complementam valores, badges e alarmes conforme as opções de remoção. Decisões manuais de preservar áreas e remoções confirmadas por OCR/limpezas geométricas têm prioridade nos conflitos tratados. Na 3.1.1, a limpeza preserva a conectividade das bordas antes de aplicar a proteção semântica e remove tinta sem repintar todo o campo. O título é mantido fora da área de inferência detectada. Esses mecanismos não garantem a preservação perfeita de todo detalhe.
 
 Consulte o [contrato e a integração do modelo](docs/SEGMENTACAO_ONNX_V10.md). Para reinstalar a partir do bundle local:
 
@@ -87,7 +95,9 @@ Use uma pasta de saída nova em cada inspeção/autoteste. `--self-test` verific
 
 `HMI_MIGRATION_CACHE_DIR` isola o cache; `PIVISION_CACHE_DIR` é aceito por compatibilidade. Documentos, sessões e evidências do cliente ficam fora dos commits e pacotes. `runtime/models/` é ignorado para novos assets gerados/provisionados, mas os arquivos v10 já rastreados continuam no Git.
 
-O empacotador compila os fontes atuais, valida modelos, copia documentos/licenças, executa a aceitação do EXE portátil, verifica dependências PE e gera `SHA256SUMS.txt`. O CI está configurado para provisionamento, formatação, Clippy, testes, auditorias e empacotamento. Consulte o [estado verificado](docs/ESTADO_ATUAL.md#validação-e-distribuição) para distinguir configuração de execução aprovada.
+O empacotador compila os fontes atuais, valida modelos, copia documentos/licenças, executa a aceitação do EXE portátil, verifica dependências PE e gera `SHA256SUMS.txt`. O [CI de referência da 3.1.1](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127) aprovou provisionamento, formatação, Clippy, suíte comum, contrato ONNX, auditorias de dependências/licenças, empacotamento, aceitação e upload do artefato.
+
+A validação local executou **126 testes Rust distintos**: 120 comuns, cinco testes com PDF e um contrato real ONNX, além de três testes Python de assets e 20 estados da interface. Os cinco testes com PDF usam um documento local e não fazem parte do CI público. Repetições da suíte não aumentam essa contagem. Escopo, resultados visuais e limites estão na [auditoria](docs/AUDITORIA_3.1.1.md) e no [estado verificado](docs/ESTADO_ATUAL.md#validação-e-distribuição).
 
 ## Documentação
 

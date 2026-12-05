@@ -2,6 +2,8 @@
 
 Revisão de 5 de dezembro de 2026. Base de comparação: fontes `617b69a` e executável portátil 3.1.0. A auditoria percorreu importação, OCR e seus caches, segmentação, limpeza, geometria, revisão, histórico, sessões, exportação, empacotamento e documentação. Os pesos e metadados do modelo v10 e as versões das dependências foram preservados.
 
+As correções foram publicadas no commit [`2e6ffe5`](https://github.com/celloweb-ai/HMI-Migration-Tool/commit/2e6ffe550e3b9f59a4cf0b80b3cc397b77a1ad0a). A [execução Windows 47523052127](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127) foi concluída com sucesso em todas as etapas, incluindo auditorias de dependências/licenças, empacotamento, aceitação do executável e upload do [artefato portátil](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127/artifacts/15934887372). Esta atualização documental registra o resultado efetivo dessa execução.
+
 ## Falhas corrigidas
 
 | Prioridade | Condição e efeito anterior | Correção e cobertura |
@@ -49,7 +51,9 @@ Na página de validação, a migração de uma sessão antiga refez o reconhecim
 - 120 testes Rust comuns aprovados; seis testes dependentes de recursos permanecem ignorados nessa execução.
 - Cinco testes opcionais de PDF executados separadamente e aprovados, no perfil release oficial (182,84 s para os cinco testes nessa execução; não é uma medição exclusiva de OCR).
 - Contrato real do ONNX executado separadamente e aprovado: entrada RGB/NCHW, probabilidades, tiles parciais e cache.
+- Total local: **126 testes Rust distintos aprovados** (120 comuns + cinco de PDF + um contrato ONNX), sem somar repetições. Os cinco testes de PDF dependem de um documento local e não rodam no CI público.
 - Três testes Python de assets opcionais aprovados.
+- CI de referência aprovado: provisionamento online/offline, testes de assets, formatação, Clippy, suíte Rust comum, contrato real ONNX, auditorias de dependências/licenças, build, empacotamento, aceitação e upload do artefato.
 - Testes e comparação com documentos reais, interface e pacote portátil são registrados no [estado atual](ESTADO_ATUAL.md#validação-e-distribuição).
 
 Foram conferidos também mecanismos existentes que não precisaram ser reescritos: publicação atômica de ZIP sem sobrescrever o anterior, tratamento de lote parcial e cancelamento, limites e normalização de membros DOCX, hashes dos assets, preservação de bytes no checkout Windows e inclusão de licenças no pacote. A leitura/gravação duplicada de sessões foi removida; imports e caminhos de uso foram verificados pelo Clippy de todos os alvos. Não houve remoção indiscriminada de código de compatibilidade ou alteração de licenças históricas.

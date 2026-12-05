@@ -1,8 +1,10 @@
 # Guia de uso — HMI Migration Tool 3.1.1
 
-Revisado em **5 de dezembro de 2026**. O app prepara fundos raster JPG/PNG para displays industriais. Este guia corresponde aos fontes **3.1.1**; confirme a versão do executável. Consulte o [estado atual](ESTADO_ATUAL.md) para validação, limitações e distribuição.
+Revisado em **5 de dezembro de 2026**. O app prepara fundos raster JPG/PNG para displays industriais. Este guia corresponde à **3.1.1**, com [CI Windows aprovado](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127) para o commit `2e6ffe5`. Consulte o [estado atual](ESTADO_ATUAL.md) para o escopo da validação, as limitações e a distribuição.
 
 ## Instalar e iniciar
+
+O pacote 3.1.1 está no [artefato HMI-Migration-Tool-Windows-x64](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127/artifacts/15934887372) da execução aprovada. Entre no GitHub para baixá-lo, extraia o artefato e depois o ZIP portátil contido nele. Consulte a [disponibilidade e os canais de download](ESTADO_ATUAL.md#validação-e-distribuição); a release pública 3.0.3 é anterior a esta versão.
 
 Extraia o pacote completo e execute **HMI_Migration_Tool.exe**. Preserve `pdfium.dll`, `models/`, `licenses/` e os demais arquivos. Python, Word e Acrobat não são necessários para usar o pacote. No checkout, o atalho consulta `Cargo.toml` e exige o pacote local daquela versão.
 
@@ -34,6 +36,8 @@ A página aberta é analisada automaticamente. **Extrair tags do lote (OCR)** an
 O app diferencia tags, valores, unidades, rótulos, status e áreas protegidas. A limpeza numérica usa regiões confirmadas e o fundo local do indicador; candidatos sem confirmação suficiente precisam de revisão. Valores desmarcados e áreas protegidas representam decisões de preservação.
 
 As opções são independentes: remover números, unidades, status/alertas, bordas coloridas, controles do Experion e preenchimentos de nível. Preservar uma unidade ou um status depende também dessas opções. A segmentação v10 pode complementar regiões que o OCR não detectou.
+
+Uma decisão manual de preservar um valor prevalece sobre uma remoção numérica sobreposta, mesmo quando a confiança OCR da leitura preservada é baixa. Desligar a remoção global de valores mantém as máscaras numéricas inativas e retira o bloqueio de exportação causado somente por essas máscaras.
 
 Clique em uma região para editar texto, tipo e estado. `Delete` remove a região selecionada quando o foco permite. Uma região genérica sem confirmação numérica não apaga um retângulo inteiro: com remoção de valores ativa, ela bloqueia a exportação até ser revisada ou resolvida no editor.
 
@@ -89,7 +93,7 @@ Escolha telas, resolução, formato e inventários TXT/XLSX. Resoluções: Full 
 
 O ZIP contém `displays/`, inventários opcionais em `tags/`, `manifest.json` e `LEIA-ME.txt`. Os nomes das imagens são derivados das telas. TXT reúne tags originais normalizadas; XLSX traz resumo único e detalhamento por tela, coordenadas e associações reconhecidas. Confira essas associações antes de configurar o PI Vision.
 
-O relatório distingue telas solicitadas, exportadas e falhas. Um lote pode terminar parcialmente. ZIP existente não é sobrescrito; escolha outro nome. Regiões genéricas bloqueantes precisam ser resolvidas antes da exportação.
+O relatório distingue telas solicitadas, exportadas e falhas. Um lote pode terminar parcialmente. ZIP existente não é sobrescrito; escolha outro nome. Com remoção de valores ativa, regiões genéricas bloqueantes precisam ser resolvidas antes da exportação. O manifesto registra a revisão da origem e se a segmentação foi efetivamente aplicada por tela.
 
 O usuário importa os fundos e configura os objetos dinâmicos no PI Vision. Não há SVG, vetorização de equipamentos, aprovação formal por elemento ou lista mestra nesta versão.
 

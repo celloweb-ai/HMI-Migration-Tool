@@ -1,6 +1,8 @@
 # HMI Migration Tool 3.1.1 — Manual rápido
 
-Revisado em **5 de dezembro de 2026**. Este manual descreve os fontes e o pacote local **3.1.1**. Confira a versão exibida no app: a última release pública verificada era a **3.0.3**. Veja o [estado da distribuição](docs/ESTADO_ATUAL.md#validação-e-distribuição).
+Revisado em **5 de dezembro de 2026**. Este manual descreve a **3.1.1**, validada localmente e no [CI Windows aprovado](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127). O pacote dessa versão está no [artefato do GitHub Actions](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127/artifacts/15934887372); o canal Releases ainda oferece a 3.0.3, conforme a consulta desta revisão. Veja o [estado da distribuição](docs/ESTADO_ATUAL.md#validação-e-distribuição).
+
+Para baixar a 3.1.1, entre no GitHub, baixe o artefato e extraia o ZIP portátil contido nele. Depois extraia a pasta do aplicativo. O [README](README.md#obter-o-pacote-311) detalha o download e a disponibilidade do artefato.
 
 Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Mantenha `pdfium.dll`, `models/` e as licenças junto ao EXE. O uso é offline e não exige Python, Word ou Acrobat.
 
@@ -16,6 +18,8 @@ Em **Dois painéis**, **Sincronizar zoom** acompanha a mesma área. Em **Compara
 Confira a 100% números removidos e preservados, unidades, título, linhas e símbolos. OCR, heurísticas e modelo podem deixar resíduos ou afetar contornos; o QA automático não substitui essa revisão.
 
 O reconhecimento automático pode ser reaproveitado em cache. Mudanças na origem, no texto PDF, nos modelos ou no pipeline podem exigir nova análise; as decisões manuais são reaplicadas. O tempo varia com o documento, a resolução e o computador.
+
+Na 3.1.1, preservar uma leitura manualmente tem prioridade sobre remoções sobrepostas. A limpeza também mantém a conectividade das bordas dos indicadores e evita repintar o fundo inteiro de campos previstos pelo v10. Confira os números marcados e os desmarcados após ajustar as opções.
 
 ## Segmentação ONNX v10
 

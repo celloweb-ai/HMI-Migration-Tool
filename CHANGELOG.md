@@ -1,9 +1,11 @@
 # Histórico — HMI Migration Tool
 
-A versão atual dos fontes é **3.1.1**. Este arquivo descreve alterações por versão; não implica que todas tenham uma release binária pública ou CI aprovado. Consulte o [estado atual](docs/ESTADO_ATUAL.md) para a distribuição e a validação verificadas em 5 de dezembro de 2026.
+A versão atual do app é **3.1.1**, com [CI aprovado para o commit `2e6ffe5`](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127) e pacote disponível como artefato dessa execução. O histórico abaixo preserva as alterações de cada versão; a publicação em Releases é um canal separado. Consulte o [estado atual](docs/ESTADO_ATUAL.md) para a distribuição e a validação conferidas em 5 de dezembro de 2026.
 
 ## 3.1.1 — Auditoria de qualidade, consistência e recursos
 
+- Validação concluída: 120 testes comuns, cinco testes locais de PDF e um contrato ONNX real aprovados, totalizando 126 testes Rust distintos; três testes Python de assets e 20 estados da interface também aprovados.
+- CI Windows aprovado em provisionamento, formatação, Clippy, testes comuns, contrato ONNX, auditorias, empacotamento/aceitação e upload do [artefato portátil](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127/artifacts/15934887372). Os cinco testes com PDF permanecem locais, fora do CI público.
 - Vincula OCR e decisões manuais à revisão do arquivo de origem; revalida sessões antigas e preserva a inclinação manual.
 - Impede que caixas numéricas escapem da região revisada e mantém a prioridade de preservações manuais sobre remoções sobrepostas.
 - Limpa a tinta de campos previstos pela segmentação sem repintar todo o fundo/borda; a proteção estática usa pixels após o denoise e não restaura resíduos já limpos.
@@ -14,6 +16,7 @@ A versão atual dos fontes é **3.1.1**. Este arquivo descreve alterações por 
 - Recarrega motores quando os modelos mudam e permite tentar novamente após falhas transitórias; expõe avisos de reconhecimento parcial.
 - Dimensiona o lote de exportação por orçamento estimado de memória, preserva detalhes em imagens raster altas e não bloqueia máscaras numéricas inativas.
 - Registra origem e aplicação real da segmentação no manifesto e amplia a cobertura de regressões. Veja [auditoria e evidências](docs/AUDITORIA_3.1.1.md).
+- Revisão documental após a aprovação do CI: atualiza os oito documentos do app com versão, evidências e canais de download; preserva os textos legais e os registros das versões anteriores.
 
 ## 3.1.0 — Segmentação colaborativa ONNX v10
 
