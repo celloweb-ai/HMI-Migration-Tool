@@ -22,7 +22,7 @@ impl App {
         if self.help_textures[idx].is_none() {
             if let Ok(img) = image::load_from_memory(HELP_SCREENSHOT_BYTES[idx]) {
                 self.help_textures[idx] =
-                    Some(texture(ctx, &format!("help-step-{}", idx + 1), img));
+                    Some(texture(ctx, &format!("help-step-{}", idx + 1), &img));
             }
         }
         self.help_textures[idx].clone()

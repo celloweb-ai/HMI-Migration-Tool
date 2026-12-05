@@ -1,6 +1,6 @@
-# Guia de uso — HMI Migration Tool 3.1.0
+# Guia de uso — HMI Migration Tool 3.1.1
 
-Revisado em **4 de dezembro de 2026**. O app prepara fundos raster JPG/PNG para displays industriais. Este guia corresponde aos fontes **3.1.0**; confirme a versão do executável. Consulte o [estado atual](ESTADO_ATUAL.md) para validação, limitações e distribuição.
+Revisado em **5 de dezembro de 2026**. O app prepara fundos raster JPG/PNG para displays industriais. Este guia corresponde aos fontes **3.1.1**; confirme a versão do executável. Consulte o [estado atual](ESTADO_ATUAL.md) para validação, limitações e distribuição.
 
 ## Instalar e iniciar
 
@@ -35,7 +35,7 @@ O app diferencia tags, valores, unidades, rótulos, status e áreas protegidas. 
 
 As opções são independentes: remover números, unidades, status/alertas, bordas coloridas, controles do Experion e preenchimentos de nível. Preservar uma unidade ou um status depende também dessas opções. A segmentação v10 pode complementar regiões que o OCR não detectou.
 
-Clique em uma região para editar texto, tipo e estado. `Delete` remove a região selecionada quando o foco permite. Uma região genérica sem confirmação numérica não apaga um retângulo inteiro: ela bloqueia a exportação até ser revisada ou resolvida no editor.
+Clique em uma região para editar texto, tipo e estado. `Delete` remove a região selecionada quando o foco permite. Uma região genérica sem confirmação numérica não apaga um retângulo inteiro: com remoção de valores ativa, ela bloqueia a exportação até ser revisada ou resolvida no editor.
 
 ### Comparar e navegar
 
@@ -97,9 +97,11 @@ O usuário importa os fundos e configura os objetos dinâmicos no PI Vision. Nã
 
 **Salvar sessão** / `Ctrl+S` grava `.pivision`; **Abrir sessão** retoma configurações, recortes, regiões, seleções e referências às origens. Mantenha os documentos acessíveis: copiar só o projeto não transporta PDFs/imagens.
 
-Sessões antigas recebem defaults para novas opções. Mudanças no pipeline podem exigir nova análise, reaplicando decisões manuais. Idioma e tema ficam separados do projeto.
+Sessões antigas recebem defaults para novas opções. A partir da 3.1.1, o reconhecimento também fica vinculado ao tamanho e à data de modificação da origem. Sessões antigas sem esse vínculo são revalidadas na primeira revisão. Uma origem alterada exige novo OCR: decisões manuais de preservar/remover são associadas aos números atuais, e regiões sem correspondência precisam de conferência. A inclinação ajustada manualmente permanece. Confira o recorte após substituir um documento. Idioma e tema ficam separados do projeto.
 
-O cache de OCR guarda resultados automáticos para reduzir trabalho repetido, com invalidação conforme origem, texto PDF, modelos e pipeline. O ganho depende da página e do computador; a primeira análise e a segmentação de uma nova imagem ainda têm custo. Aguarde essas etapas e confira a revisão antes de exportar.
+O salvamento usa arquivo temporário, sincronização e substituição atômica. Se falhar, o projeto anterior permanece. O histórico de desfazer mantém até 20 estados dentro de uma estimativa de 128 MiB, preservando ao menos um estado mesmo se ele exceder esse orçamento. Sliders do mesmo gesto compartilham um estado; trocar de controle ou terminar o gesto encerra esse agrupamento.
+
+O cache de OCR guarda resultados automáticos para reduzir trabalho repetido, com invalidação conforme origem, texto PDF, modelos e pipeline. A versão de interface do app não invalida esse cache; a migração de chave da 3.1.1 pode causar uma primeira análise. Falhas parciais dos motores geram avisos e resultados degradados não são gravados nesse cache. O ganho depende da página e do computador; a primeira análise e a segmentação de uma nova imagem ainda têm custo. Aguarde essas etapas e confira a revisão antes de exportar.
 
 ## Atalhos
 

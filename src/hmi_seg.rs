@@ -20,6 +20,7 @@ const TILE: u32 = 512;
 const OVERLAP: u32 = 32;
 const BORDER: u32 = OVERLAP / 2;
 const CLASSES: usize = 7;
+pub(crate) const FILTER_DESCRIPTION: &str = "Segmentação ONNX v10 (CPU)";
 
 pub struct HmiSegMap {
     pub width: u32,

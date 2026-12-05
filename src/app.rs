@@ -11,16 +11,15 @@ mod app_smoke;
 mod help_ui;
 use crate::localization::Language;
 use crate::preferences::{palette, Preferences, Theme};
+use crate::session::Session;
 use crate::{
     export::{self, ExportReport},
     model::*,
     ui_kit,
     worker::{self, Message, Task},
 };
-use app_session::Session;
 use app_smoke::UiSmoke;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, StrokeKind, TextureHandle, Vec2};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -85,7 +84,7 @@ pub struct App {
     search_busy: bool,
     search_rev: u64,
     pending_zoom: Option<(usize, Instant)>,
-    snap_at: Option<Instant>,
+    undo_coalescing: crate::history::Coalescer,
     scroll_to_page: Option<usize>,
     thumb_zoom: Option<usize>,
     thumb_zoom_tex: Option<(usize, TextureHandle)>,
@@ -100,6 +99,7 @@ pub struct App {
     lru: VecDeque<usize>,
     visible_thumbs: Vec<usize>,
     original: Option<TextureHandle>,
+    preview_source_version: Option<SourceVersion>,
     cleaned: Option<TextureHandle>,
     comparison_original: Option<TextureHandle>,
     review_comparison: bool,
@@ -124,7 +124,7 @@ pub struct App {
     lock_aspect: bool,
     selected_region: Option<usize>,
     scroll_to_region_editor: bool,
-    history: VecDeque<Session>,
+    history: crate::history::History,
     notice: String,
     notice_kind: NoticeKind,
     errors: Vec<String>,
@@ -224,7 +224,7 @@ impl App {
             search_busy: false,
             search_rev: 0,
             pending_zoom: None,
-            snap_at: None,
+            undo_coalescing: crate::history::Coalescer::default(),
             scroll_to_page: None,
             thumb_zoom: None,
             thumb_zoom_tex: None,
@@ -239,6 +239,7 @@ impl App {
             lru: VecDeque::new(),
             visible_thumbs: Vec::new(),
             original: None,
+            preview_source_version: None,
             cleaned: None,
             comparison_original: None,
             review_comparison: false,
@@ -263,7 +264,7 @@ impl App {
             lock_aspect: false,
             selected_region: None,
             scroll_to_region_editor: false,
-            history: VecDeque::new(),
+            history: crate::history::History::default(),
             notice: tr("Adicione documentos ou arraste os arquivos para esta janela."),
             notice_kind: NoticeKind::Info,
             errors: vec![],
@@ -519,21 +520,22 @@ impl App {
         self.content_rev = self.content_rev.wrapping_add(1);
     }
     fn snapshot_settings_coalesced(&mut self, before: &Settings) {
-        let recent = self
-            .snap_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
-        self.snap_at = Some(Instant::now());
-        if recent {
+        let key = u64::from(self.settings.denoise_strength != before.denoise_strength)
+            | (u64::from(self.settings.dark_boost != before.dark_boost) << 1)
+            | (u64::from(self.settings.detail != before.detail) << 2)
+            | (u64::from(self.settings.unsharp_radius != before.unsharp_radius) << 3)
+            | (u64::from(self.settings.onnx_seg_threshold != before.onnx_seg_threshold) << 4);
+        if !self.undo_coalescing.should_snapshot(key) {
             self.dirty = true;
             self.bump_content();
         } else {
-            self.snapshot_settings_discrete(before);
+            self.push_snapshot(before.clone());
         }
     }
     fn blocked_pages_cached(&mut self) -> &[String] {
         let rev = self.content_rev;
         if self.cached_blocked.as_ref().is_none_or(|(r, _)| *r != rev) {
-            let blocked = export::validate_for_export(&self.selected());
+            let blocked = export::validate_for_export(&self.selected(), &self.settings);
             self.cached_blocked = Some((rev, blocked));
         }
         self.cached_blocked
@@ -710,6 +712,7 @@ impl App {
             return;
         }
         if self.focus != Some(i) {
+            self.undo_coalescing.reset();
             let dirty = self.dirty;
             self.focus = Some(i);
             self.original = None;
@@ -733,6 +736,7 @@ impl App {
     }
     fn go(&mut self, step: usize) {
         if self.step != step {
+            self.undo_coalescing.reset();
             let dirty = self.dirty;
             self.step = step;
             self.draw = None;
@@ -975,7 +979,7 @@ impl App {
                         match result {
                             Ok(img) => {
                                 self.thumb_zoom_tex =
-                                    Some((id, texture(ctx, &format!("thumb-zoom-{id}"), img)));
+                                    Some((id, texture(ctx, &format!("thumb-zoom-{id}"), &img)));
                             }
                             Err(e) => {
                                 if self.thumb_zoom == Some(id) {
@@ -1026,6 +1030,7 @@ impl App {
                         Ok(crate::worker::PreviewImages {
                             analyzed_page,
                             original: a,
+                            source_version,
                             normalized: b,
                             comparison_original,
                             warning,
@@ -1045,10 +1050,17 @@ impl App {
                                 }
                             }
                             self.comparison_original = comparison_original
-                                .map(|image| texture(ctx, "comparison-before", image));
-                            self.pixels = Some(a.to_rgb8());
-                            self.original = Some(texture(ctx, "preview-before", a));
-                            self.cleaned = Some(texture(ctx, "preview-after", b));
+                                .map(|image| texture(ctx, "comparison-before", &image));
+                            if self.original.is_none()
+                                || self.pixels.is_none()
+                                || self.preview_source_version != source_version
+                            {
+                                self.pixels = Some(a.to_rgb8());
+                                self.original = Some(texture(ctx, "preview-before", a.as_ref()));
+                                self.preview_source_version = source_version;
+                            }
+                            self.cleaned =
+                                b.as_ref().map(|image| texture(ctx, "preview-after", image));
                             self.preview_error = warning;
                             self.preview_qa = qa_gate;
                             self.preview_filters = filters_applied;
@@ -1069,6 +1081,7 @@ impl App {
                     source,
                     region_idx,
                     rect,
+                    source_version,
                     result,
                 } => {
                     self.busy = false;
@@ -1078,7 +1091,10 @@ impl App {
                         .filter(|p| p.source == source)
                         .and_then(|p| p.regions.get(region_idx))
                         .is_some_and(|r| {
-                            r.kind == Kind::Value && r.rect == rect && r.text.trim().is_empty()
+                            r.kind == Kind::Value
+                                && r.rect == rect
+                                && r.text.trim().is_empty()
+                                && source_version.is_some_and(|v| source.version().ok() == Some(v))
                         });
                     if !valid {
                         continue;
@@ -3018,6 +3034,7 @@ impl App {
                         if resp.changed() {
                             self.snapshot_coalesced();
                             self.pages[i].angle = angle;
+                            self.pages[i].manual_angle = true;
                             self.invalidate();
                         }
                     }
@@ -3086,9 +3103,15 @@ impl App {
             }
             if !self.preview_filters.is_empty() {
                 ui.label(
-                    RichText::new(self.preview_filters.join(" · "))
-                        .small()
-                        .color(p.muted),
+                    RichText::new(
+                        self.preview_filters
+                            .iter()
+                            .map(crate::localization::tr)
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    )
+                    .small()
+                    .color(p.muted),
                 );
             }
         });
@@ -3100,6 +3123,7 @@ impl App {
             discrete_probe.dark_boost = before.dark_boost;
             discrete_probe.detail = before.detail;
             discrete_probe.unsharp_radius = before.unsharp_radius;
+            discrete_probe.onnx_seg_threshold = before.onnx_seg_threshold;
             if discrete_probe == before {
                 self.snapshot_settings_coalesced(&before);
             } else {
@@ -3840,6 +3864,9 @@ impl eframe::App for App {
             self.expanded_image(ctx);
         }
         self.capture_ui_smoke(ctx);
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.undo_coalescing.reset();
+        }
         if let Some(path) = self.screenshot.clone() {
             if !self.busy
                 && !self.preview_inflight
@@ -3862,7 +3889,7 @@ impl eframe::App for App {
         }
     }
 }
-fn texture(ctx: &egui::Context, name: &str, img: image::DynamicImage) -> TextureHandle {
+fn texture(ctx: &egui::Context, name: &str, img: &image::DynamicImage) -> TextureHandle {
     let img = img.to_rgba8();
     ctx.load_texture(
         name,

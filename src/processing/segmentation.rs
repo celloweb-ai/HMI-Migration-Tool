@@ -20,6 +20,11 @@ pub(super) struct CleanupSnapshot {
 }
 
 impl Layer {
+    /// Static protection restores the filtered pixels, never the pre-denoise noise.
+    pub fn set_cleanup_source(&mut self, image: &RgbImage) {
+        debug_assert_eq!(image.dimensions(), self.source.dimensions());
+        self.source.clone_from(image);
+    }
     #[cfg(test)]
     pub(super) fn static_test_prediction(image: &RgbImage, rect: BoxN) -> Self {
         let (w, h) = image.dimensions();
@@ -70,10 +75,9 @@ impl Layer {
             {
                 continue;
             }
-            let rect = region.effective_numeric_rect().local(page.crop);
-            if !rect.valid() {
+            let Some(rect) = region.effective_numeric_rect().clipped_local(page.crop) else {
                 continue;
-            }
+            };
             let (x0, y0, x1, y1) = rect.to_pixel_rect(w, h);
             let pad = if region.kind == Kind::Status { 8 } else { 2 };
             for y in y0.saturating_sub(pad)..(y1 + pad).min(h) {
@@ -146,8 +150,13 @@ impl Layer {
                     && matches!(region.kind, Kind::Value | Kind::Status)
                     && !region.remove);
             let text_keep = matches!(region.kind, Kind::Tag | Kind::Label)
-                || (region.kind == Kind::Unit && !settings.remove_units);
-            let rect = region.rect.local(page.crop);
+                || (region.kind == Kind::Unit && !settings.remove_units)
+                // An unchecked OCR candidate is not permission for NN to bypass the checkbox.
+                // This is soft protection: it must not restore a competing, confirmed removal.
+                || (region.kind == Kind::Value && !region.remove);
+            let Some(rect) = region.rect.clipped_local(page.crop) else {
+                continue;
+            };
             if region.kind == Kind::Status && region.remove {
                 badge_candidates.push(rect);
             }
@@ -269,9 +278,35 @@ impl Layer {
             // in the same field. A canvas-colored repaint would create ghost digits.
             let fill = if already_cleaned {
                 median_rgb_of(&local_background, background)
+            } else if class == 3 {
+                let step = (pixels.len() / 256).max(1);
+                let mut samples: Vec<_> = pixels
+                    .iter()
+                    .step_by(step)
+                    .filter_map(|&i| {
+                        let pixel = image.get_pixel(i as u32 % w, i as u32 / w).0;
+                        (px_sat(pixel) <= 20 && luma(pixel) >= 140).then_some(pixel)
+                    })
+                    .collect();
+                if samples.len() < 8 {
+                    let pad = ((y1 - y0) / 3).clamp(3, 12);
+                    for y in y0.saturating_sub(pad)..(y1 + pad).min(h) {
+                        for x in x0.saturating_sub(pad)..(x1 + pad).min(w) {
+                            let p = image.get_pixel(x, y).0;
+                            if px_sat(p) <= 20 && luma(p) >= 140 {
+                                samples.push(p);
+                            }
+                        }
+                    }
+                }
+                median_rgb_of(&samples, background)
             } else {
                 background
             };
+            if class == 3 {
+                self.clean_dynamic_ink(image, &pixels, (x0, y0, x1, y1), fill, &protection);
+                continue;
+            }
             for i in pixels {
                 let x = i as u32 % w;
                 let y = i as u32 / w;
@@ -298,12 +333,212 @@ impl Layer {
             }
         }
     }
+
+    /// A value-box prediction is not permission to repaint its neutral background or
+    /// frame. Separate ink components and reject long structural strokes first.
+    fn clean_dynamic_ink(
+        &self,
+        image: &mut RgbImage,
+        pixels: &[usize],
+        bounds: (u32, u32, u32, u32),
+        fill: [u8; 3],
+        protection: &[u8],
+    ) {
+        let (x0, y0, x1, y1) = bounds;
+        let (width, height) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let w = image.width() as usize;
+        let mut candidate = vec![false; width * height];
+        for &i in pixels {
+            candidate[(i / w - y0 as usize) * width + (i % w - x0 as usize)] = true;
+        }
+        let eligible = |i: usize| {
+            protection[i] == 0 && !self.confirmed_dynamic[i] && !self.protects(i % w, i / w)
+        };
+        let global = |i: usize| (i / width + y0 as usize) * w + i % width + x0 as usize;
+        let dark = |i: usize| {
+            let g = global(i);
+            eligible(g)
+                && luma(image.get_pixel((g % w) as u32, (g / w) as u32).0)
+                    <= luma(fill).saturating_sub(36)
+        };
+        let mut visited = vec![false; candidate.len()];
+        let mut structural = super::mark_long_lines(
+            image,
+            super::BgPlane {
+                cx: 0.,
+                cy: 0.,
+                mean: fill.map(f32::from),
+                gx: [0.; 3],
+                gy: [0.; 3],
+            },
+            // mark_long_lines measures RGB distance and applies a 0.72 factor.
+            // Match the 36-luma seed floor so a neutral field/canvas transition
+            // cannot bridge an isolated digit into a falsely protected long line.
+            88.,
+            (x0 as usize, y0 as usize, x1 as usize, y1 as usize),
+            (width.min(height.saturating_mul(2)).max(1), height.max(1)),
+        );
+        let mut erase = Vec::new();
+        for seed in 0..candidate.len() {
+            if !candidate[seed] || visited[seed] || !dark(seed) {
+                continue;
+            }
+            let mut queue = VecDeque::from([seed]);
+            let mut component = Vec::new();
+            visited[seed] = true;
+            let (mut bx0, mut by0, mut bx1, mut by1) = (width, height, 0, 0);
+            let mut rows = vec![0usize; height];
+            let mut cols = vec![0usize; width];
+            while let Some(i) = queue.pop_front() {
+                let (x, y) = (i % width, i / width);
+                component.push(i);
+                rows[y] += 1;
+                cols[x] += 1;
+                bx0 = bx0.min(x);
+                by0 = by0.min(y);
+                bx1 = bx1.max(x + 1);
+                by1 = by1.max(y + 1);
+                for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                    for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                        let next = ny * width + nx;
+                        if candidate[next] && !visited[next] && dark(next) {
+                            visited[next] = true;
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+            let (bw, bh) = (bx1 - bx0, by1 - by0);
+            let long_row = rows.iter().copied().max().unwrap_or(0);
+            let long_col = cols.iter().copied().max().unwrap_or(0);
+            let line = bw > (bh * 8).max(24)
+                || bh > (bw * 10).max(24)
+                || (long_row >= 30 && long_row * 4 >= bw * 3)
+                || (long_col >= 48 && long_col * 4 >= bh * 3);
+            if line {
+                for &i in &component {
+                    let (x, y) = (i % width, i / width);
+                    for ny in y.saturating_sub(2)..=(y + 2).min(height - 1) {
+                        for nx in x.saturating_sub(2)..=(x + 2).min(width - 1) {
+                            structural[ny * width + nx] = true;
+                        }
+                    }
+                }
+            } else {
+                erase.extend(component);
+            }
+        }
+        for i in erase {
+            let (x, y) = (i % width, i / width);
+            for ny in y.saturating_sub(2)..=(y + 2).min(height - 1) {
+                for nx in x.saturating_sub(2)..=(x + 2).min(width - 1) {
+                    let local = ny * width + nx;
+                    if !candidate[local] || structural[local] {
+                        continue;
+                    }
+                    let g = global(local);
+                    if eligible(g)
+                        && luma(image.get_pixel((g % w) as u32, (g / w) as u32).0)
+                            < luma(fill).saturating_sub(12)
+                    {
+                        image.put_pixel((g % w) as u32, (g / w) as u32, Rgb(fill));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+    #[test]
+    fn value_box_cleanup_preserves_frames_and_neutral_field_backgrounds() {
+        for partial_frame in [false, true] {
+            let mut source = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+            for y in 21..35 {
+                for x in 21..71 {
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb(if x == 21 || x == 70 || y == 21 || y == 34 {
+                            [120; 3]
+                        } else {
+                            [221; 3]
+                        }),
+                    );
+                }
+            }
+            for y in 24..30 {
+                for x in 40..45 {
+                    source.put_pixel(x, y, Rgb([20; 3]));
+                }
+            }
+            let mut map = HmiSegMap {
+                width: 200,
+                height: 100,
+                class_ids: vec![0; 20000],
+                confidences: vec![0.; 20000],
+            };
+            let (x0, y0, x1, y1) = if partial_frame {
+                (40, 19, 62, 23)
+            } else {
+                (20, 20, 72, 36)
+            };
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = y * 200 + x;
+                    map.class_ids[i] = 3;
+                    map.confidences[i] = 0.99;
+                }
+            }
+            let layer = Layer {
+                map: Arc::new(map),
+                source: source.clone(),
+                threshold: 0.65,
+                confirmed_dynamic: vec![false; 20000],
+            };
+            let mut cleaned = source.clone();
+            layer.apply(
+                &mut cleaned,
+                &Page::new(0, "screen".into(), Source::Image("unused.png".into())),
+                &Settings::default(),
+            );
+            assert_eq!(
+                cleaned.get_pixel(41, 26).0,
+                if partial_frame { [20; 3] } else { [221; 3] }
+            );
+            for y in 0..100 {
+                for x in 0..200 {
+                    if !(40..45).contains(&x) || !(24..30).contains(&y) {
+                        assert_eq!(
+                            cleaned.get_pixel(x, y),
+                            source.get_pixel(x, y),
+                            "Frame/background changed at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_restoration_uses_post_denoise_pixels() {
+        let mut source = RgbImage::from_pixel(100, 60, Rgb([192; 3]));
+        source.put_pixel(20, 20, Rgb([20; 3]));
+        let mut layer = Layer::static_test_prediction(&source, BoxN::default());
+        let mut filtered = source;
+        filtered.put_pixel(20, 20, Rgb([40; 3]));
+        layer.set_cleanup_source(&filtered);
+        filtered.put_pixel(20, 20, Rgb([192; 3]));
+        layer.apply(
+            &mut filtered,
+            &Page::new(0, "screen".into(), Source::Image("unused.png".into())),
+            &Settings::default(),
+        );
+        assert_eq!(filtered.get_pixel(20, 20).0, [40; 3]);
+    }
     #[test]
     fn static_mask_protects_pixels_inside_an_ocr_removal_box() {
         let mut source = RgbImage::from_pixel(200, 100, Rgb([217; 3]));
@@ -377,6 +612,59 @@ mod tests {
             source,
             page,
         )
+    }
+    #[test]
+    fn unchecked_numeric_candidates_and_protection_crossing_crop_stay_preserved() {
+        for partial_protection in [false, true] {
+            let (mut layer, mut image, mut page) = fixture();
+            for y in 20..30 {
+                for x in 10..30 {
+                    let i = y * 100 + x;
+                    let map = Arc::get_mut(&mut layer.map).unwrap();
+                    map.class_ids[i] = 3;
+                    map.confidences[i] = 0.99;
+                    image.put_pixel(x as u32, y as u32, Rgb([20; 3]));
+                }
+            }
+            layer.source = image.clone();
+            page.regions.push(Region {
+                manual: partial_protection,
+                remove: false,
+                numeric_only: !partial_protection,
+                number_bbox: None,
+                confidence: Some(0.6),
+                engines_agreed: false,
+                text: "28".into(),
+                rect: if partial_protection {
+                    BoxN::default()
+                } else {
+                    BoxN {
+                        x: 0.1,
+                        y: 1. / 3.,
+                        w: 0.2,
+                        h: 1. / 6.,
+                    }
+                },
+                kind: if partial_protection {
+                    Kind::Protect
+                } else {
+                    Kind::Value
+                },
+            });
+            if partial_protection {
+                page.crop = BoxN {
+                    x: 0.2,
+                    y: 0.2,
+                    w: 0.5,
+                    h: 0.5,
+                };
+            }
+            layer.apply(&mut image, &page, &Settings::default());
+            assert!(
+                image == layer.source,
+                "NN must honor unchecked values and visible portions of protected areas"
+            );
+        }
     }
     #[test]
     fn model_cleanup_respects_flags_static_pixels_and_manual_keep() {

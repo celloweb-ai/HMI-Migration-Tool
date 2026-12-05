@@ -1,74 +1,60 @@
-# Estado atual — HMI Migration Tool 3.1.0
+# Estado atual — HMI Migration Tool 3.1.1
 
-Retrato verificado em **4 de dezembro de 2026**, baseado nos fontes do commit [`9ac8581`](https://github.com/celloweb-ai/HMI-Migration-Tool/commit/9ac8581dfac740eadf34066cbb02143d272d9811), nas evidências locais e no GitHub público. Alterações posteriores exigem nova conferência; esta página não é um painel em tempo real.
+Retrato de **5 de dezembro de 2026**. A versão 3.1.1 reúne as correções da [auditoria técnica](AUDITORIA_3.1.1.md), comparadas com os fontes 617b69a e o executável 3.1.0. Esta página registra verificações da revisão; não é um painel em tempo real.
 
 ## Recursos implementados
 
-| Área | Estado na 3.1.0 |
+| Área | Estado na 3.1.1 |
 |---|---|
-| Plataforma | Desktop Rust, Windows 10/11 x64, uso offline do pacote completo. |
-| Entradas | PDF, PNG/JPG/JPEG/BMP/TIF/TIFF e imagens raster de DOCX. |
+| Plataforma/entradas | Desktop Rust, Windows 10/11 x64, offline. PDF, PNG/JPG/JPEG/BMP/TIF/TIFF e imagens raster de DOCX. |
 | Seleção/recorte | Cartões, intervalos/filtro, molduras automáticas, ajuste manual e cópia de recorte. |
-| Reconhecimento | Paddle PP-OCRv5 + OCRS/RTen, texto nativo PDF, candidatos e decisões manuais. |
-| Desempenho OCR | Cache automático com invalidação por origem/modelos/pipeline, decisões manuais reaplicadas, kernels CPU otimizados e reconhecimento manual em segundo plano. |
-| Limpeza | Máscaras numéricas, heurísticas de status, bordas, controles e níveis conforme as opções. |
-| Segmentação v10 | Auxílio opcional em CPU, tiles sobrepostos, sessão/mapa em cache, Auto/Forçar/Desativado e confiança ajustável. |
+| Reconhecimento | Paddle PP-OCRv5 + OCRS/RTen, texto nativo PDF e decisões manuais; avisos de falha parcial. |
+| OCR/cache | Reuso por pixels/texto/modelos/pipeline, independente da versão de interface. Motores compartilhados por revisão dos modelos. |
+| Limpeza | Máscaras numéricas e heurísticas de status, bordas, controles e níveis conforme as opções. Preservação manual prioritária. |
+| Segmentação v10 | Auxílio opcional em CPU, tiles sobrepostos, sessão/mapa em cache, Auto/Forçar/Desativado e confiança ajustável; limpeza de tinta sem repintar todo o campo. |
 | Revisão | Dois painéis/comparação, divisória na imagem, zoom/navegação, título preservado e sliders com valor editável. |
-| Saídas | JPG/PNG, TXT/XLSX opcionais, manifesto/instruções, falhas por tela e preservação de ZIP existente. |
-| Persistência | Sessão `.pivision` referenciando origens; preferências e caches locais separados. |
+| Saídas | JPG/PNG, TXT/XLSX opcionais, manifesto/instruções, falhas por tela e preservação de ZIP existente. Lote adaptado por estimativa de memória. |
+| Persistência | Sessão .pivision com referências às origens, validação compartilhada e gravação atômica; histórico com orçamento estimado. |
+| Revisão da origem | Tamanho/data invalidam análises e pixels antigos; sessões sem vínculo são revalidadas uma vez. |
 | Resoluções | Full HD, 2K/QHD, 4K, 8K, PI Vision 3072×1806 e Experion 3702×1940. |
 
-Os arquivos v10 estão no Git. Assets OCR/runtime adicionais são provisionados por hashes. Sem v10, o app mantém heurísticas; o pacote local validado o inclui. Real-ESRGAN é outro modelo opcional, fora do provisionamento padrão.
+Os arquivos v10 estão no Git. Assets OCR/runtime adicionais são provisionados por hashes. Sem v10, o app mantém heurísticas; o pacote local o inclui. Real-ESRGAN é outro modelo opcional, fora do provisionamento padrão. Pesos/metadados v10 e versões das dependências foram preservados nesta auditoria.
 
 ## Limitações atuais
 
-- Saída raster: sem SVG, vetorização/reconstrução de símbolos ou criação automática de objetos no PI Vision.
-- Sem aprovação formal por elemento, lista mestra, `project.toml` ou conexão com PI Server/ambiente OT.
-- DOCX fornece imagens raster incorporadas; sem renderização integral de páginas Word ou suporte a DOC/WMF/EMF nesse fluxo.
-- OCR, heurísticas e modelo podem deixar resíduos, confundir números/status e alterar contornos. Há proteções e prioridades, sem garantia de preservação perfeita. A comparação ampliada da validação ainda mostra pequenas diferenças em contornos de campos.
+- Saída raster, sem SVG, vetorização/reconstrução de símbolos ou criação de objetos no PI Vision. Sem aprovação formal por elemento, lista mestra, project.toml ou conexão com PI Server/ambiente OT.
+- DOCX fornece imagens raster incorporadas; sem renderização integral de Word ou suporte a DOC/WMF/EMF nesse fluxo.
+- OCR, heurísticas e modelo podem deixar resíduos, confundir números/status e alterar contornos. As correções reduzem falhas reproduzidas; não garantem preservação perfeita em todas as telas.
 - O QA Gate não verifica semanticamente todos os elementos. Confira a 100% e no arquivo exportado, mesmo com QA aprovado.
-- O backend v10 é CPU, sem DirectML/GPU habilitado.
-- O custo depende de resolução, documento, computador e cache. Métricas de treinamento do modelo não são benchmark do app.
-- Sessões referenciam arquivos locais, sem incorporá-los. A sessão de `--inspect` corresponde à página inspecionada.
-- JPG tem limite de 2.000.000 bytes e qualidade mínima de 92. PNG evita perdas de compressão e o limite do JPG, sem recuperar detalhes já perdidos.
+- Backend v10 em CPU, sem DirectML/GPU. Custo depende de resolução, documento, computador e cache. Métricas de treinamento não são benchmarks do app.
+- Sessões não incorporam origens. A identificação usa tamanho/data; alterações que preservem ambos podem não ser detectadas por esse mecanismo.
+- Histórico de 128 MiB e lote de 1 GiB são estimativas de dados/temporários, não limites da RAM total; um único estado/página pode exceder esses orçamentos.
+- JPG tem limite de 2.000.000 bytes e qualidade mínima de 92. PNG evita perdas de compressão e o limite do JPG, sem recuperar detalhes perdidos.
 
 ## Validação e distribuição
 
 | Evidência | Resultado verificado |
 |---|---|
-| Verificação local | `cargo check`, formatação e Clippy sem avisos aprovados. |
-| Suíte Rust local | 102 testes passaram, zero falhas; seis ignorados na suíte comum. |
-| Ignorados | Cinco dependem de PDFs locais; o sexto é o contrato real v10. Não são 108 testes executados/aprovados. |
+| Verificação local | Formatação e Clippy de todos os alvos, sem avisos, aprovados. |
+| Suíte Rust local | 120 testes passaram, zero falhas; seis ignorados na suíte comum. Repetida e aprovada com o perfil release oficial. |
 | Contrato real v10 | Executado separadamente e aprovado: tensor, probabilidades, tiles parciais e cache. |
+| Migração/cache OCR | Sessão antiga revalidada e vinculada à origem; segunda execução com cache em 17,24 ms de reconhecimento, mantendo 43 tags/21 valores e QA aprovado. Medição pontual com outras validações em paralelo. |
 | Assets opcionais | Três testes Python aprovados: ausência, integridade e nomes de arquivos. |
-| Interface local | 20 estados capturados, sem erros reportados e sem gravar preferências. |
-| Portátil local | Autoteste aprovado: OCR, PDF sintético, lote, formatos, manifesto, bloqueios e cancelamento. ZIP/hashes verificados. |
-| Tela real local | Uma página, 43 tags reconhecidas e 21 valores marcados: QA aprovado com v10 ligado/desligado, título idêntico, nenhum valor removido ganhou tinta e nenhum preservado perdeu tinta nos recortes avaliados. Verificação pontual, sem avaliação exaustiva de telas/classes. |
-| CI do commit de referência | [Execução 47410950171](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47410950171) falhou em **Provision offline assets**; compilação, testes, auditorias e empacotamento posteriores foram pulados. |
-| Release pública verificada | [v3.0.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v3.0.3). O push dos fontes 3.1.0 não publicou uma nova release do ZIP. |
+| Tela real comparada | 43 tags e 21 valores marcados, QA aprovado com v10 ligado/desligado, título idêntico e borda verificada sem lacuna. Nenhuma leitura removida ganhou tinta e nenhuma preservada perdeu tinta nos recortes avaliados. Verificação pontual, sem medir precisão em todas as telas. |
+| Cinco testes de PDF | Executados separadamente no perfil release oficial: cinco aprovados, zero falhas. Telas de separação MP, tratador eletrostático, vaso de flash, flotação e desidratação. |
+| Interface | 20 estados do executável final capturados, sem erros reportados e sem gravar preferências. |
+| Executável oficial | Autoteste direto aprovado: OCR, PDF sintético, lote, formatos, manifesto, bloqueios e cancelamento. |
+| Pacote portátil | Distribuição local 3.1.1 gerada pelo empacotador, com aceitação do EXE, verificação de dependências PE, hashes dos assets e CRC do ZIP. Veja os relatórios locais de entrega; isso não cria uma release pública. |
+| CI da base documental | [Execução 47413885081](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47413885081) aprovada em todas as etapas, incluindo provisionamento, testes, auditorias de dependências/licenças e pacote/aceitação. |
+| CI desta versão | Consultar a execução do commit 3.1.1 em [Actions](https://github.com/celloweb-ai/HMI-Migration-Tool/actions). O resultado da base não certifica alterações posteriores. |
+| Release pública | A última release consultada na revisão anterior era [v3.0.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v3.0.3). Atualizar fontes e gerar pacote local não cria automaticamente uma release pública. |
 
-Relatórios/evidências locais ficam fora do Git. Documentos, sessões e imagens do cliente não são necessários para ler/compilar os fontes e não entram no pacote. Testes que dependem desses materiais permanecem opcionais.
+Relatórios/evidências locais ficam fora do Git. Documentos, sessões e imagens do cliente não entram no pacote. Testes que dependem desses materiais são opcionais no CI público; verificações locais estão na [auditoria](AUDITORIA_3.1.1.md).
 
-O workflow Windows está configurado para provisionamento, formatação, Clippy, testes, auditorias e empacotamento/aceitação. Isso descreve as etapas previstas; a execução acima registra as efetivamente concluídas. Veja [Actions](https://github.com/celloweb-ai/HMI-Migration-Tool/actions) para execuções posteriores.
+## Documentação e reprodução
 
-Durante a revisão documental, a checagem local detectou conversão LF/CRLF do JSON v10 pelo checkout Windows, alterando seu SHA-256. Os bytes originais foram restaurados e os atributos Git dos dois assets foram definidos como `-text`. A preservação foi verificada com os filtros Git de checkout Windows; essa verificação não equivale à conclusão de um novo CI completo.
+[README](../README.md), [manual rápido](../LEIA-ME.md), [guia](GUIA_DE_USO.md), [histórico](../CHANGELOG.md), [integração v10](SEGMENTACAO_ONNX_V10.md) e [auditoria](AUDITORIA_3.1.1.md) representam esta versão. O README de modelos aponta para o contrato canônico; o Prompt original permanece identificado como histórico.
 
-## Documentação revisada
+Não há manuais PDF, DOC/DOCX, ODT ou RTF rastreados. Licenças/proveniência mantêm os textos originais. O empacotador copia os manuais e gera o inventário legal. Releases, evidências e caches são derivados locais.
 
-| Arquivo/grupo | Papel e tratamento |
-|---|---|
-| [README](../README.md) | Instalação, recursos, limites e desenvolvimento. |
-| [LEIA-ME](../LEIA-ME.md) | Manual rápido do pacote. |
-| [Guia](GUIA_DE_USO.md) | Operação, revisão, diagnóstico e sessões. |
-| [Histórico](../CHANGELOG.md) | Alterações por versão, mantendo o contexto anterior. |
-| [Integração v10](SEGMENTACAO_ONNX_V10.md) | Contrato/comportamento implementados, sem promessas de GPU/vetorização. |
-| [README do diretório de modelos](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/runtime/models/README_ORT_RUST_v10.md) | Referência para o contrato canônico em docs/, sem duplicar o manual. |
-| [Prompt histórico](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/runtime/models/Prompt) | Solicitação original identificada como histórica, sem tratá-la como tarefa pendente. |
-| `LICENSE` e `runtime/licenses/` | Textos legais preservados. O Markdown libjpeg-turbo pertence à licença/proveniência. |
-| PDF, DOC/DOCX, ODT e RTF de documentação | Nenhum desses formatos está versionado no repositório verificado. PDF/DOCX nos manuais são entradas do app. |
-
-O empacotador copia Markdown da raiz e `docs/` e gera inventários legais conforme as dependências resolvidas. Documentos de `release/`, evidências e caches são derivados locais. Uma nova distribuição deve ser gerada dos fontes e documentos atuais.
-
-## Fontes da revisão
-
-As descrições foram confrontadas com [CLI](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/cli.rs), [configurações](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/model.rs), [importação](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/ingest.rs), [interface](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/app.rs), [comparação](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/viewer.rs), [OCR/cache](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/ocr.rs), [processamento](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/processing.rs), [segmentação](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/hmi_seg.rs), [exportação](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/export.rs), [empacotamento](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/tools/package.py) e [workflow](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/.github/workflows/ci.yml). Hashes e métricas de origem do modelo foram preservados.
+Veja [src/](https://github.com/celloweb-ai/HMI-Migration-Tool/tree/main/src), [tools/](https://github.com/celloweb-ai/HMI-Migration-Tool/tree/main/tools) e o [workflow Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/.github/workflows/ci.yml). Os dois assets v10 usam atributo Git -text para preservar hashes no checkout Windows.

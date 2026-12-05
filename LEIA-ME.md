@@ -1,6 +1,6 @@
-# HMI Migration Tool 3.1.0 — Manual rápido
+# HMI Migration Tool 3.1.1 — Manual rápido
 
-Revisado em **4 de dezembro de 2026**. Este manual descreve os fontes e o pacote local **3.1.0**. Confira a versão exibida no app: a última release pública verificada era a **3.0.3**. Veja o [estado da distribuição](docs/ESTADO_ATUAL.md#validação-e-distribuição).
+Revisado em **5 de dezembro de 2026**. Este manual descreve os fontes e o pacote local **3.1.1**. Confira a versão exibida no app: a última release pública verificada era a **3.0.3**. Veja o [estado da distribuição](docs/ESTADO_ATUAL.md#validação-e-distribuição).
 
 Extraia o pacote inteiro e abra **HMI_Migration_Tool.exe**. Mantenha `pdfium.dll`, `models/` e as licenças junto ao EXE. O uso é offline e não exige Python, Word ou Acrobat.
 
@@ -27,7 +27,9 @@ A interface mostra disponibilidade/carregamento/falha. Sem v10, o fluxo heuríst
 
 **Salvar sessão** / `Ctrl+S` grava `.pivision`; **Abrir sessão** restaura configurações, regiões e referências às origens. Mantenha os documentos originais acessíveis: eles não são incorporados ao projeto. Idioma e tema são preferências separadas.
 
-Áreas genéricas antigas/manuais sem confirmação numérica bloqueiam a exportação. Refaça o OCR ou revise essas regiões no editor antes de exportar.
+Sessões antigas sem identificação da origem são revalidadas na primeira revisão. Se o arquivo original mudar, confira novamente o recorte e as decisões manuais; o app reaplica preservar/remover sobre os números reconhecidos na nova origem e mantém a inclinação manual. A identificação usa tamanho e data de modificação do arquivo.
+
+Áreas genéricas antigas/manuais sem confirmação numérica bloqueiam a exportação quando a remoção de valores está ativa. Refaça o OCR ou revise essas regiões no editor antes de exportar.
 
 ## Escolher a saída
 

@@ -1,8 +1,15 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
 pub const PIPELINE_VERSION: u32 = 7;
+
+/// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceVersion {
+    length: u64,
+    modified: Option<SystemTime>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Source {
@@ -11,6 +18,13 @@ pub enum Source {
     Docx { path: PathBuf, member: String },
 }
 impl Source {
+    pub fn version(&self) -> std::io::Result<SourceVersion> {
+        let metadata = self.path().metadata()?;
+        Ok(SourceVersion {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
     pub fn path(&self) -> &PathBuf {
         match self {
             Self::Image(p) => p,
@@ -81,6 +95,22 @@ impl BoxN {
             w: self.w / pw,
             h: self.h / ph,
         }
+    }
+    /// Visible portion of a global box, expressed in coordinates of a cropped display.
+    pub fn clipped_local(self, parent: Self) -> Option<Self> {
+        if !self.valid() || !parent.valid() {
+            return None;
+        }
+        let x = self.x.max(parent.x);
+        let y = self.y.max(parent.y);
+        let visible = Self {
+            x,
+            y,
+            w: (self.x + self.w).min(parent.x + parent.w) - x,
+            h: (self.y + self.h).min(parent.y + parent.h) - y,
+        };
+        let local = visible.local(parent);
+        local.valid().then_some(local)
     }
     pub fn global(self, parent: Self) -> Self {
         Self {
@@ -162,7 +192,20 @@ impl Region {
         self.kind == Kind::Value && crate::numeric::parse_numeric_reading(&self.text).is_some()
     }
     pub fn effective_numeric_rect(&self) -> BoxN {
-        self.number_bbox.filter(|b| b.valid()).unwrap_or(self.rect)
+        self.number_bbox
+            .filter(|b| b.valid() && (self.rect.contains_center(*b) || b.iou(self.rect) >= 0.35))
+            .map(|b| {
+                let x = b.x.max(self.rect.x);
+                let y = b.y.max(self.rect.y);
+                BoxN {
+                    x,
+                    y,
+                    w: (b.x + b.w).min(self.rect.x + self.rect.w) - x,
+                    h: (b.y + b.h).min(self.rect.y + self.rect.h) - y,
+                }
+            })
+            .filter(|b| b.valid())
+            .unwrap_or(self.rect)
     }
     pub fn authorized_for_removal(&self) -> bool {
         self.kind == Kind::Value
@@ -208,11 +251,16 @@ pub struct Page {
     pub analyzed: bool,
     #[serde(default)]
     pub pipeline_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_source_version: Option<SourceVersion>,
     pub angle: f32,
+    #[serde(default)]
+    pub manual_angle: bool,
     pub warnings: Vec<String>,
 }
 impl Page {
     pub fn new(id: usize, label: String, source: Source) -> Self {
+        let source_version = source.version().ok();
         Self {
             id,
             label,
@@ -222,18 +270,86 @@ impl Page {
             regions: vec![],
             analyzed: false,
             pipeline_version: PIPELINE_VERSION,
+            analysis_source_version: source_version,
             angle: 0.,
+            manual_angle: false,
             warnings: vec![],
         }
     }
     pub fn normalize_loaded_session(&mut self) {
-        if self.pipeline_version < PIPELINE_VERSION {
+        if self.analysis_source_version.is_none() && self.angle.is_finite() && self.angle != 0. {
+            self.manual_angle = true;
+        }
+        if self.pipeline_version != PIPELINE_VERSION {
             self.analyzed = false;
             let notice =
                 "Sessão de versão anterior: execute o OCR novamente para validar os limites numéricos.";
             if !self.warnings.iter().any(|w| w == notice) {
                 self.warnings.push(notice.into());
             }
+        } else if self.analyzed && self.analysis_source_version.is_none() {
+            self.analyzed = false;
+            self.warnings.push(
+                "Sessão sem identificação da origem analisada: o OCR será validado novamente."
+                    .into(),
+            );
+        }
+    }
+    pub fn needs_ocr(&self) -> bool {
+        !self.analyzed
+            || self.pipeline_version != PIPELINE_VERSION
+            || self
+                .source
+                .version()
+                .is_ok_and(|current| self.analysis_source_version != Some(current))
+    }
+
+    /// Reapply a keep/remove decision to newly recognized values instead of retaining
+    /// a stale manually selected number from a replaced source document.
+    pub fn prepare_changed_source(&mut self, current: SourceVersion) -> bool {
+        let changed = self
+            .analysis_source_version
+            .map_or(!self.regions.is_empty(), |old| old != current);
+        if changed {
+            for region in &mut self.regions {
+                if region.manual && region.kind == Kind::Value {
+                    region.text.clear();
+                    region.number_bbox = None;
+                    region.numeric_only = false;
+                    region.engines_agreed = false;
+                    region.confidence = None;
+                }
+            }
+        }
+        changed
+    }
+    pub fn apply_ocr_result(
+        &mut self,
+        regions: Vec<Region>,
+        detected_angle: f32,
+        source_version: SourceVersion,
+    ) {
+        let changed_source = self.prepare_changed_source(source_version);
+        self.replace_ocr_regions(regions);
+        if !self.manual_angle || !self.angle.is_finite() {
+            self.angle = if detected_angle.is_finite() {
+                detected_angle.clamp(-5., 5.)
+            } else {
+                0.
+            };
+        }
+        self.analyzed = true;
+        self.analysis_source_version = Some(source_version);
+        self.warnings.clear();
+        if changed_source {
+            self.warnings.push(
+                "Origem revalidada: confira recortes e decisões manuais após atualizar o OCR."
+                    .into(),
+            );
+        }
+        if self.regions.is_empty() {
+            self.warnings
+                .push("OCR não encontrou texto; revise as áreas manualmente.".into());
         }
     }
     /// Marks the OCR numeric regions under `rect` for removal WITHOUT creating a placeholder
@@ -275,6 +391,7 @@ impl Page {
             });
             self.analyzed = false;
             self.angle = 0.;
+            self.manual_angle = false;
         }
     }
     /// Keep explicit user decisions and resolve legacy/generic manual value masks into OCR numbers.
@@ -623,6 +740,106 @@ pub fn selected_pages(pages: &[Page]) -> Vec<Page> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn audit_reading() -> Region {
+        let rect = BoxN {
+            x: 0.2,
+            y: 0.2,
+            w: 0.1,
+            h: 0.05,
+        };
+        Region {
+            text: "28".into(),
+            rect,
+            number_bbox: Some(rect),
+            kind: Kind::Value,
+            numeric_only: true,
+            manual: true,
+            remove: false,
+            confidence: Some(0.9),
+            engines_agreed: true,
+        }
+    }
+
+    #[test]
+    fn analyzed_pages_are_invalidated_when_the_source_revision_changes() {
+        let path = std::env::temp_dir().join(format!(
+            "hmi-source-version-{}-{}.dat",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"original").unwrap();
+        let mut page = Page::new(0, "screen".into(), Source::Image(path.clone()));
+        page.analyzed = true;
+        assert!(!page.needs_ocr());
+        std::fs::write(&path, b"replacement revision with changed data").unwrap();
+        assert!(
+            page.needs_ocr(),
+            "An analyzed flag cannot authorize stale regions on a replaced file"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn changed_or_legacy_sources_rebind_manual_choices_to_the_new_reading() {
+        for legacy in [false, true] {
+            let mut page = Page::new(0, "screen".into(), Source::Image("unused.png".into()));
+            page.analysis_source_version = (!legacy).then_some(SourceVersion {
+                length: 1,
+                modified: None,
+            });
+            page.regions.push(audit_reading());
+            page.angle = 1.7;
+            page.manual_angle = true;
+            let mut detected = audit_reading();
+            detected.text = "35".into();
+            detected.manual = false;
+            detected.remove = true;
+            page.apply_ocr_result(
+                vec![detected],
+                -0.4,
+                SourceVersion {
+                    length: 2,
+                    modified: None,
+                },
+            );
+            assert_eq!(page.regions.len(), 1);
+            assert_eq!(page.regions[0].text, "35");
+            assert!(page.regions[0].manual && !page.regions[0].remove);
+            assert_eq!(
+                page.angle, 1.7,
+                "Recognition must not overwrite a user's rotation"
+            );
+            assert!(page.analyzed);
+        }
+    }
+
+    #[test]
+    fn numeric_sub_boxes_cannot_escape_the_reviewed_region() {
+        let mut region = audit_reading();
+        region.number_bbox = Some(BoxN {
+            x: 0.7,
+            y: 0.7,
+            w: 0.1,
+            h: 0.05,
+        });
+        assert_eq!(region.effective_numeric_rect(), region.rect);
+        region.number_bbox = Some(BoxN {
+            x: 0.15,
+            y: 0.18,
+            w: 0.2,
+            h: 0.1,
+        });
+        let bounded = region.effective_numeric_rect();
+        assert!(bounded.x >= region.rect.x && bounded.y >= region.rect.y);
+        assert!(bounded.x + bounded.w <= region.rect.x + region.rect.w + 1e-6);
+        assert!(bounded.y + bounded.h <= region.rect.y + region.rect.h + 1e-6);
+    }
+
     #[test]
     fn old_sessions_receive_optional_segmentation_defaults() {
         let settings: super::Settings = serde_json::from_str(r#"{"remove_values":false}"#).unwrap();
@@ -643,7 +860,6 @@ mod tests {
             assert_eq!(loaded.onnx_seg_mode, mode);
         }
     }
-    use super::*;
     #[test]
     fn match_manual_value_area_never_adds_placeholder_regions() {
         let mut page = Page::new(0, "p".into(), Source::Image("x".into()));

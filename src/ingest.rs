@@ -305,8 +305,11 @@ pub fn load(source: &Source, max_width: u32) -> Result<DynamicImage> {
 pub fn load_for_export(source: &Source, settings: &crate::model::Settings) -> Result<DynamicImage> {
     if matches!(source, Source::Pdf { .. }) && settings.pdf_supersampling {
         load_scaled(source, 9000, 600., 9000)
-    } else {
+    } else if matches!(source, Source::Pdf { .. }) {
         load(source, 16000)
+    } else {
+        // Screen-preview height limits must never reduce a valid raster before export cleanup.
+        load_scaled(source, 16000, 400., 16000)
     }
 }
 
@@ -716,6 +719,28 @@ fn scan_image_objects(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_preserves_tall_raster_detail_beyond_preview_height_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "hmi-tall-export-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        image::RgbImage::from_pixel(8, 7000, image::Rgb([40, 80, 120]))
+            .save(&path)
+            .unwrap();
+        let image = load_for_export(
+            &Source::Image(path.clone()),
+            &crate::model::Settings::default(),
+        )
+        .unwrap();
+        assert_eq!((image.width(), image.height()), (8, 7000));
+        assert_eq!(image.as_rgb8().unwrap().get_pixel(4, 6999).0, [40, 80, 120]);
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn sharing_violation_is_not_reported_as_corruption() {
         let message = library_error(

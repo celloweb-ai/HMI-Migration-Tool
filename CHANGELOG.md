@@ -1,6 +1,19 @@
 # Histórico — HMI Migration Tool
 
-A versão atual dos fontes é **3.1.0**. Este arquivo descreve alterações por versão; não implica que todas tenham uma release binária pública ou CI aprovado. Consulte o [estado atual](docs/ESTADO_ATUAL.md) para a distribuição e a validação verificadas em 4 de dezembro de 2026.
+A versão atual dos fontes é **3.1.1**. Este arquivo descreve alterações por versão; não implica que todas tenham uma release binária pública ou CI aprovado. Consulte o [estado atual](docs/ESTADO_ATUAL.md) para a distribuição e a validação verificadas em 5 de dezembro de 2026.
+
+## 3.1.1 — Auditoria de qualidade, consistência e recursos
+
+- Vincula OCR e decisões manuais à revisão do arquivo de origem; revalida sessões antigas e preserva a inclinação manual.
+- Impede que caixas numéricas escapem da região revisada e mantém a prioridade de preservações manuais sobre remoções sobrepostas.
+- Limpa a tinta de campos previstos pela segmentação sem repintar todo o fundo/borda; a proteção estática usa pixels após o denoise e não restaura resíduos já limpos.
+- Unifica a leitura e a gravação de sessões entre interface e CLI, valida geometria/confiança e grava com buffer, sincronização e substituição atômica.
+- Reutiliza os pixels e a textura original durante ajustes, evita uma imagem normalizada duplicada no recorte e cria a máscara de diagnóstico apenas quando solicitada.
+- Limita o histórico por estimativa de memória e agrupa sliders por controle/gesto, incluindo a confiança ONNX.
+- Amortiza a varredura do cache de miniaturas; o cache OCR deixa de ser invalidado pela versão de interface do app.
+- Recarrega motores quando os modelos mudam e permite tentar novamente após falhas transitórias; expõe avisos de reconhecimento parcial.
+- Dimensiona o lote de exportação por orçamento estimado de memória, preserva detalhes em imagens raster altas e não bloqueia máscaras numéricas inativas.
+- Registra origem e aplicação real da segmentação no manifesto e amplia a cobertura de regressões. Veja [auditoria e evidências](docs/AUDITORIA_3.1.1.md).
 
 ## 3.1.0 — Segmentação colaborativa ONNX v10
 

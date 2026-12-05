@@ -550,11 +550,12 @@ fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Se
 fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) -> bool {
     match region.kind {
         Kind::Protect | Kind::Tag => true,
-        Kind::Label => region.confidence.unwrap_or(1.0) >= 0.50,
+        Kind::Label => region.manual || region.confidence.unwrap_or(1.0) >= 0.50,
         Kind::Unit => false,
         Kind::Status => !(settings.remove_dynamic_status && region.remove),
         Kind::Value => {
-            !(settings.remove_values && region.remove) && region.confidence.unwrap_or(1.0) >= 0.75
+            !(settings.remove_values && region.remove)
+                && (region.manual || region.confidence.unwrap_or(1.0) >= 0.75)
         }
     }
 }
@@ -684,7 +685,7 @@ fn is_canvas_valve_percent_unit(
 
 #[cfg(test)]
 pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbImage {
-    clean_with_trace(original, page, settings, |_, _| {})
+    clean_with_geometry(original, page, settings, None).image
 }
 
 /// Optional local evidence for diagnosing the exact stage that changes a source pixel.
@@ -692,9 +693,16 @@ pub(crate) fn clean_with_trace(
     original: &DynamicImage,
     page: &Page,
     settings: &Settings,
-    trace: impl FnMut(&str, &RgbImage),
+    mut trace: impl FnMut(&str, &RgbImage),
 ) -> RgbImage {
-    clean_with_geometry(original, page, settings, trace).image
+    clean_with_geometry(original, page, settings, Some(&mut trace)).image
+}
+
+type TraceCallback<'a> = Option<&'a mut dyn FnMut(&str, &RgbImage)>;
+fn emit_trace(trace: &mut TraceCallback<'_>, stage: &str, image: &RgbImage) {
+    if let Some(callback) = trace.as_deref_mut() {
+        callback(stage, image);
+    }
 }
 
 pub(crate) struct Cleaned {
@@ -702,6 +710,7 @@ pub(crate) struct Cleaned {
     pub trim: (u32, u32, u32, u32),
     pub rotation: f32,
     pub title_height: u32,
+    pub onnx_seg_applied: bool,
 }
 
 impl Cleaned {
@@ -722,7 +731,7 @@ pub(crate) fn clean_with_geometry(
     original: &DynamicImage,
     page: &Page,
     settings: &Settings,
-    mut trace: impl FnMut(&str, &RgbImage),
+    mut trace: TraceCallback<'_>,
 ) -> Cleaned {
     let mut img = crop(original, page.crop).to_rgb8();
     if img.width() == 0 || img.height() == 0 {
@@ -731,6 +740,7 @@ pub(crate) fn clean_with_geometry(
             trim: (0, 0, 0, 0),
             rotation: 0.,
             title_height: 0,
+            onnx_seg_applied: false,
         };
     }
 
@@ -741,14 +751,21 @@ pub(crate) fn clean_with_geometry(
     // The model sees only the detected process canvas; the retained process title
     // stays outside its inference area and keeps its existing comparison geometry.
     let mut seg_layer = segmentation::Layer::prepare(&img, page, settings);
-    if let Some(layer) = &seg_layer {
-        trace("onnx_seg_mask", &layer.map.render_debug_overlay(&img));
+    if let Some(layer) = seg_layer.as_ref().filter(|_| trace.is_some()) {
+        emit_trace(
+            &mut trace,
+            "onnx_seg_mask",
+            &layer.map.render_debug_overlay(&img),
+        );
     }
 
     // Pipeline stage [Denoise Bilateral (se ativo)] runs right after crop and BEFORE OCR cleaning
     // so grain is reduced while preserving 1-px pipes, dashed lines (`- - -`), and glyph edges.
     if settings.denoise && settings.denoise_strength > 0 {
         img = denoise_edges_with_strength(&img, settings.denoise_strength);
+        if let Some(layer) = seg_layer.as_mut() {
+            layer.set_cleanup_source(&img);
+        }
     }
 
     let canvas_valve_pct: Vec<bool> = page
@@ -770,7 +787,7 @@ pub(crate) fn clean_with_geometry(
             if !region_is_hard_protected(r, settings) {
                 return false;
             }
-            if r.kind == Kind::Value {
+            if r.kind == Kind::Value && !r.manual && settings.remove_values {
                 let overlapped_by_removable = page.regions.iter().any(|o| {
                     o.kind == Kind::Value
                         && o.authorized_for_removal()
@@ -816,9 +833,12 @@ pub(crate) fn clean_with_geometry(
             continue;
         }
         let target = if region.kind == Kind::Unit || region.kind == Kind::Status {
-            region.rect.local(page.crop)
+            region.rect.clipped_local(page.crop)
         } else {
-            region.effective_numeric_rect().local(page.crop)
+            region.effective_numeric_rect().clipped_local(page.crop)
+        };
+        let Some(target) = target else {
+            continue;
         };
         remove_ink_with_protection(
             &mut img,
@@ -857,20 +877,20 @@ pub(crate) fn clean_with_geometry(
         }
     }
 
-    trace("numeric-masks", &img);
+    emit_trace(&mut trace, "numeric-masks", &img);
     let before_dynamic = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
     if settings.remove_colored_borders {
         crate::experion_theme::remove_colored_borders(&mut img, page, settings);
     }
 
-    trace("colored-borders", &img);
+    emit_trace(&mut trace, "colored-borders", &img);
     if settings.remove_dynamic_status {
         crate::experion_theme::remove_warning_triangles(&mut img, page);
         crate::experion_theme::neutralize_red_active_states(&mut img, page);
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
     }
 
-    trace("dynamic-status", &img);
+    emit_trace(&mut trace, "dynamic-status", &img);
     if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_dynamic) {
         layer.confirm_snapshot(before, &img);
     }
@@ -885,12 +905,9 @@ pub(crate) fn clean_with_geometry(
             &canvas_valve_pct,
             seg_layer.as_ref(),
         );
-        if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_faceplates) {
-            layer.confirm_snapshot(before, &img);
-        }
         // Pipeline stage [Area Filter]: remove orphan specks (< 12 px) via connected-component
         // labelling around newly-cleaned OCR regions while preserving dashed lines & borders.
-        trace("faceplate-residuals", &img);
+        emit_trace(&mut trace, "faceplate-residuals", &img);
         apply_area_filter(
             &mut img,
             page,
@@ -899,9 +916,12 @@ pub(crate) fn clean_with_geometry(
             &soft_unit_boxes,
             &canvas_valve_pct,
         );
+        if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_faceplates) {
+            layer.confirm_snapshot(before, &img);
+        }
     }
 
-    trace("area-filter", &img);
+    emit_trace(&mut trace, "area-filter", &img);
     let before_controls = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
     if settings.clean_experion_controls {
         crate::experion_theme::clean_experion_top_right_controls(&mut img, page);
@@ -917,7 +937,7 @@ pub(crate) fn clean_with_geometry(
 
     if let Some(layer) = &seg_layer {
         layer.apply(&mut img, page, settings);
-        trace("onnx_seg_cleanup", &img);
+        emit_trace(&mut trace, "onnx_seg_cleanup", &img);
     }
 
     // Step 2: Experion ISA-101 monochrome palette conversion or optional global background transfer.
@@ -1050,6 +1070,7 @@ pub(crate) fn clean_with_geometry(
         trim,
         rotation,
         title_height: canvas_top.saturating_sub(trim.1),
+        onnx_seg_applied: seg_layer.is_some(),
     }
 }
 
@@ -2735,7 +2756,10 @@ fn clean_faceplate_residuals(
                         let gy = sy0 + ly;
                         for lx in 0..sw {
                             let gx = sx0 + lx;
-                            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, seg) {
+                            // Keep semantic protection in the paint decision, not in
+                            // component connectivity. Splitting a frame at protected
+                            // pixels makes its remaining end look like an orphan glyph.
+                            if px_protected(gx, gy, w, h, hard_protected, soft_units) {
                                 continue;
                             }
                             let p = img.get_pixel(gx as u32, gy as u32).0;
@@ -2848,7 +2872,17 @@ fn clean_faceplate_residuals(
                     }
                     for ly in 0..sh {
                         for lx in 0..sw {
-                            if clear_mask[ly * sw + lx] {
+                            if clear_mask[ly * sw + lx]
+                                && !px_cleanup_protected(
+                                    sx0 + lx,
+                                    sy0 + ly,
+                                    w,
+                                    h,
+                                    hard_protected,
+                                    soft_units,
+                                    seg,
+                                )
+                            {
                                 img.put_pixel(
                                     (sx0 + lx) as u32,
                                     (sy0 + ly) as u32,
@@ -4731,6 +4765,51 @@ mod tests {
         assert_eq!(out.get_pixel(80, 45).0, [200, 0, 0]);
     }
     #[test]
+    fn manual_keep_with_low_ocr_confidence_wins_over_an_overlapping_removal() {
+        let mut source = RgbImage::from_pixel(300, 80, Rgb([217; 3]));
+        for y in 30..45 {
+            for x in (110..120).chain(138..148) {
+                source.put_pixel(x, y, Rgb([25; 3]));
+            }
+        }
+        let mut page = Page::new(0, "overlap".into(), Source::Image("fixture".into()));
+        let removal = Region {
+            manual: false,
+            remove: true,
+            numeric_only: true,
+            number_bbox: None,
+            confidence: Some(0.99),
+            engines_agreed: true,
+            text: "28".into(),
+            kind: Kind::Value,
+            rect: BoxN {
+                x: 108. / 300.,
+                y: 28. / 80.,
+                w: 42. / 300.,
+                h: 19. / 80.,
+            },
+        };
+        let mut keep = removal.clone();
+        keep.rect.w = 14. / 300.;
+        keep.text = "2".into();
+        keep.manual = true;
+        keep.remove = false;
+        keep.confidence = Some(0.4);
+        keep.engines_agreed = false;
+        page.regions = vec![removal, keep];
+        let settings = Settings {
+            background: None,
+            deskew: false,
+            denoise: false,
+            sharpness: false,
+            trim_system_chrome: false,
+            ..heuristic_settings()
+        };
+        let output = clean(&DynamicImage::ImageRgb8(source), &page, &settings);
+        assert_eq!(output.get_pixel(114, 36).0, [25; 3]);
+        assert_eq!(output.get_pixel(142, 36).0, [217; 3]);
+    }
+    #[test]
     fn only_checked_values_are_removed_with_crop_and_overlapping_masks() {
         let mut source = RgbImage::from_pixel(100, 100, Rgb([255, 255, 255]));
         source.put_pixel(25, 40, Rgb([200, 0, 0]));
@@ -5672,6 +5751,42 @@ mod tests {
             ..heuristic_settings()
         };
         let source_for_seg = img.clone();
+        // Semantic protection covering one end must not split a connected frame
+        // into a short fragment that the residual cleaner then mistakes for ink.
+        let mut connected_frame = source_for_seg.clone();
+        for x in 41..111 {
+            connected_frame.put_pixel(x, 52, Rgb([130; 3]));
+        }
+        let mut no_model = connected_frame.clone();
+        clean_faceplate_residuals(
+            &mut no_model,
+            &page,
+            &settings,
+            &hard_prot,
+            &soft_units,
+            &[false, false],
+            None,
+        );
+        let partial_static = segmentation::Layer::static_test_prediction(
+            &connected_frame,
+            BoxN {
+                x: 40. / 320.,
+                y: 48. / 140.,
+                w: 60. / 320.,
+                h: 9. / 140.,
+            },
+        );
+        clean_faceplate_residuals(
+            &mut connected_frame,
+            &page,
+            &settings,
+            &hard_prot,
+            &soft_units,
+            &[false, false],
+            Some(&partial_static),
+        );
+        assert_eq!(no_model.get_pixel(105, 52).0, [130; 3]);
+        assert_eq!(connected_frame.get_pixel(105, 52).0, [130; 3]);
         clean_faceplate_residuals(
             &mut img,
             &page,

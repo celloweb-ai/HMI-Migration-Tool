@@ -1,17 +1,17 @@
-# Segmentação UARU v10 no HMI Migration Tool 3.1.0
+# Segmentação UARU v10 no HMI Migration Tool 3.1.1
 
-Integração implementada, revisada em **4 de dezembro de 2026**. O modelo classifica pixels da área útil da tela HMI para auxiliar OCR e heurísticas. Não reconstrói objetos vetoriais nem configura o PI Vision.
+Integração implementada, revisada em **5 de dezembro de 2026**. O modelo classifica pixels da área útil da tela HMI para auxiliar OCR e heurísticas. Não reconstrói objetos vetoriais nem configura o PI Vision.
 
 ## Arquivos e integridade
 
-Os dois arquivos v10 estão versionados neste diretório. Sua presença no Git não os torna obrigatórios para executar o app: ausência ou falha mantém as heurísticas.
+Os dois arquivos v10 estão versionados em `runtime/models/`. Sua presença no Git não os torna obrigatórios para executar o app: ausência ou falha mantém as heurísticas.
 
 | Arquivo | SHA-256 |
 |---|---|
 | `uaru_hmi_canvas_seg_v10.onnx` (101.267 bytes; Opset 13) | `a3e56c59367ee39d7a5b23779b4b5b907f43a2e040abcd661649f5c0e12f0fca` |
 | `uaru_hmi_canvas_seg_v10.json` | `707fa7bd5dd723063383fea6abc40823532503c4baebedd63508016a8d4deb7d` |
 
-O manifesto é [runtime/asset-manifest.json](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/runtime/asset-manifest.json). Build valida os opcionais presentes; empacotamento inclui os válidos em `models/` junto ao EXE. Os assets OCR/runtime remotos têm provisionamento independente.
+O manifesto é [runtime/asset-manifest.json](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/runtime/asset-manifest.json). Build valida os opcionais presentes; empacotamento inclui os válidos em `models/` junto ao EXE. Os assets OCR/runtime remotos têm provisionamento independente.
 
 Para reinstalar do bundle, execute na raiz:
 
@@ -45,7 +45,7 @@ O modelo declara dimensões dinâmicas; a integração usa batch 1 por tile. Nom
 
 ## Execução implementada
 
-Código em [hmi_seg.rs](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/hmi_seg.rs), [processing/segmentation.rs](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/processing/segmentation.rs) e [ocr.rs](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/9ac8581dfac740eadf34066cbb02143d272d9811/src/ocr.rs).
+Código em [hmi_seg.rs](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/src/hmi_seg.rs), [processing/segmentation.rs](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/src/processing/segmentation.rs) e [ocr.rs](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/src/ocr.rs).
 
 - Reutiliza `ocr::shared_ort_environment`, com `ort = 2.0.0-rc.15` e ONNX Runtime 1.23.2. Não cria outro ambiente global.
 - Backend **CPU**, sessão protegida por mutex; DirectML/GPU não está habilitado nesta versão.
@@ -68,7 +68,7 @@ O recorte atual detecta a geometria da tela; não usa o exemplo antigo de retira
 
 A classe 3 segue **Remover valores**; a 4 segue status/controles; a 5 segue alarmes/bordas. Componentes conectados têm limites de tamanho e verificações de geometria. Badges exigem confiança de pelo menos 0,75 ou apoio de caixa candidata, além das demais proteções.
 
-Classes 1/2/6 acrescentam proteção estática. Tags/unidades conhecidas e decisões manuais de preservar áreas também são consideradas. Remoções numéricas confirmadas pelo OCR e limpezas geométricas validadas têm prioridade nos conflitos tratados, evitando repintar números e indicadores removidos. A limpeza complementar reutiliza o preenchimento local para reduzir marcas em forma de dígitos. Candidatos numéricos não são automaticamente promovidos a badges.
+Classes 1/2/6 acrescentam proteção estática. Tags/unidades conhecidas e decisões manuais de preservar áreas também são consideradas. Remoções numéricas confirmadas pelo OCR e limpezas geométricas validadas têm prioridade nos conflitos tratados, evitando repintar números e indicadores removidos. A limpeza complementar da classe 3 remove componentes de tinta e sua franja, preservando fundos neutros e traços estruturais. A restauração estática usa os pixels após o denoise e respeita as limpezas já confirmadas, incluindo o filtro de pequenos resíduos. Candidatos numéricos não são automaticamente promovidos a badges.
 
 A classificação pode falhar: fundo, escala e origem influenciam o resultado. Confira símbolos, badges e contornos; ajuste confiança, preserve áreas ou compare com `Off`.
 
@@ -84,6 +84,6 @@ Requer runtime e modelo; verifica probabilidades em 512×512, tiles parciais de 
 
 `evaluation_metrics` no JSON contém **metadados da avaliação de origem**, não resultados reproduzidos pelo app nem garantia de latência. A integração não sustenta a promessa anterior de 98% de precisão do aplicativo ou cerca de um segundo por tela. Veja o escopo das [validações disponíveis](ESTADO_ATUAL.md#validação-e-distribuição).
 
-`--inspect` emite `onnx_seg_mask` e `onnx_seg_cleanup` quando o v10 é aplicado. Os traces distinguem classificação e limpeza final sem alterar a origem.
+`--inspect` emite `onnx_seg_mask` e `onnx_seg_cleanup` quando o v10 é aplicado. Os traces distinguem classificação e limpeza final sem alterar a origem. A máscara de diagnóstico é construída somente quando o trace foi solicitado; prévia e exportação comuns evitam esse trabalho. O manifesto e a inspeção registram se a segmentação foi efetivamente aplicada.
 
 [Prompt histórico](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/main/runtime/models/Prompt) preserva a solicitação original identificada como histórica. O contrato atual está neste documento e no código.

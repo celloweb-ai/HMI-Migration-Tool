@@ -45,6 +45,7 @@ impl Entry {
         models: &Path,
     ) -> Option<Self> {
         let root = std::env::var_os("HMI_MIGRATION_CACHE_DIR")
+            .or_else(|| std::env::var_os("PIVISION_CACHE_DIR"))
             .map(PathBuf::from)
             .unwrap_or_else(|| crate::preferences::app_data_dir().join("cache"))
             .join("ocr-v1");
@@ -53,12 +54,7 @@ impl Entry {
 
     fn at(root: &Path, rgb: &RgbImage, tokens: &[PdfTextToken], models: &Path) -> Option<Self> {
         let mut hash = DefaultHasher::new();
-        (
-            env!("CARGO_PKG_VERSION"),
-            PIPELINE_VERSION,
-            rgb.dimensions(),
-        )
-            .hash(&mut hash);
+        ("recognition-cache-v2", PIPELINE_VERSION, rgb.dimensions()).hash(&mut hash);
         rgb.as_raw().hash(&mut hash);
         for token in tokens {
             token.text.hash(&mut hash);

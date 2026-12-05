@@ -1,0 +1,207 @@
+//! Shared, bounded session I/O for the GUI and headless inspection.
+use crate::model::{Page, Settings, SourceVersion, PIPELINE_VERSION};
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{BufWriter, Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Session {
+    pub version: u32,
+    pub pages: Vec<Page>,
+    pub settings: Settings,
+    /// Undo restores this path, but the path is never persisted inside a project.
+    #[serde(skip)]
+    pub session_path: Option<PathBuf>,
+}
+
+fn session_is_valid(session: &Session) -> bool {
+    (1..=PIPELINE_VERSION).contains(&session.version)
+        && session.pages.len() <= 10000
+        && session.pages.iter().all(|page| {
+            page.crop.valid()
+                && page.pipeline_version <= PIPELINE_VERSION
+                && page.regions.len() <= 50000
+                && page.angle.is_finite()
+                && page.angle.abs() <= 5.
+                && page.regions.iter().all(|region| {
+                    region.rect.valid()
+                        && region.number_bbox.is_none_or(|b| b.valid())
+                        && region
+                            .confidence
+                            .is_none_or(|c| c.is_finite() && (0.0..=1.0).contains(&c))
+                })
+        })
+}
+
+pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
+    const MAX_SESSION: u64 = 128 * 1024 * 1024;
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() <= MAX_SESSION,
+        "Sessão excede 128 MiB"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_SESSION + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_SESSION, "Sessão excede 128 MiB");
+    let mut session: Session = serde_json::from_slice(&bytes)?;
+    ensure!(session_is_valid(&session), "Sessão inválida/incompatível");
+    let mut versions: HashMap<PathBuf, Option<SourceVersion>> = HashMap::new();
+    let mut legacy = false;
+    for (id, page) in session.pages.iter_mut().enumerate() {
+        page.id = id;
+        legacy |= page.pipeline_version < PIPELINE_VERSION;
+        page.normalize_loaded_session();
+        let current = versions
+            .entry(page.source.path().clone())
+            .or_insert_with(|| page.source.version().ok());
+        if page.analyzed && current.is_some_and(|v| page.analysis_source_version != Some(v)) {
+            page.analyzed = false;
+            page.warnings
+                .push("Arquivo de origem alterado: execute o OCR e confira a revisão.".into());
+        }
+    }
+    if legacy {
+        session.settings.remove_units = false;
+    }
+    Ok(session)
+}
+
+pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Settings) -> Result<()> {
+    #[derive(Serialize)]
+    struct SavedSession<'a> {
+        version: u32,
+        pages: &'a [Page],
+        settings: &'a Settings,
+    }
+    let temporary = crate::preferences::unique_temp_path(path);
+    let result = (|| -> Result<()> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let mut output = BufWriter::new(file);
+        serde_json::to_writer_pretty(
+            &mut output,
+            &SavedSession {
+                version: PIPELINE_VERSION,
+                pages,
+                settings,
+            },
+        )?;
+        output.flush()?;
+        output.get_ref().sync_all()?;
+        drop(output);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BoxN, Kind, Region, Source};
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_save_keeps_the_existing_project_and_removes_the_temporary_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "hmi-locked-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let project = directory.join("project.pivision");
+        let page = Page::new(0, "original".into(), Source::Image("unused.png".into()));
+        write_session_file(&project, std::slice::from_ref(&page), &Settings::default()).unwrap();
+        let previous = fs::read(&project).unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&project)
+            .unwrap();
+        assert!(write_session_file(&project, &[], &Settings::default()).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&project).unwrap(), previous);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_file(project).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn validation_rejects_incompatible_versions_and_invalid_numeric_geometry() {
+        let mut page = Page::new(9, "screen".into(), Source::Image("absent.png".into()));
+        page.regions.push(Region {
+            rect: BoxN::default(),
+            number_bbox: None,
+            kind: Kind::Value,
+            text: "28".into(),
+            manual: true,
+            remove: true,
+            numeric_only: true,
+            confidence: Some(0.9),
+            engines_agreed: false,
+        });
+        let mut session = Session {
+            version: PIPELINE_VERSION,
+            pages: vec![page],
+            settings: Settings::default(),
+            session_path: None,
+        };
+        assert!(session_is_valid(&session));
+        session.version = PIPELINE_VERSION + 1;
+        assert!(!session_is_valid(&session));
+        session.version = PIPELINE_VERSION;
+        session.pages[0].regions[0].confidence = Some(1.5);
+        assert!(!session_is_valid(&session));
+        session.pages[0].regions[0].confidence = None;
+        session.pages[0].regions[0].number_bbox = Some(BoxN {
+            x: -0.1,
+            ..BoxN::default()
+        });
+        assert!(!session_is_valid(&session));
+    }
+
+    #[test]
+    fn save_load_keeps_manual_decisions_and_invalidates_replaced_source() {
+        let directory = std::env::temp_dir().join(format!(
+            "hmi-session-audit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("source.dat");
+        fs::write(&source, b"original").unwrap();
+        let mut page = Page::new(99, "screen".into(), Source::Image(source.clone()));
+        page.analyzed = true;
+        page.selected = true;
+        page.analysis_source_version = Some(page.source.version().unwrap());
+        let project = directory.join("project.pivision");
+        write_session_file(&project, std::slice::from_ref(&page), &Settings::default()).unwrap();
+        let loaded = load_validated_session(&project).unwrap();
+        assert_eq!(loaded.pages[0].id, 0);
+        assert!(loaded.pages[0].analyzed && loaded.pages[0].selected);
+        fs::write(&source, b"replacement with a different revision").unwrap();
+        let changed = load_validated_session(&project).unwrap();
+        assert!(!changed.pages[0].analyzed);
+        assert!(changed.pages[0].needs_ocr());
+        fs::remove_file(project).unwrap();
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+}

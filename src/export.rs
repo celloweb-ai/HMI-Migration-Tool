@@ -187,7 +187,10 @@ pub fn blocking_regions(page: &Page) -> usize {
     page.regions.iter().filter(|r| r.blocks_export()).count()
 }
 
-pub fn validate_for_export(pages: &[Page]) -> Vec<String> {
+pub fn validate_for_export(pages: &[Page], settings: &Settings) -> Vec<String> {
+    if !settings.remove_values {
+        return Vec::new();
+    }
     pages
         .iter()
         .filter_map(|p| {
@@ -262,6 +265,39 @@ fn partial_zip_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+const RENDER_BUDGET: u64 = 1024 * 1024 * 1024;
+fn estimated_render_bytes(page: &Page, settings: &Settings) -> u64 {
+    let source_pixels = match &page.source {
+        Source::Image(path) => image::image_dimensions(path)
+            .ok()
+            .map(|(w, h)| u64::from(w) * u64::from(h))
+            .unwrap_or(ingest::MAX_PIXELS),
+        _ => ingest::MAX_PIXELS,
+    }
+    .min(ingest::MAX_PIXELS);
+    let input_buffers = if settings.onnx_seg_mode == crate::model::OnnxSegMode::Off {
+        12
+    } else {
+        24
+    };
+    let (w, h) = settings.size();
+    source_pixels * input_buffers + u64::from(w) * u64::from(h) * 12 + 32 * 1024 * 1024
+}
+
+fn batch_end(pages: &[(usize, Page)], start: usize, settings: &Settings, workers: usize) -> usize {
+    let mut bytes = 0u64;
+    let mut end = start;
+    while end < pages.len() && end - start < workers.clamp(1, 4) {
+        let next = estimated_render_bytes(&pages[end].1, settings);
+        if end > start && bytes.saturating_add(next) > RENDER_BUDGET {
+            break;
+        }
+        bytes = bytes.saturating_add(next);
+        end += 1;
+    }
+    end
+}
+
 pub fn export(
     pages: Vec<Page>,
     settings: Settings,
@@ -275,7 +311,7 @@ pub fn export(
     if pages.is_empty() {
         bail!("Selecione pelo menos uma tela");
     }
-    let blocked = validate_for_export(&pages);
+    let blocked = validate_for_export(&pages, &settings);
     if !blocked.is_empty() {
         bail!(
             "Exportação bloqueada: existem áreas genéricas selecionadas para remoção sem confirmação numérica ({}). Reexecute o OCR ou confirme/remova essas regiões na revisão.",
@@ -308,16 +344,21 @@ pub fn export(
         extra_warnings: Vec<String>,
         qa_gate: crate::experion_theme::QaGateReport,
         post_report: processing::PostProcessReport,
+        onnx_seg_applied: bool,
     }
 
     let mut page_idx = 0usize;
     let mut indexed: Vec<(usize, Page)> = pages.into_iter().enumerate().collect();
-    for chunk in indexed.chunks_mut(4) {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    while page_idx < indexed.len() {
         if cancel.load(Ordering::Relaxed) {
             bail!("Exportação cancelada. Nenhum ZIP final foi gravado.");
         }
         let chunk_start = page_idx;
-        page_idx += chunk.len();
+        page_idx = batch_end(&indexed, chunk_start, &settings, workers);
+        let chunk = &mut indexed[chunk_start..page_idx];
         progress(
             chunk_start,
             total,
@@ -347,24 +388,31 @@ pub fn export(
                 };
                 check_cancel()?;
                 let mut p = page_ref.clone();
-                if !p.analyzed || p.pipeline_version < PIPELINE_VERSION {
+                if p.needs_ocr() {
                     ocr::analyze(&mut p).context(
                         "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
                     )?;
                     let blocked_now = blocking_regions(&p);
-                    if blocked_now > 0 {
+                    if settings_ref.remove_values && blocked_now > 0 {
                         bail!(
                             "Página possui {blocked_now} região(ões) genérica(s) sem confirmação numérica após OCR"
                         );
                     }
                 }
+                let source_version = p.source.version()?;
+                anyhow::ensure!(
+                    p.analysis_source_version.is_none_or(|v| v == source_version),
+                    "O arquivo de origem mudou durante a exportação. Refaça a revisão."
+                );
                 check_cancel()?;
                 let tag_rows = tags(&p);
                 let stem = display_stem(&p, *i);
                 let original = ingest::load_for_export(&p.source, settings_ref)?;
+                anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
-                let processed = processing::clean_with_geometry(&original, &p, settings_ref, |_, _| {});
+                let processed = processing::clean_with_geometry(&original, &p, settings_ref, None);
                 let title_end = processed.fitted_title_end(settings_ref.size());
+                let onnx_seg_applied = processed.onnx_seg_applied;
                 let clean = processed.image;
                 drop(original);
                 check_cancel()?;
@@ -375,10 +423,14 @@ pub fn export(
                         .background
                         .unwrap_or_else(|| processing::dominant(&clean))
                 };
-                let (output, post_report) =
+                let (output, mut post_report) =
                     processing::fit_with_report(&clean, settings_ref.size(), bg, settings_ref);
+                if onnx_seg_applied {
+                    post_report.filters_applied.insert(0, crate::hmi_seg::FILTER_DESCRIPTION.into());
+                }
                 let size = settings_ref.size();
                 drop(clean);
+                anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 let qa_gate =
                     crate::experion_theme::run_qa_gate_for_page(&output, &p, size, title_end);
 
@@ -443,6 +495,7 @@ pub fn export(
                     extra_warnings,
                     qa_gate,
                     post_report,
+                    onnx_seg_applied,
                 })
             })
             .collect();
@@ -483,6 +536,8 @@ pub fn export(
                         "label": rp.page.label,
                         "crop": rp.page.crop,
                         "angle_degrees": rp.page.angle,
+                        "analysis_source_version": rp.page.analysis_source_version,
+                        "onnx_seg_applied": rp.onnx_seg_applied,
                         "qa_gate": rp.qa_gate,
                         "filters_applied": rp.post_report.filters_applied,
                         "regions": rp.page.regions
@@ -527,7 +582,7 @@ pub fn export(
         "app": crate::branding::APP_NAME,
         "version": env!("CARGO_PKG_VERSION"),
         "pipeline_version": PIPELINE_VERSION,
-        "processing": "Recorte -> Denoise Bilateral (opcional) -> Limpeza OCR/Inpainting -> Area Filter -> Real-ESRGAN / Lanczos3 -> Background Snap -> Dark-Boost -> Unsharp Mask -> Grayscale Guard; OCR duplo Paddle PP-OCRv5 + OCRS + PDFium",
+        "processing": "Recorte/chrome -> segmentação ONNX v10 opcional -> denoise opcional -> limpeza OCR/CV e Area Filter -> limpeza/proteção ONNX -> paleta/fundo/geometria -> Real-ESRGAN / Lanczos3 -> Background Snap -> Dark-Boost -> Unsharp Mask -> Grayscale Guard; OCR Paddle PP-OCRv5 + OCRS + PDFium",
         "filters_summary": filters_summary,
         "settings": settings,
         "pages": manifest_pages,
@@ -603,6 +658,53 @@ fn publish(source: &Path, destination: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::model::{BoxN, Region, Source};
+    #[test]
+    fn export_batches_bound_large_images_without_serializing_small_batches() {
+        let path = std::env::temp_dir().join(format!(
+            "hmi-batch-memory-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        image::RgbImage::new(64, 32).save(&path).unwrap();
+        let small: Vec<_> = (0..4)
+            .map(|id| {
+                (
+                    id,
+                    Page::new(id, "small".into(), Source::Image(path.clone())),
+                )
+            })
+            .collect();
+        assert_eq!(batch_end(&small, 0, &Settings::default(), 4), 4);
+        let large: Vec<_> = (0..4)
+            .map(|id| {
+                (
+                    id,
+                    Page::new(
+                        id,
+                        "large".into(),
+                        Source::Pdf {
+                            path: path.clone(),
+                            page: 0,
+                        },
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(batch_end(&large, 0, &Settings::default(), 4), 1);
+        let ultra = Settings {
+            resolution: 3,
+            ..Settings::default()
+        };
+        assert_eq!(
+            batch_end(&large, 0, &ultra, 4),
+            1,
+            "An oversized single page must still make progress"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn captures_original_values_and_normalizes_tags() {
         let mut p = Page::new(0, "Tela".into(), Source::Image("x".into()));
@@ -745,6 +847,24 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("Exportação bloqueada"));
         assert!(!blocked_zip.exists());
+
+        let preserved_generic = dir.join("preserved_generic.zip");
+        let preserved_report = export(
+            vec![make_page(0, "Tela_Preservada", img1.clone(), false)],
+            Settings {
+                remove_values: false,
+                onnx_seg_mode: crate::model::OnnxSegMode::Off,
+                ..Settings::default()
+            },
+            &preserved_generic,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            preserved_report.exported, 1,
+            "Disabled numeric removal must not be blocked by inactive masks"
+        );
 
         let zip_a = dir.join("out_a.zip");
         let zip_b = dir.join("out_b.zip");

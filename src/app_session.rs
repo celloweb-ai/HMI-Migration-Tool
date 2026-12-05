@@ -1,79 +1,5 @@
 use super::*;
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Session {
-    pub(super) version: u32,
-    pub(super) pages: Vec<Page>,
-    pub(super) settings: Settings,
-    /// Where this state was saved/opened from (never serialized); restored on undo so that
-    /// Ctrl+S can never overwrite a different `.pivision` file.
-    #[serde(skip)]
-    pub(super) session_path: Option<PathBuf>,
-}
-
-/// Shared sanity checks for sessions loaded from disk (`--session` and "Abrir sessão").
-fn session_is_valid(s: &Session) -> bool {
-    (1..=PIPELINE_VERSION).contains(&s.version)
-        && s.pages.len() <= 10000
-        && s.pages.iter().all(|p| {
-            p.crop.valid()
-                && p.regions.len() <= 50000
-                && p.angle.is_finite()
-                && p.angle.abs() <= 5.
-                && p.regions.iter().all(|r| r.rect.valid())
-        })
-}
-
-/// Renumbers pages (`page.id` must always equal the index in `App::pages`) and migrates
-/// legacy sessions.
-fn normalize_loaded(s: &mut Session) {
-    let mut had_legacy = false;
-    for (i, p) in s.pages.iter_mut().enumerate() {
-        p.id = i;
-        if p.pipeline_version < PIPELINE_VERSION {
-            had_legacy = true;
-        }
-        p.normalize_loaded_session();
-    }
-    if had_legacy {
-        s.settings.remove_units = false;
-    }
-}
-
-fn load_validated_session(path: &std::path::Path) -> anyhow::Result<Session> {
-    if path.metadata()?.len() > 128 * 1024 * 1024 {
-        anyhow::bail!(tr("Sessão excede 128 MiB"));
-    }
-    let mut s: Session = serde_json::from_slice(&std::fs::read(path)?)?;
-    if !session_is_valid(&s) {
-        anyhow::bail!(tr("Sessão inválida/incompatível"));
-    }
-    normalize_loaded(&mut s);
-    Ok(s)
-}
-
-fn write_session_file(
-    path: &std::path::Path,
-    pages: &[Page],
-    settings: &Settings,
-) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec_pretty(&Session {
-        version: PIPELINE_VERSION,
-        pages: pages.to_vec(),
-        settings: settings.clone(),
-        session_path: None,
-    })?;
-    let temp = crate::preferences::unique_temp_path(path);
-    if let Err(err) = std::fs::write(&temp, bytes) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err.into());
-    }
-    if let Err(err) = std::fs::rename(&temp, path) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(err.into());
-    }
-    Ok(())
-}
+use crate::session::{load_validated_session, write_session_file};
 
 impl App {
     pub fn configure_start(&mut self, step: Option<usize>, session: Option<PathBuf>) {
@@ -113,6 +39,7 @@ impl App {
     /// Clears every piece of per-project UI/worker state so nothing from a previous document
     /// (textures, search hits, selections, in-flight results) can leak into the next one.
     pub(super) fn reset_project_state(&mut self) {
+        self.undo_coalescing.reset();
         self.thumbs.clear();
         self.lru.clear();
         self.visible_thumbs.clear();
@@ -159,31 +86,23 @@ impl App {
     }
 
     pub(super) fn snapshot(&mut self) {
-        self.text_edit_session = None;
-        self.history.push_back(Session {
-            version: PIPELINE_VERSION,
-            pages: self.pages.clone(),
-            settings: self.settings.clone(),
-            session_path: self.session_path.clone(),
-        });
-        if self.history.len() > 20 {
-            self.history.pop_front();
-        }
-        self.dirty = true;
-        self.bump_content();
+        self.undo_coalescing.reset();
+        self.push_snapshot(self.settings.clone());
     }
 
     pub(super) fn snapshot_settings_discrete(&mut self, before: &Settings) {
+        self.undo_coalescing.reset();
+        self.push_snapshot(before.clone());
+    }
+
+    pub(super) fn push_snapshot(&mut self, settings: Settings) {
         self.text_edit_session = None;
         self.history.push_back(Session {
             version: PIPELINE_VERSION,
             pages: self.pages.clone(),
-            settings: before.clone(),
+            settings,
             session_path: self.session_path.clone(),
         });
-        if self.history.len() > 20 {
-            self.history.pop_front();
-        }
         self.dirty = true;
         self.bump_content();
     }
@@ -191,19 +110,16 @@ impl App {
     /// Like [`Self::snapshot`] but collapses a continuous gesture (slider/DragValue drags that
     /// edit every frame) into a single undo step instead of flooding the 20-slot history.
     pub(super) fn snapshot_coalesced(&mut self) {
-        let recent = self
-            .snap_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
-        self.snap_at = Some(Instant::now());
-        if recent {
+        if !self.undo_coalescing.should_snapshot(u64::MAX) {
             self.dirty = true;
             self.bump_content();
         } else {
-            self.snapshot();
+            self.push_snapshot(self.settings.clone());
         }
     }
 
     pub(super) fn undo(&mut self) {
+        self.undo_coalescing.reset();
         if let Some(s) = self.history.pop_back() {
             let prev_focus = self
                 .focus

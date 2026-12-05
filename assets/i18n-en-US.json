@@ -549,5 +549,14 @@
   "v10 indisponível · heurísticas ativas": "v10 unavailable · heuristics active",
   "v10 carregado · proteção colaborativa": "v10 loaded · collaborative protection",
   "Falha no v10 · heurísticas ativas": "v10 failed · heuristics active",
-  "v10 disponível · carregamento na revisão": "v10 available · loads during review"
+  "v10 disponível · carregamento na revisão": "v10 available · loads during review",
+  "Segmentação ONNX v10 (CPU)": "ONNX v10 segmentation (CPU)",
+  "O arquivo de origem mudou durante o processamento. Tente novamente.": "The source file changed during processing. Try again.",
+  "O arquivo de origem mudou durante o OCR. Tente novamente.": "The source file changed during OCR. Try again.",
+  "O arquivo de origem mudou durante a exportação. Refaça a revisão.": "The source file changed during export. Review it again.",
+  "Sessão sem identificação da origem analisada: o OCR será validado novamente.": "This session has no analyzed source revision; OCR will be validated again.",
+  "Arquivo de origem alterado: execute o OCR e confira a revisão.": "The source file changed; run OCR and review it again.",
+  "Origem revalidada: confira recortes e decisões manuais após atualizar o OCR.": "Source revalidated: check crops and manual decisions after updating OCR.",
+  "Modelos OCR locais indisponíveis; reconhecimento alternativo em uso.": "Local OCR models unavailable; fallback recognition is in use.",
+  "Reconhecimento parcial: {}": "Partial recognition: {}"
 }

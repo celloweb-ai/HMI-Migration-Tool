@@ -1,6 +1,6 @@
 use crate::{
     ingest::{self, PdfTextToken},
-    model::{BoxN, Kind, Page, Region, PIPELINE_VERSION},
+    model::{BoxN, Kind, Page, Region},
     numeric::{self, ParsedNumeric},
     processing,
 };
@@ -9,9 +9,10 @@ use image::{DynamicImage, RgbImage};
 use regex::Regex;
 use std::{
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
+mod engine_cache;
 mod recognition_cache;
 mod timing;
 pub(crate) use timing::last_report as last_timing_report;
@@ -143,81 +144,85 @@ pub fn verify_runtime() -> Result<()> {
 }
 
 pub fn shared_ort_environment(models: &Path) -> Result<ort::environment::Environment> {
-    static ENV: OnceLock<std::result::Result<ort::environment::Environment, String>> =
-        OnceLock::new();
-    let res = ENV.get_or_init(|| {
-        (|| -> Result<ort::environment::Environment> {
-            let dll = models.join("onnxruntime.dll");
-            let env = ort::init_from(&dll)
-                .map_err(|e| {
-                    anyhow::anyhow!("Falha ao carregar ONNX Runtime {}: {e}", dll.display())
-                })?
-                .build()
-                .map_err(|e| anyhow::anyhow!("Falha ao inicializar ambiente ONNX Runtime: {e}"))?;
-            let _ = oar_ocr::core::inference::set_ort_environment(env.clone());
-            Ok(env)
-        })()
-        .map_err(|e| format!("{e:#}"))
-    });
-    res.as_ref().cloned().map_err(|e| anyhow::anyhow!("{e}"))
+    static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    static INITIALIZING: Mutex<()> = Mutex::new(());
+    if let Some(env) = ENV.get() {
+        return Ok(env.clone());
+    }
+    let _initializing = INITIALIZING
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Inicialização ONNX Runtime interrompida"))?;
+    if let Some(env) = ENV.get() {
+        return Ok(env.clone());
+    }
+    let dll = models.join("onnxruntime.dll");
+    let env = ort::init_from(&dll)
+        .map_err(|e| anyhow::anyhow!("Falha ao carregar ONNX Runtime {}: {e}", dll.display()))?
+        .build()
+        .map_err(|e| anyhow::anyhow!("Falha ao inicializar ambiente ONNX Runtime: {e}"))?;
+    let _ = oar_ocr::core::inference::set_ort_environment(env.clone());
+    let _ = ENV.set(env.clone());
+    Ok(env)
 }
 
-fn paddle_engine(models: &Path) -> Result<&'static Mutex<oar_ocr::oarocr::OAROCR>> {
-    static ENGINE: OnceLock<std::result::Result<Mutex<oar_ocr::oarocr::OAROCR>, String>> =
+fn paddle_engine(models: &Path) -> Result<Arc<Mutex<oar_ocr::oarocr::OAROCR>>> {
+    static ENGINE: OnceLock<engine_cache::EngineCache<Mutex<oar_ocr::oarocr::OAROCR>>> =
         OnceLock::new();
-    let res = ENGINE.get_or_init(|| {
-        (|| -> Result<Mutex<oar_ocr::oarocr::OAROCR>> {
-            let _env = shared_ort_environment(models)?;
+    let key = engine_cache::ModelKey::read(
+        models,
+        &[
+            "pp-ocrv5_mobile_det.onnx",
+            "en_pp-ocrv5_mobile_rec.onnx",
+            "ppocrv5_en_dict.txt",
+        ],
+    )?;
+    ENGINE.get_or_init(Default::default).get(key, || {
+        let _env = shared_ort_environment(models)?;
 
-            let ocr = oar_ocr::oarocr::OAROCRBuilder::new(
-                models.join("pp-ocrv5_mobile_det.onnx"),
-                models.join("en_pp-ocrv5_mobile_rec.onnx"),
-                models.join("ppocrv5_en_dict.txt"),
-            )
-            .return_word_box(true)
-            // These mobile models process many tiny value patches. Large default thread
-            // pools spend more time synchronizing and spinning than doing useful work,
-            // and contend with OCRS. Keep inference bounded while the UI stays responsive.
-            .ort_session(
-                oar_ocr::core::config::OrtSessionConfig::new()
-                    .with_intra_threads(
-                        std::thread::available_parallelism().map_or(1, |n| n.get().min(2)),
-                    )
-                    .with_inter_threads(1)
-                    .with_parallel_execution(false)
-                    .add_config_entry("session.intra_op.allow_spinning", "0")
-                    .add_config_entry("session.inter_op.allow_spinning", "0"),
-            )
-            .build()
-            .map_err(|e| anyhow::anyhow!("Falha ao inicializar Paddle PP-OCRv5: {e}"))?;
-            Ok(Mutex::new(ocr))
-        })()
-        .map_err(|e| format!("{e:#}"))
-    });
-    res.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+        let ocr = oar_ocr::oarocr::OAROCRBuilder::new(
+            models.join("pp-ocrv5_mobile_det.onnx"),
+            models.join("en_pp-ocrv5_mobile_rec.onnx"),
+            models.join("ppocrv5_en_dict.txt"),
+        )
+        .return_word_box(true)
+        // These mobile models process many tiny value patches. Large default thread
+        // pools spend more time synchronizing and spinning than doing useful work,
+        // and contend with OCRS. Keep inference bounded while the UI stays responsive.
+        .ort_session(
+            oar_ocr::core::config::OrtSessionConfig::new()
+                .with_intra_threads(
+                    std::thread::available_parallelism().map_or(1, |n| n.get().min(2)),
+                )
+                .with_inter_threads(1)
+                .with_parallel_execution(false)
+                .add_config_entry("session.intra_op.allow_spinning", "0")
+                .add_config_entry("session.inter_op.allow_spinning", "0"),
+        )
+        .build()
+        .map_err(|e| anyhow::anyhow!("Falha ao inicializar Paddle PP-OCRv5: {e}"))?;
+        Ok(Mutex::new(ocr))
+    })
 }
 
-fn ocrs_engine(models: &Path) -> Result<&'static ocrs::OcrEngine> {
-    static ENGINE: OnceLock<std::result::Result<ocrs::OcrEngine, String>> = OnceLock::new();
-    let res = ENGINE.get_or_init(|| {
-        (|| -> Result<ocrs::OcrEngine> {
-            let det_path = models.join("ocrs-detection.rten");
-            let rec_path = models.join("ocrs-recognition.rten");
-            let det = rten::Model::load_file(&det_path)
-                .map_err(|e| anyhow::anyhow!("Falha ao carregar {}: {e}", det_path.display()))?;
-            let rec = rten::Model::load_file(&rec_path)
-                .map_err(|e| anyhow::anyhow!("Falha ao carregar {}: {e}", rec_path.display()))?;
-            let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
-                detection_model: Some(det),
-                recognition_model: Some(rec),
-                ..Default::default()
-            })
-            .map_err(|e| anyhow::anyhow!("Falha ao inicializar OCRS: {e}"))?;
-            Ok(engine)
-        })()
-        .map_err(|e| format!("{e:#}"))
-    });
-    res.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+fn ocrs_engine(models: &Path) -> Result<Arc<ocrs::OcrEngine>> {
+    static ENGINE: OnceLock<engine_cache::EngineCache<ocrs::OcrEngine>> = OnceLock::new();
+    let key =
+        engine_cache::ModelKey::read(models, &["ocrs-detection.rten", "ocrs-recognition.rten"])?;
+    ENGINE.get_or_init(Default::default).get(key, || {
+        let det_path = models.join("ocrs-detection.rten");
+        let rec_path = models.join("ocrs-recognition.rten");
+        let det = rten::Model::load_file(&det_path)
+            .map_err(|e| anyhow::anyhow!("Falha ao carregar {}: {e}", det_path.display()))?;
+        let rec = rten::Model::load_file(&rec_path)
+            .map_err(|e| anyhow::anyhow!("Falha ao carregar {}: {e}", rec_path.display()))?;
+        let engine = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
+            detection_model: Some(det),
+            recognition_model: Some(rec),
+            ..Default::default()
+        })
+        .map_err(|e| anyhow::anyhow!("Falha ao inicializar OCRS: {e}"))?;
+        Ok(engine)
+    })
 }
 
 fn run_paddle_single(models: &Path, rgb: &RgbImage) -> Result<Vec<Detection>> {
@@ -2626,11 +2631,11 @@ pub(crate) fn recognize_with_pdf(
     if let Some(ref m) = models {
         match run_paddle_ocr(m, &rgb) {
             Ok(d) => all_detections.extend(d),
-            Err(e) => errors.push(format!("{e:#}")),
+            Err(e) => errors.push(format!("Paddle PP-OCRv5: {e:#}")),
         }
         match run_ocrs(m, &rgb) {
             Ok(d) => all_detections.extend(d),
-            Err(e) => errors.push(format!("{e:#}")),
+            Err(e) => errors.push(format!("OCRS: {e:#}")),
         }
     }
 
@@ -2668,6 +2673,14 @@ pub(crate) fn recognize_with_pdf(
         }
     }
 
+    if models.is_none() {
+        timing::warning(
+            "Modelos OCR locais indisponíveis; reconhecimento alternativo em uso.".into(),
+        );
+    }
+    for error in &errors {
+        timing::warning(format!("Reconhecimento parcial: {error}"));
+    }
     let pills = detect_indicator_pill_boxes(&rgb);
     if let Some(ref m) = models {
         let _timing = timing::stage("scada_rescue");
@@ -2679,7 +2692,7 @@ pub(crate) fn recognize_with_pdf(
     let regions = fuse_detections_with_verifier(
         all_detections,
         &rgb,
-        verifier,
+        verifier.as_deref(),
         models.as_deref(),
         &win_corroborators,
         &pills,
@@ -2694,6 +2707,7 @@ pub(crate) fn recognize_with_pdf(
 }
 
 pub fn analyze(page: &mut Page) -> Result<()> {
+    let source_version = page.source.version()?;
     let original = ingest::load(&page.source, 3200)?;
     let cropped = processing::crop(&original, page.crop);
     let pdf_tokens = ingest::extract_pdf_text_tokens(&page.source, page.crop).unwrap_or_default();
@@ -2702,14 +2716,13 @@ pub fn analyze(page: &mut Page) -> Result<()> {
         r.rect = r.rect.global(page.crop);
         r.number_bbox = r.number_bbox.map(|b| b.global(page.crop));
     }
-    page.replace_ocr_regions(regions);
-    page.angle = angle.clamp(-5., 5.);
-    page.analyzed = true;
-    page.pipeline_version = PIPELINE_VERSION;
-    page.warnings.clear();
-    if page.regions.is_empty() {
-        page.warnings
-            .push("OCR não encontrou texto; revise as áreas manualmente.".into());
+    anyhow::ensure!(
+        page.source.version()? == source_version,
+        "O arquivo de origem mudou durante o OCR. Tente novamente."
+    );
+    page.apply_ocr_result(regions, angle, source_version);
+    if let Some(report) = timing::last_report() {
+        page.warnings.extend(report.warnings);
     }
     Ok(())
 }
@@ -3154,7 +3167,7 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
         let title_end = processed.fitted_title_end(settings.size());
         let after = processed.image;
 
@@ -3293,7 +3306,7 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
         let title_end = processed.fitted_title_end(settings.size());
         let after = processed.image;
 
@@ -3412,7 +3425,7 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
         let title_end = processed.fitted_title_end(settings.size());
         let after = processed.image;
 
@@ -3545,7 +3558,7 @@ mod tests {
             deskew: false,
             ..Settings::default()
         };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
         let title_end = processed.fitted_title_end(settings.size());
         let after = processed.image;
 
@@ -3640,7 +3653,7 @@ mod tests {
         let orig = ingest::load(&source, 3200).unwrap();
         let before = processing::crop(&orig, page.crop).to_rgb8();
         let settings = Settings::default();
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, |_, _| {});
+        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
         let title_end = processed.fitted_title_end(settings.size());
         let after = processed.image;
 
@@ -3659,7 +3672,7 @@ mod tests {
         // Exercise the actual source-resolution review path, including title geometry.
         let preview_orig = ingest::load(&source, 4096).unwrap();
         let preview = crate::worker::render_preview(&page, preview_orig, &settings, false).unwrap();
-        let proxy_clean = preview.normalized.to_rgb8();
+        let proxy_clean = preview.normalized.as_ref().unwrap().to_rgb8();
         let proxy_qa = preview.qa_gate.unwrap();
         println!(
             "  proxy_dims={:?} proxy_qa_gate={proxy_qa:?}",

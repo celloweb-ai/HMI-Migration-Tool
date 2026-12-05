@@ -1,10 +1,10 @@
 # HMI Migration Tool
 
-Aplicativo desktop em Rust para Windows 10/11 x64 que prepara **imagens de fundo** de telas industriais para o PI Vision. A versão dos fontes é **3.1.0**. Documentação revisada em **4 de dezembro de 2026** contra o código e as validações disponíveis.
+Aplicativo desktop em Rust para Windows 10/11 x64 que prepara **imagens de fundo** de telas industriais para o PI Vision. A versão dos fontes é **3.1.1**. Documentação revisada em **5 de dezembro de 2026** contra o código e as validações disponíveis.
 
 Importa PDF, imagens raster e imagens raster incorporadas em DOCX; permite selecionar telas, recortar o display, reconhecer tags, remover elementos dinâmicos e exportar JPG/PNG com inventários TXT/XLSX. O pacote funciona offline, sem Python, Word ou Acrobat. Não há conexão com PI Server nem configuração automática de objetos no PI Vision.
 
-O [estado atual](docs/ESTADO_ATUAL.md) distingue fontes, pacote local, release pública e CI. Na revisão, a última release pública era a **v3.0.3**; a **3.1.0** já estava nos fontes e validada localmente, sem uma nova release pública do ZIP.
+O [estado atual](docs/ESTADO_ATUAL.md) distingue fontes, pacote local, release pública e CI. Na revisão, a última release pública era a **v3.0.3**; a **3.1.1** corresponde à auditoria atual, sem uma nova release pública do ZIP.
 
 ## Começar a usar
 
@@ -24,14 +24,14 @@ Veja o [manual rápido](LEIA-ME.md) e o [guia de uso](docs/GUIA_DE_USO.md).
 - JPG, PNG ou ambos, com perfil sRGB; inventários TXT/XLSX opcionais, `manifest.json` e instruções no ZIP.
 - Full HD (1920×1080), 2K/QHD (2560×1440), 4K (3840×2160), 8K (7680×4320), PI Vision (3072×1806) e Experion (3702×1940).
 - JPG tenta qualidade entre a configurada (até 95) e 92 para ficar abaixo de 2.000.000 bytes. Se não couber, aquela tela falha no modo somente JPG; em JPG + PNG, o PNG é preservado e um aviso é registrado.
-- Falhas são informadas por tela; ZIPs existentes são preservados. Regiões genéricas sem confirmação numérica bloqueiam a exportação até revisão.
+- Falhas são informadas por tela; ZIPs existentes são preservados. Regiões genéricas sem confirmação numérica bloqueiam a exportação até revisão quando a remoção de valores está ativa.
 - OCR, heurísticas e modelo podem deixar resíduos ou afetar contornos. O QA Gate verifica critérios automáticos, como dimensões e indicadores residuais; a revisão visual de números, unidades, linhas e símbolos continua necessária.
 
 Não há exportação SVG, vetorização de símbolos, aprovação formal por elemento, lista mestra ou configuração `project.toml`. Aumentar a resolução não recupera informação ausente na origem. O redimensionamento padrão usa Lanczos3; Real-ESRGAN exige um modelo local separado compatível, que não acompanha o provisionamento padrão.
 
 ## OCR e segmentação ONNX v10
 
-Paddle PP-OCRv5, OCRS/RTen e o texto nativo de PDFs colaboram no reconhecimento. Resultados automáticos podem ser reutilizados em cache; mudanças na origem, no texto PDF, nos modelos ou no pipeline invalidam o reconhecimento correspondente. Decisões manuais são reaplicadas. O ganho de desempenho depende da página e do computador.
+Paddle PP-OCRv5, OCRS/RTen e o texto nativo de PDFs colaboram no reconhecimento. Resultados automáticos podem ser reutilizados em cache; mudanças na origem, no texto PDF, nos modelos ou no pipeline invalidam o reconhecimento correspondente. Atualizações de interface não invalidam esse cache. Decisões manuais são reaplicadas ao reconhecimento atualizado. O ganho de desempenho depende da página e do computador.
 
 O v10 é um **auxílio opcional** à proteção e à limpeza. Seus dois arquivos já estão versionados em `runtime/models/`; os demais modelos OCR/runtime são provisionados pelo manifesto. Opcional significa que ausência ou falha do v10 mantém o fluxo heurístico.
 
@@ -97,6 +97,7 @@ O empacotador compila os fontes atuais, valida modelos, copia documentos/licenç
 | [Guia de uso](docs/GUIA_DE_USO.md) | Controles, revisão, sessões, exportação e diagnóstico. |
 | [Estado atual](docs/ESTADO_ATUAL.md) | Escopo, limitações, evidências e distribuição. |
 | [Modelo v10](docs/SEGMENTACAO_ONNX_V10.md) | Contrato, execução e colaboração com as heurísticas. |
+| [Auditoria 3.1.1](docs/AUDITORIA_3.1.1.md) | Falhas corrigidas, cobertura, recursos e limites da verificação. |
 | [Histórico](CHANGELOG.md) | Alterações por versão, preservando o contexto anterior. |
 
 `runtime/models/Prompt` é uma referência histórica identificada como tal. Não há manuais PDF, DOC/DOCX, ODT ou RTF versionados no repositório verificado; PDF/DOCX no fluxo são entradas do app. Licenças de terceiros mantêm seus textos originais.

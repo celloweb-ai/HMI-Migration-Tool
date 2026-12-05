@@ -1,7 +1,7 @@
 //! Local-only diagnostics of the actual review pipeline; customer documents stay outside Git.
 use crate::{export, ingest, model::*, processing, worker};
 use anyhow::{ensure, Context, Result};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 
 pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
     ensure!(
@@ -20,23 +20,13 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pivision"));
     let (mut page, settings): (Page, Settings) = if saved {
-        let session: serde_json::Value = serde_json::from_slice(&fs::read(source)?)?;
-        let page = session["pages"]
-            .as_array()
-            .and_then(|p| p.get(usize::from(number - 1)))
+        let session = crate::session::load_validated_session(source)?;
+        let page = session
+            .pages
+            .into_iter()
+            .nth(usize::from(number - 1))
             .context("Página fora do intervalo da sessão")?;
-        let parsed_page: Page = serde_json::from_value(page.clone())?;
-        let parsed_settings: Settings = serde_json::from_value(session["settings"].clone())?;
-        ensure!(
-            parsed_page.crop.valid()
-                && parsed_page.angle.is_finite()
-                && parsed_page.angle.abs() <= 5.
-                && parsed_page.regions.iter().all(|r| r.rect.valid()),
-            "Sessão inválida ou corrompida"
-        );
-        let mut parsed_page = parsed_page;
-        parsed_page.normalize_loaded_session();
-        (parsed_page, parsed_settings)
+        (page, session.settings)
     } else {
         (
             ingest::import(source, 0)?
@@ -48,7 +38,7 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
     };
     page.id = 0;
     page.selected = true;
-    let original = ingest::load(&page.source, 4096)?;
+    let original = Arc::new(ingest::load(&page.source, 4096)?);
     if !saved {
         let crop = worker::compute_auto_crop(&page.source, &original);
         page.set_crop(crop);
@@ -66,11 +56,14 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
     if let Some(error) = trace_error {
         return Err(error.into());
     }
-    preview.normalized.save(directory.join("normalized.png"))?;
+    let normalized = preview
+        .normalized
+        .as_ref()
+        .context("Prévia normalizada ausente")?;
+    normalized.save(directory.join("normalized.png"))?;
     if let Some(before) = &preview.comparison_original {
         ensure!(
-            before.width() == preview.normalized.width()
-                && before.height() == preview.normalized.height(),
+            before.width() == normalized.width() && before.height() == normalized.height(),
             "Camadas de comparação desalinhadas"
         );
         before.save(directory.join("comparison-original.png"))?;
@@ -80,11 +73,13 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         ..settings.clone()
     };
     let unchanged = worker::render_preview(&page, original, &preserve, false)?;
-    unchanged
+    let preserved = unchanged
         .normalized
-        .save(directory.join("values-preserved.png"))?;
-    let on = preview.normalized.to_rgb8();
-    let off = unchanged.normalized.to_rgb8();
+        .as_ref()
+        .context("Prévia de preservação ausente")?;
+    preserved.save(directory.join("values-preserved.png"))?;
+    let on = normalized.to_rgb8();
+    let off = preserved.to_rgb8();
     ensure!(
         on.dimensions() == off.dimensions(),
         "A opção numérica alterou as dimensões da tela"
@@ -100,11 +95,10 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         .iter()
         .filter(|r| r.authorized_for_removal())
         .count();
-    fs::write(
-        directory.join("review-session.pivision"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "version": PIPELINE_VERSION, "pages": [page], "settings": settings
-        }))?,
+    crate::session::write_session_file(
+        &directory.join("review-session.pivision"),
+        std::slice::from_ref(page.as_ref()),
+        &settings,
     )?;
     fs::write(
         directory.join("quality.json"),
@@ -114,7 +108,9 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
             "source_page": match &page.source { Source::Pdf { page, .. } => u32::from(*page) + 1, _ => u32::from(number) }, "preview_dimensions": on.dimensions(),
             "tags": export::tags(&page).len(), "numeric_candidates": values,
             "selected_numeric_values": selected, "pixels_changed_by_value_control": changed,
-            "warnings": page.warnings, "regions": page.regions, "qa_gate": preview.qa_gate
+            "warnings": page.warnings, "regions": page.regions, "qa_gate": preview.qa_gate,
+            "filters_applied":preview.filters_applied,
+            "onnx_seg_applied":preview.filters_applied.iter().any(|f|f==crate::hmi_seg::FILTER_DESCRIPTION)
         }))?,
     )?;
     ensure!(

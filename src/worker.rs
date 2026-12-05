@@ -2,7 +2,7 @@ use crate::{
     cache::{ThumbnailCache, THUMB_WIDTH},
     export::{self, ExportReport},
     ingest,
-    model::{BoxN, Page, Settings, Source},
+    model::{BoxN, Page, Settings, Source, SourceVersion},
     ocr, processing,
 };
 use eframe::egui;
@@ -47,6 +47,7 @@ pub enum Message {
         source: Source,
         region_idx: usize,
         rect: BoxN,
+        source_version: Option<SourceVersion>,
         result: ManualPatchResult,
     },
     Updated(Box<Page>),
@@ -57,8 +58,9 @@ pub enum Message {
 }
 pub struct PreviewImages {
     pub analyzed_page: Option<Box<Page>>,
-    pub original: DynamicImage,
-    pub normalized: DynamicImage,
+    pub original: Arc<DynamicImage>,
+    pub source_version: Option<SourceVersion>,
+    pub normalized: Option<DynamicImage>,
     pub comparison_original: Option<DynamicImage>,
     pub warning: String,
     pub qa_gate: Option<crate::experion_theme::QaGateReport>,
@@ -69,27 +71,30 @@ pub struct PreviewImages {
 /// OCR masks: it merges neighboring strokes and makes the review disagree with the source.
 pub(crate) fn render_preview(
     page: &Page,
-    original: DynamicImage,
+    original: impl Into<Arc<DynamicImage>>,
     settings: &Settings,
     full: bool,
 ) -> anyhow::Result<PreviewImages> {
+    let original = original.into();
+    let source_version = page.source.version().ok();
     if full {
         return Ok(PreviewImages {
             analyzed_page: None,
             comparison_original: None,
-            original: original.clone(),
-            normalized: original,
+            original,
+            source_version,
+            normalized: None,
             warning: String::new(),
             qa_gate: None,
             filters_applied: vec![],
         });
     }
     let mut page = page.clone();
-    let needs_ocr = !page.analyzed || page.pipeline_version < crate::model::PIPELINE_VERSION;
+    let needs_ocr = page.needs_ocr();
     if needs_ocr {
         ocr::analyze(&mut page)?;
     }
-    let processed = processing::clean_with_geometry(&original, &page, settings, |_, _| {});
+    let processed = processing::clean_with_geometry(&original, &page, settings, None);
     let mut comparison = processing::crop(&original, page.crop).to_rgb8();
     if processed.rotation != 0. {
         comparison = processing::rotate(
@@ -112,7 +117,12 @@ pub(crate) fn render_preview(
     };
     // This preview keeps source pixels; selecting a larger export size does not resize it.
     // Automatic post-upscale sharpening belongs to the actual export resize only.
-    let report = processing::apply_post_filters_proxy(&mut clean, bg, settings, false);
+    let mut report = processing::apply_post_filters_proxy(&mut clean, bg, settings, false);
+    if processed.onnx_seg_applied {
+        report
+            .filters_applied
+            .insert(0, crate::hmi_seg::FILTER_DESCRIPTION.into());
+    }
     let qa = crate::experion_theme::run_qa_gate_for_page(
         &clean,
         &page,
@@ -123,7 +133,8 @@ pub(crate) fn render_preview(
         warning: page.warnings.join(" · "),
         analyzed_page: needs_ocr.then(|| Box::new(page)),
         original,
-        normalized: DynamicImage::ImageRgb8(clean),
+        source_version,
+        normalized: Some(DynamicImage::ImageRgb8(clean)),
         comparison_original: Some(DynamicImage::ImageRgb8(comparison)),
         qa_gate: Some(qa),
         filters_applied: report.filters_applied,
@@ -131,18 +142,45 @@ pub(crate) fn render_preview(
 }
 
 type AnalysisCache = Option<(Vec<u8>, Page)>;
+type OriginalCache = Option<(Source, SourceVersion, Arc<DynamicImage>)>;
+
+fn analysis_key(page: &Page) -> anyhow::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(page, page.source.version().ok()))?)
+}
+
+fn load_cached_original(
+    source: &Source,
+    cache: &mut OriginalCache,
+) -> anyhow::Result<(Arc<DynamicImage>, SourceVersion)> {
+    let version = source.version()?;
+    let image = if let Some((_, _, image)) = cache
+        .as_ref()
+        .filter(|(s, v, _)| s == source && *v == version)
+    {
+        Arc::clone(image)
+    } else {
+        let image = Arc::new(ingest::load(source, 4096)?);
+        anyhow::ensure!(
+            source.version()? == version,
+            "O arquivo de origem mudou durante o processamento. Tente novamente."
+        );
+        *cache = Some((source.clone(), version, Arc::clone(&image)));
+        image
+    };
+    Ok((image, version))
+}
 
 fn render_cached_preview(
     page: &Page,
-    original: DynamicImage,
+    original: impl Into<Arc<DynamicImage>>,
     settings: &Settings,
     full: bool,
     analysis: &mut AnalysisCache,
 ) -> anyhow::Result<PreviewImages> {
-    if full || (page.analyzed && page.pipeline_version == crate::model::PIPELINE_VERSION) {
+    if full || !page.needs_ocr() {
         return render_preview(page, original, settings, full);
     }
-    let key = serde_json::to_vec(page)?;
+    let key = analysis_key(page)?;
     if let Some((_, recognized)) = analysis.as_ref().filter(|(old, _)| *old == key) {
         let mut result = render_preview(recognized, original, settings, false)?;
         result.analyzed_page = Some(Box::new(recognized.clone()));
@@ -190,12 +228,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
         let mut docx_text_cache: HashMap<TextKey, HashMap<String, String>> = HashMap::new();
         let mut docx_text_order: VecDeque<TextKey> = VecDeque::new();
         let mut preview_analysis: AnalysisCache = None;
-        let mut original_preview: Option<(
-            Source,
-            u64,
-            Option<std::time::SystemTime>,
-            DynamicImage,
-        )> = None;
+        let mut original_preview: OriginalCache = None;
         let mut scheduler = Scheduler::default();
         let send = |msg| {
             let _ = out.send(msg);
@@ -342,34 +375,21 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                 }
                 Task::Preview(page, settings, rev, full) => {
                     let result = (|| -> anyhow::Result<_> {
-                        let metadata = page.source.path().metadata()?;
-                        let modified = metadata.modified().ok();
-                        let original = if let Some((_, _, _, image)) = original_preview
-                            .as_ref()
-                            .filter(|(source, length, time, _)| {
-                                source == &page.source
-                                    && *length == metadata.len()
-                                    && *time == modified
-                            }) {
-                            image.clone()
-                        } else {
-                            let image = ingest::load(&page.source, 4096)?;
-                            preview_analysis = None;
-                            original_preview = Some((
-                                page.source.clone(),
-                                metadata.len(),
-                                modified,
-                                image.clone(),
-                            ));
-                            image
-                        };
-                        render_cached_preview(
+                        let (original, version) =
+                            load_cached_original(&page.source, &mut original_preview)?;
+                        let mut result = render_cached_preview(
                             &page,
                             original,
                             &settings,
                             full,
                             &mut preview_analysis,
-                        )
+                        )?;
+                        anyhow::ensure!(
+                            page.source.version()? == version,
+                            "O arquivo de origem mudou durante o processamento. Tente novamente."
+                        );
+                        result.source_version = Some(version);
+                        Ok(result)
                     })();
                     send(Message::Preview(rev, result.map_err(|e| format!("{e:#}"))));
                 }
@@ -379,28 +399,24 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                     region_idx,
                     rect,
                 } => {
-                    let result = (|| -> ManualPatchResult {
-                        let metadata = source.path().metadata().ok()?;
-                        let modified = metadata.modified().ok();
-                        let original = if let Some((_, _, _, image)) =
-                            original_preview.as_ref().filter(|(s, length, time, _)| {
-                                s == &source && *length == metadata.len() && *time == modified
-                            }) {
-                            image.clone()
-                        } else {
-                            let image = ingest::load(&source, 4096).ok()?;
-                            preview_analysis = None;
-                            original_preview =
-                                Some((source.clone(), metadata.len(), modified, image.clone()));
-                            image
-                        };
-                        ocr::recognize_manual_value_patch(&original.to_rgb8(), rect)
-                    })();
+                    let result = (|| -> anyhow::Result<_> {
+                        let (original, version) =
+                            load_cached_original(&source, &mut original_preview)?;
+                        let result = ocr::recognize_manual_value_patch(&original.to_rgb8(), rect);
+                        anyhow::ensure!(
+                            source.version()? == version,
+                            "O arquivo de origem mudou durante o processamento. Tente novamente."
+                        );
+                        Ok((result, Some(version)))
+                    })()
+                    .unwrap_or((None, None));
+                    let (result, source_version) = result;
                     send(Message::ManualPatchRecognized {
                         page_id,
                         source,
                         region_idx,
                         rect,
+                        source_version,
                         result,
                     });
                 }
@@ -416,6 +432,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                             format!("OCR original · {}", p.label),
                         ));
                         if let Err(e) = ocr::analyze(&mut p) {
+                            p.analyzed = false;
                             p.warnings = vec![format!("OCR: {e:#}")];
                             send(Message::Error(format!("{}: {e:#}", p.label)));
                         }
@@ -523,6 +540,42 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crop_preview_shares_original_pixels_without_a_duplicate_normalized_image() {
+        let original = Arc::new(DynamicImage::new_rgb8(64, 32));
+        let result =
+            render_preview(&page(0), Arc::clone(&original), &heuristic_settings(), true).unwrap();
+        assert!(Arc::ptr_eq(&original, &result.original));
+        assert!(result.normalized.is_none());
+    }
+
+    #[test]
+    fn source_pixel_cache_reuses_storage_and_reloads_changed_files() {
+        let path = std::env::temp_dir().join(format!(
+            "hmi-frame-cache-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        DynamicImage::new_rgb8(8, 4).save(&path).unwrap();
+        let source = Source::Image(path.clone());
+        let mut cache = None;
+        let (first, v1) = load_cached_original(&source, &mut cache).unwrap();
+        let (second, _) = load_cached_original(&source, &mut cache).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        image::RgbImage::from_fn(128, 64, |x, y| {
+            image::Rgb([x as u8, y as u8, (x * y) as u8])
+        })
+        .save(&path)
+        .unwrap();
+        let (changed, v2) = load_cached_original(&source, &mut cache).unwrap();
+        assert_ne!(v1, v2);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(changed.width(), 128);
+        std::fs::remove_file(path).unwrap();
+    }
     fn heuristic_settings() -> Settings {
         Settings {
             onnx_seg_mode: crate::model::OnnxSegMode::Off,
@@ -535,7 +588,7 @@ mod tests {
         let input = page(0);
         let mut recognized = input.clone();
         recognized.analyzed = true;
-        let mut analysis = Some((serde_json::to_vec(&input).unwrap(), recognized));
+        let mut analysis = Some((analysis_key(&input).unwrap(), recognized));
         let result = render_cached_preview(
             &input,
             DynamicImage::new_rgb8(32, 32),
@@ -608,7 +661,7 @@ mod tests {
             ..Default::default()
         };
         let result = render_preview(&page, DynamicImage::ImageRgb8(rgb), &settings, false).unwrap();
-        let after = result.normalized.to_rgb8();
+        let after = result.normalized.as_ref().unwrap().to_rgb8();
         assert!(
             !result.qa_gate.as_ref().unwrap().experion_chrome_detected,
             "The retained process title must not be reported as leftover system chrome"
@@ -656,7 +709,7 @@ mod tests {
         };
         let result = render_preview(&page, DynamicImage::ImageRgb8(rgb), &settings, false).unwrap();
         let before = result.comparison_original.unwrap().to_rgb8();
-        let after = result.normalized.to_rgb8();
+        let after = result.normalized.as_ref().unwrap().to_rgb8();
         assert!(
             after.height() < 1100,
             "Fixture must exercise real toolbar trimming"
@@ -721,12 +774,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            removed.normalized.width(),
+            removed.normalized.as_ref().unwrap().width(),
             2500,
             "Review must never use the old 1000px proxy"
         );
-        let removed = removed.normalized.to_rgb8();
-        let preserved = preserved.normalized.to_rgb8();
+        let removed = removed.normalized.as_ref().unwrap().to_rgb8();
+        let preserved = preserved.normalized.as_ref().unwrap().to_rgb8();
         assert_eq!(removed.get_pixel(1011, 460).0, [217, 217, 217]);
         assert_eq!(preserved.get_pixel(1011, 460).0, [32, 32, 32]);
         for x in 0..2500 {

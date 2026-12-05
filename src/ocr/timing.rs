@@ -9,6 +9,7 @@ use std::{
 pub(crate) struct Report {
     pub elapsed_ms: f64,
     pub cache_hit: bool,
+    pub warnings: Vec<String>,
     pub stages: BTreeMap<&'static str, StageReport>,
 }
 
@@ -31,6 +32,13 @@ pub(super) fn cache_hit() {
     REPORT.with(|r| {
         if let Some(report) = r.borrow_mut().as_mut() {
             report.cache_hit = true;
+        }
+    });
+}
+pub(super) fn warning(message: String) {
+    REPORT.with(|r| {
+        if let Some(report) = r.borrow_mut().as_mut() {
+            report.warnings.push(message);
         }
     });
 }

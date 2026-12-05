@@ -6,7 +6,7 @@ use std::{
     collections::hash_map::DefaultHasher,
     fs::{self, File, FileTimes, OpenOptions},
     hash::{Hash, Hasher},
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -19,6 +19,7 @@ const FILE_LIMIT: usize = 5000;
 pub struct CacheStats {
     pub hits: usize,
     pub renders: usize,
+    pub directory_scans: usize,
 }
 
 pub struct ThumbnailCache {
@@ -27,6 +28,8 @@ pub struct ThumbnailCache {
     #[cfg(test)]
     pub stats: CacheStats,
     pub warning: Option<String>,
+    usage: Option<(u64, usize)>,
+    writes_since_scan: usize,
 }
 impl ThumbnailCache {
     pub fn new(root: PathBuf) -> Self {
@@ -37,6 +40,8 @@ impl ThumbnailCache {
             #[cfg(test)]
             stats: CacheStats::default(),
             warning,
+            usage: None,
+            writes_since_scan: 0,
         }
     }
     pub fn local() -> Self {
@@ -86,15 +91,33 @@ impl ThumbnailCache {
         }
         Ok(image)
     }
-    fn store(&self, path: &Path, image: &DynamicImage) -> Result<()> {
+    fn store(&mut self, path: &Path, image: &DynamicImage) -> Result<()> {
         fs::create_dir_all(&self.root)?;
+        let old_size = path.metadata().ok().map(|m| m.len());
         let temporary = crate::preferences::unique_temp_path(path);
         let result = (|| -> Result<()> {
             let mut output = BufWriter::new(File::create(&temporary)?);
             image.write_to(&mut output, ImageFormat::Png)?;
+            output.flush()?;
             drop(output);
             fs::rename(&temporary, path)?;
-            self.prune(path)?;
+            let size = path.metadata()?.len();
+            if let Some((bytes, count)) = self.usage.as_mut() {
+                *bytes = bytes
+                    .saturating_sub(old_size.unwrap_or(0))
+                    .saturating_add(size);
+                *count += usize::from(old_size.is_none());
+            }
+            self.writes_since_scan += 1;
+            // Avoid an O(pages²) metadata walk while generating an ordinary batch.
+            // Budget crossings still prune immediately; periodic scans reconcile other processes.
+            if self
+                .usage
+                .is_none_or(|(bytes, count)| bytes > self.limit || count > FILE_LIMIT)
+                || self.writes_since_scan >= 64
+            {
+                self.prune(path)?;
+            }
             Ok(())
         })();
         if result.is_err() {
@@ -102,7 +125,11 @@ impl ThumbnailCache {
         }
         result
     }
-    fn prune(&self, current: &Path) -> Result<()> {
+    fn prune(&mut self, current: &Path) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.stats.directory_scans += 1;
+        }
         let mut files = vec![];
         for entry in fs::read_dir(&self.root)?.flatten() {
             let path = entry.path();
@@ -132,6 +159,8 @@ impl ThumbnailCache {
                 count -= 1;
             }
         }
+        self.usage = Some((total, count));
+        self.writes_since_scan = 0;
         Ok(())
     }
 }
@@ -163,6 +192,23 @@ mod tests {
     }
     fn image() -> DynamicImage {
         DynamicImage::ImageRgb8(RgbImage::from_pixel(260, 180, Rgb([50, 100, 150])))
+    }
+    #[test]
+    fn generating_a_batch_does_not_rescan_the_directory_for_every_thumbnail() {
+        let (root, _) = fixture("batch-scans");
+        let mut cache = ThumbnailCache::new(root.join("cache"));
+        for id in 0..120 {
+            let source = root.join(format!("source-{id}.dat"));
+            fs::write(&source, b"fixture").unwrap();
+            cache.load(&Source::Image(source), || Ok(image())).unwrap();
+        }
+        assert_eq!(cache.stats.renders, 120);
+        assert!(
+            cache.stats.directory_scans <= 3,
+            "Batch metadata work must be amortized"
+        );
+        assert!(cache.warning.is_none());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn revisiting_survives_new_cache_instance_and_source_changes_invalidate() {
