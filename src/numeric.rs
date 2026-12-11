@@ -280,7 +280,7 @@ fn parse_mantissa(mantissa: &str) -> Option<f64> {
 pub fn is_scada_mode_badge(tok: &str) -> bool {
     matches!(
         tok.to_ascii_uppercase().as_str(),
-        "M" | "A" | "C" | "L" | "B" | "H" | "LL" | "HH" | "SI" | "M*" | "MOS" | "MSUO"
+        "M" | "A" | "C" | "L" | "B" | "H" | "LL" | "HH" | "SI" | "M*" | "MOS" | "ASUO" | "MSUO"
     )
 }
 

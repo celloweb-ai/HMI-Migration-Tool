@@ -95,6 +95,17 @@ pub(crate) fn render_preview(
         ocr::analyze(&mut page)?;
     }
     let processed = processing::clean_with_geometry(&original, &page, settings, None);
+    for record in &processed.safety_records {
+        if record.action == "color_neutralized" {
+            let notice = format!(
+                "Selo {}: cor neutralizada por opção explícita ({:.4}, {:.4}).",
+                record.text, record.rect.x, record.rect.y
+            );
+            if !page.warnings.contains(&notice) {
+                page.warnings.push(notice);
+            }
+        }
+    }
     let mut comparison = processing::crop(&original, page.crop).to_rgb8();
     if processed.rotation != 0. {
         comparison = processing::rotate(
@@ -655,7 +666,6 @@ mod tests {
             remove_dynamic_status: false,
             remove_colored_borders: false,
             clean_experion_controls: false,
-            remove_alerts_and_levels: false,
             sharpness: false,
             deskew: false,
             ..Default::default()
@@ -702,7 +712,6 @@ mod tests {
             remove_dynamic_status: false,
             remove_colored_borders: false,
             clean_experion_controls: false,
-            remove_alerts_and_levels: false,
             sharpness: false,
             deskew: false,
             ..Default::default()

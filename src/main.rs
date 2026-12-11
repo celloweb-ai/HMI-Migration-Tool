@@ -16,6 +16,7 @@ mod ocr;
 mod preferences;
 mod processing;
 mod quality;
+mod safety;
 mod self_test;
 mod session;
 mod ui_kit;

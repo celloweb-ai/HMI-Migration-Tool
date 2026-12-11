@@ -144,7 +144,9 @@ impl Layer {
         let mut protection = vec![0u8; n];
         let mut badge_candidates = Vec::new();
         for region in &page.regions {
-            let manual_keep = region.kind == Kind::Protect
+            let manual_keep = (crate::safety::is_safety(region)
+                && !crate::safety::removable(region, settings))
+                || region.kind == Kind::Protect
                 || (region.kind == Kind::Value && !settings.remove_values)
                 || (region.manual
                     && matches!(region.kind, Kind::Value | Kind::Status)
@@ -180,9 +182,7 @@ impl Layer {
                 SemanticClass::DynamicMode => {
                     settings.remove_dynamic_status || settings.clean_experion_controls
                 }
-                SemanticClass::Alarm => {
-                    settings.remove_alerts_and_levels || settings.remove_colored_borders
-                }
+                SemanticClass::Alarm => settings.remove_dynamic_status,
                 _ => false,
             };
             if !enabled || visited[seed] || self.map.confidences[seed] < self.threshold {
@@ -251,6 +251,19 @@ impl Layer {
                 w: (x1 - x0) as f32 / w as f32,
                 h: (y1 - y0) as f32 / h as f32,
             };
+            // A model prediction alone never authorizes mode/alarm removal.
+            if matches!(role, SemanticClass::DynamicMode | SemanticClass::Alarm)
+                && !page.regions.iter().any(|r| {
+                    super::region_is_removable(r, page, settings)
+                        && crate::safety::confirmed(r)
+                        && matches!(r.kind, Kind::Status | Kind::Alarm)
+                        && r.rect
+                            .clipped_local(page.crop)
+                            .is_some_and(|b| b.iou(bbox) > 0.05 || b.contains_center(bbox))
+                })
+            {
+                continue;
+            }
             // OCR's numeric classification is independent evidence against a mode
             // badge, including rejected numeric candidates on valve geometry.
             if role == SemanticClass::DynamicMode
@@ -936,8 +949,8 @@ mod tests {
         );
     }
     #[test]
-    fn mode_badges_need_high_confidence_and_alarm_cleanup_has_its_own_flags() {
-        let (mut layer, mut image, page) = fixture();
+    fn mode_and_alarm_predictions_require_semantic_confirmation() {
+        let (mut layer, mut image, mut page) = fixture();
         let map = Arc::get_mut(&mut layer.map).unwrap();
         for y in 10..15 {
             for x in 10..15 {
@@ -961,11 +974,26 @@ mod tests {
             &page,
             &Settings {
                 remove_colored_borders: false,
-                remove_alerts_and_levels: false,
                 ..Settings::default()
             },
         );
         assert!(image == layer.source);
+        page.regions.push(Region {
+            manual: true,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            engines_agreed: false,
+            text: "ALM".into(),
+            rect: BoxN {
+                x: 0.2,
+                y: 20. / 60.,
+                w: 0.05,
+                h: 5. / 60.,
+            },
+            kind: Kind::Status,
+        });
         layer.apply(&mut image, &page, &Settings::default());
         assert_eq!(image.get_pixel(12, 12).0, [10; 3]);
         assert_eq!(image.get_pixel(22, 22).0, [192; 3]);

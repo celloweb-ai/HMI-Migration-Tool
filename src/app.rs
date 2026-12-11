@@ -2844,10 +2844,29 @@ impl App {
             );
             ui_kit::checkbox_tip(
                 ui,
-                &mut self.settings.remove_alerts_and_levels,
-                "Remover alertas vermelhos e preenchimentos de barra de nível",
-                "Limpa quadrados vermelhos de alarme ativo e preenchimentos coloridos em barras de nível de tanques/torres.",
+                &mut self.settings.preserve_static_labels,
+                "Preservar rótulos estáticos e limites",
+                "Mantém identificadores e limites L/LL/H/HH; nunca apaga selos PSD/HIPPS/ESD.",
             );
+            egui::ComboBox::from_id_salt("safety-seals")
+                .selected_text(tr(match self.settings.safety_seals {
+                    crate::safety::SealPolicy::Preserve => "Preservar selos PSD/HIPPS/ESD",
+                    crate::safety::SealPolicy::Neutralize => {
+                        "Neutralizar cor dos selos (com registro)"
+                    }
+                }))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.settings.safety_seals,
+                        crate::safety::SealPolicy::Preserve,
+                        tr("Preservar selos PSD/HIPPS/ESD"),
+                    );
+                    ui.selectable_value(
+                        &mut self.settings.safety_seals,
+                        crate::safety::SealPolicy::Neutralize,
+                        tr("Neutralizar cor dos selos (com registro)"),
+                    );
+                });
             ui_kit::checkbox_tip(
                 ui,
                 &mut self.settings.trim_system_chrome,
@@ -3150,7 +3169,9 @@ impl App {
                     (Kind::Tag, "Tag"),
                     (Kind::Value, "Remover"),
                     (Kind::Unit, "Unidade"),
-                    (Kind::Status, "Status / Alerta"),
+                    (Kind::Status, "Status"),
+                    (Kind::Alarm, "Limite / Alarme"),
+                    (Kind::Interlock, "Interlock / Selo"),
                     (Kind::Protect, "Proteger"),
                     (Kind::Label, "Rótulo"),
                 ] {
@@ -3364,6 +3385,8 @@ impl App {
                                     Kind::Value,
                                     Kind::Unit,
                                     Kind::Status,
+                                    Kind::Alarm,
+                                    Kind::Interlock,
                                     Kind::Protect,
                                 ] {
                                     changed |= ui
@@ -3932,6 +3955,7 @@ fn kind_color(k: Kind) -> Color32 {
         Kind::Tag => palette().accent,
         Kind::Value => Color32::from_rgb(220, 76, 65),
         Kind::Unit => Color32::from_rgb(199, 151, 21),
+        Kind::Alarm | Kind::Interlock => palette().accent,
         Kind::Status => Color32::from_rgb(138, 75, 175),
         Kind::Protect => Color32::from_rgb(81, 104, 222),
         Kind::Label => Color32::from_rgb(80, 160, 101),

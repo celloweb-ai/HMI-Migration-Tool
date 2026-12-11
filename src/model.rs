@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 7;
+pub const PIPELINE_VERSION: u32 = 8;
 
 /// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +151,8 @@ pub enum Kind {
     Value,
     Unit,
     Status,
+    Alarm,
+    Interlock,
     Protect,
 }
 impl Kind {
@@ -160,7 +162,9 @@ impl Kind {
             Self::Tag => "Tag",
             Self::Value => "Remover",
             Self::Unit => "Unidade",
-            Self::Status => "Status / Alerta",
+            Self::Status => "Status",
+            Self::Alarm => "Limite / Alarme",
+            Self::Interlock => "Interlock / Selo",
             Self::Protect => "Proteger",
         }
     }
@@ -520,7 +524,9 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub remove_colored_borders: bool,
     #[serde(default)]
-    pub remove_alerts_and_levels: bool,
+    pub safety_seals: crate::safety::SealPolicy,
+    #[serde(default = "yes")]
+    pub preserve_static_labels: bool,
     #[serde(default)]
     pub experion_monochrome: bool,
     #[serde(default = "yes")]
@@ -558,7 +564,8 @@ impl Default for Settings {
             remove_units: false,
             remove_dynamic_status: true,
             remove_colored_borders: true,
-            remove_alerts_and_levels: false,
+            safety_seals: crate::safety::SealPolicy::Preserve,
+            preserve_static_labels: true,
             experion_monochrome: false,
             trim_system_chrome: true,
             clean_experion_controls: true,
@@ -615,7 +622,8 @@ impl Settings {
         self.remove_units = false;
         self.remove_dynamic_status = true;
         self.remove_colored_borders = true;
-        self.remove_alerts_and_levels = false;
+        self.safety_seals = crate::safety::SealPolicy::Preserve;
+        self.preserve_static_labels = true;
         self.experion_monochrome = false;
         self.trim_system_chrome = true;
         self.clean_experion_controls = true;
@@ -636,7 +644,8 @@ impl Settings {
     pub fn apply_preset_original(&mut self) {
         self.background = None;
         self.experion_monochrome = false;
-        self.remove_alerts_and_levels = false;
+        self.safety_seals = crate::safety::SealPolicy::Preserve;
+        self.preserve_static_labels = true;
         self.clean_experion_controls = false;
         self.denoise = false;
         self.dark_boost = 0;

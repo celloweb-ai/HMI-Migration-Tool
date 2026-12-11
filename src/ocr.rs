@@ -89,6 +89,9 @@ pub(crate) fn classify(s: &str) -> Kind {
     if unparen.is_empty() {
         return Kind::Label;
     }
+    if let Some(kind) = crate::safety::semantic_kind(unparen) {
+        return kind;
+    }
     if numeric::parse_numeric_reading(unparen).is_some() {
         return Kind::Value;
     }
@@ -1560,7 +1563,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
         })
         .or_else(|| {
             let up = trimmed.to_ascii_uppercase();
-            for suffix in ["MSUO", "MOS"] {
+            for suffix in ["ASUO", "MSUO", "MOS"] {
                 if up.ends_with(suffix) && trimmed.len() > suffix.len() {
                     let split_at = trimmed.len() - suffix.len();
                     if trimmed.is_char_boundary(split_at) {
@@ -2525,11 +2528,8 @@ fn fuse_detections_with_verifier(
             continue;
         }
         let up = reg.text.trim().to_ascii_uppercase();
-        let is_short_flag = matches!(
-            up.as_str(),
-            "B" | "L" | "H" | "LL" | "HH" | "M" | "M*" | "SI"
-        );
-        let is_override_flag = matches!(up.as_str(), "MOS" | "MSUO");
+        let is_short_flag = matches!(up.as_str(), "B" | "M" | "M*" | "SI");
+        let is_override_flag = matches!(up.as_str(), "MOS" | "ASUO" | "MSUO");
         if is_short_flag {
             if reg.rect.w > 0.032
                 || reg.rect.h > 0.028

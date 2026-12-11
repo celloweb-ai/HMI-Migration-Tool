@@ -540,6 +540,9 @@ fn suspect_duplicate_unit(region: &crate::model::Region, page: &Page) -> bool {
 }
 
 fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Settings) -> bool {
+    if crate::safety::is_safety(region) {
+        return crate::safety::removable(region, settings);
+    }
     (settings.remove_values && region.authorized_for_removal())
         || (settings.remove_units
             && region.kind == Kind::Unit
@@ -548,9 +551,17 @@ fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Se
 }
 
 fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) -> bool {
+    if crate::safety::is_safety(region) {
+        return !crate::safety::removable(region, settings);
+    }
     match region.kind {
+        Kind::Alarm | Kind::Interlock => true,
         Kind::Protect | Kind::Tag => true,
-        Kind::Label => region.manual || region.confidence.unwrap_or(1.0) >= 0.50,
+        Kind::Label => {
+            settings.preserve_static_labels
+                || region.manual
+                || region.confidence.unwrap_or(1.0) >= 0.50
+        }
         Kind::Unit => false,
         Kind::Status => !(settings.remove_dynamic_status && region.remove),
         Kind::Value => {
@@ -711,6 +722,7 @@ pub(crate) struct Cleaned {
     pub rotation: f32,
     pub title_height: u32,
     pub onnx_seg_applied: bool,
+    pub safety_records: Vec<crate::safety::SafetyRecord>,
 }
 
 impl Cleaned {
@@ -741,9 +753,11 @@ pub(crate) fn clean_with_geometry(
             rotation: 0.,
             title_height: 0,
             onnx_seg_applied: false,
+            safety_records: vec![],
         };
     }
 
+    let safety_snapshots = crate::safety::capture(&img, page, settings);
     if settings.trim_system_chrome {
         crate::experion_theme::clean_popup_chrome(&mut img, page);
     }
@@ -886,7 +900,6 @@ pub(crate) fn clean_with_geometry(
     emit_trace(&mut trace, "colored-borders", &img);
     if settings.remove_dynamic_status {
         crate::experion_theme::remove_warning_triangles(&mut img, page);
-        crate::experion_theme::neutralize_red_active_states(&mut img, page);
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
     }
 
@@ -931,10 +944,6 @@ pub(crate) fn clean_with_geometry(
         );
     }
 
-    if settings.remove_alerts_and_levels {
-        crate::experion_theme::remove_alerts_and_level_fills(&mut img, page, settings);
-    }
-
     if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_controls) {
         layer.confirm_snapshot(before, &img);
     }
@@ -944,6 +953,7 @@ pub(crate) fn clean_with_geometry(
         emit_trace(&mut trace, "onnx_seg_cleanup", &img);
     }
 
+    crate::safety::restore_static(&mut img, &safety_snapshots);
     // Step 2: Experion ISA-101 monochrome palette conversion or optional global background transfer.
     if settings.experion_monochrome {
         crate::experion_theme::apply_experion_monochrome(&mut img, page, settings);
@@ -1010,6 +1020,7 @@ pub(crate) fn clean_with_geometry(
         }
     }
 
+    let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     let rotation = if settings.deskew && page.angle.abs() > 0.05 {
         -page.angle
     } else {
@@ -1075,6 +1086,7 @@ pub(crate) fn clean_with_geometry(
         rotation,
         title_height: canvas_top.saturating_sub(trim.1),
         onnx_seg_applied: seg_layer.is_some(),
+        safety_records,
     }
 }
 
@@ -2433,7 +2445,7 @@ fn clean_status_badge_box(
     let up = text.trim().to_ascii_uppercase();
     let is_flag = matches!(
         up.as_str(),
-        "M" | "M*" | "B" | "L" | "H" | "LL" | "HH" | "SI" | "MOS" | "MSUO"
+        "M" | "M*" | "B" | "SI" | "MOS" | "ASUO" | "MSUO"
     );
     if !is_flag || !local_rect.valid() {
         return;
@@ -2504,7 +2516,10 @@ fn clean_status_badge_box(
     }
 
     // 2. Boxed dynamic badges on neutral canvas (`MOS`, `MSUO`, `B`, `LL`, `HH`, `SI`).
-    if !matches!(up.as_str(), "MOS" | "MSUO" | "B" | "LL" | "HH" | "SI") {
+    if !matches!(
+        up.as_str(),
+        "MOS" | "ASUO" | "MSUO" | "B" | "LL" | "HH" | "SI"
+    ) {
         return;
     }
     let rx0 = cx0.saturating_sub(5);
@@ -2616,7 +2631,6 @@ fn clean_faceplate_residuals(
     }
 
     let mut visited_micro = vec![false; w * h];
-    let mut visited_right = vec![false; w * h];
 
     for (idx, reg) in page.regions.iter().enumerate() {
         if reg.kind != Kind::Unit
@@ -2964,152 +2978,6 @@ fn clean_faceplate_residuals(
                                     let (fgx, fgy) = (mx0 + px, my0 + py);
                                     if !px_protected(fgx, fgy, w, h, hard_protected, soft_units) {
                                         img.put_pixel(fgx as u32, fgy as u32, Rgb(faceplate_bg));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // (b2) OCR-missed standalone right-edge mode/limit letters (`L`, `H`, `SI`) immediately right of `right_wall`.
-        if let Some(right_wall_x) = right_wall {
-            let rx0 = (right_wall_x + 2).min(w);
-            let rx1 = (right_wall_x + (uh * 2 + 12).clamp(22, 48)).min(w);
-            let ry0 = top_w.saturating_sub(3);
-            let ry1 = (bot_w + 4).min(h);
-            if rx1 > rx0 + 4 && ry1 > ry0 + 6 {
-                let rw = rx1 - rx0;
-                let rh = ry1 - ry0;
-                let mut r_vis = vec![false; rw * rh];
-                let mut rq = std::collections::VecDeque::new();
-                for ly in 0..rh {
-                    for lx in 0..rw {
-                        let gx = rx0 + lx;
-                        let gy = ry0 + ly;
-                        if r_vis[ly * rw + lx]
-                            || visited_right[gy * w + gx]
-                            || px_protected(gx, gy, w, h, hard_protected, soft_units)
-                        {
-                            continue;
-                        }
-                        let p = img.get_pixel(gx as u32, gy as u32).0;
-                        if luma(p) > 145 || px_sat(p) > 25 {
-                            continue;
-                        }
-                        r_vis[ly * rw + lx] = true;
-                        rq.clear();
-                        rq.push_back((lx, ly));
-                        let mut pts = Vec::new();
-                        let (mut bx0, mut bx1, mut by0, mut by1) = (lx, lx, ly, ly);
-                        while let Some((px, py)) = rq.pop_front() {
-                            pts.push((px, py));
-                            bx0 = bx0.min(px);
-                            bx1 = bx1.max(px);
-                            by0 = by0.min(py);
-                            by1 = by1.max(py);
-                            for dy in -1i32..=1 {
-                                for dx in -1i32..=1 {
-                                    if dx == 0 && dy == 0 {
-                                        continue;
-                                    }
-                                    let nx = px as i32 + dx;
-                                    let ny = py as i32 + dy;
-                                    if nx >= 0
-                                        && ny >= 0
-                                        && (nx as usize) < rw
-                                        && (ny as usize) < rh
-                                    {
-                                        let (ulx, uly) = (nx as usize, ny as usize);
-                                        let (ngx, ngy) = (rx0 + ulx, ry0 + uly);
-                                        if !r_vis[uly * rw + ulx]
-                                            && !px_protected(
-                                                ngx,
-                                                ngy,
-                                                w,
-                                                h,
-                                                hard_protected,
-                                                soft_units,
-                                            )
-                                        {
-                                            let np = img.get_pixel(ngx as u32, ngy as u32).0;
-                                            if luma(np) <= 145 && px_sat(np) <= 25 {
-                                                r_vis[uly * rw + ulx] = true;
-                                                rq.push_back((ulx, uly));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let sbw = bx1 - bx0 + 1;
-                        let sbh = by1 - by0 + 1;
-                        if bx0 == 0
-                            || bx1 + 2 >= rw
-                            || by0 == 0
-                            || by1 + 1 >= rh
-                            || !(3..=16).contains(&sbw)
-                            || !(7..=22).contains(&sbh)
-                            || !(10..=190).contains(&pts.len())
-                        {
-                            continue;
-                        }
-                        let gbx0 = rx0 + bx0;
-                        let gbx1 = rx0 + bx1;
-                        let gby0 = ry0 + by0;
-                        let gby1 = ry0 + by1;
-                        let mut ring = Vec::new();
-                        let mut ring_total = 0usize;
-                        for gy in gby0.saturating_sub(5)..=(gby1 + 5).min(h - 1) {
-                            for gx in gbx0.saturating_sub(5)..=(gbx1 + 5).min(w - 1) {
-                                if gx + 1 >= gbx0
-                                    && gx <= gbx1 + 1
-                                    && gy + 1 >= gby0
-                                    && gy <= gby1 + 1
-                                {
-                                    continue;
-                                }
-                                ring_total += 1;
-                                let np = img.get_pixel(gx as u32, gy as u32).0;
-                                if px_sat(np) <= 16 && (160..=215).contains(&luma(np)) {
-                                    ring.push(np);
-                                }
-                            }
-                        }
-                        if ring_total == 0 || ring.len() * 100 < ring_total * 75 {
-                            continue;
-                        }
-                        // Skip dashes aligned along horizontal or vertical dashed instrument lines.
-                        let gcy = (gby0 + gby1) / 2;
-                        let gcx = (gbx0 + gbx1) / 2;
-                        let collinear_h = (gbx1 + 3..=(gbx1 + 12).min(w - 1))
-                            .any(|gx| luma(img.get_pixel(gx as u32, gcy as u32).0) <= 145);
-                        let collinear_v = (gby0.saturating_sub(12)..gby0.saturating_sub(2))
-                            .chain((gby1 + 3)..=(gby1 + 12).min(h - 1))
-                            .any(|gy| luma(img.get_pixel(gcx as u32, gy as u32).0) <= 145);
-                        if collinear_h || collinear_v {
-                            continue;
-                        }
-                        let bg = median_rgb_of(&ring, [192, 192, 192]);
-                        for &(px, py) in &pts {
-                            let gx = rx0 + px;
-                            let gy = ry0 + py;
-                            visited_right[gy * w + gx] = true;
-                            for dy in -1i32..=1 {
-                                for dx in -1i32..=1 {
-                                    let nx = gx as i32 + dx;
-                                    let ny = gy as i32 + dy;
-                                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h
-                                    {
-                                        let (ugx, ugy) = (nx as usize, ny as usize);
-                                        if !px_protected(ugx, ugy, w, h, hard_protected, soft_units)
-                                        {
-                                            let np = img.get_pixel(ugx as u32, ugy as u32).0;
-                                            if color_dist(np, bg) >= 12.0 && luma(np) < luma(bg) {
-                                                img.put_pixel(ugx as u32, ugy as u32, Rgb(bg));
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -5628,8 +5496,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_faceplate_residuals_erases_stray_dots_right_l_flag_and_micro_speck_preserving_units_and_dashes(
-    ) {
+    fn clean_faceplate_residuals_preserves_unconfirmed_limit_and_static_geometry() {
         let mut img = RgbImage::from_pixel(320, 140, Rgb([192, 192, 192]));
         // Draw faceplate frame x=40..=210, y=40..=72 with bright interior #DDDDDD
         for y in 40..=72 {
@@ -5825,8 +5692,8 @@ mod tests {
         layer.apply(&mut collaborative, &page, &settings);
         assert_eq!(
             collaborative.get_pixel(220, 56).0,
-            [192; 3],
-            "Validated right-edge flags must not reappear as static text"
+            [20; 3],
+            "An unconfirmed right-edge limit must remain visible"
         );
         assert_eq!(collaborative.get_pixel(150, 55).0, [18; 3]);
         assert_eq!(collaborative.get_pixel(71, 24).0, [45; 3]);
@@ -5834,7 +5701,7 @@ mod tests {
         // Stray ".." erased, embedded [M] erased, right-edge "L" erased, micro-speck erased
         assert_eq!(img.get_pixel(97, 59).0, [221, 221, 221]);
         assert_eq!(img.get_pixel(196, 55).0, [221, 221, 221]);
-        assert_eq!(img.get_pixel(220, 56).0, [192, 192, 192]);
+        assert_eq!(img.get_pixel(220, 56).0, [20, 20, 20]);
         assert_eq!(img.get_pixel(111, 85).0, [192, 192, 192]);
         assert_eq!(img.get_pixel(84, 55).0, [192, 192, 192]);
         assert_eq!(img.get_pixel(80, 44).0, [130, 130, 130]);
