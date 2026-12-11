@@ -12,6 +12,7 @@ clap = { version = "4", features = ["derive"] }
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tiff"] }
 imageproc = { version = "=0.27.0", default-features = false }
+moxcms = "=0.8.1"
 fast_image_resize = { version = "=6.1.0", features = ["image"] }
 oar-ocr = { version = "=0.11.0", default-features = false, features = ["simd"] }
 ocrs = { version = "=0.14.0", default-features = false, features = ["rten"] }

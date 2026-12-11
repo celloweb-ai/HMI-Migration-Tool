@@ -410,29 +410,14 @@ pub fn export(
                 let original = ingest::load_for_export(&p.source, settings_ref)?;
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
-                let processed = processing::clean_with_geometry(&original, &p, settings_ref, None);
-                let title_end = processed.fitted_title_end(settings_ref.size());
+                let processed = processing::render_final(&original, &p, settings_ref);
                 let onnx_seg_applied = processed.onnx_seg_applied;
-                let clean = processed.image;
+                let output = processed.image;
+                let post_report = processed.report;
+                let qa_gate = processed.qa;
                 drop(original);
                 check_cancel()?;
-                let bg = if settings_ref.experion_monochrome {
-                    processing::dominant(&clean)
-                } else {
-                    settings_ref
-                        .background
-                        .unwrap_or_else(|| processing::dominant(&clean))
-                };
-                let (output, mut post_report) =
-                    processing::fit_with_report(&clean, settings_ref.size(), bg, settings_ref);
-                if onnx_seg_applied {
-                    post_report.filters_applied.insert(0, crate::hmi_seg::FILTER_DESCRIPTION.into());
-                }
-                let size = settings_ref.size();
-                drop(clean);
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
-                let qa_gate =
-                    crate::experion_theme::run_qa_gate_for_page(&output, &p, size, title_end);
 
                 let mut extra_warnings = vec![];
                 if !qa_gate.passed {

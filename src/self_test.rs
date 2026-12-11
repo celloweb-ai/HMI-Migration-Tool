@@ -47,7 +47,6 @@ pub fn run(directory: &Path) -> Result<()> {
 
     let settings = Settings {
         resolution: 0,
-        super_res: SuperResMode::Off,
         ..Settings::default()
     };
     let destination = directory.join("acceptance.zip");

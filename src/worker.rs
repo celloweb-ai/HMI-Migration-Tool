@@ -94,7 +94,7 @@ pub(crate) fn render_preview(
     if needs_ocr {
         ocr::analyze(&mut page)?;
     }
-    let processed = processing::clean_with_geometry(&original, &page, settings, None);
+    let processed = processing::render_final(&original, &page, settings);
     for record in &processed.safety_records {
         if record.action == "color_neutralized" {
             let notice = format!(
@@ -106,40 +106,12 @@ pub(crate) fn render_preview(
             }
         }
     }
-    let mut comparison = processing::crop(&original, page.crop).to_rgb8();
-    if processed.rotation != 0. {
-        comparison = processing::rotate(
-            &comparison,
-            processed.rotation,
-            settings
-                .background
-                .unwrap_or_else(|| processing::dominant(&comparison)),
-        );
-    }
-    let (x, y, w, h) = processed.trim;
-    let comparison = image::imageops::crop_imm(&comparison, x, y, w, h).to_image();
-    let mut clean = processed.image;
-    let bg = if settings.experion_monochrome {
-        processing::dominant(&clean)
-    } else {
-        settings
-            .background
-            .unwrap_or_else(|| processing::dominant(&clean))
-    };
-    // This preview keeps source pixels; selecting a larger export size does not resize it.
-    // Automatic post-upscale sharpening belongs to the actual export resize only.
-    let mut report = processing::apply_post_filters_proxy(&mut clean, bg, settings, false);
-    if processed.onnx_seg_applied {
-        report
-            .filters_applied
-            .insert(0, crate::hmi_seg::FILTER_DESCRIPTION.into());
-    }
-    let qa = crate::experion_theme::run_qa_gate_for_page(
-        &clean,
-        &page,
-        clean.dimensions(),
-        processed.title_height,
-    );
+    let comparison = processed
+        .geometry
+        .comparison(&original, settings.background.unwrap_or([192; 3]));
+    let clean = processed.image;
+    let qa = processed.qa;
+    let report = processed.report;
     Ok(PreviewImages {
         warning: page.warnings.join(" · "),
         analyzed_page: needs_ocr.then(|| Box::new(page)),
@@ -170,7 +142,7 @@ fn load_cached_original(
     {
         Arc::clone(image)
     } else {
-        let image = Arc::new(ingest::load(source, 4096)?);
+        let image = Arc::new(ingest::load_native(source)?);
         anyhow::ensure!(
             source.version()? == version,
             "O arquivo de origem mudou durante o processamento. Tente novamente."
@@ -295,7 +267,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                     unreachable!("Thumbnail batches are handled by the scheduler")
                 }
                 Task::LoadZoom(id, source) => {
-                    let result = ingest::load(&source, 2400).map_err(|e| format!("{e:#}"));
+                    let result = ingest::load_native(&source).map_err(|e| format!("{e:#}"));
                     send(Message::ZoomLoaded(id, source, result));
                 }
                 Task::SearchText(pages, query, search_rev) => {
@@ -343,7 +315,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                                             }
                                         }
                                     }
-                                    Source::Docx { path, member } => {
+                                    Source::Docx { path, member, .. } => {
                                         if let Ok(meta) = path.metadata() {
                                             let key =
                                                 (path.clone(), meta.len(), meta.modified().ok());
@@ -677,14 +649,20 @@ mod tests {
             "The retained process title must not be reported as leftover system chrome"
         );
         let title_rows = (0..after.height())
-            .filter(|&y| after.get_pixel(900, y)[0] < 60 && after.get_pixel(700, y)[0] > 150)
+            .filter(|&y| after.get_pixel(1106, y)[0] < 60 && after.get_pixel(860, y)[0] > 150)
             .count();
-        assert_eq!(
-            title_rows, 25,
+        assert!(
+            (28..=33).contains(&title_rows),
             "Process title was cropped out of the normalized display"
         );
         assert!(
-            result.comparison_original.unwrap().to_rgb8() == after,
+            result
+                .comparison_original
+                .unwrap()
+                .to_rgb8()
+                .pixels()
+                .zip(after.pixels())
+                .all(|(a, b)| a.0.iter().zip(b.0).all(|(a, b)| a.abs_diff(b) <= 4)),
             "Title comparison must share the same geometry"
         );
     }
@@ -720,12 +698,16 @@ mod tests {
         let before = result.comparison_original.unwrap().to_rgb8();
         let after = result.normalized.as_ref().unwrap().to_rgb8();
         assert!(
-            after.height() < 1100,
-            "Fixture must exercise real toolbar trimming"
+            after.dimensions() == settings.size(),
+            "Review must use the export dimensions"
         );
         assert_eq!(before.dimensions(), after.dimensions());
         assert!(
-            before == after,
+            before.pixels().zip(after.pixels()).all(|(a, b)| a
+                .0
+                .iter()
+                .zip(b.0)
+                .all(|(a, b)| a.abs_diff(b) <= 4)),
             "Static features shifted between comparison layers"
         );
     }
@@ -784,15 +766,18 @@ mod tests {
         .unwrap();
         assert_eq!(
             removed.normalized.as_ref().unwrap().width(),
-            2500,
-            "Review must never use the old 1000px proxy"
+            1920,
+            "Review and export share the selected resolution"
         );
         let removed = removed.normalized.as_ref().unwrap().to_rgb8();
         let preserved = preserved.normalized.as_ref().unwrap().to_rgb8();
-        assert_eq!(removed.get_pixel(1011, 460).0, [217, 217, 217]);
-        assert_eq!(preserved.get_pixel(1011, 460).0, [32, 32, 32]);
-        for x in 0..2500 {
-            assert_eq!(removed.get_pixel(x, 250), preserved.get_pixel(x, 250));
+        assert_eq!(removed.get_pixel(776, 509).0, [217, 217, 217]);
+        assert!(
+            preserved.get_pixel(776, 509).0.iter().all(|c| *c < 60),
+            "The original digit must remain visible after Lanczos sampling"
+        );
+        for x in 0..1920 {
+            assert_eq!(removed.get_pixel(x, 348), preserved.get_pixel(x, 348));
         }
     }
     fn page(id: usize) -> Page {

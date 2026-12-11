@@ -1,11 +1,13 @@
 use crate::model::{BoxN, Page, Source};
+mod color;
+mod docx;
 use anyhow::{bail, Context, Result};
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use pdfium_render::prelude::*;
 use quick_xml::{events::Event, Reader};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::File,
     io::{Cursor, Read},
     path::{Path, PathBuf},
@@ -236,36 +238,30 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
         "docx" => {
             let mut ar = open_docx_archive(path)?;
             let targets = read_docx_relationships(&mut ar)?;
-            let mut names = vec![];
-            if let Ok(xml) = member_bytes(&mut ar, "word/document.xml") {
-                let mut r = Reader::from_reader(xml.as_slice());
-                loop {
-                    match r.read_event()? {
-                        Event::Empty(e) | Event::Start(e) if e.local_name().as_ref() == b"blip" => {
-                            if let Some(n) = blip_embed_target(&e, r.decoder(), &targets)? {
-                                names.push(n.clone());
-                            }
-                        }
-                        Event::Eof => break,
-                        _ => (),
-                    }
-                }
-            }
-            if names.is_empty() {
-                names = ar
+            let mut figures = if let Ok(xml) = member_bytes(&mut ar, "word/document.xml") {
+                docx::figures(&xml, &targets)?
+            } else {
+                vec![]
+            };
+            if figures.is_empty() {
+                let mut names: Vec<_> = ar
                     .file_names()
                     .collect::<std::result::Result<Vec<_>, _>>()?
                     .into_iter()
                     .filter(|n| n.starts_with("word/media/"))
-                    .map(|s| s.into_owned())
+                    .map(|n| n.into_owned())
                     .collect();
                 names.sort();
+                figures = names
+                    .into_iter()
+                    .map(|member| docx::Figure {
+                        member,
+                        ..Default::default()
+                    })
+                    .collect();
             }
-            let mut seen = HashSet::new();
-            for n in names {
-                if !seen.insert(n.clone()) {
-                    continue;
-                }
+            for figure in figures {
+                let n = figure.member;
                 let ext = n.rsplit('.').next().unwrap_or("").to_lowercase();
                 if !["png", "jpg", "jpeg", "bmp", "tif", "tiff"].contains(&ext.as_str()) {
                     continue;
@@ -276,6 +272,7 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
                     Source::Docx {
                         path: path.to_path_buf(),
                         member: n,
+                        transform: figure.transform,
                     },
                 ));
             }
@@ -302,15 +299,15 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
 pub fn load(source: &Source, max_width: u32) -> Result<DynamicImage> {
     load_scaled(source, max_width, 400., 6500)
 }
-pub fn load_for_export(source: &Source, settings: &crate::model::Settings) -> Result<DynamicImage> {
-    if matches!(source, Source::Pdf { .. }) && settings.pdf_supersampling {
-        load_scaled(source, 9000, 600., 9000)
-    } else if matches!(source, Source::Pdf { .. }) {
-        load(source, 16000)
-    } else {
-        // Screen-preview height limits must never reduce a valid raster before export cleanup.
-        load_scaled(source, 16000, 400., 16000)
-    }
+/// Canonical pixels for OCR, review and export; thumbnail limits never enter this path.
+pub fn load_native(source: &Source) -> Result<DynamicImage> {
+    load_scaled(source, 16000, 600., 16000)
+}
+pub fn load_for_export(
+    source: &Source,
+    _settings: &crate::model::Settings,
+) -> Result<DynamicImage> {
+    load_native(source)
 }
 
 fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Result<DynamicImage> {
@@ -342,10 +339,17 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
             Ok(bitmap.as_image())
         })?,
         Source::Image(path) => decode(ImageReader::open(path)?.with_guessed_format()?)?,
-        Source::Docx { path, member } => {
+        Source::Docx {
+            path,
+            member,
+            transform,
+        } => {
             let mut ar = open_docx_archive(path)?;
             let b = member_bytes(&mut ar, member)?;
-            decode(ImageReader::new(Cursor::new(b)).with_guessed_format()?)?
+            docx::apply(
+                decode(ImageReader::new(Cursor::new(b)).with_guessed_format()?)?,
+                *transform,
+            )?
         }
     };
     if img.width() == 0 || img.height() == 0 {
@@ -370,7 +374,10 @@ fn decode<R: std::io::BufRead + std::io::Seek>(mut reader: ImageReader<R>) -> Re
         bail!("Imagem excede 36 milhões de pixels");
     }
     let orientation = decoder.orientation().ok();
-    let mut img = DynamicImage::from_decoder(decoder)?;
+    let profile = decoder
+        .icc_profile()
+        .context("Não foi possível ler o perfil ICC")?;
+    let mut img = color::to_srgb(DynamicImage::from_decoder(decoder)?, profile.as_deref())?;
     if let Some(orientation) = orientation {
         img.apply_orientation(orientation);
     }

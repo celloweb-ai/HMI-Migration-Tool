@@ -1742,6 +1742,7 @@ dependencies = [
  "fast_image_resize",
  "image",
  "imageproc",
+ "moxcms",
  "oar-ocr",
  "ocrs",
  "ort",

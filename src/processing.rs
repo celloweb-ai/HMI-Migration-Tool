@@ -1,24 +1,21 @@
 use crate::model::{BoxN, Kind, Page, Settings};
+mod filters;
+mod geometry;
+pub(crate) use geometry::ImageGeometry;
 mod segmentation;
+#[cfg(test)]
+use filters::{apply_background_snap, apply_dark_boost, apply_grayscale_guard, enhance_detail};
+#[cfg(test)]
+pub(crate) use filters::{apply_post_filters_proxy, fit};
+pub use filters::{fit_with_report, PostProcessReport};
 use image::{
     imageops::{self, FilterType},
     DynamicImage, Rgb, RgbImage,
 };
 
 pub fn crop(img: &DynamicImage, b: BoxN) -> DynamicImage {
-    let (iw, ih) = (img.width(), img.height());
-    if iw == 0 || ih == 0 {
-        return img.clone();
-    }
-    let bx = if b.x.is_finite() { b.x } else { 0. };
-    let by = if b.y.is_finite() { b.y } else { 0. };
-    let bw = if b.w.is_finite() { b.w } else { 1. };
-    let bh = if b.h.is_finite() { b.h } else { 1. };
-    let x = (bx * iw as f32).round().clamp(0., (iw - 1) as f32) as u32;
-    let y = (by * ih as f32).round().clamp(0., (ih - 1) as f32) as u32;
-    let w = (bw * iw as f32).round().max(1.) as u32;
-    let h = (bh * ih as f32).round().max(1.) as u32;
-    img.crop_imm(x, y, w.min(iw - x), h.min(ih - y))
+    let (x, y, w, h) = geometry::crop_pixels((img.width(), img.height()), b);
+    img.crop_imm(x, y, w, h)
 }
 pub fn dominant(img: &RgbImage) -> [u8; 3] {
     let mut bins = vec![0u32; 32768];
@@ -718,25 +715,84 @@ fn emit_trace(trace: &mut TraceCallback<'_>, stage: &str, image: &RgbImage) {
 
 pub(crate) struct Cleaned {
     pub image: RgbImage,
-    pub trim: (u32, u32, u32, u32),
-    pub rotation: f32,
+    pub geometry: ImageGeometry,
     pub title_height: u32,
     pub onnx_seg_applied: bool,
     pub safety_records: Vec<crate::safety::SafetyRecord>,
 }
 
-impl Cleaned {
-    pub(crate) fn fitted_title_end(&self, size: (u32, u32)) -> u32 {
-        if self.title_height == 0 {
-            return 0;
-        }
-        let scale = (size.0 as f64 / self.image.width() as f64)
-            .min(size.1 as f64 / self.image.height() as f64);
-        let content_height = (self.image.height() as f64 * scale)
-            .round()
-            .clamp(1., size.1 as f64) as u32;
-        size.1.saturating_sub(content_height) / 2 + (self.title_height as f64 * scale).ceil() as u32
+pub(crate) struct FinalFrame {
+    pub image: RgbImage,
+    pub geometry: ImageGeometry,
+    pub report: PostProcessReport,
+    pub qa: crate::experion_theme::QaGateReport,
+    pub safety_records: Vec<crate::safety::SafetyRecord>,
+    pub onnx_seg_applied: bool,
+}
+
+pub(crate) fn render_final(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
+) -> FinalFrame {
+    let cleaned = clean_with_geometry(original, page, settings, None);
+    let bg = settings
+        .background
+        .unwrap_or_else(|| dominant(&cleaned.image));
+    let (image, mut report) = fit_with_report(&cleaned.image, settings.size(), bg, settings);
+    if cleaned.onnx_seg_applied {
+        report
+            .filters_applied
+            .insert(0, crate::hmi_seg::FILTER_DESCRIPTION.into());
     }
+    let qa = crate::experion_theme::run_qa_gate_for_geometry(
+        &image,
+        page,
+        &cleaned.geometry,
+        cleaned.geometry.title_end(cleaned.title_height),
+    );
+    FinalFrame {
+        image,
+        geometry: cleaned.geometry,
+        report,
+        qa,
+        safety_records: cleaned.safety_records,
+        onnx_seg_applied: cleaned.onnx_seg_applied,
+    }
+}
+
+fn station_bounds_with_title(img: &RgbImage, page: &Page) -> ((u32, u32, u32, u32), u32) {
+    let mut trim = crate::experion_theme::station_chrome_bounds(img);
+    let canvas_top = trim.1;
+    if trim.1 > 0 {
+        let (fw, fh) = (img.width() as f32, img.height() as f32);
+        let title = page
+            .regions
+            .iter()
+            .filter_map(|region| {
+                let r = region.rect.local(page.crop);
+                let center_x = r.x + r.w * 0.5;
+                (matches!(region.kind, Kind::Label | Kind::Tag)
+                    && region.confidence.unwrap_or(1.) >= 0.5
+                    && region.text.chars().filter(|c| c.is_alphabetic()).count() >= 4
+                    && r.w >= 0.10
+                    && (0.10..=0.90).contains(&center_x)
+                    && r.y >= 0.
+                    && r.y * fh < trim.1 as f32
+                    && r.h * fh >= (fh / 150.).max(3.)
+                    && r.w * fw > 0.)
+                    .then_some(r)
+            })
+            .max_by(|a, b| a.h.total_cmp(&b.h));
+        if let Some(title) = title {
+            let bottom = trim.1 + trim.3;
+            trim.1 = trim
+                .1
+                .min(((title.y - title.h * 0.25).max(0.) * fh).floor() as u32);
+            trim.3 = bottom - trim.1;
+        }
+    }
+    (trim, canvas_top.saturating_sub(trim.1))
 }
 
 pub(crate) fn clean_with_geometry(
@@ -749,13 +805,43 @@ pub(crate) fn clean_with_geometry(
     if img.width() == 0 || img.height() == 0 {
         return Cleaned {
             image: img,
-            trim: (0, 0, 0, 0),
-            rotation: 0.,
+            geometry: ImageGeometry::new(
+                (original.width(), original.height()),
+                (0, 0, 0, 0),
+                0.,
+                settings.size(),
+            ),
             title_height: 0,
             onnx_seg_applied: false,
             safety_records: vec![],
         };
     }
+
+    let base_crop = geometry::crop_pixels((original.width(), original.height()), page.crop);
+    let (trim, title_height) = if settings.trim_system_chrome {
+        station_bounds_with_title(&img, page)
+    } else {
+        ((0, 0, img.width(), img.height()), 0)
+    };
+    let actual_crop = (base_crop.0 + trim.0, base_crop.1 + trim.1, trim.2, trim.3);
+    if trim != (0, 0, img.width(), img.height()) {
+        img = imageops::crop_imm(&img, trim.0, trim.1, trim.2, trim.3).to_image();
+    }
+    let geometry = ImageGeometry::new(
+        (original.width(), original.height()),
+        actual_crop,
+        if settings.deskew && page.angle.abs() > 0.05 {
+            -page.angle
+        } else {
+            0.
+        },
+        settings.size(),
+    );
+    let mut adjusted_page = std::borrow::Cow::Borrowed(page);
+    if geometry.source_crop() != page.crop {
+        adjusted_page.to_mut().crop = geometry.source_crop();
+    }
+    let page = adjusted_page.as_ref();
 
     let safety_snapshots = crate::safety::capture(&img, page, settings);
     if settings.trim_system_chrome {
@@ -771,15 +857,6 @@ pub(crate) fn clean_with_geometry(
             "onnx_seg_mask",
             &layer.map.render_debug_overlay(&img),
         );
-    }
-
-    // Pipeline stage [Denoise Bilateral (se ativo)] runs right after crop and BEFORE OCR cleaning
-    // so grain is reduced while preserving 1-px pipes, dashed lines (`- - -`), and glyph edges.
-    if settings.denoise && settings.denoise_strength > 0 {
-        img = denoise_edges_with_strength(&img, settings.denoise_strength);
-        if let Some(layer) = seg_layer.as_mut() {
-            layer.set_cleanup_source(&img);
-        }
     }
 
     let canvas_valve_pct: Vec<bool> = page
@@ -1021,70 +1098,13 @@ pub(crate) fn clean_with_geometry(
     }
 
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
-    let rotation = if settings.deskew && page.angle.abs() > 0.05 {
-        -page.angle
-    } else {
-        0.
-    };
-    if rotation != 0. {
-        img = rotate(&img, rotation, eff_bg);
-    }
-    let mut trim = if settings.trim_system_chrome {
-        crate::experion_theme::station_chrome_bounds(&img)
-    } else {
-        (0, 0, img.width(), img.height())
-    };
-    let canvas_top = trim.1;
-    if trim.1 > 0 {
-        // A process title is part of the display, not Experion navigation chrome.
-        // Prefer the largest text line above the detected process canvas.
-        let (fw, fh) = (img.width() as f32, img.height() as f32);
-        let theta = rotation.to_radians();
-        let (sin_t, cos_t) = (theta.sin(), theta.cos());
-        let post_rot_y = |r: BoxN| -> f32 {
-            if rotation == 0. {
-                r.y
-            } else {
-                let dx = (r.x + r.w * 0.5 - 0.5) * fw;
-                let dy = (r.y + r.h * 0.5 - 0.5) * fh;
-                let cy_rot = 0.5 + (dx * sin_t + dy * cos_t) / fh;
-                (cy_rot - r.h * 0.5).clamp(0., 1.)
-            }
-        };
-        let title = page
-            .regions
-            .iter()
-            .filter_map(|region| {
-                let r = region.rect.local(page.crop);
-                let ry = post_rot_y(r);
-                let center_x = r.x + r.w * 0.5;
-                (matches!(region.kind, Kind::Label | Kind::Tag)
-                    && region.confidence.unwrap_or(1.) >= 0.5
-                    && region.text.chars().filter(|c| c.is_alphabetic()).count() >= 4
-                    && r.w >= 0.10
-                    && (0.10..=0.90).contains(&center_x)
-                    && ry >= 0.
-                    && (ry * fh) < trim.1 as f32
-                    && r.h * fh >= 12.)
-                    .then_some((r, ry))
-            })
-            .max_by(|a, b| a.0.h.total_cmp(&b.0.h));
-        if let Some((title, ry)) = title {
-            let old_bottom = trim.1 + trim.3;
-            let title_top = ((ry - title.h * 0.25).max(0.) * fh).floor() as u32;
-            trim.1 = trim.1.min(title_top);
-            trim.3 = old_bottom - trim.1;
-        }
-    }
-    let (x, y, w, h) = trim;
-    if trim != (0, 0, img.width(), img.height()) {
-        img = imageops::crop_imm(&img, x, y, w, h).to_image();
+    if geometry.rotation != 0. {
+        img = rotate(&img, geometry.rotation, eff_bg);
     }
     Cleaned {
         image: img,
-        trim,
-        rotation,
-        title_height: canvas_top.saturating_sub(trim.1),
+        geometry,
+        title_height,
         onnx_seg_applied: seg_layer.is_some(),
         safety_records,
     }
@@ -3724,11 +3744,13 @@ pub fn denoise_edges(img: &RgbImage) -> RgbImage {
 }
 
 pub fn rotate(img: &RgbImage, degrees: f32, bg: [u8; 3]) -> RgbImage {
-    use imageproc::geometric_transformations::{rotate_about_center, Border, Interpolation};
+    use imageproc::geometric_transformations::{
+        rotate_about_center_no_crop, Border, Interpolation,
+    };
     if degrees.abs() < 0.001 || img.width() == 0 || img.height() == 0 {
         return img.clone();
     }
-    rotate_about_center(
+    rotate_about_center_no_crop(
         img,
         degrees.to_radians(),
         Interpolation::Bicubic,
@@ -3895,385 +3917,6 @@ pub(crate) fn apply_area_filter(
             }
         }
     }
-}
-
-/// Optional neural 4× Real-ESRGAN super-resolution using `ort` when `realesrgan_x4.onnx` is present
-/// in the local models folder (`Auto` activates for crops narrower than `1400 px`, `ForceOn` always
-/// activates when available). Falls back cleanly (`None`) to `Lanczos3` when not bundled.
-pub(crate) fn try_realesrgan_4x(
-    img: &RgbImage,
-    mode: crate::model::SuperResMode,
-) -> Option<RgbImage> {
-    use crate::model::SuperResMode;
-    match mode {
-        SuperResMode::Off => return None,
-        SuperResMode::Auto if img.width() >= 1400 => return None,
-        _ => {}
-    }
-    let models = crate::ocr::models_dir()?;
-    let model_path = models.join("realesrgan_x4.onnx");
-    if !model_path.is_file() {
-        return None;
-    }
-
-    static SR_SESSION: std::sync::OnceLock<Option<std::sync::Mutex<ort::session::Session>>> =
-        std::sync::OnceLock::new();
-    let session_mutex = SR_SESSION
-        .get_or_init(|| {
-            let env = crate::ocr::shared_ort_environment(&models).ok()?;
-            let session = ort::session::Session::builder(&env)
-                .ok()?
-                .commit_from_file(&model_path)
-                .ok()?;
-            Some(std::sync::Mutex::new(session))
-        })
-        .as_ref()?;
-
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let scale = 4usize;
-    let out_w = w.saturating_mul(scale);
-    let out_h = h.saturating_mul(scale);
-    let out_pixels = out_w.saturating_mul(out_h);
-    if out_pixels == 0 || out_pixels > 36_000_000 {
-        return None;
-    }
-    let mut accum = vec![0.0_f32; out_pixels * 3];
-    let mut weight = vec![0.0_f32; out_pixels];
-
-    let tile_size = 256usize;
-    let overlap = 16usize;
-    let step = tile_size - overlap;
-    let mut session = session_mutex.lock().ok()?;
-
-    let mut y_starts: Vec<usize> = (0..h).step_by(step).collect();
-    if y_starts.is_empty() {
-        y_starts.push(0);
-    }
-    let mut x_starts: Vec<usize> = (0..w).step_by(step).collect();
-    if x_starts.is_empty() {
-        x_starts.push(0);
-    }
-
-    let feather_span = (overlap * scale) as f32;
-    for &ty0 in &y_starts {
-        let ty1 = (ty0 + tile_size).min(h);
-        let sy0 = ty1.saturating_sub(tile_size).min(ty0);
-        let th = ty1 - sy0;
-        let has_top = sy0 > 0;
-        let has_bottom = sy0 + th < h;
-        for &tx0 in &x_starts {
-            let tx1 = (tx0 + tile_size).min(w);
-            let sx0 = tx1.saturating_sub(tile_size).min(tx0);
-            let tw = tx1 - sx0;
-            let has_left = sx0 > 0;
-            let has_right = sx0 + tw < w;
-            let mut input = vec![0.0_f32; 3 * th * tw];
-            for ly in 0..th {
-                for lx in 0..tw {
-                    let p = img.get_pixel((sx0 + lx) as u32, (sy0 + ly) as u32).0;
-                    let idx = ly * tw + lx;
-                    input[idx] = p[0] as f32 / 255.0;
-                    input[th * tw + idx] = p[1] as f32 / 255.0;
-                    input[2 * th * tw + idx] = p[2] as f32 / 255.0;
-                }
-            }
-            let tensor = ort::value::Tensor::from_array(([1usize, 3, th, tw], input)).ok()?;
-            let outputs = session.run(ort::inputs![tensor]).ok()?;
-            let (shape, out_data) = outputs[0].try_extract_tensor::<f32>().ok()?;
-            if shape.len() != 4 {
-                return None;
-            }
-            let oh = shape[2] as usize;
-            let ow = shape[3] as usize;
-            if oh != th * scale || ow != tw * scale || out_data.len() < 3 * oh * ow {
-                return None;
-            }
-            let ox0 = sx0 * scale;
-            let oy0 = sy0 * scale;
-            for oy in 0..oh {
-                let wy = if has_top && (oy as f32) < feather_span {
-                    (oy as f32 + 0.5) / feather_span
-                } else if has_bottom && ((oh - 1 - oy) as f32) < feather_span {
-                    ((oh - 1 - oy) as f32 + 0.5) / feather_span
-                } else {
-                    1.0
-                };
-                for ox in 0..ow {
-                    let wx = if has_left && (ox as f32) < feather_span {
-                        (ox as f32 + 0.5) / feather_span
-                    } else if has_right && ((ow - 1 - ox) as f32) < feather_span {
-                        ((ow - 1 - ox) as f32 + 0.5) / feather_span
-                    } else {
-                        1.0
-                    };
-                    let w_px = (wx * wy).clamp(1e-4, 1.0);
-                    let gi = (oy0 + oy) * out_w + (ox0 + ox);
-                    let li = oy * ow + ox;
-                    let safe01 = |v: f32| {
-                        if v.is_finite() {
-                            v.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
-                    };
-                    accum[gi * 3] += safe01(out_data[li]) * w_px;
-                    accum[gi * 3 + 1] += safe01(out_data[oh * ow + li]) * w_px;
-                    accum[gi * 3 + 2] += safe01(out_data[2 * oh * ow + li]) * w_px;
-                    weight[gi] += w_px;
-                }
-            }
-            if tx1 == w {
-                break;
-            }
-        }
-        if ty1 == h {
-            break;
-        }
-    }
-
-    let mut out_img = RgbImage::new(out_w as u32, out_h as u32);
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let idx = y * out_w + x;
-            let w_val = weight[idx].max(1e-4);
-            out_img.put_pixel(
-                x as u32,
-                y as u32,
-                Rgb([
-                    ((accum[idx * 3] / w_val) * 255.0).round().clamp(0.0, 255.0) as u8,
-                    ((accum[idx * 3 + 1] / w_val) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8,
-                    ((accum[idx * 3 + 2] / w_val) * 255.0)
-                        .round()
-                        .clamp(0.0, 255.0) as u8,
-                ]),
-            );
-        }
-    }
-    Some(out_img)
-}
-
-/// Pipeline stage [Background Snap]: clamp pixels within `±4` of the target canvas palette
-/// (`#C0C0C0` or chosen background) exactly to `target_bg` to eliminate compression noise.
-pub(crate) fn apply_background_snap(img: &mut RgbImage, target_bg: [u8; 3]) {
-    for px in img.pixels_mut() {
-        let [r, g, b] = px.0;
-        if r.abs_diff(target_bg[0]) <= 4
-            && g.abs_diff(target_bg[1]) <= 4
-            && b.abs_diff(target_bg[2]) <= 4
-        {
-            px.0 = target_bg;
-        }
-    }
-}
-
-/// Pipeline stage [Dark-Boost]: smoothly deepens pixels with `luma < 110` (`strength` 0..=100%)
-/// so tags, valves, and lines gain contrast without affecting `#C0C0C0` canvas or `#DDDDDD` faceplates.
-pub(crate) fn apply_dark_boost(img: &mut RgbImage, strength: u8) {
-    if strength == 0 {
-        return;
-    }
-    let gain = strength.min(100) as f32 / 100.0;
-    for px in img.pixels_mut() {
-        let l = luma(px.0);
-        if l >= 110 {
-            continue;
-        }
-        let t = ((110.0 - l as f32) / 110.0).clamp(0.0, 1.0);
-        let smooth = t * t * (3.0 - 2.0 * t);
-        let scale = 1.0 - gain * 0.42 * smooth;
-        for c in &mut px.0 {
-            *c = (*c as f32 * scale).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-}
-
-/// Pipeline stage [Unsharp Mask]: applies halo-capped `image::imageops::unsharpen` automatically after
-/// upscaling (`sigma ~ 1.1`, `threshold = 4`) and respects manual strength/radius sliders.
-pub(crate) fn apply_unsharp_mask(img: &mut RgbImage, settings: &Settings, was_upscaled: bool) {
-    let active_strength = if settings.sharpness {
-        settings.detail.min(100)
-    } else if was_upscaled {
-        25
-    } else {
-        0
-    };
-    if active_strength == 0 || img.width() < 4 || img.height() < 4 {
-        return;
-    }
-    let raw_radius = if settings.unsharp_radius.is_finite() {
-        settings.unsharp_radius
-    } else {
-        1.1
-    };
-    let sigma = raw_radius.clamp(0.5, 2.0);
-    let gain = active_strength as f32 / 100.0;
-    let cap = (6.0 + 12.0 * gain).round() as i16;
-    let raw_sharp = imageops::unsharpen(img, sigma, 4);
-    for (dst, sharp) in img.pixels_mut().zip(raw_sharp.pixels()) {
-        for c in 0..3 {
-            let delta = ((sharp.0[c] as i16 - dst.0[c] as i16) as f32 * gain)
-                .round()
-                .clamp(-cap as f32, cap as f32) as i16;
-            dst.0[c] = (dst.0[c] as i16 + delta).clamp(0, 255) as u8;
-        }
-    }
-}
-
-/// Pipeline stage [Grayscale Guard]: convert low/medium anti-aliasing saturation fringe (`sat in 4..=45`)
-/// into neutral grayscale `[l, l, l]` after badge/alarm removal.
-pub(crate) fn apply_grayscale_guard(img: &mut RgbImage) {
-    for px in img.pixels_mut() {
-        let s = px_sat(px.0);
-        if (4..=45).contains(&s) {
-            let l = luma(px.0);
-            px.0 = [l, l, l];
-        }
-    }
-}
-
-/// Shared post-resize filter chain for both preview proxies and final export canvases.
-fn apply_post_filters_chain(
-    img: &mut RgbImage,
-    bg: [u8; 3],
-    settings: &Settings,
-    was_upscaled: bool,
-) -> [u8; 3] {
-    apply_background_snap(img, bg);
-    apply_dark_boost(img, settings.dark_boost);
-    apply_unsharp_mask(img, settings, was_upscaled);
-    let neutral_bg = px_sat(bg) <= 4;
-    if neutral_bg {
-        apply_grayscale_guard(img);
-    }
-    let mut letterbox_px = RgbImage::from_pixel(1, 1, Rgb(bg));
-    apply_dark_boost(&mut letterbox_px, settings.dark_boost);
-    if neutral_bg {
-        apply_grayscale_guard(&mut letterbox_px);
-    }
-    letterbox_px.get_pixel(0, 0).0
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PostProcessReport {
-    #[cfg(test)]
-    pub upscaled: bool,
-    #[cfg(test)]
-    pub esrgan_used: bool,
-    pub filters_applied: Vec<String>,
-}
-
-pub fn apply_post_filters_proxy(
-    img: &mut RgbImage,
-    bg: [u8; 3],
-    settings: &Settings,
-    was_upscaled: bool,
-) -> PostProcessReport {
-    apply_post_filters_chain(img, bg, settings, was_upscaled);
-    PostProcessReport {
-        #[cfg(test)]
-        upscaled: was_upscaled,
-        #[cfg(test)]
-        esrgan_used: false,
-        filters_applied: settings.applied_filters_summary(was_upscaled, false),
-    }
-}
-
-#[cfg(test)]
-pub fn enhance_detail(image: &mut RgbImage, amount: u8) {
-    if amount == 0 {
-        return;
-    }
-    let s = Settings {
-        sharpness: true,
-        detail: amount,
-        unsharp_radius: 0.9,
-        ..Settings::default()
-    };
-    apply_unsharp_mask(image, &s, false);
-}
-
-pub fn fit_with_report(
-    img: &RgbImage,
-    size: (u32, u32),
-    bg: [u8; 3],
-    settings: &Settings,
-) -> (RgbImage, PostProcessReport) {
-    let out_w = size.0.max(1);
-    let out_h = size.1.max(1);
-    if img.width() == 0 || img.height() == 0 {
-        let canvas = RgbImage::from_pixel(out_w, out_h, Rgb(bg));
-        return (
-            canvas,
-            PostProcessReport {
-                #[cfg(test)]
-                upscaled: false,
-                #[cfg(test)]
-                esrgan_used: false,
-                filters_applied: settings.applied_filters_summary(false, false),
-            },
-        );
-    }
-    let target_scale = (out_w as f64 / img.width() as f64).min(out_h as f64 / img.height() as f64);
-    let w = (img.width() as f64 * target_scale)
-        .round()
-        .clamp(1., out_w as f64) as u32;
-    let h = (img.height() as f64 * target_scale)
-        .round()
-        .clamp(1., out_h as f64) as u32;
-    let upscaled = w > img.width() || h > img.height();
-
-    let esrgan_img = if upscaled || settings.super_res == crate::model::SuperResMode::ForceOn {
-        try_realesrgan_4x(img, settings.super_res)
-    } else {
-        None
-    };
-    let esrgan_used = esrgan_img.is_some();
-    let src_ref = esrgan_img.as_ref().unwrap_or(img);
-
-    let mut resized = if src_ref.dimensions() == (w, h) {
-        src_ref.clone()
-    } else {
-        let mut destination = RgbImage::new(w, h);
-        let options = fast_image_resize::ResizeOptions::new().resize_alg(
-            fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
-        );
-        if fast_image_resize::Resizer::new()
-            .resize(src_ref, &mut destination, &options)
-            .is_err()
-        {
-            destination = imageops::resize(src_ref, w, h, FilterType::Lanczos3);
-        }
-        destination
-    };
-
-    // Exact post-resize sequence: Background Snap -> Dark-Boost -> Unsharp Mask -> Grayscale Guard
-    let letterbox_bg = apply_post_filters_chain(&mut resized, bg, settings, upscaled);
-
-    let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb(letterbox_bg));
-    imageops::replace(
-        &mut canvas,
-        &resized,
-        (out_w.saturating_sub(w) / 2) as i64,
-        (out_h.saturating_sub(h) / 2) as i64,
-    );
-    let report = PostProcessReport {
-        #[cfg(test)]
-        upscaled,
-        #[cfg(test)]
-        esrgan_used,
-        filters_applied: settings.applied_filters_summary(upscaled, esrgan_used),
-    };
-    (canvas, report)
-}
-
-#[cfg(test)]
-pub(crate) fn fit(img: &RgbImage, size: (u32, u32), bg: [u8; 3], settings: &Settings) -> RgbImage {
-    fit_with_report(img, size, bg, settings).0
 }
 
 #[cfg(test)]
@@ -5764,7 +5407,7 @@ mod tests {
         let mut img = RgbImage::from_pixel(20, 20, Rgb([192, 192, 192]));
         img.put_pixel(5, 5, Rgb([221, 221, 221]));
         img.put_pixel(10, 10, Rgb([50, 50, 50]));
-        apply_dark_boost(&mut img, 80);
+        apply_dark_boost(&mut img, 80, [192; 3]);
         assert_eq!(img.get_pixel(2, 2).0, [192, 192, 192]);
         assert_eq!(img.get_pixel(5, 5).0, [221, 221, 221]);
         assert!(img.get_pixel(10, 10).0[0] < 45);
@@ -5790,12 +5433,10 @@ mod tests {
             sharpness: true,
             detail: 45,
             unsharp_radius: 1.1,
-            super_res: crate::model::SuperResMode::Off,
             ..heuristic_settings()
         };
         let (out, rep) = fit_with_report(&img, (120, 120), [192, 192, 192], &settings);
         assert!(rep.upscaled);
-        assert!(!rep.esrgan_used);
         assert!(!rep.filters_applied.is_empty());
         // Vertical line at center stays dark and crisp, distant background snapped to #C0C0C0
         assert!(out.get_pixel(60, 60).0[0] < 60);
@@ -5819,6 +5460,7 @@ mod tests {
     #[test]
     fn post_filters_guard_nan_radius_and_preserve_tinted_background() {
         let settings = Settings {
+            experion_monochrome: true,
             sharpness: true,
             detail: 50,
             unsharp_radius: f32::NAN,

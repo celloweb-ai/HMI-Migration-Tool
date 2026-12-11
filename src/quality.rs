@@ -38,7 +38,7 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
     };
     page.id = 0;
     page.selected = true;
-    let original = Arc::new(ingest::load(&page.source, 4096)?);
+    let original = Arc::new(ingest::load_native(&page.source)?);
     if !saved {
         let crop = worker::compute_auto_crop(&page.source, &original);
         page.set_crop(crop);

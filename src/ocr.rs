@@ -2708,7 +2708,7 @@ pub(crate) fn recognize_with_pdf(
 
 pub fn analyze(page: &mut Page) -> Result<()> {
     let source_version = page.source.version()?;
-    let original = ingest::load(&page.source, 3200)?;
+    let original = ingest::load_native(&page.source)?;
     let cropped = processing::crop(&original, page.crop);
     let pdf_tokens = ingest::extract_pdf_text_tokens(&page.source, page.crop).unwrap_or_default();
     let (mut regions, angle) = recognize_with_pdf(&cropped, pdf_tokens)?;
@@ -3168,7 +3168,7 @@ mod tests {
             ..Settings::default()
         };
         let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.fitted_title_end(settings.size());
+        let title_end = processed.geometry.title_end(processed.title_height);
         let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
@@ -3307,7 +3307,7 @@ mod tests {
             ..Settings::default()
         };
         let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.fitted_title_end(settings.size());
+        let title_end = processed.geometry.title_end(processed.title_height);
         let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
@@ -3426,7 +3426,7 @@ mod tests {
             ..Settings::default()
         };
         let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.fitted_title_end(settings.size());
+        let title_end = processed.geometry.title_end(processed.title_height);
         let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
@@ -3559,7 +3559,7 @@ mod tests {
             ..Settings::default()
         };
         let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.fitted_title_end(settings.size());
+        let title_end = processed.geometry.title_end(processed.title_height);
         let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();
@@ -3654,7 +3654,7 @@ mod tests {
         let before = processing::crop(&orig, page.crop).to_rgb8();
         let settings = Settings::default();
         let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.fitted_title_end(settings.size());
+        let title_end = processed.geometry.title_end(processed.title_height);
         let after = processed.image;
 
         before.save(out_dir.join("before.png")).unwrap();

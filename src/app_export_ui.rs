@@ -236,14 +236,9 @@ impl App {
                         .unwrap_or((0, 0, px.width(), px.height()));
                     target_size.0 > cw || target_size.1 > ch
                 });
-                let esrgan_hint = matches!(
-                    self.settings.super_res,
-                    crate::model::SuperResMode::ForceOn
-                ) && crate::ocr::models_dir()
-                    .is_some_and(|d| d.join("realesrgan_x4.onnx").is_file());
                 let active_filters = self
                     .settings
-                    .applied_filters_summary(upscaled_hint, esrgan_hint)
+                    .applied_filters_summary(self.settings.background, upscaled_hint)
                     .into_iter()
                     .map(tr)
                     .collect::<Vec<_>>()

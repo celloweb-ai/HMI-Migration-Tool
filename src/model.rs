@@ -11,11 +11,28 @@ pub struct SourceVersion {
     modified: Option<SystemTime>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DocxTransform {
+    pub crop: [i32; 4],
+    pub rotation: i32,
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Source {
     Image(PathBuf),
-    Pdf { path: PathBuf, page: u16 },
-    Docx { path: PathBuf, member: String },
+    Pdf {
+        path: PathBuf,
+        page: u16,
+    },
+    Docx {
+        path: PathBuf,
+        member: String,
+        #[serde(default)]
+        transform: DocxTransform,
+    },
 }
 impl Source {
     pub fn version(&self) -> std::io::Result<SourceVersion> {
@@ -457,23 +474,6 @@ impl OutputFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SuperResMode {
-    #[default]
-    Auto,
-    ForceOn,
-    Off,
-}
-impl SuperResMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Auto => "Automático (<1400 px)",
-            Self::ForceOn => "Forçar Ativado",
-            Self::Off => "Desativado",
-        }
-    }
-}
-
 fn yes() -> bool {
     true
 }
@@ -516,6 +516,8 @@ pub struct Settings {
     pub onnx_seg_threshold: f32,
     pub background: Option<[u8; 3]>,
     #[serde(default = "yes")]
+    pub background_snap: bool,
+    #[serde(default = "yes")]
     pub remove_values: bool,
     #[serde(default)]
     pub remove_units: bool,
@@ -545,9 +547,6 @@ pub struct Settings {
     pub detail: u8,
     #[serde(default = "default_unsharp_radius")]
     pub unsharp_radius: f32,
-    #[serde(default)]
-    pub super_res: SuperResMode,
-    pub pdf_supersampling: bool,
     pub output_format: OutputFormat,
     pub resolution: usize,
     pub quality: u8,
@@ -560,6 +559,7 @@ impl Default for Settings {
             onnx_seg_mode: OnnxSegMode::Auto,
             onnx_seg_threshold: default_onnx_seg_threshold(),
             background: None,
+            background_snap: true,
             remove_values: true,
             remove_units: false,
             remove_dynamic_status: true,
@@ -580,11 +580,9 @@ impl Default for Settings {
             denoise_strength: default_denoise_strength(),
             dark_boost: 0,
             deskew: true,
-            sharpness: true,
-            detail: 40,
+            sharpness: false,
+            detail: 0,
             unsharp_radius: default_unsharp_radius(),
-            super_res: SuperResMode::Auto,
-            pdf_supersampling: true,
             output_format: OutputFormat::Png,
             resolution: 5,
             quality: 95,
@@ -609,15 +607,16 @@ impl Settings {
         self.denoise = false;
         self.denoise_strength = default_denoise_strength();
         self.dark_boost = 0;
-        self.sharpness = true;
-        self.detail = 40;
+        self.sharpness = false;
+        self.detail = 0;
         self.unsharp_radius = default_unsharp_radius();
-        self.super_res = SuperResMode::Auto;
         self.deskew = true;
     }
 
     pub fn apply_preset_pi_vision(&mut self) {
         self.background = None;
+        self.background_snap = true;
+        self.onnx_seg_mode = OnnxSegMode::Auto;
         self.remove_values = true;
         self.remove_units = false;
         self.remove_dynamic_status = true;
@@ -629,67 +628,74 @@ impl Settings {
         self.clean_experion_controls = true;
         self.contrast = true;
         self.resolution = 5;
-        self.pdf_supersampling = true;
         self.reset_post_filters();
     }
 
     pub fn apply_preset_scanned_pdf(&mut self) {
         self.apply_preset_pi_vision();
         self.denoise = true;
-        self.denoise_strength = 45;
-        self.dark_boost = 25;
-        self.pdf_supersampling = true;
+        self.denoise_strength = 15;
+        self.dark_boost = 0;
     }
 
     pub fn apply_preset_original(&mut self) {
         self.background = None;
-        self.experion_monochrome = false;
+        self.background_snap = false;
+        self.onnx_seg_mode = OnnxSegMode::Off;
+        self.remove_values = false;
+        self.remove_units = false;
+        self.remove_dynamic_status = false;
+        self.remove_colored_borders = false;
         self.safety_seals = crate::safety::SealPolicy::Preserve;
         self.preserve_static_labels = true;
+        self.experion_monochrome = false;
+        self.trim_system_chrome = false;
         self.clean_experion_controls = false;
-        self.denoise = false;
-        self.dark_boost = 0;
+        self.contrast = false;
+        self.reset_post_filters();
+        self.deskew = false;
     }
 
-    pub fn applied_filters_summary(&self, upscaled: bool, esrgan_used: bool) -> Vec<String> {
-        let mut list = vec!["Background Snap (#C0C0C0 / paleta ±4)".to_owned()];
+    pub fn applied_filters_summary(&self, bg: Option<[u8; 3]>, upscaled: bool) -> Vec<String> {
+        let background = bg
+            .or(self.background)
+            .map(|c| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]))
+            .unwrap_or_else(|| "cor original".into());
+        let mut list = Vec::new();
         if self.remove_values || self.remove_dynamic_status {
-            list.push("Area Filter (<12 px órfãos)".to_owned());
+            list.push("Area Filter (escala da tela)".to_owned());
         }
-        list.push("Grayscale Guard (AA neutro)".to_owned());
         if self.denoise && self.denoise_strength > 0 {
             list.push(format!("Denoise Bilateral ({}%)", self.denoise_strength));
         }
         if self.dark_boost > 0 {
             list.push(format!("Dark-Boost ({}%)", self.dark_boost));
         }
-        let strength = if self.sharpness {
-            self.detail.min(100)
-        } else if upscaled {
-            25
-        } else {
-            0
-        };
-        if strength > 0 {
-            let mode = if upscaled && !self.sharpness {
-                "Auto Unsharp"
-            } else {
-                "Unsharp Mask"
-            };
+        if self.sharpness && self.detail > 0 {
             let sigma = if self.unsharp_radius.is_finite() {
-                self.unsharp_radius.clamp(0.5, 2.0)
+                self.unsharp_radius.clamp(0.5, 2.)
             } else {
                 default_unsharp_radius()
             };
-            list.push(format!("{mode} (força {strength}%, σ={sigma:.1})"));
+            list.push(format!(
+                "Unsharp Mask (força {}%, σ={sigma:.1})",
+                self.detail.min(100)
+            ));
         }
-        let sr = match (self.super_res, esrgan_used, upscaled) {
-            (_, true, _) => "Real-ESRGAN 4× + Lanczos3",
-            (SuperResMode::Off, false, true) => "Lanczos3 (Super-resolução desativada)",
-            (SuperResMode::Auto | SuperResMode::ForceOn, false, true) => "Lanczos3",
-            _ => "Escala nativa / Lanczos3",
-        };
-        list.push(sr.to_owned());
+        if self.experion_monochrome {
+            list.push("Grayscale Guard (AA neutro)".into());
+        }
+        if self.background_snap {
+            list.push(format!("Background Snap ({background} / paleta ±4)"));
+        }
+        list.push(
+            if upscaled {
+                "Lanczos3"
+            } else {
+                "Escala nativa / Lanczos3"
+            }
+            .into(),
+        );
         list
     }
 }
@@ -903,7 +909,7 @@ mod tests {
             ..Settings::default()
         };
         assert!(!s_zero
-            .applied_filters_summary(false, false)
+            .applied_filters_summary(None, false)
             .iter()
             .any(|f| f.contains("Unsharp")));
     }
@@ -953,9 +959,42 @@ mod tests {
         let old = serde_json::json!({"background":[217,217,217],"keep_units":true,"contrast":true,"denoise":false,"deskew":true,"sharpness":true,"resolution":0,"quality":94,"txt":true,"xlsx":true});
         let restored: Settings = serde_json::from_value(old).unwrap();
         assert_eq!(restored.quality, 94);
-        assert_eq!(restored.detail, 40);
-        assert!(restored.pdf_supersampling);
+        assert_eq!(restored.detail, 0);
         assert_eq!(restored.output_format, OutputFormat::Png);
+    }
+
+    #[test]
+    fn original_preset_resets_every_cleanup_and_filter_switch() {
+        let mut settings = Settings {
+            remove_units: true,
+            experion_monochrome: true,
+            denoise: true,
+            dark_boost: 90,
+            sharpness: true,
+            detail: 80,
+            ..Settings::default()
+        };
+        settings.apply_preset_original();
+        assert!(
+            !settings.remove_values
+                && !settings.remove_units
+                && !settings.remove_dynamic_status
+                && !settings.remove_colored_borders
+        );
+        assert!(
+            !settings.experion_monochrome
+                && !settings.trim_system_chrome
+                && !settings.clean_experion_controls
+        );
+        assert!(
+            !settings.background_snap
+                && !settings.sharpness
+                && !settings.denoise
+                && !settings.deskew
+        );
+        assert_eq!(settings.dark_boost, 0);
+        assert_eq!(settings.detail, 0);
+        assert_eq!(settings.onnx_seg_mode, OnnxSegMode::Off);
     }
     #[test]
     fn ranges_are_bounded_and_deduplicated() {

@@ -230,8 +230,8 @@ impl App {
             "2",
             "Ordem fixa do pipeline e filtros automáticos",
             &[
-                "Sequência exata: Recorte → Denoise Bilateral (se ativo) → Limpeza OCR/Inpainting → Area Filter → Real-ESRGAN / Lanczos3 → Background Snap → Dark-Boost → Unsharp Mask → Grayscale Guard.",
-                "Filtros automáticos: Background Snap (#C0C0C0 ou paleta ±4), Area Filter (<12 px órfãos), Grayscale Guard (remove franjas coloridas residuais) e Auto Unsharp pós-ampliação.",
+                "Sequência: recorte com título → limpeza OCR/CV → paleta e fundo → rotação sem corte → Lanczos3 → denoise opcional → Dark-Boost → nitidez opcional → cinza monocromático opcional → uniformização final do fundo.",
+                "A nitidez começa desligada. O Grayscale Guard só atua na conversão monocromática. O preset Original desliga os filtros e as limpezas.",
                 "Sem blur gaussiano global nem binarização P&B (Otsu): linhas tracejadas (- - -) de 1 px e tons de cinza de vasos e faceplates permanecem intactos.",
             ],
             None,
@@ -330,8 +330,7 @@ impl App {
             "2",
             "Restauração em alta qualidade e pós-processamento",
             &[
-                "A saída padrão para AVEVA PI Vision é 3072×1806 px (com opções Full HD, 2K, Experion 3702×1940, 4K e 8K) enquadrada proporcionalmente com Lanczos3 + Auto Unsharp leve.",
-                "Quando o modelo opcional realesrgan_x4.onnx estiver presente na pasta models/, telas menores que 1400 px usam Real-ESRGAN 4× automaticamente antes do ajuste final.",
+                "A saída padrão para AVEVA PI Vision é 3072×1806 px (com opções Full HD, 2K, Experion 3702×1940, 4K e 8K) enquadrada proporcionalmente com Lanczos3, com nitidez opcional desligada por padrão.",
                 "Salve o trabalho a qualquer momento em arquivo .pivision (Ctrl+S): os parâmetros de presets e filtros avançados são preservados na sessão e registrados no manifest.json.",
             ],
             None,

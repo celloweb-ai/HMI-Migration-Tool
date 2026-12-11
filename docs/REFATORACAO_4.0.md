@@ -21,6 +21,12 @@ ASUO e MSUO são reconhecidos como textos distintos, sem conversão automática 
 
 Validação local desta frente: Clippy e 123 testes comuns aprovados; seis testes opcionais não executados nesta rodada.
 
+## Fidelidade e geometria implementadas
+
+Prévia e exportação compartilham o processamento da imagem final, usando a mesma carga nativa que o OCR. O recorte de barras ocorre antes da limpeza e mantém o título do processo; a rotação expande o canvas. A geometria resultante também transforma as proteções do QA. O pós-processamento foi separado em módulo próprio, sem Real-ESRGAN ou nitidez automática; cinza fica restrito à opção monocromática e a uniformização do fundo é a última passagem.
+
+A ingestão converte perfis ICC RGB/cinza para sRGB e aplica recorte, espelhamento e rotação por ocorrência de figura DOCX. A paleta monocromática respeita o fundo escolhido, incluindo Silver, ISA-101 e escuro. Restam a revisão completa dos limiares geométricos dos detectores legados, o benchmark do novo OCR e a aceitação visual do pacote final. As capturas de ajuda serão regeneradas após estabilizar a interface.
+
 ## Publicação
 
 O gate de neutralidade cobre a árvore atual e o pacote novo. Ele não reescreve commits anteriores nem remove tags, releases ou artefatos históricos. Uma limpeza histórica deve preservar uma cópia privada e tratar esses canais explicitamente.

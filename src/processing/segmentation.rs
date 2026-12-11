@@ -21,6 +21,7 @@ pub(super) struct CleanupSnapshot {
 
 impl Layer {
     /// Static protection restores the filtered pixels, never the pre-denoise noise.
+    #[cfg(test)]
     pub fn set_cleanup_source(&mut self, image: &RgbImage) {
         debug_assert_eq!(image.dimensions(), self.source.dimensions());
         self.source.clone_from(image);

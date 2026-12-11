@@ -2,7 +2,9 @@ use crate::{
     model::{BoxN, Kind, Page, Settings},
     processing::{luma, median_rgb_of, px_sat as sat},
 };
+mod palette;
 use image::{Rgb, RgbImage};
+pub use palette::apply_experion_monochrome;
 use std::collections::VecDeque;
 
 fn collect_protect_boxes(page: &Page) -> Vec<BoxN> {
@@ -1455,14 +1457,35 @@ pub fn run_qa_gate(img: &RgbImage, expected_size: (u32, u32), title_height: u32)
     run_qa_gate_with_protect(img, &[], expected_size, title_height)
 }
 
+#[cfg(test)]
 pub(crate) fn run_qa_gate_for_page(
     img: &RgbImage,
     page: &Page,
     expected_size: (u32, u32),
     title_height: u32,
 ) -> QaGateReport {
-    let protect = collect_protect_boxes(page);
-    run_qa_gate_with_protect(img, &protect, expected_size, title_height)
+    let geometry = crate::processing::ImageGeometry::new(
+        expected_size,
+        (0, 0, expected_size.0, expected_size.1),
+        0.,
+        expected_size,
+    );
+    run_qa_gate_for_geometry(img, page, &geometry, title_height)
+}
+
+pub(crate) fn run_qa_gate_for_geometry(
+    img: &RgbImage,
+    page: &Page,
+    geometry: &crate::processing::ImageGeometry,
+    title_height: u32,
+) -> QaGateReport {
+    let protect: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || crate::safety::is_safety(r))
+        .filter_map(|r| geometry.map_rect(r.rect))
+        .collect();
+    run_qa_gate_with_protect(img, &protect, geometry.output_size, title_height)
 }
 
 fn run_qa_gate_with_protect(
@@ -1751,184 +1774,50 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
     }
 }
 
-/// Convert colored/bluish HMI screens to the clean Honeywell Experion PKS / ISA-101 monochrome grayscale palette.
-pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, _settings: &Settings) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w == 0 || h == 0 {
-        return;
-    }
-    let protect_boxes = collect_protect_boxes(page);
-
-    // Estimate dominant canvas background pixel to normalize canvas to Experion `#C0C0C0`.
-    let mut hist = vec![0u32; 4096];
-    let mut y = 0usize;
-    while y < h {
-        let mut x = 0usize;
-        while x < w {
-            let p = img.get_pixel(x as u32, y as u32).0;
-            let k =
-                ((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4);
-            hist[k] += 1;
-            x += 3;
-        }
-        y += 3;
-    }
-    let dom_bin = hist
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, &c)| c)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    let dom_rgb = [
-        (((dom_bin >> 8) & 0xF) * 16 + 8) as u8,
-        (((dom_bin >> 4) & 0xF) * 16 + 8) as u8,
-        ((dom_bin & 0xF) * 16 + 8) as u8,
-    ];
-    let dom_dist = |p: [u8; 3]| -> i32 {
-        (p[0] as i32 - dom_rgb[0] as i32)
-            .abs()
-            .max((p[1] as i32 - dom_rgb[1] as i32).abs())
-            .max((p[2] as i32 - dom_rgb[2] as i32).abs())
-    };
-
-    // Pass 1: Identify thin colored/saturated borders & strokes vs broader blue/colored active buttons/vessels.
-    let src = img.clone();
-    for yy in 0..h {
-        for xx in 0..w {
-            if is_protected_pixel(xx, yy, w, h, &protect_boxes) {
-                continue;
-            }
-            let p = src.get_pixel(xx as u32, yy as u32).0;
-            let lum = luma(p);
-            let s = sat(p);
-
-            // Dominant colored/bluish or off-gray canvas -> `#C0C0C0`
-            if dom_dist(p) <= 14 {
-                img.put_pixel(xx as u32, yy as u32, Rgb([192, 192, 192]));
-                continue;
-            }
-
-            // Saturated pixels (colored pipes, cyan/blue/yellow/magenta borders, active blue buttons, colored vessels)
-            if s >= 28 {
-                // Measure local run length horizontally and vertically to distinguish thin strokes/borders from filled regions
-                let mut h_sat = 0usize;
-                for dx in 1..=6 {
-                    if xx >= dx && sat(src.get_pixel((xx - dx) as u32, yy as u32).0) >= 24 {
-                        h_sat += 1;
-                    } else {
-                        break;
-                    }
-                }
-                for dx in 1..=6 {
-                    if xx + dx < w && sat(src.get_pixel((xx + dx) as u32, yy as u32).0) >= 24 {
-                        h_sat += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let mut v_sat = 0usize;
-                for dy in 1..=6 {
-                    if yy >= dy && sat(src.get_pixel(xx as u32, (yy - dy) as u32).0) >= 24 {
-                        v_sat += 1;
-                    } else {
-                        break;
-                    }
-                }
-                for dy in 1..=6 {
-                    if yy + dy < h && sat(src.get_pixel(xx as u32, (yy + dy) as u32).0) >= 24 {
-                        v_sat += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let thin_stroke = h_sat <= 4 || v_sat <= 4;
-                if thin_stroke {
-                    // Indicator box colored border adjacent to light box interior (distinct from canvas) -> `#969696`, pipes/signal lines -> `#5F5F5F`
-                    let touches_light_box = (-2i32..=2).any(|dy| {
-                        (-2i32..=2).any(|dx| {
-                            let nx = xx as i32 + dx;
-                            let ny = yy as i32 + dy;
-                            if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                                let np = src.get_pixel(nx as u32, ny as u32).0;
-                                sat(np) < 28 && luma(np) >= 210 && dom_dist(np) > 16
-                            } else {
-                                false
-                            }
-                        })
-                    });
-                    let out = if touches_light_box {
-                        [150, 150, 150]
-                    } else {
-                        [95, 95, 95]
-                    };
-                    img.put_pixel(xx as u32, yy as u32, Rgb(out));
-                } else {
-                    // Broad colored fill (blue active button / red-blue vessel) -> `#D2D2D2` neutral gray
-                    img.put_pixel(xx as u32, yy as u32, Rgb([210, 210, 210]));
-                }
-                continue;
-            }
-
-            // Light indicator read box interiors (`~#C6C6C6..#E8E8E8` lighter than canvas) -> `#DDDDDD`
-            if s < 28 && (200..=245).contains(&lum) && dom_dist(p) > 12 {
-                img.put_pixel(xx as u32, yy as u32, Rgb([221, 221, 221]));
-            }
-        }
-    }
-
-    // Pass 2: White/very bright anti-aliased text sitting inside originally saturated blue/dark fills -> dark readable text!
-    // Uses a 2D integral image over saturated/blue anchor pixels so 9x9 neighborhood checks run in O(1) per pixel.
-    let stride = w + 1;
-    let mut pref = vec![0u32; stride * (h + 1)];
-    for yy in 0..h {
-        let mut row_acc = 0u32;
-        for xx in 0..w {
-            let np = src.get_pixel(xx as u32, yy as u32).0;
-            let is_sat_anchor =
-                (sat(np) >= 35 && luma(np) < 175) || (np[0] < 90 && np[1] < 95 && np[2] > 125);
-            if is_sat_anchor {
-                row_acc += 1;
-            }
-            pref[(yy + 1) * stride + (xx + 1)] = pref[yy * stride + (xx + 1)] + row_acc;
-        }
-    }
-    let mut white_on_saturated = vec![false; w * h];
-    for yy in 1..h.saturating_sub(1) {
-        let y0 = yy.saturating_sub(4);
-        let y1 = (yy + 5).min(h);
-        for xx in 1..w.saturating_sub(1) {
-            if is_protected_pixel(xx, yy, w, h, &protect_boxes) {
-                continue;
-            }
-            let p = src.get_pixel(xx as u32, yy as u32).0;
-            if luma(p) >= 225 && sat(p) <= 22 {
-                let x0 = xx.saturating_sub(4);
-                let x1 = (xx + 5).min(w);
-                let sat_nbrs = pref[y1 * stride + x1] + pref[y0 * stride + x0]
-                    - pref[y0 * stride + x1]
-                    - pref[y1 * stride + x0];
-                if sat_nbrs >= 10 {
-                    white_on_saturated[yy * w + xx] = true;
-                }
-            }
-        }
-    }
-    for yy in 0..h {
-        for xx in 0..w {
-            if white_on_saturated[yy * w + xx] && !is_protected_pixel(xx, yy, w, h, &protect_boxes)
-            {
-                let lum = luma(src.get_pixel(xx as u32, yy as u32).0) as f32;
-                let shade = ((255.0 - lum) * 1.4).clamp(18.0, 90.0) as u8;
-                img.put_pixel(xx as u32, yy as u32, Rgb([shade, shade, shade]));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Source;
+
+    #[test]
+    fn qa_uses_final_geometry_after_crop_rotation_and_letterbox() {
+        let mut page = Page::new(0, "geometry".into(), Source::Image("synthetic.png".into()));
+        let rect = BoxN {
+            x: 0.4,
+            y: 0.4,
+            w: 0.1,
+            h: 0.1,
+        };
+        page.regions.push(crate::model::Region {
+            manual: true,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: None,
+            engines_agreed: false,
+            text: "KEEP".into(),
+            kind: Kind::Protect,
+            rect,
+        });
+        let geometry = crate::processing::ImageGeometry::new(
+            (1200, 800),
+            (200, 100, 800, 600),
+            3.,
+            (1920, 1080),
+        );
+        let mut image = RgbImage::from_pixel(1920, 1080, Rgb([192; 3]));
+        let (x0, y0, x1, y1) = geometry.map_rect(rect).unwrap().to_pixel_rect(1920, 1080);
+        for y in y0 + 2..y1 - 2 {
+            for x in x0 + 2..x1 - 2 {
+                image.put_pixel(x, y, Rgb([230, 20, 20]));
+            }
+        }
+        assert!(run_qa_gate_for_geometry(&image, &page, &geometry, 0).passed);
+        for x in 100..140 {
+            image.put_pixel(x, 900, Rgb([230, 20, 20]));
+        }
+        assert!(!run_qa_gate_for_geometry(&image, &page, &geometry, 0).passed);
+    }
 
     #[test]
     fn experion_monochrome_neutralizes_blue_pipes_and_buttons() {
@@ -1948,7 +1837,14 @@ mod tests {
             img.put_pixel(x, 49, Rgb([250, 250, 250]));
         }
         let page = Page::new(0, "exp".into(), Source::Image("exp.png".into()));
-        apply_experion_monochrome(&mut img, &page, &Settings::default());
+        apply_experion_monochrome(
+            &mut img,
+            &page,
+            &Settings {
+                background: Some([192; 3]),
+                ..Settings::default()
+            },
+        );
         assert_eq!(img.get_pixel(5, 5).0, [192, 192, 192]);
         assert_eq!(img.get_pixel(50, 20).0, [95, 95, 95]);
         assert_eq!(img.get_pixel(35, 45).0, [210, 210, 210]);

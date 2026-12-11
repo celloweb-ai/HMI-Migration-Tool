@@ -2769,9 +2769,14 @@ impl App {
                 }
             });
             ui.label(
-                RichText::new(tr(
-                    "Filtros automáticos ativos: Background Snap · Area Filter (<12 px) · Grayscale Guard · Auto Unsharp",
-                ))
+                RichText::new(
+                    self.settings
+                        .applied_filters_summary(self.settings.background, false)
+                        .into_iter()
+                        .map(tr)
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                )
                 .small()
                 .color(palette().accent),
             );
@@ -2923,12 +2928,18 @@ impl App {
                         (tr("Original"), None),
                         (tr("ISA-101 · #D9D9D9"), Some([217, 217, 217])),
                         (tr("PI Vision Dark · #1E1E1E"), Some([30, 30, 30])),
-                        (tr("Preto"), Some([0, 0, 0])),
-                        (tr("Branco"), Some([255, 255, 255])),
+                        (tr("Experion PKS Silver · #C0C0C0"), Some([192, 192, 192])),
                     ] {
                         ui.selectable_value(&mut self.settings.background, color, label);
                     }
                 });
+            if current != self.settings.background {
+                self.hex = self
+                    .settings
+                    .background
+                    .map(|c| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]))
+                    .unwrap_or_default();
+            }
             ui.horizontal(|ui| {
                 if let Some(mut rgb) = self.settings.background {
                     if ui.color_edit_button_srgb(&mut rgb).changed() {
@@ -2982,11 +2993,12 @@ impl App {
                         "Denoise Bilateral (preserva linhas e tracejados)",
                         "Recomendado apenas para PDFs escaneados ou JPGs com ruído de compressão; suaviza granulação mantendo tracejados (- - -) intactos.",
                     );
+                    ui_kit::checkbox_tip(ui, &mut self.settings.background_snap, "Uniformizar fundo", "Uniformiza apenas pixels a até quatro níveis da cor de fundo selecionada, após os demais filtros.");
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(tr("Intensidade Bilateral")).small());
                         ui_kit::help_tip(
                             ui,
-                            "Intensidade do filtro Bilateral antes da limpeza OCR (0 a 100%)",
+                            "Intensidade do filtro Bilateral após a limpeza OCR (0 a 100%)",
                         );
                     });
                     ui.add_enabled_ui(self.settings.denoise, |ui| ui_kit::percent_slider(ui, &mut self.settings.denoise_strength));
@@ -3014,34 +3026,13 @@ impl App {
                         ui_kit::help_tip(ui, "Raio sigma do Unsharp Mask (0.5 a 2.0 px)");
                     });
                     ui.add_enabled_ui(self.settings.sharpness, |ui| ui_kit::gradient_value_slider(ui, &mut self.settings.unsharp_radius, 0.5..=2.0, 0.1, " px"));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(tr("Super-resolução (Real-ESRGAN 4×):"));
-                        ui_kit::help_tip(
-                            ui,
-                            "Automático ativa apenas quando a largura recortada for < 1400 px (com fallback seguro para Lanczos3 se o modelo ONNX opcional não estiver presente).",
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        for mode in [
-                            crate::model::SuperResMode::Auto,
-                            crate::model::SuperResMode::ForceOn,
-                            crate::model::SuperResMode::Off,
-                        ] {
-                            ui.selectable_value(&mut self.settings.super_res, mode, tr(mode.name()));
-                        }
-                    });
                     ui_kit::checkbox_tip(
                         ui,
                         &mut self.settings.deskew,
                         "Corrigir inclinação",
                         "Compensa pequenas inclinações detectadas no alinhamento do documento digitalizado.",
                     );
-                    ui_kit::checkbox_tip(
-                        ui,
-                        &mut self.settings.pdf_supersampling,
-                        "PDF em alta qualidade (até 600 DPI)",
-                        "Renderiza o PDF em maior resolução na exportação e reduz com Lanczos3. A grade de miniaturas continua leve.",
-                    );
+                    ui.label(tr("PDF vetorial em alta qualidade (até 600 DPI)"));
                     if let Some(i) = self.focus {
                         let mut angle = self.pages[i].angle;
                         ui.horizontal_wrapped(|ui| {
@@ -3966,8 +3957,7 @@ fn bg_name(c: Option<[u8; 3]>) -> String {
         None => "Original".into(),
         Some([217, 217, 217]) => "ISA-101 · #D9D9D9".into(),
         Some([30, 30, 30]) => "PI Vision Dark · #1E1E1E".into(),
-        Some([0, 0, 0]) => "Preto".into(),
-        Some([255, 255, 255]) => "Branco".into(),
+        Some([192, 192, 192]) => "Experion PKS Silver · #C0C0C0".into(),
         Some(c) => format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
     }
 }
