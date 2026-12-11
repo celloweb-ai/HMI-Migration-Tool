@@ -17,7 +17,7 @@ O N16 foi esclarecido como limite de escopo já coerente: não adicionar importa
 
 O padrão preserva selos PSD/HIPPS/ESD, rótulos estáticos e limites L/LL/H/HH. A opção explícita de neutralização muda a cor sem apagar o identificador e registra a ação na revisão. Uma previsão ONNX de modo/alarme exige confirmação semântica independente para autorizar remoção. A passagem geométrica que apagava limites não reconhecidos foi retirada.
 
-ASUO e MSUO são reconhecidos como textos distintos, sem conversão automática entre eles. Não foi encontrada fonte primária suficiente para declarar uma nomenclatura universal do fabricante. A exportação separada de inventário, inclusive esses registros e suas coordenadas finais, continua pendente na terceira frente.
+ASUO e MSUO são reconhecidos como textos distintos, sem conversão automática entre eles. Não foi encontrada fonte primária suficiente para declarar uma nomenclatura universal do fabricante. Selos e limites reconhecidos podem ser registrados no inventário separado com suas coordenadas finais.
 
 Validação local desta frente: Clippy e 123 testes comuns aprovados; seis testes opcionais não executados nesta rodada.
 
@@ -26,6 +26,14 @@ Validação local desta frente: Clippy e 123 testes comuns aprovados; seis teste
 Prévia e exportação compartilham o processamento da imagem final, usando a mesma carga nativa que o OCR. O recorte de barras ocorre antes da limpeza e mantém o título do processo; a rotação expande o canvas. A geometria resultante também transforma as proteções do QA. O pós-processamento foi separado em módulo próprio, sem Real-ESRGAN ou nitidez automática; cinza fica restrito à opção monocromática e a uniformização do fundo é a última passagem.
 
 A ingestão converte perfis ICC RGB/cinza para sRGB e aplica recorte, espelhamento e rotação por ocorrência de figura DOCX. A paleta monocromática respeita o fundo escolhido, incluindo Silver, ISA-101 e escuro. Restam a revisão completa dos limiares geométricos dos detectores legados, o benchmark do novo OCR e a aceitação visual do pacote final. As capturas de ajuda serão regeneradas após estabilizar a interface.
+
+## Outputs e inventário implementados
+
+O ZIP contém exclusivamente imagens PNG (padrão) ou JPG. As cinco resoluções são tipadas; sessões antigas com o índice 8K migram explicitamente para PI Vision. O tamanho do JPG não é limitado artificialmente. Placeholders neutros opcionais respeitam as regiões numéricas confirmadas e as proteções estáticas.
+
+A etapa 3 exporta/importa CSV UTF-8, XLSX e JSON separadamente. O inventário usa a geometria final e guarda metadados para converter edições de volta à origem; rejeita outra revisão da imagem, coordenadas conflitantes e linhas duplicadas. O processo valida todas as linhas antes de aplicar mudanças. Os cinco arquivos em `templates/` têm teste de desserialização.
+
+Validação local acumulada após esta frente: Clippy e 133 testes comuns aprovados. Ainda faltam o benchmark OCR, testes opcionais, auditorias, pacote e CI finais.
 
 ## Publicação
 

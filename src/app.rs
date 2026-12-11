@@ -3,6 +3,8 @@ use crate::localization::tr;
 mod app_canvas;
 #[path = "app_export_ui.rs"]
 mod app_export_ui;
+#[path = "app_inventory_ui.rs"]
+mod app_inventory_ui;
 #[path = "app_session.rs"]
 mod app_session;
 #[path = "app_smoke.rs"]
@@ -140,7 +142,7 @@ pub struct App {
     capture_sent: bool,
     content_rev: u64,
     cached_blocked: Option<(u64, Vec<String>)>,
-    cached_has_tags: Option<(u64, bool)>,
+    cached_has_inventory: Option<(u64, bool)>,
     source_exists_cache: HashMap<PathBuf, (bool, Instant)>,
     text_edit_session: Option<(usize, usize)>,
     demo_temp_paths: Vec<PathBuf>,
@@ -280,7 +282,7 @@ impl App {
             capture_sent: false,
             content_rev: 0,
             cached_blocked: None,
-            cached_has_tags: None,
+            cached_has_inventory: None,
             source_exists_cache: HashMap::new(),
             text_edit_session: None,
             demo_temp_paths: Vec::new(),
@@ -543,17 +545,17 @@ impl App {
             .map(|(_, v)| v.as_slice())
             .unwrap_or(&[])
     }
-    fn has_selected_tags_cached(&mut self) -> bool {
+    fn has_selected_inventory_cached(&mut self) -> bool {
         let rev = self.content_rev;
-        if self.cached_has_tags.is_none_or(|(r, _)| r != rev) {
+        if self.cached_has_inventory.is_none_or(|(r, _)| r != rev) {
             let has = self
                 .pages
                 .iter()
                 .filter(|p| p.selected)
-                .any(|p| !export::tags(p).is_empty());
-            self.cached_has_tags = Some((rev, has));
+                .any(|p| p.analyzed && !p.regions.is_empty());
+            self.cached_has_inventory = Some((rev, has));
         }
-        self.cached_has_tags.map(|(_, v)| v).unwrap_or(false)
+        self.cached_has_inventory.map(|(_, v)| v).unwrap_or(false)
     }
     fn source_exists_cached(&mut self, path: &std::path::Path) -> bool {
         let now = Instant::now();
@@ -760,7 +762,12 @@ impl App {
         self.cancel.store(false, Ordering::Relaxed);
         self.busy = true;
         self.progress = (0, 1, tr("Preparando…"));
-        let _ = self.tx.send(task);
+        if self.tx.send(task).is_err() {
+            self.busy = false;
+            self.error(tr(
+                "Não foi possível enviar a tarefa ao processamento. Tente novamente.",
+            ));
+        }
     }
     fn import(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.busy {
@@ -1141,6 +1148,39 @@ impl App {
                             tr("Processamento concluído. Confira os resultados e eventuais avisos."),
                             NoticeKind::Success,
                         );
+                    }
+                }
+                Message::InventoryExported(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(path) => self.set_notice(
+                            tr(format!("Inventário salvo em {}", path.display())),
+                            NoticeKind::Success,
+                        ),
+                        Err(error) => self.error(error),
+                    }
+                }
+                Message::InventoryImported(result) => {
+                    self.busy = false;
+                    match result {
+                        Ok(pages) => {
+                            for page in pages {
+                                if let Some(current) = self.pages.get_mut(page.id) {
+                                    if current.source == page.source {
+                                        *current = page;
+                                    }
+                                }
+                            }
+                            self.bump_content();
+                            self.invalidate();
+                            self.dirty = true;
+                            self.report = None;
+                            self.set_notice(
+                                tr("Inventário importado. Confira as regiões na comparação."),
+                                NoticeKind::Success,
+                            );
+                        }
+                        Err(error) => self.error(error),
                     }
                 }
                 Message::Exported(result) => {
@@ -2649,7 +2689,7 @@ impl App {
     }
     fn review_controls(&mut self, ui: &mut egui::Ui) {
         self.page_nav(ui);
-        let has_tags = self.has_selected_tags_cached();
+        let has_inventory = self.has_selected_inventory_cached();
         Self::section_card(ui, "Análise e tags", |ui| {
             if ui
                 .add_enabled(
@@ -2665,46 +2705,7 @@ impl App {
                 self.snapshot();
                 self.dispatch(Task::Analyze(self.selected()));
             }
-            if ui
-                .add_enabled(
-                    has_tags && !self.busy,
-                    egui::Button::new(tr("Salvar lista de tags…")),
-                )
-                .clicked()
-            {
-                let all_rows: Vec<_> = self
-                    .pages
-                    .iter()
-                    .filter(|p| p.selected)
-                    .flat_map(export::tags)
-                    .collect();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter(tr("Planilha Excel"), &["xlsx"])
-                    .add_filter(tr("Texto UTF-8"), &["txt"])
-                    .set_file_name("Lista_Tags_Original.xlsx")
-                    .save_file()
-                {
-                    let result = (|| -> anyhow::Result<()> {
-                        let bytes = if path
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
-                        {
-                            export::tags_text(&all_rows).into_bytes()
-                        } else {
-                            export::xlsx(&all_rows)?
-                        };
-                        std::fs::write(&path, bytes)?;
-                        Ok(())
-                    })();
-                    match result {
-                        Ok(()) => self.set_notice(
-                            tr(format!("Tags salvas em {}", path.display())),
-                            NoticeKind::Success,
-                        ),
-                        Err(e) => self.error(tr(format!("Falha ao salvar tags: {e:#}"))),
-                    }
-                }
-            }
+            self.inventory_buttons(ui, has_inventory);
             if let Some(i) = self.focus {
                 let src_path = self.pages[i].source.path().to_path_buf();
                 let src_exists = self.source_exists_cached(&src_path);
@@ -2798,11 +2799,46 @@ impl App {
                 "Remover unidades de engenharia (bar, %, kg, etc.)",
                 "Quando marcado, também apaga unidades de engenharia reconhecidas (bar, %, °C, kg, etc.). Desmarque para mantê-las.",
             );
+            egui::ComboBox::from_id_salt("value-placeholder")
+                .selected_text(tr(match self.settings.value_placeholder {
+                    ValuePlaceholder::Off => "Sem placeholder",
+                    ValuePlaceholder::Outline => "Caixa neutra contornada",
+                    ValuePlaceholder::Filled => "Caixa neutra preenchida",
+                }))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.settings.value_placeholder,
+                        ValuePlaceholder::Off,
+                        tr("Sem placeholder"),
+                    );
+                    ui.selectable_value(
+                        &mut self.settings.value_placeholder,
+                        ValuePlaceholder::Outline,
+                        tr("Caixa neutra contornada"),
+                    );
+                    ui.selectable_value(
+                        &mut self.settings.value_placeholder,
+                        ValuePlaceholder::Filled,
+                        tr("Caixa neutra preenchida"),
+                    );
+                });
+            if self.settings.value_placeholder != ValuePlaceholder::Off {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Cor neutra do placeholder"));
+                    if ui
+                        .color_edit_button_srgb(&mut self.settings.placeholder_color)
+                        .changed()
+                    {
+                        self.settings.placeholder_color =
+                            [crate::processing::luma(self.settings.placeholder_color); 3];
+                    }
+                });
+            }
             let _rm_status_resp = ui_kit::checkbox_tip(
                 ui,
                 &mut self.settings.remove_dynamic_status,
                 "Remover status digitais e alertas dinâmicos (OFF/ON, triângulos, SIM)",
-                "Apaga indicadores dinâmicos (OFF/ON/OFFLINE/ERROR/SIM), triângulos coloridos em pílulas, triângulos amarelos/verdes/ciano de alerta (▲/▼ com !), neutraliza selos vermelhos (PSD/U/T/R), limpa flags M/L/SI, marcadores pretos em réguas de nível e % em válvulas (0%), mantendo botões estáticos e unidades.",
+                "Remove status dinâmicos confirmados e indicadores de alerta. Os identificadores PSD/HIPPS/ESD e limites L/LL/H/HH seguem a política explícita de preservação abaixo.",
             );
             let _rm_borders_resp = ui_kit::checkbox_tip(
                 ui,
@@ -2977,7 +3013,7 @@ impl App {
             ui_kit::section_heading_tip(
                 ui,
                 "RESOLUÇÃO DE EXPORTAÇÃO",
-                "Define a resolução alvo dos arquivos exportados (Full HD, 2K, 4K ou 8K).",
+                "Define a resolução alvo dos arquivos exportados (PI Vision, Experion, Full HD, QHD ou 4K).",
             );
             self.resolution_selector(ui, true);
         });
@@ -3292,28 +3328,13 @@ impl App {
     pub(super) fn resolution_selector(&mut self, ui: &mut egui::Ui, compact: bool) {
         let before_settings = self.settings.clone();
         let before = self.settings.resolution;
-        let opts = if compact {
-            [
-                (5usize, "PI Vision"),
-                (0, "Full HD"),
-                (1, "2K"),
-                (4, "Experion"),
-                (2, "4K"),
-                (3, "8K"),
-            ]
-        } else {
-            [
-                (5usize, "PI Vision · 3072×1806"),
-                (0, "Full HD · 1920×1080"),
-                (1, "2K · 2560×1440"),
-                (4, "Experion · 3702×1940"),
-                (2, "4K · 3840×2160"),
-                (3, "8K · 7680×4320"),
-            ]
-        };
         ui.horizontal_wrapped(|ui| {
-            for (idx, label) in opts {
-                ui.selectable_value(&mut self.settings.resolution, idx, tr(label));
+            for resolution in OutputResolution::ALL {
+                ui.selectable_value(
+                    &mut self.settings.resolution,
+                    resolution,
+                    tr(resolution.name(compact)),
+                );
             }
         });
         let (w, h) = self.settings.size();

@@ -1,6 +1,7 @@
 use crate::model::{BoxN, Kind, Page, Settings};
 mod filters;
 mod geometry;
+mod placeholders;
 pub(crate) use geometry::ImageGeometry;
 mod segmentation;
 #[cfg(test)]
@@ -727,7 +728,6 @@ pub(crate) struct FinalFrame {
     pub report: PostProcessReport,
     pub qa: crate::experion_theme::QaGateReport,
     pub safety_records: Vec<crate::safety::SafetyRecord>,
-    pub onnx_seg_applied: bool,
 }
 
 pub(crate) fn render_final(
@@ -757,7 +757,6 @@ pub(crate) fn render_final(
         report,
         qa,
         safety_records: cleaned.safety_records,
-        onnx_seg_applied: cleaned.onnx_seg_applied,
     }
 }
 
@@ -795,28 +794,21 @@ fn station_bounds_with_title(img: &RgbImage, page: &Page) -> ((u32, u32, u32, u3
     (trim, canvas_top.saturating_sub(trim.1))
 }
 
-pub(crate) fn clean_with_geometry(
+pub(crate) fn prepare_canvas(
     original: &DynamicImage,
     page: &Page,
     settings: &Settings,
-    mut trace: TraceCallback<'_>,
-) -> Cleaned {
+) -> (RgbImage, ImageGeometry, u32) {
     let mut img = crop(original, page.crop).to_rgb8();
     if img.width() == 0 || img.height() == 0 {
-        return Cleaned {
-            image: img,
-            geometry: ImageGeometry::new(
-                (original.width(), original.height()),
-                (0, 0, 0, 0),
-                0.,
-                settings.size(),
-            ),
-            title_height: 0,
-            onnx_seg_applied: false,
-            safety_records: vec![],
-        };
+        let geometry = ImageGeometry::new(
+            (original.width(), original.height()),
+            (0, 0, 0, 0),
+            0.,
+            settings.size(),
+        );
+        return (img, geometry, 0);
     }
-
     let base_crop = geometry::crop_pixels((original.width(), original.height()), page.crop);
     let (trim, title_height) = if settings.trim_system_chrome {
         station_bounds_with_title(&img, page)
@@ -837,6 +829,31 @@ pub(crate) fn clean_with_geometry(
         },
         settings.size(),
     );
+    (img, geometry, title_height)
+}
+
+pub(crate) fn clean_with_geometry(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
+    mut trace: TraceCallback<'_>,
+) -> Cleaned {
+    let (mut img, geometry, title_height) = prepare_canvas(original, page, settings);
+    if img.width() == 0 || img.height() == 0 {
+        return Cleaned {
+            image: img,
+            geometry: ImageGeometry::new(
+                (original.width(), original.height()),
+                (0, 0, 0, 0),
+                0.,
+                settings.size(),
+            ),
+            title_height: 0,
+            onnx_seg_applied: false,
+            safety_records: vec![],
+        };
+    }
+
     let mut adjusted_page = std::borrow::Cow::Borrowed(page);
     if geometry.source_crop() != page.crop {
         adjusted_page.to_mut().crop = geometry.source_crop();
@@ -1097,6 +1114,7 @@ pub(crate) fn clean_with_geometry(
         }
     }
 
+    placeholders::draw(&mut img, page, settings, &hard_protected_boxes);
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     if geometry.rotation != 0. {
         img = rotate(&img, geometry.rotation, eff_bg);

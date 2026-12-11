@@ -1,4 +1,6 @@
+mod resolution;
 use anyhow::{bail, Result};
+pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
@@ -454,22 +456,21 @@ impl Page {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum OutputFormat {
     #[default]
+    #[serde(alias = "Both")]
     Png,
     Jpeg,
-    Both,
 }
 impl OutputFormat {
     pub fn jpeg(self) -> bool {
-        self != Self::Png
+        self == Self::Jpeg
     }
     pub fn png(self) -> bool {
-        self != Self::Jpeg
+        self == Self::Png
     }
     pub fn name(self) -> &'static str {
         match self {
-            Self::Jpeg => "JPG compacto",
+            Self::Jpeg => "JPG",
             Self::Png => "PNG sem perdas",
-            Self::Both => "JPG + PNG sem perdas",
         }
     }
 }
@@ -507,6 +508,14 @@ fn default_unsharp_radius() -> f32 {
     1.1
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValuePlaceholder {
+    #[default]
+    Off,
+    Outline,
+    Filled,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -517,6 +526,8 @@ pub struct Settings {
     pub background: Option<[u8; 3]>,
     #[serde(default = "yes")]
     pub background_snap: bool,
+    pub value_placeholder: ValuePlaceholder,
+    pub placeholder_color: [u8; 3],
     #[serde(default = "yes")]
     pub remove_values: bool,
     #[serde(default)]
@@ -548,10 +559,8 @@ pub struct Settings {
     #[serde(default = "default_unsharp_radius")]
     pub unsharp_radius: f32,
     pub output_format: OutputFormat,
-    pub resolution: usize,
+    pub resolution: OutputResolution,
     pub quality: u8,
-    pub txt: bool,
-    pub xlsx: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -560,6 +569,8 @@ impl Default for Settings {
             onnx_seg_threshold: default_onnx_seg_threshold(),
             background: None,
             background_snap: true,
+            value_placeholder: ValuePlaceholder::Off,
+            placeholder_color: [150; 3],
             remove_values: true,
             remove_units: false,
             remove_dynamic_status: true,
@@ -584,23 +595,14 @@ impl Default for Settings {
             detail: 0,
             unsharp_radius: default_unsharp_radius(),
             output_format: OutputFormat::Png,
-            resolution: 5,
+            resolution: OutputResolution::PiVision3072x1806,
             quality: 95,
-            txt: true,
-            xlsx: true,
         }
     }
 }
 impl Settings {
     pub fn size(&self) -> (u32, u32) {
-        match self.resolution {
-            1 => (2560, 1440),
-            2 => (3840, 2160),
-            3 => (7680, 4320),
-            4 => (3702, 1940),
-            5 => (3072, 1806),
-            _ => (1920, 1080),
-        }
+        self.resolution.size()
     }
 
     pub fn reset_post_filters(&mut self) {
@@ -616,6 +618,7 @@ impl Settings {
     pub fn apply_preset_pi_vision(&mut self) {
         self.background = None;
         self.background_snap = true;
+        self.value_placeholder = ValuePlaceholder::Off;
         self.onnx_seg_mode = OnnxSegMode::Auto;
         self.remove_values = true;
         self.remove_units = false;
@@ -627,7 +630,7 @@ impl Settings {
         self.trim_system_chrome = true;
         self.clean_experion_controls = true;
         self.contrast = true;
-        self.resolution = 5;
+        self.resolution = OutputResolution::PiVision3072x1806;
         self.reset_post_filters();
     }
 
@@ -641,6 +644,7 @@ impl Settings {
     pub fn apply_preset_original(&mut self) {
         self.background = None;
         self.background_snap = false;
+        self.value_placeholder = ValuePlaceholder::Off;
         self.onnx_seg_mode = OnnxSegMode::Off;
         self.remove_values = false;
         self.remove_units = false;
@@ -961,6 +965,14 @@ mod tests {
         assert_eq!(restored.quality, 94);
         assert_eq!(restored.detail, 0);
         assert_eq!(restored.output_format, OutputFormat::Png);
+        let legacy: Settings = serde_json::from_str(
+            r#"{"resolution":3,"output_format":"Both","txt":true,"xlsx":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.resolution, OutputResolution::PiVision3072x1806);
+        assert_eq!(legacy.output_format, OutputFormat::Png);
+        let saved = serde_json::to_value(legacy).unwrap();
+        assert!(saved.get("txt").is_none() && saved.get("xlsx").is_none());
     }
 
     #[test]

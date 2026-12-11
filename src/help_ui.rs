@@ -205,9 +205,9 @@ impl App {
             "4",
             "Etapa 4 — Exportar ZIP (JPG e PNG)",
             &[
-                "Escolha a resolução alvo (PI Vision 3072×1806, Full HD, 2K, Experion 3702×1940, 4K ou 8K) e o formato: JPG compacto, PNG sem perdas ou JPG + PNG sem perdas.",
+                "Escolha PI Vision 3072×1806, Experion 3702×1940, Full HD, QHD ou 4K. Exporte em PNG sem perdas ou JPG.",
                 "Marque se deseja incluir a lista de tags originais em .txt e/ou .xlsx no mesmo pacote.",
-                "Clique em Exportar telas em um ZIP e confira os arquivos gerados, o relatório do QA Gate e o resumo dos filtros no manifest.json.",
+                "Clique em Exportar telas em um ZIP. O ZIP contém somente imagens; confira os avisos do QA e dos filtros na interface.",
             ],
             shots[3].as_ref(),
         );
@@ -242,7 +242,7 @@ impl App {
             "Filtros manuais, Presets e QA Gate",
             &[
                 "Ajustes Avançados reúne Bilateral Denoise (ideal para PDFs escaneados/JPGs), Dark-Boost (luminância < 110), Força/Raio do Unsharp Mask e Real-ESRGAN 4× (Automático < 1400 px, Forçar ou Desativado).",
-                "O QA Gate valida automaticamente dimensões exatas, ausência da barra superior do Experion e contagem residual de pixels saturados (vermelho, amarelo e ciano), registrando tudo no manifest.json.",
+                "O QA Gate valida dimensões, barras superiores e resíduos de cores. As proteções são transformadas para as coordenadas finais e o resultado aparece na revisão e na exportação.",
             ],
             None,
         );
@@ -319,9 +319,9 @@ impl App {
             "1",
             "Escolha entre JPG compacto e PNG sem perdas",
             &[
-                "JPG compacto (qualidade 92–95%, sRGB, limite de 2 MB): gera arquivos leves, reduzindo automaticamente a qualidade entre 95% e 92% para caber abaixo de 2 MB.",
-                "PNG sem perdas (sRGB, sem limite de 2 MB): preserva 100% da nitidez em textos pequenos, linhas finas e cores industriais sem artefatos de compressão.",
-                "JPG + PNG sem perdas: inclui ambos os formatos no ZIP; se o JPG exceder 2 MB em alguma tela, o PNG sem perdas é preservado com aviso no relatório.",
+                "PNG sem perdas (padrão, sRGB) preserva os pixels da imagem normalizada sem artefatos de compressão.",
+                "JPG (sRGB) usa a qualidade configurada, sem redução automática para atingir um tamanho de arquivo artificial.",
+                "Exporte ou importe o inventário separado na etapa 3 em CSV UTF-8, XLSX ou JSON. As coordenadas correspondem à imagem final exportada.",
             ],
             None,
         );
@@ -330,8 +330,8 @@ impl App {
             "2",
             "Restauração em alta qualidade e pós-processamento",
             &[
-                "A saída padrão para AVEVA PI Vision é 3072×1806 px (com opções Full HD, 2K, Experion 3702×1940, 4K e 8K) enquadrada proporcionalmente com Lanczos3, com nitidez opcional desligada por padrão.",
-                "Salve o trabalho a qualquer momento em arquivo .pivision (Ctrl+S): os parâmetros de presets e filtros avançados são preservados na sessão e registrados no manifest.json.",
+                "A saída padrão é PI Vision 3072×1806 px, com Experion 3702×1940, Full HD, QHD e 4K, enquadradas proporcionalmente com Lanczos3. A nitidez começa desligada.",
+                "Salve a revisão em .pivision (Ctrl+S). A sessão preserva os presets e filtros sem inserir metadados no ZIP de imagens.",
             ],
             None,
         );

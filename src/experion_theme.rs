@@ -1857,7 +1857,7 @@ mod tests {
     #[test]
     fn experion_resolution_preset_produces_exact_3702_by_1940() {
         let settings = Settings {
-            resolution: 4,
+            resolution: crate::model::OutputResolution::Experion3702x1940,
             sharpness: false,
             ..Settings::default()
         };

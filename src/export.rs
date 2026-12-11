@@ -1,6 +1,6 @@
 use crate::{
     ingest,
-    model::{Kind, Page, Settings, Source, PIPELINE_VERSION},
+    model::{Kind, Page, Settings, Source},
     ocr, processing,
 };
 use anyhow::{bail, Context, Result};
@@ -9,10 +9,9 @@ use image::{
     ImageEncoder,
 };
 use rayon::prelude::*;
-use rust_xlsxwriter::{Color, Format, Workbook};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -86,85 +85,6 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         })
         .collect()
 }
-pub fn tags_text(rows: &[TagRow]) -> String {
-    if rows.is_empty() {
-        return String::new();
-    }
-    let unique: BTreeMap<_, _> = rows.iter().map(|r| (r.tag.clone(), ())).collect();
-    unique.keys().cloned().collect::<Vec<_>>().join("\r\n") + "\r\n"
-}
-fn excel_safe_cell(raw: &str) -> &str {
-    // Excel limits strings inside `.xlsx` cells to 32,767 characters (`MaxStringLengthExceeded`).
-    const MAX_CHARS: usize = 32_767;
-    match raw.char_indices().nth(MAX_CHARS) {
-        Some((byte_idx, _)) => &raw[..byte_idx],
-        None => raw,
-    }
-}
-
-pub fn xlsx(rows: &[TagRow]) -> Result<Vec<u8>> {
-    let mut wb = Workbook::new();
-    let header = Format::new()
-        .set_bold()
-        .set_background_color(Color::RGB(0x124E57))
-        .set_font_color(Color::White);
-    let mut summary: BTreeMap<String, (usize, std::collections::BTreeSet<String>)> =
-        BTreeMap::new();
-    for r in rows {
-        let v = summary.entry(r.tag.clone()).or_default();
-        v.0 += 1;
-        v.1.insert(r.screen.clone());
-    }
-    let sheet = wb.add_worksheet();
-    sheet.set_name("Resumo_Unico")?;
-    sheet.set_column_width(0, 25.)?;
-    sheet.set_column_width(1, 14.)?;
-    sheet.set_column_width(2, 65.)?;
-    for (i, h) in ["Tag original", "Ocorrências", "Telas"].iter().enumerate() {
-        sheet.write_string_with_format(0, i as u16, *h, &header)?;
-    }
-    for (i, (tag, (n, screens))) in summary.iter().enumerate() {
-        sheet.write_string((i + 1) as u32, 0, excel_safe_cell(tag))?;
-        sheet.write_number((i + 1) as u32, 1, *n as f64)?;
-        let joined = screens.iter().cloned().collect::<Vec<_>>().join("; ");
-        sheet.write_string((i + 1) as u32, 2, excel_safe_cell(&joined))?;
-    }
-    sheet.set_freeze_panes(1, 0)?;
-    sheet.autofilter(0, 0, summary.len().max(1) as u32, 2)?;
-    let sheet = wb.add_worksheet();
-    sheet.set_name("Detalhado_Por_Tela")?;
-    sheet.set_column_width(0, 55.)?;
-    sheet.set_column_range_width(1, 3, 22.)?;
-    sheet.set_column_range_width(4, 7, 18.)?;
-    for (i, h) in [
-        "Tela / origem",
-        "Tag original",
-        "Unidade original",
-        "Valor original",
-        "X normalizado",
-        "Y normalizado",
-        "Largura norm.",
-        "Altura norm.",
-    ]
-    .iter()
-    .enumerate()
-    {
-        sheet.write_string_with_format(0, i as u16, *h, &header)?;
-    }
-    for (i, r) in rows.iter().enumerate() {
-        let row = (i + 1) as u32;
-        for (j, s) in [&r.screen, &r.tag, &r.unit, &r.value].iter().enumerate() {
-            sheet.write_string(row, j as u16, excel_safe_cell(s))?;
-        }
-        for (j, n) in [r.x, r.y, r.w, r.h].iter().enumerate() {
-            sheet.write_number(row, (j + 4) as u16, *n as f64)?;
-        }
-    }
-    sheet.set_freeze_panes(1, 1)?;
-    sheet.autofilter(0, 0, rows.len().max(1) as u32, 7)?;
-    Ok(wb.save_to_buffer()?)
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportReport {
     pub path: PathBuf,
@@ -330,7 +250,6 @@ pub fn export(
     let mut rows = vec![];
     let mut warnings = vec![];
     let mut exported = 0;
-    let mut manifest_pages = vec![];
     let mut used_stems = HashSet::new();
     let mut filters_seen = std::collections::BTreeSet::new();
     let total = pages.len();
@@ -342,9 +261,7 @@ pub fn export(
         png_bytes: Option<Vec<u8>>,
         tags: Vec<TagRow>,
         extra_warnings: Vec<String>,
-        qa_gate: crate::experion_theme::QaGateReport,
         post_report: processing::PostProcessReport,
-        onnx_seg_applied: bool,
     }
 
     let mut page_idx = 0usize;
@@ -411,7 +328,6 @@ pub fn export(
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
                 let processed = processing::render_final(&original, &p, settings_ref);
-                let onnx_seg_applied = processed.onnx_seg_applied;
                 let output = processed.image;
                 let post_report = processed.report;
                 let qa_gate = processed.qa;
@@ -430,29 +346,9 @@ pub fn export(
                 check_cancel()?;
                 let mut encoded_jpg = vec![];
                 if settings_ref.output_format.jpeg() {
-                    for q in (92..=settings_ref.quality.clamp(92, 95)).rev() {
-                        encoded_jpg.clear();
-                        let mut encoder = JpegEncoder::new_with_quality(&mut encoded_jpg, q);
-                        encoder.set_icc_profile(icc.to_vec())?;
-                        encoder.encode(
-                            output.as_raw(),
-                            output.width(),
-                            output.height(),
-                            image::ExtendedColorType::Rgb8,
-                        )?;
-                        if encoded_jpg.len() < 2_000_000 {
-                            break;
-                        }
-                    }
-                    if encoded_jpg.len() >= 2_000_000 {
-                        if !settings_ref.output_format.png() {
-                            bail!("JPG excede 2 MB na qualidade mínima de 92%; escolha PNG sem perdas ou reduza a resolução");
-                        }
-                        extra_warnings.push(format!(
-                            "{}: JPG excede 2 MB; PNG sem perdas foi preservado no pacote.",
-                            p.label
-                        ));
-                    }
+                    let mut encoder = JpegEncoder::new_with_quality(&mut encoded_jpg, settings_ref.quality.clamp(1, 100));
+                    encoder.set_icc_profile(icc.to_vec())?;
+                    encoder.encode(output.as_raw(), output.width(), output.height(), image::ExtendedColorType::Rgb8)?;
                 }
                 check_cancel()?;
                 let png_bytes = if settings_ref.output_format.png() {
@@ -473,14 +369,11 @@ pub fn export(
                 Ok(RenderedPage {
                     page: p,
                     stem,
-                    jpeg: (settings_ref.output_format.jpeg() && encoded_jpg.len() < 2_000_000)
-                        .then_some(encoded_jpg),
+                    jpeg: settings_ref.output_format.jpeg().then_some(encoded_jpg),
                     png_bytes,
                     tags: tag_rows,
                     extra_warnings,
-                    qa_gate,
                     post_report,
-                    onnx_seg_applied,
                 })
             })
             .collect();
@@ -495,38 +388,14 @@ pub fn export(
                         unique_stem = format!("page_{:04}_{dup}", chunk[offset].0 + 1);
                         dup += 1;
                     }
-                    let mut files = vec![];
-                    let mut jpeg_bytes = 0usize;
-                    let mut png_len = 0usize;
                     if let Some(jpeg) = rp.jpeg {
-                        let name = format!("displays/{unique_stem}.jpg");
-                        jpeg_bytes = jpeg.len();
-                        zip.start_file(&name, options)?;
+                        zip.start_file(format!("displays/{unique_stem}.jpg"), options)?;
                         zip.write_all(&jpeg)?;
-                        files.push(name);
                     }
-                    if let Some(png_raw) = rp.png_bytes {
-                        let name = format!("displays/{unique_stem}.png");
-                        png_len = png_raw.len();
-                        zip.start_file(&name, options)?;
-                        zip.write_all(&png_raw)?;
-                        files.push(name);
+                    if let Some(png) = rp.png_bytes {
+                        zip.start_file(format!("displays/{unique_stem}.png"), options)?;
+                        zip.write_all(&png)?;
                     }
-                    let primary_bytes = if jpeg_bytes > 0 { jpeg_bytes } else { png_len };
-                    manifest_pages.push(serde_json::json!({
-                        "file": files.first().cloned().unwrap_or_default(),
-                        "files": files,
-                        "bytes": primary_bytes,
-                        "source": rp.page.source,
-                        "label": rp.page.label,
-                        "crop": rp.page.crop,
-                        "angle_degrees": rp.page.angle,
-                        "analysis_source_version": rp.page.analysis_source_version,
-                        "onnx_seg_applied": rp.onnx_seg_applied,
-                        "qa_gate": rp.qa_gate,
-                        "filters_applied": rp.post_report.filters_applied,
-                        "regions": rp.page.regions
-                    }));
                     filters_seen.extend(rp.post_report.filters_applied);
                     rows.extend(rp.tags);
                     warnings.extend(rp.extra_warnings);
@@ -553,40 +422,7 @@ pub fn export(
         .map(|r| &r.tag)
         .collect::<std::collections::BTreeSet<_>>()
         .len();
-    if settings.txt {
-        zip.start_file("tags/Lista_Tags_Original.txt", options)?;
-        zip.write_all(tags_text(&rows).as_bytes())?;
-    }
-    if settings.xlsx {
-        zip.start_file("tags/Lista_Tags_Original.xlsx", options)?;
-        zip.write_all(&xlsx(&rows)?)?;
-    }
     let filters_summary: Vec<String> = filters_seen.into_iter().collect();
-    zip.start_file("manifest.json", options)?;
-    zip.write_all(&serde_json::to_vec_pretty(&serde_json::json!({
-        "app": crate::branding::APP_NAME,
-        "version": env!("CARGO_PKG_VERSION"),
-        "pipeline_version": PIPELINE_VERSION,
-        "processing": "Recorte/chrome -> segmentação ONNX v10 opcional -> denoise opcional -> limpeza OCR/CV e Area Filter -> limpeza/proteção ONNX -> paleta/fundo/geometria -> Real-ESRGAN / Lanczos3 -> Background Snap -> Dark-Boost -> Unsharp Mask -> Grayscale Guard; OCR Paddle PP-OCRv5 + OCRS + PDFium",
-        "filters_summary": filters_summary,
-        "settings": settings,
-        "pages": manifest_pages,
-        "warnings": warnings,
-        "tags_original": rows
-    }))?)?;
-    zip.start_file("LEIA-ME.txt", options)?;
-    zip.write_all(
-        format!(
-            "{app} {version}\r\n\r\n{exported} telas, {unique} tags únicas.\r\nImagens RGB com perfil ICC sRGB. Revisar visualmente a limpeza antes do uso.\r\n\r\n1. Crie um display no PI Vision com a resolução {}x{}.\r\n2. Insira a imagem correspondente (JPG ou PNG) como imagem de fundo e bloqueie-o.\r\n3. Use a planilha/TXT de tags originais para configurar os valores dinâmicos.\r\n\r\nCoordenadas da planilha: normalizadas em relação à página/imagem original, antes do recorte e deskew.\r\nFiltros aplicados: {filters}\r\nNenhuma conexão PI/OT é realizada.\r\n\r\nAvisos:\r\n{warns}",
-            settings.size().0,
-            settings.size().1,
-            filters = filters_summary.join(" · "),
-            warns = warnings.join("\r\n"),
-            version = env!("CARGO_PKG_VERSION"),
-            app = crate::branding::APP_NAME
-        )
-        .as_bytes(),
-    )?;
     let file = zip.finish()?;
     file.sync_all()?;
     drop(file);
@@ -642,6 +478,7 @@ fn publish(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::PIPELINE_VERSION;
     use crate::model::{BoxN, Region, Source};
     #[test]
     fn export_batches_bound_large_images_without_serializing_small_batches() {
@@ -680,7 +517,7 @@ mod tests {
             .collect();
         assert_eq!(batch_end(&large, 0, &Settings::default(), 4), 1);
         let ultra = Settings {
-            resolution: 3,
+            resolution: crate::model::OutputResolution::Uhd3840x2160,
             ..Settings::default()
         };
         assert_eq!(
@@ -719,27 +556,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].unit, "barg");
         assert_eq!(rows[0].value, "14.85");
-        let data = xlsx(&rows).unwrap();
-        assert!(data.starts_with(b"PK"));
-    }
-
-    #[test]
-    fn xlsx_truncates_oversized_cell_strings_without_failing() {
-        let mut rows = Vec::new();
-        for i in 0..900 {
-            rows.push(TagRow {
-                screen: format!("Screen_With_A_Very_Long_Experion_Display_Name_{i:04}.pdf"),
-                tag: "PT-101".into(),
-                unit: "Barg".into(),
-                value: "14.85".into(),
-                x: 0.1,
-                y: 0.2,
-                w: 0.1,
-                h: 0.03,
-            });
-        }
-        let data = xlsx(&rows).unwrap();
-        assert!(data.starts_with(b"PK"));
     }
 
     #[test]
@@ -858,7 +674,7 @@ mod tests {
             make_page(1, "Tela_2", img2, true),
         ];
         let settings = Settings {
-            output_format: crate::model::OutputFormat::Both,
+            output_format: crate::model::OutputFormat::Png,
             ..Settings::default()
         };
         let r_a = export(
@@ -882,10 +698,16 @@ mod tests {
         let mut za = zip::ZipArchive::new(fs::File::open(&zip_a).unwrap()).unwrap();
         let mut zb = zip::ZipArchive::new(fs::File::open(&zip_b).unwrap()).unwrap();
         assert_eq!(za.len(), zb.len());
+        assert_eq!(
+            za.len(),
+            2,
+            "Image ZIP must contain exclusively the two normalized images"
+        );
         let names: Vec<String> = (0..za.len())
             .map(|i| za.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         for name in names {
+            assert!(name.ends_with(".png"));
             let mut ba = Vec::new();
             let mut bb = Vec::new();
             std::io::Read::read_to_end(&mut za.by_name(&name).unwrap(), &mut ba).unwrap();
@@ -900,11 +722,10 @@ mod tests {
     }
 
     #[test]
-    fn partial_zip_path_preserves_dots_and_empty_tags_text_is_empty() {
+    fn partial_zip_path_preserves_dots() {
         assert_eq!(
             partial_zip_path(Path::new("display.v2.zip")),
             PathBuf::from("display.v2.zip.partial")
         );
-        assert_eq!(tags_text(&[]), "");
     }
 }

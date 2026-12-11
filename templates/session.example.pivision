@@ -1,0 +1,33 @@
+{
+  "version": 8,
+  "pages": [
+    {
+      "id": 0,
+      "label": "Tela de demonstração",
+      "source": {
+        "Image": "assets/Demo_Separacao.jpg"
+      },
+      "selected": true,
+      "crop": {
+        "x": 0.0,
+        "y": 0.0,
+        "w": 1.0,
+        "h": 1.0
+      },
+      "regions": [],
+      "analyzed": false,
+      "pipeline_version": 8,
+      "angle": 0.0,
+      "warnings": []
+    }
+  ],
+  "settings": {
+    "resolution": "PiVision3072x1806",
+    "output_format": "Png",
+    "safety_seals": "Preserve",
+    "preserve_static_labels": true,
+    "sharpness": false,
+    "detail": 0,
+    "value_placeholder": "Off"
+  }
+}

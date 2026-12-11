@@ -46,7 +46,7 @@ pub fn run(directory: &Path) -> Result<()> {
     ocr::analyze(&mut pdf_page)?;
 
     let settings = Settings {
-        resolution: 0,
+        resolution: crate::model::OutputResolution::FullHd1920x1080,
         ..Settings::default()
     };
     let destination = directory.join("acceptance.zip");
@@ -82,26 +82,9 @@ pub fn run(directory: &Path) -> Result<()> {
             "Dimensões PNG incorretas"
         );
     }
-    let mut manifest = String::new();
-    archive
-        .by_name("manifest.json")?
-        .read_to_string(&mut manifest)?;
-    let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
     ensure!(
-        manifest["app"] == branding::APP_NAME,
-        "Nome do app incorreto no manifesto"
-    );
-    ensure!(
-        manifest["version"] == env!("CARGO_PKG_VERSION"),
-        "Versão incorreta no manifesto"
-    );
-    ensure!(
-        archive.by_name("tags/Lista_Tags_Original.xlsx").is_ok(),
-        "Inventário XLSX ausente"
-    );
-    ensure!(
-        archive.by_name("tags/Lista_Tags_Original.txt").is_ok(),
-        "Inventário TXT ausente"
+        archive.len() == 2,
+        "ZIP contém arquivos que não são imagens normalizadas"
     );
     ensure!(
         export::export(
@@ -162,7 +145,7 @@ pub fn run(directory: &Path) -> Result<()> {
         directory.join("self-test.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"), "passed": true,
-            "checks": ["paddle_runtime", "ocrs_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "xlsx_txt", "manifest_identity", "no_overwrite", "generic_region_block", "cancel_cleanup"],
+            "checks": ["paddle_runtime", "ocrs_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "image_only_zip", "no_overwrite", "generic_region_block", "cancel_cleanup"],
             "exported": report.exported, "tags": report.tags
         }))?,
     )?;

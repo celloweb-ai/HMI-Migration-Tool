@@ -32,6 +32,8 @@ pub enum Task {
     Analyze(Vec<Page>),
     AutoCrop(Vec<Page>),
     Export(Vec<Page>, Settings, PathBuf),
+    ExportInventory(Vec<Page>, Settings, PathBuf),
+    ImportInventory(Vec<Page>, PathBuf),
     ReleaseDocuments,
 }
 pub type ManualPatchResult = Option<(String, BoxN, Option<(String, BoxN)>)>;
@@ -54,6 +56,8 @@ pub enum Message {
     Progress(usize, usize, String),
     Finished,
     Exported(Result<ExportReport, String>),
+    InventoryExported(Result<PathBuf, String>),
+    InventoryImported(Result<Vec<Page>, String>),
     Error(String),
 }
 pub struct PreviewImages {
@@ -461,6 +465,29 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                         });
                     send(Message::Exported(result.map_err(|e| format!("{e:#}"))));
                 }
+                Task::ExportInventory(pages, settings, path) => {
+                    let result = (|| -> anyhow::Result<_> {
+                        let rows =
+                            crate::inventory::collect(&pages, &settings, &cancel, |i, n, text| {
+                                send(Message::Progress(i, n, text))
+                            })?;
+                        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Inventário cancelado");
+                        crate::inventory::write_file(&path, &rows)?;
+                        Ok(path)
+                    })();
+                    send(Message::InventoryExported(
+                        result.map_err(|e| format!("{e:#}")),
+                    ));
+                }
+                Task::ImportInventory(pages, path) => {
+                    let result = (|| -> anyhow::Result<_> {
+                        let rows = crate::inventory::read_file(&path)?;
+                        crate::inventory::apply(&rows, &pages, &cancel)
+                    })();
+                    send(Message::InventoryImported(
+                        result.map_err(|e| format!("{e:#}")),
+                    ));
+                }
                 Task::ReleaseDocuments => {
                     pdf_text_cache.clear();
                     pdf_text_order.clear();
@@ -750,7 +777,7 @@ mod tests {
             trim_system_chrome: false,
             remove_colored_borders: false,
             clean_experion_controls: false,
-            resolution: 0,
+            resolution: crate::model::OutputResolution::FullHd1920x1080,
             ..heuristic_settings()
         };
         let removed = render_preview(&page, original.clone(), &settings, false).unwrap();

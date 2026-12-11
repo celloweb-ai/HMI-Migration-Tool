@@ -1,0 +1,2 @@
+schema,page_id,region_id,screen,kind,text,unit,value,remove,policy_action,width,height,x,y,w,h,x_px,y_px,w_px,h_px,source_x,source_y,source_w,source_h,source_hash,geometry
+1,0,0,Tela de demonstração,Tag,PT-201A,barg,14.85,false,preserved,3072,1806,0.3529947916666667,0.3,0.14700520833333333,0.1,1084,541,452,182,0.3,0.3,0.2,0.1,0000000000000000000000000000000000000000000000000000000000000000,"{""source_size"":[1000,800],""crop"":[0,0,1000,800],""rotation"":0.0,""rotated_size"":[1000,800],""output_size"":[3072,1806],""fitted"":[407,0,2258,1806]}"

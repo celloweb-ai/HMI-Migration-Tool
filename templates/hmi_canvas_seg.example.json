@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "model_file": "hmi_canvas_seg.onnx",
+  "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "input_name": "input",
+  "output_name": "probs",
+  "license": "MIT",
+  "author": "Authorized model author (replace)",
+  "redistributable": false,
+  "classes": [
+    {
+      "id": 0,
+      "name": "background",
+      "role": "background",
+      "action": "preserve_background"
+    },
+    {
+      "id": 1,
+      "name": "pipe_equipment",
+      "role": "pipe_equipment",
+      "action": "preserve_static"
+    },
+    {
+      "id": 2,
+      "name": "static_text",
+      "role": "static_text",
+      "action": "preserve_static"
+    },
+    {
+      "id": 3,
+      "name": "dynamic_value",
+      "role": "dynamic_value",
+      "action": "remove_value"
+    },
+    {
+      "id": 4,
+      "name": "dynamic_mode",
+      "role": "dynamic_mode",
+      "action": "remove_status"
+    },
+    {
+      "id": 5,
+      "name": "alarm",
+      "role": "alarm",
+      "action": "remove_alarm"
+    },
+    {
+      "id": 6,
+      "name": "process_symbol",
+      "role": "process_symbol",
+      "action": "preserve_static"
+    }
+  ]
+}

@@ -102,7 +102,6 @@ impl ImageGeometry {
         self.transform_box(source, false)
     }
 
-    #[cfg(test)]
     pub fn unmap_rect(&self, rect: BoxN) -> Option<BoxN> {
         if !rect.valid() {
             return None;
@@ -110,6 +109,29 @@ impl ImageGeometry {
         self.transform_box(rect, true)?
             .clipped_local(self.source_crop())
             .map(|r| r.global(self.source_crop()))
+    }
+
+    pub fn valid(&self) -> bool {
+        let (w, h) = self.source_size;
+        w > 0
+            && h > 0
+            && w <= 16000
+            && h <= 16000
+            && u64::from(w) * u64::from(h) <= crate::ingest::MAX_PIXELS
+            && self.crop.2 > 0
+            && self.crop.3 > 0
+            && u64::from(self.crop.0) + u64::from(self.crop.2) <= u64::from(w)
+            && u64::from(self.crop.1) + u64::from(self.crop.3) <= u64::from(h)
+            && self.rotation.is_finite()
+            && self.rotation.abs() <= 5.
+            && crate::model::OutputResolution::ALL
+                .iter()
+                .any(|r| r.size() == self.output_size)
+            && {
+                let canonical =
+                    Self::new(self.source_size, self.crop, self.rotation, self.output_size);
+                canonical.rotated_size == self.rotated_size && canonical.fitted == self.fitted
+            }
     }
 
     fn transform_box(&self, rect: BoxN, inverse: bool) -> Option<BoxN> {

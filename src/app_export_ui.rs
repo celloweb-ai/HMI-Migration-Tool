@@ -5,7 +5,7 @@ impl App {
         ui.heading(tr("Pronto para o PI Vision"));
         ui.label(
             RichText::new(tr(
-                "Um pacote com os fundos JPG/PNG, as tags originais e o registro do processamento.",
+                "Um pacote contendo exclusivamente as imagens normalizadas PNG ou JPG.",
             ))
             .color(palette().muted),
         );
@@ -77,7 +77,7 @@ impl App {
                     if !report.warnings.is_empty() {
                         ui.label(
                             RichText::new(tr(format!(
-                                "{} avisos — confira o manifest.json",
+                                "{} avisos de processamento",
                                 report.warnings.len()
                             )))
                             .color(palette().warning),
@@ -124,7 +124,7 @@ impl App {
             );
             ui_kit::help_tip(
                 ui,
-                "Exporte em JPG compacto (<= 2 MB) e/ou PNG sem perdas (alta nitidez para textos e linhas).",
+                "Exporte em PNG sem perdas ou JPG com qualidade configurável.",
             );
         });
         self.output_format_selector(ui, false);
@@ -193,29 +193,10 @@ impl App {
                             .small(),
                     );
                 }
-                if self.settings.txt {
-                    ui.label(
-                        RichText::new("tags/Lista_Tags_Original.txt")
-                            .monospace()
-                            .small(),
-                    );
-                }
-                if self.settings.xlsx {
-                    ui.label(
-                        RichText::new("tags/Lista_Tags_Original.xlsx")
-                            .monospace()
-                            .small(),
-                    );
-                }
-                ui.label(
-                    RichText::new(tr("manifest.json + LEIA-ME.txt"))
-                        .monospace()
-                        .small(),
-                );
                 ui.add_space(6.);
                 ui.label(
                     RichText::new(tr(
-                        "Perfil ICC sRGB · JPG 92–95% até 2 MB · PNG sem perdas sem limite de 2 MB",
+                        "Perfil ICC sRGB · PNG sem perdas ou JPG com qualidade configurável",
                     ))
                     .small()
                     .color(palette().muted),
@@ -285,18 +266,13 @@ impl App {
         let options = [
             (
                 OutputFormat::Jpeg,
-                "JPG compacto",
-                "Menor tamanho em disco (qualidade 92–95%, limite de 2 MB por imagem)",
+                "JPG",
+                "Compressão JPG com qualidade configurável e sem limite de tamanho artificial",
             ),
             (
                 OutputFormat::Png,
                 "PNG sem perdas",
-                "Máxima nitidez sem artefatos de compressão (sem limite de 2 MB)",
-            ),
-            (
-                OutputFormat::Both,
-                "JPG + PNG sem perdas",
-                "Gera as duas versões de cada tela no mesmo pacote ZIP",
+                "Máxima nitidez sem artefatos de compressão",
             ),
         ];
         if compact {
@@ -327,7 +303,7 @@ impl App {
                 ui.label(tr("Resolução do canvas"));
                 ui_kit::help_tip(
                     ui,
-                    "Tamanho em pixels das imagens exportadas (Full HD, 2K, Experion 3702×1940, 4K ou 8K)",
+                    "Tamanho em pixels das imagens exportadas (PI Vision, Experion 3702×1940, Full HD, QHD ou 4K)",
                 );
             });
             self.resolution_selector(ui, true);
@@ -418,25 +394,6 @@ impl App {
                 self.range = range_text(&self.pages);
                 self.bump_content();
                 self.dirty = true;
-                self.report = None;
-            }
-        });
-        Self::section_card(ui, "LISTA DE TAGS ORIGINAIS", |ui| {
-            let before_lists = self.settings.clone();
-            ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.txt,
-                "Texto UTF-8 (.txt)",
-                "Inclui arquivo .txt com as tags, unidades e coordenadas reconhecidas",
-            );
-            ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.xlsx,
-                "Excel (.xlsx) com duas abas",
-                "Inclui planilha .xlsx estruturada com tags originais e resumo por tela",
-            );
-            if self.settings != before_lists {
-                self.snapshot_settings_discrete(&before_lists);
                 self.report = None;
             }
         });

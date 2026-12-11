@@ -8,6 +8,7 @@ mod export;
 mod history;
 mod hmi_seg;
 mod ingest;
+mod inventory;
 mod localization;
 mod metrics;
 mod model;
@@ -19,6 +20,8 @@ mod quality;
 mod safety;
 mod self_test;
 mod session;
+#[cfg(test)]
+mod templates;
 mod ui_kit;
 mod viewer;
 mod worker;

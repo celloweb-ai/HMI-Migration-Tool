@@ -1,0 +1,599 @@
+//! Separate, round-trippable review inventory. Image ZIPs never contain this metadata.
+use crate::{
+    export, ingest,
+    model::{BoxN, Kind, Page, Settings},
+    processing::ImageGeometry,
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ROWS: usize = 100_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Row {
+    pub schema: u32,
+    pub page_id: usize,
+    pub region_id: usize,
+    pub screen: String,
+    pub kind: Kind,
+    pub text: String,
+    pub unit: String,
+    pub value: String,
+    pub remove: bool,
+    pub policy_action: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub x_px: u32,
+    pub y_px: u32,
+    pub w_px: u32,
+    pub h_px: u32,
+    pub source_x: f32,
+    pub source_y: f32,
+    pub source_w: f32,
+    pub source_h: f32,
+    pub source_hash: String,
+    /// Reconstructs the coordinate frame used by this export even if settings later change.
+    pub geometry: String,
+}
+
+fn image_hash(image: &image::DynamicImage) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"hmi-review-inventory-v1\0");
+    hash.update(image.width().to_le_bytes());
+    hash.update(image.height().to_le_bytes());
+    hash.update(image.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
+fn cancelled(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Inventário cancelado");
+    Ok(())
+}
+
+pub fn collect(
+    pages: &[Page],
+    settings: &Settings,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize, usize, String),
+) -> Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    for (index, page) in pages.iter().enumerate() {
+        cancelled(cancel)?;
+        ensure!(
+            !page.needs_ocr(),
+            "{}: execute o OCR e revise a página antes de exportar o inventário",
+            page.label
+        );
+        progress(index, pages.len(), format!("Inventário · {}", page.label));
+        let version = page.source.version()?;
+        let original = ingest::load_native(&page.source)?;
+        let hash = image_hash(&original);
+        let (canvas, frame_geometry, _) =
+            crate::processing::prepare_canvas(&original, page, settings);
+        let mut adjusted = page.clone();
+        adjusted.crop = frame_geometry.source_crop();
+        let safety_records = crate::safety::describe(&canvas, &adjusted, settings);
+        let geometry = serde_json::to_string(&frame_geometry)?;
+        let tags = export::tags(page);
+        for (region_id, region) in page.regions.iter().enumerate() {
+            let Some(rect) = frame_geometry.map_rect(region.rect) else {
+                continue;
+            };
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(settings.size().0, settings.size().1);
+            let association = tags
+                .iter()
+                .find(|tag| crate::ocr::normalize_tag(&region.text).is_some_and(|s| s == tag.tag));
+            let record = safety_records
+                .iter()
+                .find(|r| r.rect == region.rect && r.text == region.text);
+            let action = if let Some(record) = record {
+                record.action
+            } else if region.authorized_for_removal() && settings.remove_values {
+                "remove_value"
+            } else if crate::safety::is_safety(region) && crate::safety::removable(region, settings)
+            {
+                "remove_limit"
+            } else if region.kind == Kind::Status && region.remove && settings.remove_dynamic_status
+            {
+                "remove_status"
+            } else {
+                "preserved"
+            };
+            rows.push(Row {
+                schema: 1,
+                page_id: page.id,
+                region_id,
+                screen: page.label.clone(),
+                kind: crate::safety::semantic_kind(&region.text).unwrap_or(region.kind),
+                text: region.text.clone(),
+                unit: association.map(|r| r.unit.clone()).unwrap_or_default(),
+                value: association.map(|r| r.value.clone()).unwrap_or_default(),
+                remove: region.remove,
+                policy_action: action.into(),
+                width: settings.size().0,
+                height: settings.size().1,
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+                x_px: x0,
+                y_px: y0,
+                w_px: x1 - x0,
+                h_px: y1 - y0,
+                source_x: region.rect.x,
+                source_y: region.rect.y,
+                source_w: region.rect.w,
+                source_h: region.rect.h,
+                source_hash: hash.clone(),
+                geometry: geometry.clone(),
+            });
+            ensure!(rows.len() <= MAX_ROWS, "Inventário excede 100.000 regiões");
+        }
+        ensure!(
+            page.source.version()? == version,
+            "A origem mudou durante a exportação do inventário"
+        );
+    }
+    ensure!(!rows.is_empty(), "Nenhuma região no inventário selecionado");
+    Ok(rows)
+}
+
+fn csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(Vec::new());
+    for row in rows {
+        writer.serialize(row)?;
+    }
+    Ok(writer.into_inner()?)
+}
+
+pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
+    ensure!(
+        !rows.is_empty() && rows.len() <= MAX_ROWS,
+        "Inventário vazio ou excessivo"
+    );
+    match extension.to_ascii_lowercase().as_str() {
+        "json" => Ok(serde_json::to_vec_pretty(rows)?),
+        "csv" => csv_bytes(rows),
+        "xlsx" => {
+            let csv = csv_bytes(rows)?;
+            let mut reader = csv::Reader::from_reader(csv.as_slice());
+            let headers = reader.headers()?.clone();
+            let mut workbook = rust_xlsxwriter::Workbook::new();
+            let sheet = workbook.add_worksheet();
+            sheet.set_name("Inventory")?;
+            sheet.set_freeze_panes(1, 0)?;
+            let header = rust_xlsxwriter::Format::new().set_bold();
+            for (column, text) in headers.iter().enumerate() {
+                sheet.write_string_with_format(0, column as u16, text, &header)?;
+            }
+            for (index, record) in reader.records().enumerate() {
+                for (column, text) in record?.iter().enumerate() {
+                    ensure!(
+                        text.chars().count() <= 32767,
+                        "Texto excede o limite de célula XLSX"
+                    );
+                    let key = &headers[column];
+                    if matches!(
+                        key,
+                        "schema"
+                            | "page_id"
+                            | "region_id"
+                            | "width"
+                            | "height"
+                            | "x"
+                            | "y"
+                            | "w"
+                            | "h"
+                            | "x_px"
+                            | "y_px"
+                            | "w_px"
+                            | "h_px"
+                            | "source_x"
+                            | "source_y"
+                            | "source_w"
+                            | "source_h"
+                    ) {
+                        sheet.write_number(
+                            index as u32 + 1,
+                            column as u16,
+                            text.parse::<f64>()?,
+                        )?;
+                    } else {
+                        sheet.write_string(index as u32 + 1, column as u16, text)?;
+                    }
+                }
+            }
+            sheet.autofilter(0, 0, rows.len() as u32, headers.len() as u16 - 1)?;
+            sheet.set_column_range_width(0, headers.len() as u16 - 1, 16.)?;
+            sheet.set_column_width(5, 32.)?;
+            // Integrity metadata remains available for lossless import without dominating the sheet.
+            sheet.set_column_hidden(headers.len() as u16 - 2)?;
+            sheet.set_column_hidden(headers.len() as u16 - 1)?;
+            Ok(workbook.save_to_buffer()?)
+        }
+        _ => anyhow::bail!("Formato de inventário: use CSV, XLSX ou JSON"),
+    }
+}
+
+fn parse_csv(bytes: &[u8]) -> Result<Vec<Row>> {
+    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let mut rows = Vec::new();
+    for row in csv::Reader::from_reader(bytes).deserialize() {
+        rows.push(row?);
+        ensure!(rows.len() <= MAX_ROWS, "Inventário excede 100.000 regiões");
+    }
+    Ok(rows)
+}
+
+pub fn decode(bytes: &[u8], extension: &str) -> Result<Vec<Row>> {
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "Inventário excede 32 MiB");
+    let rows: Vec<Row> = match extension.to_ascii_lowercase().as_str() {
+        "json" => serde_json::from_slice(bytes)?,
+        "csv" => parse_csv(bytes)?,
+        "xlsx" => {
+            use calamine::Reader;
+            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+            ensure!(archive.len() <= 2000, "XLSX com membros excessivos");
+            let mut expanded = 0u64;
+            for index in 0..archive.len() {
+                expanded = expanded.saturating_add(archive.by_index(index)?.size());
+            }
+            ensure!(
+                expanded <= 128 * 1024 * 1024,
+                "XLSX descompactado excede 128 MiB"
+            );
+            let mut workbook: calamine::Xlsx<_> =
+                calamine::open_workbook_from_rs(std::io::Cursor::new(bytes))?;
+            let range = workbook
+                .worksheet_range_at(0)
+                .context("Planilha de inventário ausente")??;
+            ensure!(
+                range.height() <= MAX_ROWS + 1 && range.width() <= 64,
+                "Planilha de inventário excessiva"
+            );
+            let mut csv = csv::Writer::from_writer(Vec::new());
+            for row in range.rows() {
+                csv.write_record(row.iter().map(ToString::to_string))?;
+            }
+            parse_csv(&csv.into_inner()?)?
+        }
+        _ => anyhow::bail!("Formato de inventário: use CSV, XLSX ou JSON"),
+    };
+    ensure!(
+        !rows.is_empty() && rows.len() <= MAX_ROWS,
+        "Inventário vazio ou excessivo"
+    );
+    Ok(rows)
+}
+
+pub fn write_file(path: &Path, rows: &[Row]) -> Result<()> {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let bytes = encode(rows, extension)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "Inventário excede 32 MiB; exporte uma seleção menor"
+    );
+    let temporary = crate::preferences::unique_temp_path(path);
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub fn read_file(path: &Path) -> Result<Vec<Row>> {
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() <= MAX_BYTES,
+        "Inventário excede 32 MiB"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    decode(
+        &bytes,
+        path.extension().and_then(|s| s.to_str()).unwrap_or(""),
+    )
+}
+
+pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Page>> {
+    let mut updated = pages.to_vec();
+    let indices: HashMap<_, _> = pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| (page.id, index))
+        .collect();
+    let mut hashes = HashMap::new();
+    let mut seen = HashSet::new();
+    for row in rows {
+        cancelled(cancel)?;
+        ensure!(
+            row.schema == 1 && seen.insert((row.page_id, row.region_id)),
+            "Schema inválido ou região duplicada no inventário"
+        );
+        let index = *indices
+            .get(&row.page_id)
+            .context("Página do inventário não está selecionada")?;
+        let page = &mut updated[index];
+        ensure!(
+            row.screen == page.label && !page.needs_ocr(),
+            "A página mudou: refaça o OCR e exporte um novo inventário"
+        );
+        if let std::collections::hash_map::Entry::Vacant(entry) = hashes.entry(page.id) {
+            let version = page.source.version()?;
+            let image = ingest::load_native(&page.source)?;
+            ensure!(
+                page.source.version()? == version,
+                "A origem mudou durante a importação do inventário"
+            );
+            entry.insert((image_hash(&image), (image.width(), image.height())));
+        }
+        ensure!(
+            hashes[&page.id].0 == row.source_hash,
+            "O inventário pertence a outra revisão da imagem"
+        );
+        let geometry: ImageGeometry = serde_json::from_str(&row.geometry)?;
+        ensure!(
+            geometry.valid()
+                && geometry.source_size == hashes[&page.id].1
+                && geometry.output_size == (row.width, row.height),
+            "Geometria inválida no inventário"
+        );
+        let original = BoxN {
+            x: row.source_x,
+            y: row.source_y,
+            w: row.source_w,
+            h: row.source_h,
+        };
+        ensure!(original.valid(), "Coordenadas de origem inválidas");
+        let baseline = geometry
+            .map_rect(original)
+            .context("Região fora da imagem final")?;
+        let normalized = BoxN {
+            x: row.x,
+            y: row.y,
+            w: row.w,
+            h: row.h,
+        };
+        ensure!(
+            normalized.valid()
+                && row.w_px > 0
+                && row.h_px > 0
+                && u64::from(row.x_px) + u64::from(row.w_px) <= u64::from(row.width)
+                && u64::from(row.y_px) + u64::from(row.h_px) <= u64::from(row.height),
+            "Coordenadas finais inválidas"
+        );
+        let pixel_rect = BoxN {
+            x: row.x_px as f32 / row.width as f32,
+            y: row.y_px as f32 / row.height as f32,
+            w: row.w_px as f32 / row.width as f32,
+            h: row.h_px as f32 / row.height as f32,
+        };
+        let base_px = baseline.to_pixel_rect(row.width, row.height);
+        let normalized_changed = [
+            normalized.x - baseline.x,
+            normalized.y - baseline.y,
+            normalized.w - baseline.w,
+            normalized.h - baseline.h,
+        ]
+        .iter()
+        .any(|v| v.abs() > 1e-6);
+        let pixels_changed = (row.x_px, row.y_px, row.w_px, row.h_px)
+            != (
+                base_px.0,
+                base_px.1,
+                base_px.2 - base_px.0,
+                base_px.3 - base_px.1,
+            );
+        if normalized_changed && pixels_changed {
+            let px = normalized.to_pixel_rect(row.width, row.height);
+            ensure!(
+                [
+                    px.0.abs_diff(row.x_px),
+                    px.1.abs_diff(row.y_px),
+                    (px.2 - px.0).abs_diff(row.w_px),
+                    (px.3 - px.1).abs_diff(row.h_px)
+                ]
+                .iter()
+                .all(|v| *v <= 1),
+                "Coordenadas normalizadas e pixels entram em conflito"
+            );
+        }
+        let rect = if normalized_changed {
+            geometry.unmap_rect(normalized)
+        } else if pixels_changed {
+            geometry.unmap_rect(pixel_rect)
+        } else {
+            Some(original)
+        }
+        .context("Coordenadas fora do recorte exportado")?;
+        let region = page
+            .regions
+            .get_mut(row.region_id)
+            .context("Região do inventário não existe")?;
+        ensure!(
+            region.rect == original,
+            "A região foi alterada após a exportação do inventário"
+        );
+        let changed = region.text != row.text || region.kind != row.kind || region.rect != rect;
+        region.text = row.text.clone();
+        region.kind = row.kind;
+        region.rect = rect;
+        region.manual = true;
+        region.remove = row.remove;
+        region.engines_agreed = false;
+        if changed {
+            region.number_bbox = None;
+            region.refresh_numeric_confirmation();
+        }
+    }
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn import_preserves_source_geometry_and_numeric_bounds_and_rejects_partial_updates() {
+        use crate::model::{OutputResolution, Region, Source};
+        let directory = std::env::temp_dir().join(format!(
+            "hmi-inventory-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("source.png");
+        image::RgbImage::from_pixel(128, 96, image::Rgb([192u8; 3]))
+            .save(&path)
+            .unwrap();
+        let mut page = Page::new(0, "Separação de gás".into(), Source::Image(path));
+        page.crop = BoxN {
+            x: 0.1,
+            y: 0.1,
+            w: 0.8,
+            h: 0.8,
+        };
+        page.angle = 1.5;
+        page.analyzed = true;
+        let rect = BoxN {
+            x: 0.3,
+            y: 0.3,
+            w: 0.2,
+            h: 0.1,
+        };
+        let number = BoxN { w: 0.15, ..rect };
+        page.regions.push(Region {
+            manual: true,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(number),
+            confidence: Some(0.99),
+            engines_agreed: true,
+            text: "28.5".into(),
+            rect,
+            kind: Kind::Value,
+        });
+        let mut settings = Settings {
+            resolution: OutputResolution::FullHd1920x1080,
+            ..Settings::default()
+        };
+        settings.trim_system_chrome = false;
+        let cancel = AtomicBool::new(false);
+        let rows = collect(
+            std::slice::from_ref(&page),
+            &settings,
+            &cancel,
+            |_, _, _| {},
+        )
+        .unwrap();
+        for extension in ["csv", "xlsx", "json"] {
+            let encoded = encode(&rows, extension).unwrap();
+            let decoded = decode(&encoded, extension).unwrap();
+            let imported = apply(&decoded, std::slice::from_ref(&page), &cancel).unwrap();
+            assert_eq!(
+                imported[0].regions[0].rect, rect,
+                "Round trip through {extension} must not accumulate deskew"
+            );
+            assert_eq!(imported[0].regions[0].number_bbox, Some(number));
+            assert!(imported[0].regions[0].authorized_for_removal());
+        }
+        let mut shifted = rows.clone();
+        shifted[0].x_px += 20;
+        let imported = apply(&shifted, std::slice::from_ref(&page), &cancel).unwrap();
+        assert!(
+            imported[0].regions[0].rect.x + imported[0].regions[0].rect.w * 0.5
+                > rect.x + rect.w * 0.5
+        );
+        let mut invalid = rows.clone();
+        invalid[0].text = "99".into();
+        invalid.push(rows[0].clone());
+        assert!(apply(&invalid, std::slice::from_ref(&page), &cancel).is_err());
+        assert_eq!(
+            page.regions[0].text, "28.5",
+            "A rejected import must not apply earlier rows"
+        );
+        invalid = rows;
+        invalid[0].source_hash = "0".repeat(64);
+        assert!(apply(&invalid, &[page], &cancel).is_err());
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn formats_round_trip_unicode_quotes_commas_newlines_and_final_coordinates() {
+        let geometry = ImageGeometry::new((1000, 800), (100, 80, 800, 600), 2., (3072, 1806));
+        let source = BoxN {
+            x: 0.3,
+            y: 0.3,
+            w: 0.2,
+            h: 0.1,
+        };
+        let rect = geometry.map_rect(source).unwrap();
+        let (x, y, x1, y1) = rect.to_pixel_rect(3072, 1806);
+        let row = Row {
+            schema: 1,
+            page_id: 0,
+            region_id: 0,
+            screen: "Separação, \"gás\"\nPT-BR".into(),
+            kind: Kind::Tag,
+            text: "PT-201A".into(),
+            unit: "°C".into(),
+            value: "14,85".into(),
+            remove: false,
+            policy_action: "preserved".into(),
+            width: 3072,
+            height: 1806,
+            x: rect.x,
+            y: rect.y,
+            w: rect.w,
+            h: rect.h,
+            x_px: x,
+            y_px: y,
+            w_px: x1 - x,
+            h_px: y1 - y,
+            source_x: source.x,
+            source_y: source.y,
+            source_w: source.w,
+            source_h: source.h,
+            source_hash: "0".repeat(64),
+            geometry: serde_json::to_string(&geometry).unwrap(),
+        };
+        for extension in ["csv", "xlsx", "json"] {
+            let encoded = encode(std::slice::from_ref(&row), extension).unwrap();
+            let decoded = decode(&encoded, extension).unwrap();
+            assert_eq!(decoded[0].screen, row.screen);
+            assert_eq!(decoded[0].unit, "°C");
+            assert_eq!(decoded[0].x_px, row.x_px);
+            assert!((decoded[0].x - row.x).abs() < 1e-6);
+        }
+        let mut bom = vec![0xef, 0xbb, 0xbf];
+        bom.extend(encode(&[row], "csv").unwrap());
+        assert_eq!(decode(&bom, "csv").unwrap().len(), 1);
+    }
+}

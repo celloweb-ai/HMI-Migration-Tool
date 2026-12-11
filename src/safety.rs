@@ -161,6 +161,42 @@ pub fn restore_static(image: &mut RgbImage, snapshots: &[Snapshot]) {
     }
 }
 
+/// Inventory records use the same captured pixels and policy as the final restoration pass.
+pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<SafetyRecord> {
+    capture(image, page, settings)
+        .into_iter()
+        .filter(|s| is_safety(&s.region))
+        .map(|snapshot| {
+            let region = snapshot.region;
+            let neutralized = settings.remove_dynamic_status
+                && settings.safety_seals == SealPolicy::Neutralize
+                && confirmed(&region)
+                && snapshot.pixels.pixels().any(|p| {
+                    crate::processing::px_sat(p.0) > 24
+                        && !p
+                            .0
+                            .iter()
+                            .zip(snapshot.canvas)
+                            .all(|(a, b)| a.abs_diff(b) <= 4)
+                });
+            let action = if neutralized {
+                "color_neutralized"
+            } else if removable(&region, settings) {
+                "remove_limit"
+            } else {
+                "preserved"
+            };
+            let kind = semantic_kind(&region.text).unwrap_or(region.kind);
+            SafetyRecord {
+                text: region.text,
+                kind,
+                rect: region.rect,
+                action,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +247,10 @@ mod tests {
         assert_eq!(cleaned.get_pixel(35, 25).0, [250; 3]);
         assert_eq!(records[0].text, "PSD");
         assert_eq!(records[0].action, "color_neutralized");
+        assert_eq!(
+            describe(&original, &page, &settings)[0].action,
+            records[0].action
+        );
     }
 
     #[test]
