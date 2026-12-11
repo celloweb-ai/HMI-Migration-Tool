@@ -1862,10 +1862,10 @@ fn run_qa_gate_with_protect(
     }
 }
 
-/// Remove Experion Station interactive top-right controls (`SHOW FQI`, `CTRL : FPSO | IOC`) and
+/// Remove Experion Station interactive top-right controls (`SHOW STATUS`, `CTRL : LOCAL | REMOTE`) and
 /// their active dark-gray selected state/bevel borders while strictly preserving nearby static
 /// labels (`MODULE 4P`, `MODULE 3P`), tags, and protected regions.
-pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
+pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patterns: &[String]) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 64 || h < 64 {
         return;
@@ -1880,14 +1880,12 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
         if up.contains("MODULE") {
             return false;
         }
-        up == "SHOW FQI"
-            || up == "SHOWFQI"
-            || up == "CTRL:FPSO"
-            || up == "FPSO"
-            || up == "IOC"
-            || up == "CTRL"
-            || (up.contains("CTRL") && up.contains("FPSO"))
-            || (up.contains("FPSO") && up.contains("IOC"))
+        patterns.iter().any(|pattern| {
+            let pattern = pattern.trim().to_ascii_uppercase();
+            pattern
+                .strip_suffix('*')
+                .map_or(up == pattern, |prefix| up.starts_with(prefix))
+        })
     };
 
     let candidates: Vec<(usize, BoxN)> = page
@@ -1911,7 +1909,7 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page) {
         return;
     }
 
-    // Group horizontally adjacent control tokens on the same row (e.g. `CTRL:FPSO` + `IOC`).
+    // Group horizontally adjacent control tokens on the same row (e.g. `CTRL:LOCAL` + `REMOTE`).
     let mut matched_indices = vec![false; page.regions.len()];
     for &(idx, _) in &candidates {
         matched_indices[idx] = true;
@@ -2666,9 +2664,10 @@ mod tests {
     }
 
     #[test]
-    fn clean_experion_top_right_controls_removes_show_fqi_and_ctrl_fpso_preserving_module_label() {
+    fn clean_experion_top_right_controls_removes_show_status_and_ctrl_local_preserving_module_label(
+    ) {
         let mut img = RgbImage::from_pixel(500, 300, Rgb([192, 192, 192]));
-        // Draw active dark-gray `SHOW FQI` button at x=410..480, y=52..74 with bevel border
+        // Draw active dark-gray `SHOW STATUS` button at x=410..480, y=52..74 with bevel border
         for y in 52..=74 {
             for x in 410..=480 {
                 let is_border = y == 52 || y == 74 || x == 410 || x == 480;
@@ -2683,14 +2682,14 @@ mod tests {
                 );
             }
         }
-        // Draw `CTRL : FPSO | IOC` selector at x=380..480, y=14..34 above `MODULE 4P` at y=40..50
+        // Draw `CTRL : LOCAL | REMOTE` selector at x=380..480, y=14..34 above `MODULE 4P` at y=40..50
         for y in 14..=34 {
             for x in 380..=480 {
-                let is_fpso = (418..=450).contains(&x);
+                let is_local = (418..=450).contains(&x);
                 img.put_pixel(
                     x,
                     y,
-                    Rgb(if is_fpso {
+                    Rgb(if is_local {
                         [95, 95, 95]
                     } else {
                         [210, 210, 210]
@@ -2713,7 +2712,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 engines_agreed: false,
-                text: "CTRL:FPSO".into(),
+                text: "CTRL:LOCAL".into(),
                 kind: Kind::Label,
                 rect: BoxN {
                     x: 382.0 / 500.0,
@@ -2729,7 +2728,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 engines_agreed: false,
-                text: "IOC".into(),
+                text: "REMOTE".into(),
                 kind: Kind::Label,
                 rect: BoxN {
                     x: 452.0 / 500.0,
@@ -2761,7 +2760,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 engines_agreed: false,
-                text: "SHOW FQI".into(),
+                text: "SHOW STATUS".into(),
                 kind: Kind::Label,
                 rect: BoxN {
                     x: 412.0 / 500.0,
@@ -2772,7 +2771,11 @@ mod tests {
             },
         ];
 
-        clean_experion_top_right_controls(&mut img, &page);
+        clean_experion_top_right_controls(
+            &mut img,
+            &page,
+            &crate::model::Settings::default().interactive_controls,
+        );
 
         assert_eq!(img.get_pixel(445, 63).0, [192, 192, 192]);
         assert_eq!(img.get_pixel(434, 24).0, [192, 192, 192]);

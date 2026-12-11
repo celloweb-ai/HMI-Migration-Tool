@@ -45,9 +45,7 @@ impl ThumbnailCache {
         }
     }
     pub fn local() -> Self {
-        if let Some(root) = std::env::var_os("HMI_MIGRATION_CACHE_DIR")
-            .or_else(|| std::env::var_os("PIVISION_CACHE_DIR"))
-        {
+        if let Some(root) = std::env::var_os("HMI_MIGRATION_CACHE_DIR") {
             return Self::new(PathBuf::from(root));
         }
         Self::new(

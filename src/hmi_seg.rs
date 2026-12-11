@@ -19,8 +19,9 @@ use std::{
 const TILE: u32 = 512;
 const OVERLAP: u32 = 32;
 const BORDER: u32 = OVERLAP / 2;
-const CLASSES: usize = 7;
-pub(crate) const FILTER_DESCRIPTION: &str = "Segmentação ONNX v10 (CPU)";
+mod contract;
+pub(crate) use contract::{Contract, SemanticClass};
+pub(crate) const FILTER_DESCRIPTION: &str = "Segmentação ONNX local (CPU)";
 
 pub struct HmiSegMap {
     pub width: u32,
@@ -35,11 +36,15 @@ impl HmiSegMap {
             return false;
         }
         let i = (y * self.width + x) as usize;
-        matches!(self.class_ids[i], 1 | 2 | 6) && self.confidences[i] >= min_conf
+        SemanticClass::from_id(self.class_ids[i]).is_static() && self.confidences[i] >= min_conf
     }
 
     pub fn class_coverage(&self, rect: BoxN, class_id: u8, min_conf: f32) -> f32 {
-        if !rect.valid() || self.width == 0 || self.height == 0 || class_id >= CLASSES as u8 {
+        if !rect.valid()
+            || self.width == 0
+            || self.height == 0
+            || class_id > SemanticClass::ProcessSymbol as u8
+        {
             return 0.;
         }
         let (x0, y0, x1, y1) = rect.to_pixel_rect(self.width, self.height);
@@ -86,20 +91,26 @@ struct ModelKey {
     path: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
+    contract_size: u64,
+    contract_modified: Option<SystemTime>,
 }
 impl ModelKey {
     fn read(path: &Path) -> Option<Self> {
         let metadata = path.metadata().ok()?;
+        let contract = path.with_extension("json").metadata().ok()?;
         Some(Self {
             path: path.to_owned(),
             size: metadata.len(),
             modified: metadata.modified().ok(),
+            contract_size: contract.len(),
+            contract_modified: contract.modified().ok(),
         })
     }
 }
 struct CachedSession {
     key: ModelKey,
     session: ort::session::Session,
+    contract: Contract,
 }
 static SESSION: OnceLock<Mutex<Option<CachedSession>>> = OnceLock::new();
 type CachedMap = Option<(u64, Arc<HmiSegMap>)>;
@@ -110,12 +121,12 @@ static ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub fn status_label() -> &'static str {
     if ocr::hmi_seg_model_path().is_none() {
-        return "v10 indisponível · heurísticas ativas";
+        return "local indisponível · heurísticas ativas";
     }
     match STATUS.load(Ordering::Relaxed) {
-        1 => "v10 carregado · proteção colaborativa",
-        2 => "Falha no v10 · heurísticas ativas",
-        _ => "v10 disponível · carregamento na revisão",
+        1 => "local carregado · proteção colaborativa",
+        2 => "Falha no local · heurísticas ativas",
+        _ => "local disponível · carregamento na revisão",
     }
 }
 
@@ -143,12 +154,9 @@ fn input_tensor(img: &RgbImage, x0: u32, y0: u32, w: u32, h: u32) -> Vec<f32> {
 }
 
 fn new_session(key: &ModelKey) -> Result<CachedSession> {
-    let directory = key
-        .path
-        .parent()
-        .context("Diretório do modelo v10 ausente")
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let env = ocr::shared_ort_environment(directory).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let contract = Contract::read(&key.path)?;
+    let directory = ocr::models_dir().context("Runtime OCR ausente")?;
+    let env = ocr::shared_ort_environment(&directory).map_err(|e| anyhow::anyhow!("{e}"))?;
     let session = ort::session::Session::builder(&env)
         .map_err(|e| anyhow::anyhow!("{e}"))?
         .with_intra_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(2)))
@@ -164,12 +172,14 @@ fn new_session(key: &ModelKey) -> Result<CachedSession> {
     Ok(CachedSession {
         key: key.clone(),
         session,
+        contract,
     })
 }
 
 fn tile_probabilities(
     session: &mut ort::session::Session,
     img: &RgbImage,
+    contract: &Contract,
     tile: (u32, u32, u32, u32),
 ) -> Result<Vec<f32>> {
     let (x, y, w, h) = tile;
@@ -177,13 +187,13 @@ fn tile_probabilities(
         [1usize, 3, h as usize, w as usize],
         input_tensor(img, x, y, w, h),
     ))?;
-    let outputs = session.run(ort::inputs!["input" => tensor])?;
+    let outputs = session.run(ort::inputs![contract.input_name.as_str() => tensor])?;
     let output = outputs
-        .get("probs")
-        .context("Saída probs ausente no modelo v10")?;
+        .get(contract.output_name.as_str())
+        .context("Saída probs ausente no modelo local")?;
     let (shape, data) = output.try_extract_tensor::<f32>()?;
     ensure!(
-        shape.as_ref() == [1, 7, i64::from(h), i64::from(w)],
+        shape.as_ref() == [1, contract.classes.len() as i64, i64::from(h), i64::from(w)],
         "Shape probs inválido: {shape:?}"
     );
     Ok(data.to_vec())
@@ -192,6 +202,7 @@ fn tile_probabilities(
 fn reconstruct(
     img: &RgbImage,
     area: (u32, u32, u32, u32),
+    contract: &Contract,
     mut infer: impl FnMut((u32, u32, u32, u32)) -> Result<Vec<f32>>,
 ) -> Result<HmiSegMap> {
     let (width, height) = img.dimensions();
@@ -209,7 +220,7 @@ fn reconstruct(
     let (ox, oy, aw, ah) = area;
     ensure!(
         aw > 0 && ah > 0 && ox + aw <= width && oy + ah <= height,
-        "Canvas v10 inválido"
+        "Canvas local inválido"
     );
     for y in tile_starts(ah) {
         for x in tile_starts(aw) {
@@ -218,7 +229,7 @@ fn reconstruct(
             let probs = infer((ox + x, oy + y, w, h))?;
             let n = (w * h) as usize;
             ensure!(
-                probs.len() == CLASSES * n,
+                probs.len() == contract.classes.len() * n,
                 "Número de probabilidades inválido"
             );
             let x0 = if x > 0 { BORDER.min(w) } else { 0 };
@@ -238,20 +249,20 @@ fn reconstruct(
                     let i = (ly * w + lx) as usize;
                     let mut best = (0u8, -1.0_f32);
                     let mut sum = 0.;
-                    for c in 0..CLASSES {
+                    for c in 0..contract.classes.len() {
                         let p = probs[c * n + i];
                         ensure!(
                             p.is_finite() && (0.0..=1.001).contains(&p),
-                            "Probabilidade v10 inválida"
+                            "Probabilidade local inválida"
                         );
                         sum += p;
                         if p > best.1 {
                             best = (c as u8, p);
                         }
                     }
-                    ensure!((sum - 1.).abs() < 0.03, "Saída v10 sem Softmax válido");
+                    ensure!((sum - 1.).abs() < 0.03, "Saída local sem Softmax válido");
                     let target = ((oy + y + ly) * width + ox + x + lx) as usize;
-                    map.class_ids[target] = best.0;
+                    map.class_ids[target] = contract.role(best.0) as u8;
                     map.confidences[target] = best.1.clamp(0., 1.);
                 }
             }
@@ -285,7 +296,7 @@ pub fn segment(img: &RgbImage, mode: OnnxSegMode) -> Option<Arc<HmiSegMap>> {
         Some(path) => path,
         None => {
             if !MISSING_LOGGED.swap(true, Ordering::Relaxed) {
-                eprintln!("Modelo v10 opcional ausente; normalização heurística mantida.");
+                eprintln!("Modelo local opcional ausente; normalização heurística mantida.");
             }
             return None;
         }
@@ -303,7 +314,7 @@ fn segment_or_fallback(img: &RgbImage, path: &Path) -> Option<Arc<HmiSegMap>> {
         Err(error) => {
             STATUS.store(2, Ordering::Relaxed);
             if !ERROR_LOGGED.swap(true, Ordering::Relaxed) {
-                eprintln!("Segmentação v10 indisponível: {error:#}. Usando heurísticas.");
+                eprintln!("Segmentação local indisponível: {error:#}. Usando heurísticas.");
             }
             None
         }
@@ -311,7 +322,7 @@ fn segment_or_fallback(img: &RgbImage, path: &Path) -> Option<Arc<HmiSegMap>> {
 }
 
 fn segment_at(img: &RgbImage, path: &Path) -> Result<Arc<HmiSegMap>> {
-    let key = ModelKey::read(path).context("Modelo v10 ausente")?;
+    let key = ModelKey::read(path).context("Modelo local ausente")?;
     let area = crate::experion_theme::station_chrome_bounds(img);
     let mut hash = DefaultHasher::new();
     key.hash(&mut hash);
@@ -332,25 +343,34 @@ fn segment_at(img: &RgbImage, path: &Path) -> Result<Arc<HmiSegMap>> {
     let mut session = SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .map_err(|_| anyhow::anyhow!("Sessão v10 indisponível"))?;
+        .map_err(|_| anyhow::anyhow!("Sessão local indisponível"))?;
     if session.as_ref().is_none_or(|cached| cached.key != key) {
         *session = Some(new_session(&key)?);
     }
-    let engine = &mut session.as_mut().unwrap().session;
-    let map = Arc::new(reconstruct(img, area, |tile| {
-        tile_probabilities(engine, img, tile)
+    let cached = session.as_mut().unwrap();
+    let contract = cached.contract.clone();
+    let engine = &mut cached.session;
+    let map = Arc::new(reconstruct(img, area, &contract, |tile| {
+        tile_probabilities(engine, img, &contract, tile)
     })?);
     // A single recent map bounds retained memory to five bytes per source pixel.
     *MAP.get()
         .unwrap()
         .lock()
-        .map_err(|_| anyhow::anyhow!("Cache v10 indisponível"))? = Some((fingerprint, map.clone()));
+        .map_err(|_| anyhow::anyhow!("Cache local indisponível"))? =
+        Some((fingerprint, map.clone()));
     Ok(map)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_contract() -> Contract {
+        serde_json::from_str(include_str!(
+            "../tests/fixtures/hmi_canvas_seg_synthetic.json"
+        ))
+        .unwrap()
+    }
     #[test]
     fn rgb_is_normalized_to_nchw_without_swapping_channels() {
         let image = RgbImage::from_fn(2, 1, |x, _| {
@@ -368,7 +388,7 @@ mod tests {
         for (w, h) in [(1, 1), (512, 512), (513, 513), (992, 992), (1537, 721)] {
             let image = RgbImage::new(w, h);
             let mut writes = vec![0u8; (w * h) as usize];
-            let map = reconstruct(&image, (0, 0, w, h), |(x, y, tw, th)| {
+            let map = reconstruct(&image, (0, 0, w, h), &test_contract(), |(x, y, tw, th)| {
                 assert!(tw <= 512 && th <= 512);
                 let n = (tw * th) as usize;
                 let mut probs = vec![0.; 7 * n];
@@ -432,18 +452,43 @@ mod tests {
     #[test]
     fn invalid_probabilities_and_shapes_are_rejected_before_cleanup() {
         let image = RgbImage::new(4, 4);
-        assert!(reconstruct(&image, (0, 0, 4, 4), |_| Ok(vec![0.; 6 * 16])).is_err());
-        assert!(reconstruct(&image, (0, 0, 4, 4), |_| Ok(vec![0.; 7 * 16])).is_err());
-        assert!(reconstruct(&image, (0, 0, 4, 4), |_| Ok(vec![f32::NAN; 7 * 16])).is_err());
+        assert!(
+            reconstruct(&image, (0, 0, 4, 4), &test_contract(), |_| Ok(vec![
+                0.;
+                6 * 16
+            ]))
+            .is_err()
+        );
+        assert!(
+            reconstruct(&image, (0, 0, 4, 4), &test_contract(), |_| Ok(vec![
+                0.;
+                7 * 16
+            ]))
+            .is_err()
+        );
+        assert!(
+            reconstruct(&image, (0, 0, 4, 4), &test_contract(), |_| Ok(vec![
+                f32::NAN;
+                7 * 16
+            ]))
+            .is_err()
+        );
     }
     #[test]
-    #[ignore = "Requires the optional local v10 model and ONNX Runtime"]
+    #[ignore = "Requires the local ONNX Runtime; uses an untrained synthetic fixture"]
     fn real_model_contract_probabilities_and_cache() {
-        let path = ocr::hmi_seg_model_path().expect("Install the optional v10 bundle first");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hmi_canvas_seg_synthetic.onnx");
         let key = ModelKey::read(&path).unwrap();
         let mut engine = new_session(&key).unwrap();
         let image = RgbImage::from_pixel(512, 512, image::Rgb([192; 3]));
-        let probs = tile_probabilities(&mut engine.session, &image, (0, 0, 512, 512)).unwrap();
+        let probs = tile_probabilities(
+            &mut engine.session,
+            &image,
+            &engine.contract,
+            (0, 0, 512, 512),
+        )
+        .unwrap();
         let n = 512 * 512;
         for i in 0..n {
             let sum: f32 = (0..7).map(|c| probs[c * n + i]).sum();

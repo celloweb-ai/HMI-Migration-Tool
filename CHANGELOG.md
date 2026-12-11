@@ -1,11 +1,17 @@
 # Histórico — HMI Migration Tool
 
-A versão atual do app é **3.1.1**, com [CI aprovado para o commit `2e6ffe5`](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127) e pacote disponível como artefato dessa execução. O histórico abaixo preserva as alterações de cada versão; a publicação em Releases é um canal separado. Consulte o [estado atual](docs/ESTADO_ATUAL.md) para a distribuição e a validação conferidas em 5 de dezembro de 2026.
+A versão de desenvolvimento é **4.0.0**, ainda em implementação. A versão anterior 3.1.1 teve CI aprovado. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para distinguir a versão estável da migração em andamento.
+
+## 4.0.0 — Migração em andamento
+
+- Remove assets de projeto e define contrato neutro para segmentação opcional.
+- Adiciona gate de neutralidade para a árvore atual e o pacote.
+- As demais frentes e a aceitação final estão em implementação; veja [Refatoração 4.0](docs/REFATORACAO_4.0.md).
 
 ## 3.1.1 — Auditoria de qualidade, consistência e recursos
 
 - Validação concluída: 120 testes comuns, cinco testes locais de PDF e um contrato ONNX real aprovados, totalizando 126 testes Rust distintos; três testes Python de assets e 20 estados da interface também aprovados.
-- CI Windows aprovado em provisionamento, formatação, Clippy, testes comuns, contrato ONNX, auditorias, empacotamento/aceitação e upload do [artefato portátil](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/47523052127/artifacts/15934887372). Os cinco testes com PDF permanecem locais, fora do CI público.
+- CI Windows aprovado em provisionamento, formatação, Clippy, testes comuns, contrato ONNX, auditorias, empacotamento/aceitação e upload do pacote portátil da época. Os cinco testes com PDF permanecem locais, fora do CI público.
 - Vincula OCR e decisões manuais à revisão do arquivo de origem; revalida sessões antigas e preserva a inclinação manual.
 - Impede que caixas numéricas escapem da região revisada e mantém a prioridade de preservações manuais sobre remoções sobrepostas.
 - Limpa a tinta de campos previstos pela segmentação sem repintar todo o fundo/borda; a proteção estática usa pixels após o denoise e não restaura resíduos já limpos.
@@ -20,7 +26,7 @@ A versão atual do app é **3.1.1**, com [CI aprovado para o commit `2e6ffe5`](h
 
 ## 3.1.0 — Segmentação colaborativa ONNX v10
 
-- Integra o modelo local opcional UARU v10 ao mesmo ambiente ONNX Runtime do OCR.
+- Integra o modelo local opcional neutra v10 ao mesmo ambiente ONNX Runtime do OCR.
 - Processa tiles sobrepostos e reutiliza a segmentação durante ajustes de filtros.
 - Adiciona proteção de tubulações, texto estático e símbolos e limpeza complementar de valores, badges e alarmes.
 - Preserva o título, as decisões manuais e os controles globais de remoção.

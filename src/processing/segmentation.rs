@@ -1,6 +1,6 @@
 use super::{dominant, luma, median_rgb_of, px_sat};
 use crate::{
-    hmi_seg::{self, HmiSegMap},
+    hmi_seg::{self, HmiSegMap, SemanticClass},
     model::{BoxN, Kind, Page, Settings},
 };
 use image::{Rgb, RgbImage};
@@ -174,10 +174,15 @@ impl Layer {
         let mut visited = vec![false; n];
         for seed in 0..n {
             let class = self.map.class_ids[seed];
-            let enabled = match class {
-                3 => settings.remove_values,
-                4 => settings.remove_dynamic_status || settings.clean_experion_controls,
-                5 => settings.remove_alerts_and_levels || settings.remove_colored_borders,
+            let role = SemanticClass::from_id(class);
+            let enabled = match role {
+                SemanticClass::DynamicValue => settings.remove_values,
+                SemanticClass::DynamicMode => {
+                    settings.remove_dynamic_status || settings.clean_experion_controls
+                }
+                SemanticClass::Alarm => {
+                    settings.remove_alerts_and_levels || settings.remove_colored_borders
+                }
                 _ => false,
             };
             if !enabled || visited[seed] || self.map.confidences[seed] < self.threshold {
@@ -237,7 +242,7 @@ impl Layer {
             if manual_keep || area < 4 || area > max_area {
                 continue;
             }
-            if class == 4 && touches_text {
+            if role == SemanticClass::DynamicMode && touches_text {
                 continue;
             }
             let bbox = BoxN {
@@ -248,7 +253,7 @@ impl Layer {
             };
             // OCR's numeric classification is independent evidence against a mode
             // badge, including rejected numeric candidates on valve geometry.
-            if class == 4
+            if role == SemanticClass::DynamicMode
                 && page.regions.iter().any(|r| {
                     r.kind == Kind::Value
                         && (r.rect.local(page.crop).iou(bbox) >= 0.15
@@ -257,13 +262,20 @@ impl Layer {
             {
                 continue;
             }
-            if class == 3 && ((x1 - x0) > w / 2 || (y1 - y0) > (h / 6).max(32)) {
+            if role == SemanticClass::DynamicValue
+                && ((x1 - x0) > w / 2 || (y1 - y0) > (h / 6).max(32))
+            {
                 continue;
             }
-            if class == 4 && self.map.class_coverage(bbox, 4, self.threshold) < 0.15 {
+            if role == SemanticClass::DynamicMode
+                && self
+                    .map
+                    .class_coverage(bbox, SemanticClass::DynamicMode as u8, self.threshold)
+                    < 0.15
+            {
                 continue;
             }
-            if class == 4
+            if role == SemanticClass::DynamicMode
                 && (confidence / (area as f32) < self.threshold.max(0.75))
                 && !badge_candidates
                     .iter()
@@ -271,14 +283,16 @@ impl Layer {
             {
                 continue;
             }
-            if class == 4 && ((x1 - x0) > (w / 8).max(32) || (y1 - y0) > (h / 10).max(24)) {
+            if role == SemanticClass::DynamicMode
+                && ((x1 - x0) > (w / 8).max(32) || (y1 - y0) > (h / 10).max(24))
+            {
                 continue;
             }
             // Reuse the established local infill when supplementing another reading
             // in the same field. A canvas-colored repaint would create ghost digits.
             let fill = if already_cleaned {
                 median_rgb_of(&local_background, background)
-            } else if class == 3 {
+            } else if role == SemanticClass::DynamicValue {
                 let step = (pixels.len() / 256).max(1);
                 let mut samples: Vec<_> = pixels
                     .iter()
@@ -303,7 +317,7 @@ impl Layer {
             } else {
                 background
             };
-            if class == 3 {
+            if role == SemanticClass::DynamicValue {
                 self.clean_dynamic_ink(image, &pixels, (x0, y0, x1, y1), fill, &protection);
                 continue;
             }
@@ -318,7 +332,7 @@ impl Layer {
                 }
                 // Model alarm predictions complement the color cleaners, never recoloring
                 // neutral lines merely because a classifier called them an alarm.
-                if class == 5
+                if role == SemanticClass::Alarm
                     && (px_sat(self.source.get_pixel(x, y).0) < 28
                         || px_sat(image.get_pixel(x, y).0) < 28)
                 {

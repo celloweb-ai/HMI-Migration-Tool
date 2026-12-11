@@ -2,7 +2,7 @@ pub const APP_NAME: &str = "HMI Migration Tool";
 pub const DEVELOPER: &str = "Marcus Vasconcellos";
 pub const LIBRARIES: &[(&str, &str)] = &[
     ("egui / eframe", "0.33.3"),
-    ("PDFium / pdfium-render", "7616 / 0.8.37"),
+    ("PDFium / pdfium-render", "7543 / 0.8.37"),
     ("image", "0.25.10"),
     ("imageproc", "0.27.0"),
     ("fast_image_resize", "6.1.0"),

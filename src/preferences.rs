@@ -45,17 +45,6 @@ impl Preferences {
     }
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         if !path.exists() {
-            // Import the previous app's preferences without overwriting the old file.
-            if path == Self::path() {
-                if let Some(base) = path.parent().and_then(Path::parent) {
-                    for prev in ["HMI MIgration Tool", "PI Vision Display Extractor"] {
-                        let legacy = base.join(prev).join("preferences.json");
-                        if legacy.is_file() {
-                            return Self::load(&legacy);
-                        }
-                    }
-                }
-            }
             return Ok(Self::default());
         }
         if path.metadata()?.len() > 16384 {

@@ -924,7 +924,11 @@ pub(crate) fn clean_with_geometry(
     emit_trace(&mut trace, "area-filter", &img);
     let before_controls = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
     if settings.clean_experion_controls {
-        crate::experion_theme::clean_experion_top_right_controls(&mut img, page);
+        crate::experion_theme::clean_experion_top_right_controls(
+            &mut img,
+            page,
+            &settings.interactive_controls,
+        );
     }
 
     if settings.remove_alerts_and_levels {

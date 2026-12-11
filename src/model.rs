@@ -527,6 +527,7 @@ pub struct Settings {
     pub trim_system_chrome: bool,
     #[serde(default = "yes")]
     pub clean_experion_controls: bool,
+    pub interactive_controls: Vec<String>,
     pub contrast: bool,
     pub denoise: bool,
     #[serde(default = "default_denoise_strength")]
@@ -561,6 +562,12 @@ impl Default for Settings {
             experion_monochrome: false,
             trim_system_chrome: true,
             clean_experion_controls: true,
+            interactive_controls: vec![
+                "CTRL:*".into(),
+                "SHOW *".into(),
+                "LOCAL".into(),
+                "REMOTE".into(),
+            ],
             contrast: true,
             denoise: false,
             denoise_strength: default_denoise_strength(),

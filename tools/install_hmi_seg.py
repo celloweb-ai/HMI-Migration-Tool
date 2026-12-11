@@ -1,23 +1,33 @@
-"""Install the user-supplied v10 ZIP locally, checking the tracked hashes first."""
+"""Install an authorized local segmentation model and its neutral integrity contract."""
 import argparse
-import json
+import hashlib
 import os
 from pathlib import Path
 import zipfile
-from fetch_assets import ROOT, checked, provision_optional
+from fetch_assets import ROOT
+from model_contract import MODEL, CONTRACT, validate_contract, optional_files
 
 def install(bundle, destination):
-    manifest = json.loads((ROOT / "runtime/asset-manifest.json").read_text(encoding="utf-8"))
-    assets = manifest["local_optional_assets"]
     with zipfile.ZipFile(bundle) as archive:
-        contents = [(asset["name"], checked(archive.read(asset["name"]), asset["sha256"], asset["name"])) for asset in assets]
+        for name, maximum in [(MODEL, 512 * 1024 * 1024), (CONTRACT, 1024 * 1024)]:
+            if archive.getinfo(name).file_size > maximum:
+                raise ValueError(f"Asset exceeds the allowed size: {name}")
+        metadata = archive.read(CONTRACT)
+        contract = validate_contract(metadata)
+        model = archive.read(MODEL)
+        if hashlib.sha256(model).hexdigest() != contract["model_sha256"].lower():
+            raise ValueError("Optional model SHA-256 mismatch")
+        contents = [(MODEL, model), (CONTRACT, metadata)]
     destination.mkdir(parents=True, exist_ok=True)
     for name, data in contents:
         target = destination / name
         temporary = target.with_suffix(target.suffix + f".{os.getpid()}.partial")
-        temporary.write_bytes(data)
-        temporary.replace(target)
-    provision_optional(destination, manifest)
+        try:
+            temporary.write_bytes(data)
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    optional_files(destination)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

@@ -100,16 +100,9 @@
       "license": "Apache-2.0"
     }
   ],
-  "local_optional_assets": [
-    {
-      "name": "uaru_hmi_canvas_seg_v10.onnx",
-      "sha256": "a3e56c59367ee39d7a5b23779b4b5b907f43a2e040abcd661649f5c0e12f0fca",
-      "source": "local-optional"
-    },
-    {
-      "name": "uaru_hmi_canvas_seg_v10.json",
-      "sha256": "707fa7bd5dd723063383fea6abc40823532503c4baebedd63508016a8d4deb7d",
-      "source": "local-optional"
-    }
-  ]
+  "local_optional_assets": [],
+  "optional_segmentation": {
+    "model": "hmi_canvas_seg.onnx",
+    "contract": "hmi_canvas_seg.json"
+  }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "hmi-migration-tool"
-version = "3.1.1"
+version = "4.0.0"
 edition = "2021"
 description = "HMI Migration Tool: preparação offline de displays industriais para PI Vision"
 license = "MIT"
@@ -25,6 +25,7 @@ rten = { version = "=0.28.0", default-features = false, features = ["rten_format
 rust_xlsxwriter = "=0.104.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "=0.10.9"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]

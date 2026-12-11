@@ -220,7 +220,7 @@ impl App {
             "Limpeza Experion PKS → AVEVA PI Vision",
             &[
                 "Recorte automático das barras superiores do Experion Station (abas, paginação << < 1 > >>) e remoção de bordas residuais de 1–3 px.",
-                "Remoção de triângulos de alarme ativos (▲ e ▼ amarelos/verdes/ciano com !), neutralização de selos vermelhos (PSD, U, T, R, L) para cinza #878787 mantendo letras brancas, limpeza de réguas de nível em vasos e ocultação opcional de SHOW FQI / CTRL : FPSO | IOC.",
+                "Remoção de triângulos de alarme ativos (▲ e ▼ amarelos/verdes/ciano com !), neutralização de selos vermelhos (PSD, U, T, R, L) para cinza #878787 mantendo letras brancas, limpeza de réguas de nível em vasos e ocultação opcional de SHOW * / CTRL : LOCAL | REMOTE.",
                 "Limpeza de timers dinâmicos (02:00:00), flags de modo/qualidade (B, L, H, LL, HH, M, SI, MOS, MSUO), fragmentos à esquerda das unidades e 0% ao lado de válvulas.",
             ],
             None,

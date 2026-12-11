@@ -19,6 +19,14 @@ def checked(data, expected, name):
 
 def provision_optional(destination, manifest):
     """Local assets never participate in remote downloads or become required offline."""
+    if manifest.get("optional_segmentation"):
+        from model_contract import optional_files
+        source = destination if any((destination / n).exists() for n in ("hmi_canvas_seg.onnx", "hmi_canvas_seg.json")) else ROOT / "runtime/models"
+        for available in optional_files(source):
+            target = destination / available.name
+            if available.resolve() != target.resolve():
+                shutil.copy2(available, target)
+            print(f"Verified optional local asset: {available.name}")
     for asset in manifest.get("local_optional_assets", []):
         name = asset["name"]
         if Path(name).name != name or name in (".", ".."):

@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn inspect_rejects_zero_page_and_invalid_pivision_session() {
-        let base = std::env::temp_dir().join(format!("pivision_quality_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("hmi_quality_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let fake_img = base.join("dummy.png");

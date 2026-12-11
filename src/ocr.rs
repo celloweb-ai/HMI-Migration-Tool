@@ -132,7 +132,7 @@ fn model_directories() -> Vec<PathBuf> {
 pub fn hmi_seg_model_path() -> Option<PathBuf> {
     model_directories()
         .into_iter()
-        .map(|dir| dir.join("uaru_hmi_canvas_seg_v10.onnx"))
+        .map(|dir| dir.join("hmi_canvas_seg.onnx"))
         .find(|path| path.is_file())
 }
 
@@ -3685,8 +3685,8 @@ mod tests {
     fn stage_label_not_joined_as_tag_and_zero_never_agrees_with_off_or_open() {
         assert_eq!(normalize_tag("STAGE 1 - PUMP A"), None);
         assert_eq!(
-            normalize_tag("4103-PT-101 A").as_deref(),
-            Some("4103-PT-101A")
+            normalize_tag("100-PT-101 A").as_deref(),
+            Some("100-PT-101A")
         );
         assert_eq!(classify("bar(g)"), Kind::Unit);
 

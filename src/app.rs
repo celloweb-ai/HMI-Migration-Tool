@@ -2857,8 +2857,8 @@ impl App {
             ui_kit::checkbox_tip(
                 ui,
                 &mut self.settings.clean_experion_controls,
-                "Remover controles interativos do Experion (SHOW FQI, CTRL: FPSO/IOC)",
-                "Remove botões e seletores exclusivos do Experion no canto superior direito (como SHOW FQI e CTRL: FPSO | IOC), evitando estados ativos no fundo do PI Vision.",
+                "Remover controles interativos do Experion (SHOW *, CTRL:* / LOCAL/REMOTE)",
+                "Remove botões e seletores exclusivos do Experion no canto superior direito (como SHOW * e CTRL: LOCAL | REMOTE), evitando estados ativos no fundo do PI Vision.",
             );
             ui.separator();
             ui_kit::section_heading_tip(ui, "SEGMENTAÇÃO ONNX v10", "Protege elementos estáticos e complementa a limpeza. O OCR e as heurísticas continuam ativos.");
