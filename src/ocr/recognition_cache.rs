@@ -5,36 +5,109 @@ use crate::{
     model::{BoxN, Region, PIPELINE_VERSION},
 };
 use image::RgbImage;
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::{
-    collections::hash_map::DefaultHasher,
     fs,
-    hash::{Hash, Hasher},
+    io::Read,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const ENTRY_LIMIT: u64 = 2 * 1024 * 1024;
 const DISK_LIMIT: u64 = 64 * 1024 * 1024;
 const FILE_LIMIT: usize = 1000;
-const MODEL_FILES: [&str; 6] = [
-    "pp-ocrv5_mobile_det.onnx",
-    "en_pp-ocrv5_mobile_rec.onnx",
-    "ppocrv5_en_dict.txt",
-    "ocrs-detection.rten",
-    "ocrs-recognition.rten",
+#[cfg(test)]
+const MODEL_FILES: [&str; 4] = [
+    "pp-ocrv6_medium_det.onnx",
+    "pp-ocrv6_medium_rec.onnx",
+    "ppocrv6_dict.txt",
     "onnxruntime.dll",
 ];
+
+fn model_fingerprint(models: &Path) -> Option<Arc<Vec<u8>>> {
+    static CACHE: OnceLock<super::engine_cache::EngineCache<Vec<u8>>> = OnceLock::new();
+    let files = super::device::fingerprint_files(models);
+    let key = super::engine_cache::ModelKey::read(models, &files).ok()?;
+    CACHE
+        .get_or_init(Default::default)
+        .get(key, || {
+            let mut output = Vec::new();
+            for name in files {
+                let mut file = fs::File::open(models.join(name))?;
+                let mut hash = Sha256::new();
+                let mut buffer = [0u8; 131072];
+                loop {
+                    let count = file.read(&mut buffer)?;
+                    if count == 0 {
+                        break;
+                    }
+                    hash.update(&buffer[..count]);
+                }
+                output.extend_from_slice(name.as_bytes());
+                output.extend_from_slice(&hash.finalize());
+            }
+            Ok(output)
+        })
+        .ok()
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedRecognition {
     regions: Vec<Region>,
-    angle: f32,
+    angle: Option<f32>,
 }
 
-pub(super) struct Entry(PathBuf);
+#[derive(Default)]
+struct Memory {
+    generation: u64,
+    entries: VecDeque<(PathBuf, Arc<Vec<u8>>)>,
+}
+static MEMORY: OnceLock<Mutex<Memory>> = OnceLock::new();
+fn memory() -> std::sync::MutexGuard<'static, Memory> {
+    let mut memory = MEMORY
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if memory.generation != crate::privacy::generation() {
+        memory.entries.clear();
+        memory.generation = crate::privacy::generation();
+    }
+    memory
+}
+pub(super) fn clear_memory() {
+    if let Some(memory) = MEMORY.get() {
+        memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .clear();
+    }
+}
+fn memory_get(path: &Path) -> Option<Arc<Vec<u8>>> {
+    let mut memory = memory();
+    let index = memory.entries.iter().position(|entry| entry.0 == path)?;
+    let entry = memory.entries.remove(index)?;
+    let bytes = Arc::clone(&entry.1);
+    memory.entries.push_back(entry);
+    Some(bytes)
+}
+fn memory_put(path: PathBuf, bytes: Arc<Vec<u8>>, generation: u64) {
+    let mut memory = memory();
+    if generation != crate::privacy::generation() {
+        return;
+    }
+    memory.entries.retain(|entry| entry.0 != path);
+    memory.entries.push_back((path, bytes));
+    while memory.entries.len() > 8 {
+        memory.entries.pop_front();
+    }
+}
+pub(super) struct Entry(PathBuf, u64);
 
-fn hash_box(rect: BoxN, hash: &mut DefaultHasher) {
+fn hash_box(rect: BoxN, hash: &mut Sha256) {
     for value in [rect.x, rect.y, rect.w, rect.h] {
-        value.to_bits().hash(hash);
+        hash.update(value.to_bits().to_le_bytes());
     }
 }
 
@@ -47,66 +120,99 @@ impl Entry {
         let root = std::env::var_os("HMI_MIGRATION_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| crate::preferences::app_data_dir().join("cache"))
-            .join("ocr-v1");
+            .join("ocr-v3");
         Self::at(&root, rgb, tokens, models)
     }
 
     fn at(root: &Path, rgb: &RgbImage, tokens: &[PdfTextToken], models: &Path) -> Option<Self> {
-        let mut hash = DefaultHasher::new();
-        ("recognition-cache-v2", PIPELINE_VERSION, rgb.dimensions()).hash(&mut hash);
-        rgb.as_raw().hash(&mut hash);
+        let mut hash = Sha256::new();
+        hash.update(b"recognition-cache-v3\0");
+        hash.update(super::paddle::ENGINE_ID.as_bytes());
+        hash.update(PIPELINE_VERSION.to_le_bytes());
+        hash.update(rgb.width().to_le_bytes());
+        hash.update(rgb.height().to_le_bytes());
+        hash.update(rgb.as_raw());
         for token in tokens {
-            token.text.hash(&mut hash);
+            hash.update((token.text.len() as u64).to_le_bytes());
+            hash.update(token.text.as_bytes());
             hash_box(token.rect, &mut hash);
-            for (ch, rect) in &token.chars {
-                ch.hash(&mut hash);
+            hash.update((token.chars.len() as u64).to_le_bytes());
+            for (character, rect) in &token.chars {
+                hash.update((*character as u32).to_le_bytes());
                 hash_box(*rect, &mut hash);
             }
         }
-        // Replaced models invalidate the cache without retaining document paths or images.
-        for name in MODEL_FILES {
-            let metadata = models.join(name).metadata().ok()?;
-            name.hash(&mut hash);
-            metadata.len().hash(&mut hash);
-            metadata.modified().ok().hash(&mut hash);
-        }
-        Some(Self(root.join(format!("{:016x}.json", hash.finish()))))
+        hash.update(model_fingerprint(models)?.as_ref());
+        Some(Self(
+            root.join(format!("{:x}.json", hash.finalize())),
+            crate::privacy::generation(),
+        ))
     }
 
-    pub(super) fn load(&self) -> Option<(Vec<Region>, f32)> {
-        if self.0.metadata().ok()?.len() > ENTRY_LIMIT {
+    pub(super) fn load(&self) -> Option<(Vec<Region>, Option<f32>)> {
+        if self.1 != crate::privacy::generation() {
             return None;
         }
-        let cached: CachedRecognition = serde_json::from_slice(&fs::read(&self.0).ok()?).ok()?;
-        if !cached.angle.is_finite()
-            || cached.angle.abs() > 5.
+        let bytes = if let Some(bytes) = memory_get(&self.0) {
+            bytes
+        } else {
+            if crate::privacy::ram_only() {
+                return None;
+            }
+            let file = fs::File::open(&self.0).ok()?;
+            if file.metadata().ok()?.len() > ENTRY_LIMIT {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            file.take(ENTRY_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > ENTRY_LIMIT {
+                return None;
+            }
+            Arc::new(bytes)
+        };
+        let cached: CachedRecognition = serde_json::from_slice(&bytes).ok()?;
+        if cached
+            .angle
+            .is_some_and(|angle| !angle.is_finite() || angle.abs() > 5.)
             || cached.regions.len() > 10000
-            || cached.regions.iter().any(|r| {
-                r.manual
-                    || !r.rect.valid()
-                    || r.number_bbox.is_some_and(|b| !b.valid())
-                    || r.confidence
-                        .is_some_and(|c| !c.is_finite() || !(0.0..=1.0).contains(&c))
+            || cached.regions.iter().any(|region| {
+                region.manual
+                    || !region.rect.valid()
+                    || region.number_bbox.is_some_and(|rect| !rect.valid())
+                    || region
+                        .confidence
+                        .is_some_and(|value| !value.is_finite() || !(0. ..=1.).contains(&value))
             })
         {
             return None;
         }
-        if let Ok(file) = fs::OpenOptions::new().write(true).open(&self.0) {
-            let _ = file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
+        if self.1 != crate::privacy::generation() {
+            return None;
+        }
+        memory_put(self.0.clone(), bytes, self.1);
+        if !crate::privacy::ram_only() {
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(&self.0) {
+                let _ =
+                    file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()));
+            }
         }
         Some((cached.regions, cached.angle))
     }
 
-    pub(super) fn store(&self, regions: &[Region], angle: f32) {
+    pub(super) fn store(&self, regions: &[Region], angle: Option<f32>) {
         if regions.is_empty() || regions.iter().any(|r| r.manual) {
             return;
         }
-        let _ = self.try_store(regions, angle);
+        if let Err(error) = self.try_store(regions, angle) {
+            super::timing::warning(format!("Cache de OCR em disco indisponível: {error}"));
+        }
     }
 
-    fn try_store(&self, regions: &[Region], angle: f32) -> anyhow::Result<()> {
+    fn try_store(&self, regions: &[Region], angle: Option<f32>) -> anyhow::Result<()> {
+        if self.1 != crate::privacy::generation() {
+            return Ok(());
+        }
         let root = self.0.parent().unwrap();
-        fs::create_dir_all(root)?;
         let bytes = serde_json::to_vec(&CachedRecognition {
             regions: regions.to_vec(),
             angle,
@@ -114,6 +220,12 @@ impl Entry {
         if bytes.len() as u64 > ENTRY_LIMIT {
             return Ok(());
         }
+        memory_put(self.0.clone(), Arc::new(bytes.clone()), self.1);
+        let _io = crate::privacy::disk_io();
+        if crate::privacy::ram_only() || self.1 != crate::privacy::generation() {
+            return Ok(());
+        }
+        fs::create_dir_all(root)?;
         let temp = crate::preferences::unique_temp_path(&self.0);
         let write = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &self.0));
         if write.is_err() {
@@ -125,11 +237,13 @@ impl Entry {
             .filter_map(|e| {
                 let path = e.path();
                 let meta = e.metadata().ok()?;
-                (meta.is_file() && path.extension().is_some_and(|e| e == "json")).then_some((
-                    meta.modified().ok(),
-                    meta.len(),
-                    path,
-                ))
+                (meta.is_file()
+                    && path.extension().is_some_and(|e| e == "json")
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+                .then_some((meta.modified().ok(), meta.len(), path))
             })
             .collect();
         files.sort_by_key(|f| f.0);
@@ -188,7 +302,7 @@ mod tests {
             kind: Kind::Value,
         };
         let entry = Entry::at(&root, &rgb, &[], &models).unwrap();
-        entry.store(std::slice::from_ref(&region), 0.);
+        entry.store(std::slice::from_ref(&region), Some(0.));
         let (regions, _) = entry.load().unwrap();
         let mut page = Page::new(0, "test".into(), Source::Image(root.join("input.png")));
         let mut manual = region;
@@ -224,6 +338,7 @@ mod tests {
                 .0
         );
         assert!(Entry::at(&root, &rgb, &[], &root.join("missing-models")).is_none());
+        clear_memory();
         fs::write(&entry.0, b"incomplete json").unwrap();
         assert!(entry.load().is_none());
         fs::remove_file(entry.0).unwrap();

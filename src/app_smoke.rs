@@ -205,7 +205,11 @@ impl App {
             (smoke.stage, smoke.initial_crop)
         };
         let (_, language, theme, about, step) = SMOKE_STAGES[stage];
-        self.preferences = Preferences { language, theme };
+        self.preferences = Preferences {
+            language,
+            theme,
+            ..self.preferences.clone()
+        };
         self.preferences.apply(ctx);
         self.show_about = about;
         self.show_help = stage == 19;

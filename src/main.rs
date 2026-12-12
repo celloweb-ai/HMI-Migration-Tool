@@ -15,6 +15,7 @@ mod model;
 mod numeric;
 mod ocr;
 mod preferences;
+mod privacy;
 mod processing;
 mod quality;
 mod safety;

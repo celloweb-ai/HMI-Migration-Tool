@@ -5,6 +5,8 @@ mod app_canvas;
 mod app_export_ui;
 #[path = "app_inventory_ui.rs"]
 mod app_inventory_ui;
+#[path = "app_privacy_ui.rs"]
+mod app_privacy_ui;
 #[path = "app_session.rs"]
 mod app_session;
 #[path = "app_smoke.rs"]
@@ -375,6 +377,7 @@ impl App {
                 ui.selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"));
             });
         }
+        self.privacy_controls(ui);
         if before != self.preferences {
             self.preferences.apply(ui.ctx());
             if let Some(path) = &self.preferences_path {
@@ -1091,6 +1094,14 @@ impl App {
                     source_version,
                     result,
                 } => {
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            self.busy = false;
+                            self.error(error);
+                            continue;
+                        }
+                    };
                     self.busy = false;
                     let valid = self
                         .pages

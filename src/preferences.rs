@@ -38,6 +38,7 @@ pub enum Theme {
 pub struct Preferences {
     pub language: Language,
     pub theme: Theme,
+    pub ram_only_cache: bool,
 }
 impl Preferences {
     pub fn path() -> PathBuf {
@@ -68,6 +69,7 @@ impl Preferences {
         result
     }
     pub fn apply(&self, ctx: &egui::Context) {
+        crate::privacy::configure(self.ram_only_cache);
         localization::set_language(self.language);
         THEME.with(|theme| theme.set(self.theme));
         let colors = palette();
@@ -202,6 +204,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("preferences.json");
         let prefs = Preferences {
+            ram_only_cache: false,
             language: Language::English,
             theme: Theme::Dark,
         };

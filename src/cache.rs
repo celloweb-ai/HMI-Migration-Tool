@@ -33,7 +33,11 @@ pub struct ThumbnailCache {
 }
 impl ThumbnailCache {
     pub fn new(root: PathBuf) -> Self {
-        let warning=fs::create_dir_all(&root).err().map(|e|format!("Cache local de miniaturas indisponível: {e}. A navegação continuará sem cache em disco."));
+        let warning = if crate::privacy::ram_only() {
+            None
+        } else {
+            fs::create_dir_all(&root).err().map(|e|format!("Cache local de miniaturas indisponível: {e}. A navegação continuará sem cache em disco."))
+        };
         Self {
             root,
             limit: DISK_LIMIT,
@@ -68,6 +72,9 @@ impl ThumbnailCache {
         source: &Source,
         render: impl FnOnce() -> Result<DynamicImage>,
     ) -> Result<DynamicImage> {
+        if crate::privacy::ram_only() {
+            return render();
+        }
         let path = self.key(source)?;
         if let Ok(image) = read_thumbnail(&path) {
             #[cfg(test)]
@@ -90,6 +97,10 @@ impl ThumbnailCache {
         Ok(image)
     }
     fn store(&mut self, path: &Path, image: &DynamicImage) -> Result<()> {
+        let _io = crate::privacy::disk_io();
+        if crate::privacy::ram_only() {
+            return Ok(());
+        }
         fs::create_dir_all(&self.root)?;
         let old_size = path.metadata().ok().map(|m| m.len());
         let temporary = crate::preferences::unique_temp_path(path);
@@ -98,6 +109,10 @@ impl ThumbnailCache {
             image.write_to(&mut output, ImageFormat::Png)?;
             output.flush()?;
             drop(output);
+            if crate::privacy::ram_only() {
+                fs::remove_file(&temporary)?;
+                return Ok(());
+            }
             fs::rename(&temporary, path)?;
             let size = path.metadata()?.len();
             if let Some((bytes, count)) = self.usage.as_mut() {

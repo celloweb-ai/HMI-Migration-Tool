@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 import urllib.request
 import zipfile
+from asset_paths import relative_path
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -51,7 +52,8 @@ def provision(destination, offline=False):
         name = asset["name"]
         if Path(name).name != name or name in (".", ".."):
             raise RuntimeError(f"Invalid asset filename: {name}")
-        target = destination / name
+        target = destination / relative_path(asset)
+        target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == asset["sha256"]:
             print(f"Verified: {name}")
             continue

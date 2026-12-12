@@ -20,7 +20,9 @@ const TILE: u32 = 512;
 const OVERLAP: u32 = 32;
 const BORDER: u32 = OVERLAP / 2;
 mod contract;
+mod map_cache;
 pub(crate) use contract::{Contract, SemanticClass};
+use map_cache::MapCache;
 pub(crate) const FILTER_DESCRIPTION: &str = "Segmentação ONNX local (CPU)";
 
 pub struct HmiSegMap {
@@ -113,8 +115,7 @@ struct CachedSession {
     contract: Contract,
 }
 static SESSION: OnceLock<Mutex<Option<CachedSession>>> = OnceLock::new();
-type CachedMap = Option<(u64, Arc<HmiSegMap>)>;
-static MAP: OnceLock<Mutex<CachedMap>> = OnceLock::new();
+static MAP: OnceLock<Mutex<MapCache>> = OnceLock::new();
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 static ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -321,6 +322,13 @@ fn segment_or_fallback(img: &RgbImage, path: &Path) -> Option<Arc<HmiSegMap>> {
     }
 }
 
+fn cached_map(fingerprint: u64) -> Option<Arc<HmiSegMap>> {
+    MAP.get_or_init(|| Mutex::new(MapCache::default()))
+        .lock()
+        .ok()?
+        .get(fingerprint)
+}
+
 fn segment_at(img: &RgbImage, path: &Path) -> Result<Arc<HmiSegMap>> {
     let key = ModelKey::read(path).context("Modelo local ausente")?;
     let area = crate::experion_theme::station_chrome_bounds(img);
@@ -330,15 +338,8 @@ fn segment_at(img: &RgbImage, path: &Path) -> Result<Arc<HmiSegMap>> {
     img.dimensions().hash(&mut hash);
     img.as_raw().hash(&mut hash);
     let fingerprint = hash.finish();
-    if let Some((_, map)) = MAP
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .as_deref()
-        .and_then(|cache| cache.as_ref())
-        .filter(|(old, _)| *old == fingerprint)
-    {
-        return Ok(map.clone());
+    if let Some(map) = cached_map(fingerprint) {
+        return Ok(map);
     }
     let mut session = SESSION
         .get_or_init(|| Mutex::new(None))
@@ -347,18 +348,20 @@ fn segment_at(img: &RgbImage, path: &Path) -> Result<Arc<HmiSegMap>> {
     if session.as_ref().is_none_or(|cached| cached.key != key) {
         *session = Some(new_session(&key)?);
     }
+    if let Some(map) = cached_map(fingerprint) {
+        return Ok(map);
+    }
     let cached = session.as_mut().unwrap();
     let contract = cached.contract.clone();
     let engine = &mut cached.session;
     let map = Arc::new(reconstruct(img, area, &contract, |tile| {
         tile_probabilities(engine, img, &contract, tile)
     })?);
-    // A single recent map bounds retained memory to five bytes per source pixel.
-    *MAP.get()
+    MAP.get()
         .unwrap()
         .lock()
-        .map_err(|_| anyhow::anyhow!("Cache local indisponível"))? =
-        Some((fingerprint, map.clone()));
+        .map_err(|_| anyhow::anyhow!("Cache local indisponível"))?
+        .insert(fingerprint, Arc::clone(&map));
     Ok(map)
 }
 

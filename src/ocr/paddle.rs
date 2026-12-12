@@ -1,0 +1,401 @@
+//! A single multilingual Paddle backend: native tiles and batched line-only confirmation.
+use super::*;
+use oar_ocr::{
+    core::{
+        config::OrtSessionConfig,
+        traits::{AdapterBuilder, OrtConfigurable},
+    },
+    domain::{
+        adapters::{TextRecognitionAdapter, TextRecognitionAdapterBuilder},
+        tasks::TextDetectionConfig,
+    },
+    models::recognition::crnn::{CtcDecoding, RecognitionPreprocessing},
+    oarocr::{OAROCRBuilder, OAROCR},
+    processors::LimitType,
+};
+use rayon::prelude::*;
+
+pub(super) const ASSETS: [&str; 3] = [
+    "pp-ocrv6_medium_det.onnx",
+    "pp-ocrv6_medium_rec.onnx",
+    "ppocrv6_dict.txt",
+];
+pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-Medium/multilingual-50/PT-BR/v2";
+
+struct Backend {
+    pages: Vec<OAROCR>,
+    lines: TextRecognitionAdapter,
+    device: &'static str,
+}
+
+fn engine(models: &Path) -> Result<Arc<Backend>> {
+    static CACHE: OnceLock<engine_cache::EngineCache<Backend>> = OnceLock::new();
+    let key = engine_cache::ModelKey::read(models, &device::fingerprint_files(models))?;
+    CACHE.get_or_init(Default::default).get(key, || {
+        let _environment = shared_ort_environment(models)?;
+        let configuration = if let Some(index) = device::accelerator(models) {
+            OrtSessionConfig::new()
+                .with_execution_providers(vec![
+                    oar_ocr::core::config::OrtExecutionProvider::DirectML {
+                        device_id: Some(index),
+                    },
+                    oar_ocr::core::config::OrtExecutionProvider::CPU,
+                ])
+                .with_memory_pattern(false)
+        } else {
+            OrtSessionConfig::new()
+        };
+        let device = if configuration
+            .get_execution_providers()
+            .iter()
+            .any(|provider| {
+                matches!(
+                    provider,
+                    oar_ocr::core::config::OrtExecutionProvider::DirectML { .. }
+                )
+            }) {
+            "DirectML + CPU"
+        } else {
+            "CPU"
+        };
+        let build = |configuration: OrtSessionConfig, device| -> Result<Backend> {
+            // OAR protects each ORT session internally. Independent CPU sessions
+            // allow native tiles to infer concurrently without an outer mutex.
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let sessions = if device == "CPU" && cores >= 16 { 2 } else { 1 };
+            let config = configuration
+                .with_intra_threads((cores / (sessions * 2)).clamp(1, 8))
+                .with_inter_threads(1)
+                .with_parallel_execution(false)
+                .add_config_entry("session.intra_op.allow_spinning", "0")
+                .add_config_entry("session.inter_op.allow_spinning", "0");
+            let mut pages = Vec::with_capacity(sessions);
+            for _ in 0..sessions {
+                pages.push(
+                    OAROCRBuilder::new(
+                        models.join(ASSETS[0]),
+                        models.join(ASSETS[1]),
+                        models.join(ASSETS[2]),
+                    )
+                    .return_word_box(true)
+                    .region_batch_size(4)
+                    .image_batch_size(1)
+                    .text_detection_config(TextDetectionConfig {
+                        limit_side_len: Some(2048),
+                        limit_type: Some(LimitType::Max),
+                        max_side_len: Some(2048),
+                        ..Default::default()
+                    })
+                    .ort_session(config.clone())
+                    .build()
+                    .context("Falha ao inicializar PaddleOCR multilíngue")?,
+                );
+            }
+            let dictionary = std::fs::read_to_string(models.join(ASSETS[2]))?
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let lines = TextRecognitionAdapterBuilder::new()
+                .character_dict(dictionary)
+                .return_word_box(true)
+                .with_ort_config(config)
+                .build(models.join(ASSETS[1]))
+                .context("Falha ao inicializar reconhecimento de linhas")?;
+            Ok(Backend {
+                pages,
+                lines,
+                device,
+            })
+        };
+        match build(configuration, device) {
+            Ok(backend) => Ok(backend),
+            Err(error) if device != "CPU" => {
+                timing::warning(format!(
+                    "DirectML indisponível para estes modelos; usando CPU: {error:#}"
+                ));
+                build(OrtSessionConfig::new(), "CPU")
+            }
+            Err(error) => Err(error),
+        }
+    })
+}
+
+pub(super) fn verify(models: &Path) -> Result<()> {
+    let _ = engine(models)?;
+    Ok(())
+}
+
+fn starts(length: u32) -> (u32, Vec<u32>) {
+    if length <= 1024 {
+        return (length, vec![0]);
+    }
+    let count = length.div_ceil(1792).max(2);
+    // 15% overlap between neighboring tiles, independent of canvas size.
+    let tile = ((length as f64 / (count as f64 - (count - 1) as f64 * 0.15)).ceil() as u32)
+        .min(2048)
+        .min(length);
+    let starts = (0..count)
+        .map(|index| ((length - tile) as f64 * index as f64 / (count - 1) as f64).round() as u32)
+        .collect();
+    (tile, starts)
+}
+
+fn inference_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4)))
+            .build()
+            .expect("OCR inference pool")
+    })
+}
+
+pub(super) fn page(
+    models: &Path,
+    rgb: &RgbImage,
+    native: &[PdfTextToken],
+) -> Result<Vec<Detection>> {
+    let _timing = timing::stage("paddle_native_tiles");
+    let engine = engine(models)?;
+    timing::device(engine.device);
+    let mut masked;
+    let raster = if native.is_empty() {
+        rgb
+    } else {
+        masked = rgb.clone();
+        let background = processing::dominant(rgb);
+        for token in native {
+            if !token.rect.valid() {
+                continue;
+            }
+            let (x0, y0, x1, y1) = token.rect.to_pixel_rect(rgb.width(), rgb.height());
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    masked.put_pixel(x, y, image::Rgb(background));
+                }
+            }
+        }
+        &masked
+    };
+    let (tw, xs) = starts(rgb.width());
+    let (th, ys) = starts(rgb.height());
+    let tiles: Vec<_> = ys
+        .iter()
+        .flat_map(|y| xs.iter().map(move |x| (*x, *y)))
+        .collect();
+    let results: Vec<Result<Vec<Detection>>> = inference_pool().install(|| {
+        tiles
+            .par_iter()
+            .enumerate()
+            .map(|(index, &(x, y))| {
+                let tile = image::imageops::crop_imm(raster, x, y, tw, th).to_image();
+                let predictions = engine.pages[index % engine.pages.len()]
+                    .predict(vec![tile])
+                    .context("Falha na inferência PaddleOCR")?;
+                let mut detections = Vec::new();
+                for region in predictions
+                    .into_iter()
+                    .flat_map(|prediction| prediction.text_regions)
+                {
+                    let Some(raw) = region
+                        .text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let text = numeric::normalize_ocr_text(raw);
+                    let rect = BoxN {
+                        x: (x as f32 + region.bounding_box.x_min()) / rgb.width() as f32,
+                        y: (y as f32 + region.bounding_box.y_min()) / rgb.height() as f32,
+                        w: (region.bounding_box.x_max() - region.bounding_box.x_min())
+                            / rgb.width() as f32,
+                        h: (region.bounding_box.y_max() - region.bounding_box.y_min())
+                            / rgb.height() as f32,
+                    };
+                    if !rect.valid() {
+                        continue;
+                    }
+                    // Overlap supplies the complete reading from its neighboring tile.
+                    if (x > 0 && region.bounding_box.x_min() <= 2.)
+                        || (y > 0 && region.bounding_box.y_min() <= 2.)
+                        || (x + tw < rgb.width() && region.bounding_box.x_max() >= tw as f32 - 2.)
+                        || (y + th < rgb.height() && region.bounding_box.y_max() >= th as f32 - 2.)
+                    {
+                        continue;
+                    }
+                    let char_boxes = if text != raw {
+                        vec![]
+                    } else {
+                        region
+                            .word_boxes
+                            .as_ref()
+                            .map(|boxes| {
+                                boxes
+                                    .iter()
+                                    .filter_map(|b| {
+                                        let r = BoxN {
+                                            x: (x as f32 + b.x_min()) / rgb.width() as f32,
+                                            y: (y as f32 + b.y_min()) / rgb.height() as f32,
+                                            w: (b.x_max() - b.x_min()) / rgb.width() as f32,
+                                            h: (b.y_max() - b.y_min()) / rgb.height() as f32,
+                                        };
+                                        r.valid().then_some(r)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    detections.push(Detection {
+                        text,
+                        rect,
+                        char_boxes,
+                        confidence: region.confidence.unwrap_or(0.).clamp(0., 1.),
+                        engine: Engine::Paddle,
+                    });
+                }
+                Ok(detections)
+            })
+            .collect()
+    });
+    let mut output: Vec<Detection> = Vec::new();
+    for result in results {
+        for detection in result? {
+            if let Some(previous) = output
+                .iter_mut()
+                .find(|r| r.rect.iou(detection.rect) > 0.45 && r.text == detection.text)
+            {
+                if detection.confidence > previous.confidence {
+                    *previous = detection;
+                }
+            } else {
+                output.push(detection);
+            }
+        }
+    }
+    Ok(output)
+}
+
+pub(super) fn lines(models: &Path, rgb: &RgbImage, rectangles: &[BoxN]) -> Result<Vec<Detection>> {
+    let _timing = timing::stage("paddle_rec_only_batch");
+    if rectangles.is_empty() {
+        return Ok(vec![]);
+    }
+    let engine = engine(models)?;
+    timing::device(engine.device);
+    let mut crops = Vec::new();
+    let mut locations = Vec::new();
+    for rect in rectangles.iter().filter(|r| r.valid()) {
+        let (x0, y0, x1, y1) = rect.to_pixel_rect(rgb.width(), rgb.height());
+        crops.push(image::imageops::crop_imm(rgb, x0, y0, x1 - x0, y1 - y0).to_image());
+        locations.push(BoxN {
+            x: x0 as f32 / rgb.width() as f32,
+            y: y0 as f32 / rgb.height() as f32,
+            w: (x1 - x0) as f32 / rgb.width() as f32,
+            h: (y1 - y0) as f32 / rgb.height() as f32,
+        });
+    }
+    let readings = engine
+        .lines
+        .read_lines(
+            &crops,
+            RecognitionPreprocessing::Standard,
+            CtcDecoding::FrameSpans,
+            4,
+        )
+        .context("Falha no lote de reconhecimento de linhas")?;
+    let mut output = Vec::new();
+    for (reading, location) in readings.into_iter().zip(locations) {
+        let text = numeric::normalize_ocr_text(reading.text.trim());
+        if text.is_empty() {
+            continue;
+        }
+        let char_boxes: Vec<_> = if text != reading.text.trim() {
+            vec![]
+        } else {
+            reading
+                .frames
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|frame| {
+                    let box_ = BoxN {
+                        x: location.x + frame.left as f32 * location.w,
+                        y: location.y,
+                        w: (frame.right - frame.left) as f32 * location.w,
+                        h: location.h,
+                    };
+                    box_.valid().then_some(box_)
+                })
+                .collect()
+        };
+        let rect = union_boxes(&char_boxes).unwrap_or(location);
+        output.push(Detection {
+            text,
+            rect,
+            char_boxes,
+            confidence: (reading.confidence as f32).clamp(0., 1.),
+            engine: Engine::LineRecognition,
+        });
+    }
+    Ok(output)
+}
+
+pub(super) fn confirmations(
+    models: &Path,
+    rgb: &RgbImage,
+    detections: &[Detection],
+    pills: &[(usize, usize, usize, usize)],
+) -> Result<Vec<Detection>> {
+    let mut rectangles = Vec::new();
+    for detection in detections {
+        if detection.engine != Engine::PdfNative
+            && numeric::parse_numeric_reading(&detection.text).is_some()
+            && detection.confidence >= 0.6
+        {
+            let pad_x = detection.rect.h * 0.15 * rgb.height() as f32 / rgb.width() as f32;
+            let pad_y = detection.rect.h * 0.15;
+            let rect = BoxN {
+                x: (detection.rect.x - pad_x).max(0.),
+                y: (detection.rect.y - pad_y).max(0.),
+                w: (detection.rect.w + 2. * pad_x).min(1. - (detection.rect.x - pad_x).max(0.)),
+                h: (detection.rect.h + 2. * pad_y).min(1. - (detection.rect.y - pad_y).max(0.)),
+            };
+            if !rectangles.iter().any(|r: &BoxN| r.iou(rect) > 0.6) {
+                rectangles.push(rect);
+            }
+        }
+    }
+    for &(x0, y0, x1, y1) in pills {
+        let rect = BoxN {
+            x: (x0 + 2) as f32 / rgb.width() as f32,
+            y: (y0 + 2) as f32 / rgb.height() as f32,
+            w: x1.saturating_sub(x0 + 4) as f32 / rgb.width() as f32,
+            h: y1.saturating_sub(y0 + 4) as f32 / rgb.height() as f32,
+        };
+        if rect.valid()
+            && !detections
+                .iter()
+                .any(|d| d.engine == Engine::PdfNative && rect.contains_center(d.rect))
+            && !rectangles.iter().any(|r| rect.contains_center(*r))
+        {
+            rectangles.push(rect);
+        }
+    }
+    lines(models, rgb, &rectangles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_tiles_cover_large_canvases_without_exceeding_model_limit() {
+        for length in [64, 1024, 1973, 3590, 9000, 16000] {
+            let (tile, starts) = starts(length);
+            assert!(tile <= 2048 && starts[0] == 0 && starts.last().unwrap() + tile == length);
+            for pair in starts.windows(2) {
+                assert!(pair[0] + tile >= pair[1]);
+            }
+        }
+    }
+}

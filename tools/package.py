@@ -54,10 +54,17 @@ def main():
     manifest = json.loads((models / "manifest.json").read_text(encoding="utf-8"))
     (DEST / "models").mkdir(exist_ok=True)
     for asset in manifest["assets"]:
-        src_asset = models / asset["name"]
+        try:
+            from .asset_paths import relative_path
+        except ImportError:
+            from asset_paths import relative_path
+        relative = relative_path(asset)
+        src_asset = models / relative
         if hashlib.sha256(src_asset.read_bytes()).hexdigest() != asset["sha256"]:
             raise RuntimeError(f'Model/runtime integrity failure: {asset["name"]}')
-        shutil.copy2(src_asset, DEST / "models" / asset["name"])
+        target_asset = DEST / "models" / relative
+        target_asset.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_asset, target_asset)
     shutil.copy2(models / "manifest.json", DEST / "models" / "manifest.json")
     local_manifest = json.loads((ROOT / "runtime/asset-manifest.json").read_text(encoding="utf-8"))
     try:
@@ -81,7 +88,7 @@ def main():
     ], env=env))
     resolved = {n["id"] for n in meta["resolve"]["nodes"]}
     notices = ["# Bibliotecas Rust\n\nInventário da resolução de dependências para Windows x64.\n"]
-    notices.append("\n## Modelos OCR e Runtime\n\nPaddleOCR PP-OCRv5: Apache-2.0 (models/LICENSE-Paddle.txt). ONNX Runtime: MIT e avisos de terceiros (models/ORT-LICENSE.txt, models/ORT-ThirdPartyNotices.txt). Modelos OCRS: Robert Knight, CC-BY-SA-4.0 / Apache-2.0 (models/ocrs-model-card.md, models/LICENSE-ocrs-models.html, models/LICENSE-ocrs.txt). Hashes fixados em models/manifest.json.\n\n## Dependências Rust\n\n")
+    notices.append("\n## Modelos OCR e Runtime\n\nPaddleOCR PP-OCRv6 Medium multilíngue: Apache-2.0 (models/LICENSE-Paddle.txt). ONNX Runtime: MIT e avisos de terceiros (models/ORT-LICENSE.txt, models/ORT-ThirdPartyNotices.txt). DirectML: termos Microsoft de redistribuição para aplicações no Windows (models/directml/DirectML-LICENSE.txt), LICENSE-CODE e avisos de terceiros também incluídos. Hashes fixados em models/manifest.json.\n\n## Dependências Rust\n\n")
     for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
         if pkg["id"] not in resolved or not pkg["source"]:
             continue

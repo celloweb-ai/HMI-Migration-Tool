@@ -7,6 +7,28 @@ pub struct ParsedNumeric {
     pub is_nan: bool,
 }
 
+/// Unicode compatibility forms denote the same unit; this never changes numeric text.
+pub fn normalize_ocr_text(text: &str) -> String {
+    text.replace('℃', "°C")
+        .replace('℉', "°F")
+        .replace("°°", "°")
+}
+
+#[cfg(test)]
+#[test]
+fn unicode_units_preserve_numeric_characters_and_portuguese_labels() {
+    for (input, expected) in [
+        ("28.5 °℃", "28.5 °C"),
+        ("-0,25 ℉", "-0,25 °F"),
+        (
+            "PRESSÃO · VÁLVULA · SEPARAÇÃO",
+            "PRESSÃO · VÁLVULA · SEPARAÇÃO",
+        ),
+    ] {
+        assert_eq!(normalize_ocr_text(input), expected);
+    }
+}
+
 const KNOWN_UNITS: &[&str] = &[
     "%",
     "pct",

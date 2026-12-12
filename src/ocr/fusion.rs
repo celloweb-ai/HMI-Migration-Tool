@@ -1,0 +1,470 @@
+use super::*;
+
+fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
+    let (w_u32, h_u32) = rgb.dimensions();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
+    if w < 16 || h < 16 || !rect.valid() {
+        return false;
+    }
+    let (rx0, ry0, rx1, ry1) = rect.to_pixel_rect(w_u32, h_u32);
+    let (rx0, ry0, rx1, ry1) = (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize);
+    let bh = (ry1 - ry0).max(4);
+    let cy = (ry0 + ry1) / 2;
+    let pad_y = (bh * 2).clamp(8, 32);
+    let y_top = cy.saturating_sub(pad_y);
+    let y_bot = (cy + pad_y).min(h);
+    let span_x0 = rx0.saturating_sub(4);
+    let span_x1 = (rx1 + 4).min(w);
+    if span_x1 <= span_x0 + 4 {
+        return false;
+    }
+
+    let px_lum =
+        |x: usize, y: usize| -> u8 { processing::luma(rgb.get_pixel(x as u32, y as u32).0) };
+    let req_cols = ((span_x1 - span_x0) * 75) / 100;
+    let has_top_border = (y_top..ry0.max(y_top + 1))
+        .any(|y| (span_x0..span_x1).filter(|&x| px_lum(x, y) <= 95).count() >= req_cols);
+    let has_bot_border = (ry1.min(y_bot)..y_bot)
+        .any(|y| (span_x0..span_x1).filter(|&x| px_lum(x, y) <= 95).count() >= req_cols);
+    // Also check cell interior background just beside text is darker status fill (~90..175) or bright box
+    let mut bg_lums = Vec::new();
+    for y in ry0..ry1 {
+        for x in [rx0.saturating_sub(4), (rx1 + 3).min(w - 1)] {
+            let l = px_lum(x, y);
+            if l >= 75 {
+                bg_lums.push(l);
+            }
+        }
+    }
+    let dark_status_fill = if !bg_lums.is_empty() {
+        bg_lums.sort_unstable();
+        bg_lums[bg_lums.len() / 2] <= 165
+    } else {
+        false
+    };
+    (has_top_border && has_bot_border) || dark_status_fill
+}
+
+pub(super) fn fuse_detections_with_verifier(
+    detections: Vec<Detection>,
+    rgb: &RgbImage,
+    value_pills: &[(usize, usize, usize, usize)],
+) -> Vec<Region> {
+    let mut expanded = Vec::new();
+    for det in &detections {
+        expanded.extend(expand_detection(det, rgb));
+    }
+
+    // Native text precedes full-page detection and cropped line confirmation.
+    let rank = |e: Engine| match e {
+        Engine::PdfNative => 0u8,
+        Engine::Paddle => 1,
+        Engine::LineRecognition => 2,
+    };
+    expanded.sort_by(|a, b| {
+        rank(a.engine).cmp(&rank(b.engine)).then_with(|| {
+            b.region
+                .confidence
+                .unwrap_or(0.)
+                .total_cmp(&a.region.confidence.unwrap_or(0.))
+        })
+    });
+
+    let has_primary = expanded
+        .iter()
+        .any(|d| matches!(d.engine, Engine::PdfNative | Engine::Paddle));
+    let mut used = vec![false; expanded.len()];
+    let mut fused: Vec<(Region, bool)> = Vec::new();
+
+    for i in 0..expanded.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let primary = &expanded[i];
+        let mut reg = primary.region.clone();
+        // PDF character geometry is direct source evidence, without an ML recognition guess.
+        reg.engines_agreed |= primary.engine == Engine::PdfNative && reg.numeric_only;
+        let mut from_unit_split = primary.from_unit_split;
+
+        // When primary (Paddle / native PDF) detections exist, drop full-page secondary noise words
+        // (giant line/pipe hallucinations like "Sr"/"COO", labels, or misreads overlapping primary boxes).
+        if has_primary && matches!(primary.engine, Engine::LineRecognition) {
+            let too_big_or_label =
+                reg.kind == Kind::Label || reg.rect.w > 0.14 || reg.rect.h > 0.04;
+            let overlaps_primary = fused.iter().any(|(fr, _)| overlaps(fr.rect, reg.rect));
+            if too_big_or_label || overlaps_primary {
+                continue;
+            }
+        }
+
+        if reg.kind == Kind::Value && reg.numeric_only {
+            if let Some(p_i) = primary.parsed.as_ref() {
+                for j in (i + 1)..expanded.len() {
+                    if used[j] {
+                        continue;
+                    }
+                    let other = &expanded[j];
+                    if !overlaps(reg.rect, other.region.rect)
+                        && !primary
+                            .parent_rect
+                            .is_some_and(|parent| overlaps(parent, other.region.rect))
+                    {
+                        continue;
+                    }
+                    if other.region.kind == Kind::Value && other.region.numeric_only {
+                        if let Some(p_j) = other.parsed.as_ref() {
+                            let independent_evidence = primary.engine != other.engine;
+                            if numeric::numbers_agree(p_i, p_j)
+                                && patch_token_agrees(p_i, &other.region.text, false)
+                            {
+                                used[j] = true;
+                                from_unit_split |= other.from_unit_split;
+                                if independent_evidence {
+                                    reg.engines_agreed = true;
+                                    reg.confidence = Some(
+                                        reg.confidence
+                                            .unwrap_or(0.8)
+                                            .max(other.region.confidence.unwrap_or(0.8)),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Deduplicate identical/overlapping non-numeric text across engines.
+            for j in (i + 1)..expanded.len() {
+                if used[j] {
+                    continue;
+                }
+                let other = &expanded[j];
+                if overlaps(reg.rect, other.region.rect)
+                    && other.region.kind == reg.kind
+                    && other.region.text.eq_ignore_ascii_case(&reg.text)
+                {
+                    used[j] = true;
+                    reg.engines_agreed |= primary.engine != other.engine;
+                }
+            }
+        }
+
+        fused.push((reg, from_unit_split));
+    }
+
+    let mut regions: Vec<Region> = fused.iter().map(|(r, _)| r.clone()).collect();
+    merge_split_tags(&mut regions);
+
+    // Apply contextual qualification & dual-engine consensus gating for automatic removal.
+    let snapshot = regions.clone();
+    for reg in &mut regions {
+        if reg.kind == Kind::Status {
+            let cy = reg.rect.y + reg.rect.h * 0.5;
+            let rx0 = reg.rect.x;
+            let rx1 = reg.rect.x + reg.rect.w;
+            let trimmed = numeric::normalize_minus(reg.text.trim());
+            let trimmed = trimmed.trim();
+            let norm_up = trimmed.trim_end_matches(':').to_ascii_uppercase();
+            let long_state = norm_up == "SIM" || trimmed.len() >= 5;
+            let is_timer = numeric::is_dynamic_timer_text(&reg.text);
+            let inline_prose = !is_timer
+                && snapshot.iter().any(|other| {
+                    other.rect != reg.rect
+                        && other.kind == Kind::Label
+                        && !numeric::is_scada_mode_badge(other.text.trim())
+                        && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
+                            <= reg.rect.h.max(other.rect.h) * 0.65
+                        && ((other.rect.x + other.rect.w <= rx0
+                            && rx0 - (other.rect.x + other.rect.w) <= reg.rect.h * 1.1)
+                            || (other.rect.x >= rx1 && other.rect.x - rx1 <= reg.rect.h * 1.1))
+                });
+            let in_cell = is_inside_status_cell(rgb, reg.rect);
+            let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
+            reg.remove = conf_ok
+                && !inline_prose
+                && (long_state || is_timer || in_cell || reg.engines_agreed);
+            continue;
+        }
+        if reg.kind != Kind::Value || !reg.numeric_only {
+            reg.remove = false;
+            continue;
+        }
+        let cy = reg.rect.y + reg.rect.h * 0.5;
+        let rx0 = reg.rect.x;
+        let rx1 = reg.rect.x + reg.rect.w;
+
+        let preceded_by_nav_or_header = snapshot.iter().any(|other| {
+            other.kind == Kind::Label
+                && is_header_or_nav_keyword(&other.text)
+                && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
+                    <= reg.rect.h.max(other.rect.h) * 1.1
+                && other.rect.x + other.rect.w <= rx0 + 0.015
+                && rx0 - (other.rect.x + other.rect.w) <= 0.14
+        });
+
+        let is_nan_value =
+            numeric::parse_numeric_reading(&reg.text).is_some_and(|parsed| parsed.is_nan);
+        let short_integer =
+            !is_nan_value && !reg.text.contains(['.', ',', 'e', 'E']) && reg.text.len() <= 3;
+        let adjacent_to_pagination_arrow = short_integer
+            && snapshot.iter().any(|other| {
+                let t = other.text.trim();
+                (t.contains('<') || t.contains('>'))
+                    && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
+                        <= reg.rect.h.max(other.rect.h) * 1.1
+                    && ((other.rect.x + other.rect.w <= rx0 + 0.015
+                        && rx0 - (other.rect.x + other.rect.w) <= 0.08)
+                        || (other.rect.x >= rx1 - 0.015 && other.rect.x - rx1 <= 0.08))
+            });
+
+        let near_unit = fused
+            .iter()
+            .any(|(fr, split)| *split && overlaps(fr.rect, reg.rect))
+            || snapshot.iter().any(|other| {
+                other.kind == Kind::Unit
+                    && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
+                        <= reg.rect.h.max(other.rect.h) * 1.2
+                    && other.rect.x >= rx1 - 0.01
+                    && other.rect.x - rx1 <= 0.14
+            });
+
+        let near_tag = snapshot.iter().any(|other| {
+            if other.kind != Kind::Tag || other.text.len() > 16 {
+                return false;
+            }
+            let ocy = other.rect.y + other.rect.h * 0.5;
+            let dy = (ocy - cy).abs();
+            let dx = if other.rect.x + other.rect.w <= rx0 {
+                rx0 - (other.rect.x + other.rect.w)
+            } else if other.rect.x >= rx1 {
+                other.rect.x - rx1
+            } else {
+                0.0
+            };
+            let max_h = reg.rect.h.max(other.rect.h);
+            (dx <= 0.09 && dy <= max_h * 5.2) || (dy <= max_h * 2.5 && dx <= 0.30)
+        });
+
+        let is_decimal_scada = (reg.text.contains('.') || reg.text.contains(','))
+            && reg.rect.y >= 0.08
+            && snapshot.iter().any(|other| {
+                matches!(other.kind, Kind::Tag | Kind::Unit | Kind::Value)
+                    && other.rect != reg.rect
+                    && ((other.rect.x + other.rect.w * 0.5) - (rx0 + reg.rect.w * 0.5)).abs()
+                        <= 0.18
+                    && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
+                        <= reg.rect.h.max(other.rect.h) * 6.5
+            });
+        let near_indicator_cue = is_nan_value
+            || is_decimal_scada
+            || snapshot.iter().any(|other| {
+                let up = other.text.trim().to_uppercase();
+                let has_table_kw = up.split_whitespace().any(|w| {
+                    matches!(
+                        w,
+                        "CUM"
+                            | "DAY"
+                            | "PV"
+                            | "SV"
+                            | "SP"
+                            | "OP"
+                            | "MV"
+                            | "FO"
+                            | "FC"
+                            | "TIME"
+                            | "REMAINING"
+                            | "COUNT"
+                            | "TOTAL"
+                            | "FLUSH"
+                            | "FLUSHES"
+                            | "HOURS"
+                            | "HRS"
+                            | "RUN"
+                            | "CIP"
+                            | "RECOVERY"
+                            | "TIMER"
+                            | "TRIGGER"
+                            | "LIMIT"
+                            | "RATE"
+                            | "DURATION"
+                            | "CYCLE"
+                            | "MOS"
+                    )
+                });
+                let is_cue = has_table_kw
+                    || (other.kind == Kind::Value && other.numeric_only && other.rect != reg.rect);
+                if !is_cue {
+                    return false;
+                }
+                let ocy = other.rect.y + other.rect.h * 0.5;
+                let dy = (ocy - cy).abs();
+                let dx = if other.rect.x + other.rect.w <= rx0 {
+                    rx0 - (other.rect.x + other.rect.w)
+                } else if other.rect.x >= rx1 {
+                    other.rect.x - rx1
+                } else {
+                    0.0
+                };
+                let max_h = reg.rect.h.max(other.rect.h);
+                (dx <= 0.10 && dy <= max_h * 3.5)
+                    || (has_table_kw && dx <= 0.45 && dy <= max_h * 2.2)
+            });
+
+        let in_top_chrome = reg.rect.y < 0.055 && short_integer;
+        // A valve/level-gauge stroke can look like "1" or "4" to both engines. A nearby tag
+        // alone is not evidence of a numeric readout. Require its actual row or value chamber.
+        let numeric_row = snapshot.iter().any(|other| {
+            let dy = ((other.rect.y + other.rect.h * 0.5) - cy).abs();
+            let h = reg.rect.h.max(other.rect.h);
+            let gap = other.rect.x - rx1;
+            (other.kind == Kind::Unit && dy <= h * 0.65 && (-0.003..=0.08).contains(&gap))
+                || (matches!(
+                    other.text.trim().to_uppercase().as_str(),
+                    "PV" | "OP" | "SP" | "SV" | "MV"
+                ) && dy <= h * 0.75
+                    && rx0 >= other.rect.x + other.rect.w
+                    && rx0 - (other.rect.x + other.rect.w) <= 0.12)
+        });
+        let center_x = (reg.rect.x + reg.rect.w * 0.5) * rgb.width() as f32;
+        let center_y = cy * rgb.height() as f32;
+        let in_value_pill = value_pills.iter().any(|&(x0, y0, x1, y1)| {
+            center_x > x0 as f32
+                && center_x < x1 as f32
+                && center_y > y0 as f32
+                && center_y < y1 as f32
+                && (y1 - y0) as f32 <= reg.rect.h * rgb.height() as f32 * 3.0
+        });
+        let anchor = snapshot
+            .iter()
+            .filter(|other| other.kind == Kind::Tag && other.confidence.unwrap_or(0.) >= 0.85)
+            .filter_map(|other| {
+                let dx = (other.rect.x + other.rect.w * 0.5 - center_x / rgb.width() as f32).abs();
+                let dy = (other.rect.y + other.rect.h * 0.5 - cy).abs();
+                (dx <= 0.16 && dy <= 0.14).then_some((dx * dx + dy * dy, other.rect.h))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        // A whole valve body "recognized" as a single 0/4 must not become a removal mask.
+        // Real readouts with unusually large fonts remain available for explicit review.
+        let oversized_integer = short_integer && anchor.is_some_and(|(_, h)| reg.rect.h > h * 2.2);
+        let context_qualified = !in_top_chrome
+            && !preceded_by_nav_or_header
+            && !adjacent_to_pagination_arrow
+            && (near_unit || near_tag || near_indicator_cue)
+            && (!short_integer || numeric_row || in_value_pill)
+            && !oversized_integer;
+        // Cropped recognition has already run once as a batch before fusion.
+        let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
+        reg.remove = reg.numeric_only && reg.engines_agreed && context_qualified && conf_ok;
+    }
+
+    // Promote faceplate-adjacent mode/limit/interlock flags (`B`, `L`, `H`, `LL`, `HH`, `M`, `M*`,
+    // `SI`, `MOS`, `MSUO`) for removal, skipping letters inside red interlock squares and trimming
+    // merged `Tag + MOS` boxes so protected tags never shield trailing `MOS` badges.
+    let (img_w, img_h) = rgb.dimensions();
+    let inside_red_badge = |rect: BoxN| -> bool {
+        if img_w < 8 || img_h < 8 || !rect.valid() {
+            return false;
+        }
+        let (x0, y0, x1, y1) = rect.to_pixel_rect(img_w, img_h);
+        let mut total = 0usize;
+        let mut red = 0usize;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                total += 1;
+                let [r, g, b] = rgb.get_pixel(px, py).0;
+                if r > 135 && g < 95 && b < 95 && r > g.saturating_add(45) {
+                    red += 1;
+                }
+            }
+        }
+        total > 0 && red * 100 >= total * 25
+    };
+    let flag_snapshot = regions.clone();
+    for reg in &mut regions {
+        if reg.kind != Kind::Label || reg.remove {
+            continue;
+        }
+        let up = reg.text.trim().to_ascii_uppercase();
+        let is_short_flag = matches!(up.as_str(), "B" | "M" | "M*" | "SI");
+        let is_override_flag = matches!(up.as_str(), "MOS" | "ASUO" | "MSUO");
+        if is_short_flag {
+            if reg.rect.w > 0.032
+                || reg.rect.h > 0.028
+                || reg.confidence.unwrap_or(0.0) < 0.55
+                || (matches!(up.as_str(), "L" | "H" | "LL" | "HH" | "M" | "B" | "SI")
+                    && inside_red_badge(reg.rect))
+            {
+                continue;
+            }
+        } else if is_override_flag {
+            if reg.rect.w > 0.042 || reg.rect.h > 0.028 || reg.confidence.unwrap_or(0.0) < 0.75 {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        let adj_faceplate = flag_snapshot.iter().any(|other| {
+            matches!(other.kind, Kind::Unit | Kind::Value | Kind::Tag)
+                && other.rect != reg.rect
+                && {
+                    let dy = ((other.rect.y + other.rect.h * 0.5)
+                        - (reg.rect.y + reg.rect.h * 0.5))
+                        .abs();
+                    let dx = if other.rect.x + other.rect.w <= reg.rect.x {
+                        reg.rect.x - (other.rect.x + other.rect.w)
+                    } else if reg.rect.x + reg.rect.w <= other.rect.x {
+                        other.rect.x - (reg.rect.x + reg.rect.w)
+                    } else {
+                        0.0
+                    };
+                    dx <= 0.075 && dy <= 0.032
+                }
+        });
+        let inside_multiword_label = flag_snapshot.iter().any(|other| {
+            other.rect != reg.rect
+                && other.text.trim().len() >= 4
+                && ((other.kind == Kind::Label)
+                    || (other.kind == Kind::Tag
+                        && !(up == "MOS"
+                            && other.text.trim().to_ascii_uppercase().ends_with("MOS"))))
+                && overlaps(reg.rect, other.rect)
+        });
+        if adj_faceplate && !inside_multiword_label {
+            reg.kind = Kind::Status;
+            reg.remove = true;
+            reg.engines_agreed = true;
+        }
+    }
+
+    let removable_mos: Vec<BoxN> = regions
+        .iter()
+        .filter(|r| r.kind == Kind::Status && r.remove && r.text.trim().eq_ignore_ascii_case("MOS"))
+        .map(|r| r.rect)
+        .collect();
+    for reg in &mut regions {
+        if reg.kind != Kind::Tag {
+            continue;
+        }
+        let trimmed = reg.text.trim_end();
+        let upper = trimmed.to_ascii_uppercase();
+        if !upper.ends_with("MOS") {
+            continue;
+        }
+        if let Some(mos) = removable_mos
+            .iter()
+            .find(|&&m| overlaps(reg.rect, m) && m.x > reg.rect.x + 0.008)
+        {
+            let new_w = (mos.x - 0.001 - reg.rect.x).max(0.004);
+            reg.rect.w = reg.rect.w.min(new_w);
+            if let Some(prefix) = trimmed.get(..trimmed.len().saturating_sub(3)) {
+                let stripped = prefix.trim_end();
+                if !stripped.is_empty() {
+                    reg.text = stripped.to_owned();
+                }
+            }
+        }
+    }
+
+    regions
+}

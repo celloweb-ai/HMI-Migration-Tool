@@ -2662,6 +2662,39 @@ fn clean_faceplate_residuals(
         return;
     }
 
+    // Geometry may locate fragments, but only a confirmed semantic removal
+    // authorizes painting. Unknown glyphs beside a readout remain untouched.
+    let allowed: Vec<BoxN> = page
+        .regions
+        .iter()
+        .filter_map(|region| {
+            if crate::safety::is_safety(region) {
+                return None;
+            }
+            let rect = if settings.remove_values && region.authorized_for_removal() {
+                region.effective_numeric_rect()
+            } else if settings.remove_dynamic_status
+                && region.remove
+                && region.kind == Kind::Status
+                && crate::safety::confirmed(region)
+            {
+                region.rect
+            } else {
+                return None;
+            };
+            rect.clipped_local(page.crop)
+        })
+        .collect();
+    if allowed.is_empty() {
+        return;
+    }
+    let authorized = |x: usize, y: usize| {
+        allowed.iter().any(|r| {
+            let (x0, y0, x1, y1) = r.to_pixel_rect(w as u32, h as u32);
+            x >= x0 as usize && x < x1 as usize && y >= y0 as usize && y < y1 as usize
+        })
+    };
+
     let canvas_dominant = dominant(img);
     if luma(canvas_dominant) >= 245 && px_sat(canvas_dominant) <= 10 {
         // Uniform white page/test fixture with no shaded SCADA canvas framing.
@@ -2929,6 +2962,7 @@ fn clean_faceplate_residuals(
                     for ly in 0..sh {
                         for lx in 0..sw {
                             if clear_mask[ly * sw + lx]
+                                && authorized(sx0 + lx, sy0 + ly)
                                 && !px_cleanup_protected(
                                     sx0 + lx,
                                     sy0 + ly,
@@ -3014,7 +3048,9 @@ fn clean_faceplate_residuals(
                             for py in by0..=by1 {
                                 for px in bx0..=bx1 {
                                     let (fgx, fgy) = (mx0 + px, my0 + py);
-                                    if !px_protected(fgx, fgy, w, h, hard_protected, soft_units) {
+                                    if authorized(fgx, fgy)
+                                        && !px_protected(fgx, fgy, w, h, hard_protected, soft_units)
+                                    {
                                         img.put_pixel(fgx as u32, fgy as u32, Rgb(faceplate_bg));
                                     }
                                 }
@@ -3180,15 +3216,17 @@ fn clean_faceplate_residuals(
                                 let ny = gy as i32 + dy;
                                 if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
                                     let (ugx, ugy) = (nx as usize, ny as usize);
-                                    if !px_cleanup_protected(
-                                        ugx,
-                                        ugy,
-                                        w,
-                                        h,
-                                        hard_protected,
-                                        soft_units,
-                                        seg,
-                                    ) {
+                                    if authorized(ugx, ugy)
+                                        && !px_cleanup_protected(
+                                            ugx,
+                                            ugy,
+                                            w,
+                                            h,
+                                            hard_protected,
+                                            soft_units,
+                                            seg,
+                                        )
+                                    {
                                         let np = img.get_pixel(ugx as u32, ugy as u32).0;
                                         if color_dist(np, bg) >= 10.0 {
                                             img.put_pixel(ugx as u32, ugy as u32, Rgb(bg));
@@ -5359,11 +5397,11 @@ mod tests {
         assert_eq!(collaborative.get_pixel(150, 55).0, [18; 3]);
         assert_eq!(collaborative.get_pixel(71, 24).0, [45; 3]);
 
-        // Stray ".." erased, embedded [M] erased, right-edge "L" erased, micro-speck erased
-        assert_eq!(img.get_pixel(97, 59).0, [221, 221, 221]);
-        assert_eq!(img.get_pixel(196, 55).0, [221, 221, 221]);
+        // Unconfirmed fragments, mode glyphs and limits must all be preserved.
+        assert_eq!(img.get_pixel(97, 59).0, [20; 3]);
+        assert_eq!(img.get_pixel(196, 55).0, [245; 3]);
         assert_eq!(img.get_pixel(220, 56).0, [20, 20, 20]);
-        assert_eq!(img.get_pixel(111, 85).0, [192, 192, 192]);
+        assert_eq!(img.get_pixel(111, 85).0, [25; 3]);
         assert_eq!(img.get_pixel(84, 55).0, [192, 192, 192]);
         assert_eq!(img.get_pixel(80, 44).0, [130, 130, 130]);
         // Protected DAY, unit MMSCFD, and dashed signal line preserved

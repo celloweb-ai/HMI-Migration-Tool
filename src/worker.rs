@@ -50,7 +50,7 @@ pub enum Message {
         region_idx: usize,
         rect: BoxN,
         source_version: Option<SourceVersion>,
-        result: ManualPatchResult,
+        result: Result<ManualPatchResult, String>,
     },
     Updated(Box<Page>),
     Progress(usize, usize, String),
@@ -389,15 +389,20 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                     let result = (|| -> anyhow::Result<_> {
                         let (original, version) =
                             load_cached_original(&source, &mut original_preview)?;
-                        let result = ocr::recognize_manual_value_patch(&original.to_rgb8(), rect);
+                        let result = ocr::recognize_manual_value_patch(&original, rect)?;
                         anyhow::ensure!(
                             source.version()? == version,
                             "O arquivo de origem mudou durante o processamento. Tente novamente."
                         );
                         Ok((result, Some(version)))
-                    })()
-                    .unwrap_or((None, None));
-                    let (result, source_version) = result;
+                    })();
+                    let (result, source_version) = match result {
+                        Ok((result, version)) => (Ok(result), version),
+                        Err(error) => (
+                            Err(format!("Falha no reconhecimento da área: {error:#}")),
+                            None,
+                        ),
+                    };
                     send(Message::ManualPatchRecognized {
                         page_id,
                         source,
@@ -409,21 +414,33 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                 }
                 Task::Analyze(pages) => {
                     let total = pages.len();
-                    for (i, mut p) in pages.into_iter().enumerate() {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        send(Message::Progress(
-                            i,
-                            total,
-                            format!("OCR original · {}", p.label),
-                        ));
-                        if let Err(e) = ocr::analyze(&mut p) {
-                            p.analyzed = false;
-                            p.warnings = vec![format!("OCR: {e:#}")];
-                            send(Message::Error(format!("{}: {e:#}", p.label)));
-                        }
-                        send(Message::Updated(Box::new(p)));
+                    use rayon::prelude::*;
+                    let completed = std::sync::atomic::AtomicUsize::new(0);
+                    let workers =
+                        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 2));
+                    match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
+                        Ok(pool) => pool.install(|| {
+                            pages.into_par_iter().for_each(|mut page| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                if let Err(error) = ocr::analyze(&mut page) {
+                                    page.analyzed = false;
+                                    page.warnings = vec![format!("OCR: {error:#}")];
+                                    send(Message::Error(format!("{}: {error:#}", page.label)));
+                                }
+                                let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                                send(Message::Progress(
+                                    count,
+                                    total,
+                                    format!("OCR original · {}", page.label),
+                                ));
+                                send(Message::Updated(Box::new(page)));
+                            })
+                        }),
+                        Err(error) => send(Message::Error(format!(
+                            "Falha ao iniciar OCR em lote: {error}"
+                        ))),
                     }
                     send(Message::Finished);
                 }
@@ -520,6 +537,10 @@ impl Scheduler {
                 self.visible = visible.into();
                 self.prefetch = prefetch.into();
             }
+            Task::Preview(..) => {
+                self.jobs.retain(|task| !matches!(task, Task::Preview(..)));
+                self.jobs.push_back(task);
+            }
             Task::SearchText(..) => {
                 self.jobs.retain(|t| !matches!(t, Task::SearchText(..)));
                 self.jobs.push_back(task);
@@ -550,6 +571,31 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latest_preview_replaces_queued_previews_without_discarding_other_work() {
+        let mut scheduler = Scheduler::default();
+        scheduler.enqueue(Task::Analyze(vec![page(1)]));
+        scheduler.enqueue(Task::Preview(
+            Box::new(page(0)),
+            heuristic_settings(),
+            1,
+            false,
+        ));
+        scheduler.enqueue(Task::Preview(
+            Box::new(page(2)),
+            heuristic_settings(),
+            2,
+            false,
+        ));
+        assert_eq!(scheduler.jobs.len(), 2);
+        assert!(
+            matches!(scheduler.next(), Some(Work::Task(task)) if matches!(*task, Task::Analyze(_)))
+        );
+        assert!(
+            matches!(scheduler.next(), Some(Work::Task(task)) if matches!(&*task, Task::Preview(page, _, 2, false) if page.id == 2))
+        );
+        assert!(scheduler.empty());
+    }
     #[test]
     fn crop_preview_shares_original_pixels_without_a_duplicate_normalized_image() {
         let original = Arc::new(DynamicImage::new_rgb8(64, 32));

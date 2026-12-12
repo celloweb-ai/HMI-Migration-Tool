@@ -145,7 +145,7 @@ pub fn run(directory: &Path) -> Result<()> {
         directory.join("self-test.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"), "passed": true,
-            "checks": ["paddle_runtime", "ocrs_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "image_only_zip", "no_overwrite", "generic_region_block", "cancel_cleanup"],
+            "checks": ["paddle_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "image_only_zip", "no_overwrite", "generic_region_block", "cancel_cleanup"],
             "exported": report.exported, "tags": report.tags
         }))?,
     )?;
