@@ -24,6 +24,20 @@ Nenhum modelo treinado em documentos de cliente é distribuído. O fluxo OCR/heu
 
 O fixture ONNX em `tests/fixtures/` é sintético, não treinado, e serve apenas para validar o contrato de inferência. Não é um modelo de segmentação para uso em produção.
 
+## Portátil no Windows — uso interno
+
+Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
+
+```powershell
+Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.0.0_Windows_x64_Portatil.zip'
+```
+
+Extraia todo o pacote, execute **`Desbloquear.cmd`** por duplo clique e depois abra `HMI_Migration_Tool.exe`. O script remove a marca de download dos arquivos da própria pasta e subpastas, informa falhas e retorna código diferente de zero se algum arquivo não puder ser processado. Se o Actions entregar um ZIP externo contendo o `Portatil.zip`, desbloqueie cada ZIP antes da respectiva extração.
+
+O MOTW (`Zone.Identifier`) é aplicado no computador de destino durante o download; removê-lo no runner não evita a marca no próximo download. `Unblock-File` remove esse fluxo, conforme a [documentação da Microsoft](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/unblock-file?view=powershell-5.1). O wrapper usa `ExecutionPolicy Bypass` somente no processo iniciado, sem alterar políticas globais, registro ou GPO.
+
+Também é possível obter o artefato por [`gh run download`](https://cli.github.com/manual/gh_run_download), ou distribuir o pacote por compartilhamento interno ou Intune conforme a política da organização. Veja o [guia do portátil](LEIA-ME.md#desbloqueio-do-pacote-no-windows) para o procedimento completo. O desbloqueio não assina o executável nem substitui regras de segurança corporativas.
+
 ## Desenvolvimento
 
 Use Windows 10/11 x64, Rust 1.99.1 e Python 3.11+. Provisione assets com `python tools/fetch_assets.py`, valide com `tools/build.ps1` e gere a distribuição com `python tools/package.py`. Regenerar imagens sintéticas exige Pillow. O pacote portátil inclui runtimes, modelos públicos, licenças e relatório de autoteste, funcionando sem download durante o uso.
