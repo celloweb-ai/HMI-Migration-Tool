@@ -49,6 +49,29 @@ jobs:
           $appVersion = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
           $result = Get-Content "release/HMI_Migration_Tool_${appVersion}_Windows_x64/self-test.json" -Raw | ConvertFrom-Json
           if (-not $result.passed -or $result.app -cne 'HMI Migration Tool' -or $result.version -ne $appVersion) { throw 'Invalid acceptance report' }
+      - name: Verify portable unblock helpers
+        shell: pwsh
+        run: |
+          $packages = @(Get-ChildItem -LiteralPath release -Directory -Filter 'HMI_Migration_Tool_*_Windows_x64')
+          if ($packages.Count -eq 0) { throw 'Nenhuma pasta do pacote portátil foi encontrada.' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($packageDirectory in $packages) {
+            foreach ($filename in @('Desbloquear.ps1', 'Desbloquear.cmd')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $packageDirectory.FullName $filename) -PathType Leaf)) {
+                throw "Script ausente no pacote: $filename"
+              }
+            }
+            $zipPath = Join-Path $packageDirectory.Parent.FullName ($packageDirectory.Name + '_Portatil.zip')
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+            try {
+              foreach ($filename in @('Desbloquear.ps1', 'Desbloquear.cmd')) {
+                if ($null -eq $archive.GetEntry($packageDirectory.Name + '/' + $filename)) {
+                  throw "Script ausente na raiz do pacote dentro do ZIP: $filename"
+                }
+              }
+            }
+            finally { $archive.Dispose() }
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: HMI-Migration-Tool-Windows-x64
