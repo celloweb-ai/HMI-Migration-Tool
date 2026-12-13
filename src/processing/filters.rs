@@ -119,20 +119,6 @@ pub fn apply_post_filters_proxy(
     }
 }
 
-#[cfg(test)]
-pub fn enhance_detail(image: &mut RgbImage, amount: u8) {
-    if amount == 0 {
-        return;
-    }
-    let s = Settings {
-        sharpness: true,
-        detail: amount,
-        unsharp_radius: 0.9,
-        ..Settings::default()
-    };
-    apply_unsharp_mask(image, &s, false);
-}
-
 pub fn fit_with_report(
     img: &RgbImage,
     size: (u32, u32),

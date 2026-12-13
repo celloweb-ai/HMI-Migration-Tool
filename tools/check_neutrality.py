@@ -9,7 +9,7 @@ import argparse,hashlib,re,subprocess
 
 POLICY = set(['0f9c6877b9e900ca618d7c2bf5a4218bd6a7e9fe40496bfea19e0f38245fff0c', '17a1a4904c21879533962cbe61defc3b3f12345c392370a93a4f5b434485fc6f', '312b90b2c3dab798cb6146e6e681c42d3cc371d576e05b431c9cdd91b86d215d', '47fc94080d2666129fc13e04f872ef56c15e5f2956c8f35fdf7538e087688f2e', '4d133a053056afbae0fddc4ae1e7c8372580ca4d422f37730438a78b0f658a34', '527ada4af7df122634c6f416bea51b838096b85b96b4e55690fdfd47f2a928da', '66ab49c3bfc68de3f542da80a6173070d68eaac50b9d0517c939b60966f2650b', '6919ef3b7ee715652c1b08c8586bba352a649dd0466124e40dc785e028060e2e', '7354a0024740d89096dc6137ff3bb47df328ab8ea22f20e88c059d387e58aeae', '991bc95611e8318c8d0773e9ca11805bbf43e768b5a540ba1ed3b70979e28ef4', 'aba4479681439afddecbb3616a67551e9982aeaf5d29fa0c3b1956ed2d0c8b93', 'c5cbed480aa2f1a4b3549f65459ca3b3405d440e6ea99e835a49cc3ca027c948', 'd37710b59ebb63df34318debabdc546337e329f381eef683b39ea0ee8ed08290', 'e224e66fb84c63ed3295f06f9e1075e2b3967d54de1b2de2010cfdb54a03a891'])
 EXACT_CASE_POLICY = set(['6298475a1f3b5a7070b60179919d51215b18fdb0306e2012ed0edd3c6e992bb3'])
-TEXT_EXTENSIONS = {'.rs','.py','.md','.json','.toml','.lock','.txt','.yml','.yaml','.csv','.cmd','.ps1','.gitignore','.gitattributes','.svg'}
+TEXT_EXTENSIONS = {'.rs','.py','.md','.json','.pivision','.toml','.lock','.txt','.yml','.yaml','.csv','.cmd','.ps1','.gitignore','.gitattributes','.svg'}
 
 def blocked_text(text):
     words = re.findall(r'[A-Za-z0-9]+', text)

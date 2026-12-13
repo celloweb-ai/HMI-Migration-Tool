@@ -51,10 +51,10 @@ pub(super) fn runtime_dir(models: &Path) -> PathBuf {
 }
 pub(super) fn fingerprint_files(models: &Path) -> Vec<&'static str> {
     let mut files = super::paddle::ASSETS.to_vec();
+    // The CPU runtime is also a possible fallback on accelerated machines.
+    files.push("onnxruntime.dll");
     if accelerator(models).is_some() {
         files.extend(["directml/onnxruntime.dll", "directml/DirectML.dll"]);
-    } else {
-        files.push("onnxruntime.dll");
     }
     files
 }

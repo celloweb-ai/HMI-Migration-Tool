@@ -739,7 +739,7 @@ impl App {
                                     numeric_only: false,
                                     number_bbox: None,
                                     confidence: None,
-                                    engines_agreed: false,
+                                    independently_confirmed: false,
                                     text: if kind == Kind::Tag {
                                         "TAG-000".into()
                                     } else if kind == Kind::Status {

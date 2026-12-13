@@ -58,15 +58,12 @@ pub struct Snapshot {
     canvas: [u8; 3],
 }
 
-pub fn capture(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Snapshot> {
+pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
     let (w, h) = image.dimensions();
     let canvas = crate::processing::dominant(image);
     page.regions
         .iter()
-        .filter(|r| {
-            is_safety(r)
-                || (settings.preserve_static_labels && matches!(r.kind, Kind::Label | Kind::Tag))
-        })
+        .filter(|r| is_safety(r))
         .filter_map(|r| {
             let rect = r.rect.clipped_local(page.crop)?;
             let (x0, y0, x1, y1) = rect.to_pixel_rect(w, h);
@@ -163,7 +160,7 @@ pub fn restore_static(image: &mut RgbImage, snapshots: &[Snapshot]) {
 
 /// Inventory records use the same captured pixels and policy as the final restoration pass.
 pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<SafetyRecord> {
-    capture(image, page, settings)
+    capture(image, page)
         .into_iter()
         .filter(|s| is_safety(&s.region))
         .map(|snapshot| {
@@ -228,10 +225,10 @@ mod tests {
             numeric_only: false,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: false,
+            independently_confirmed: false,
         });
         let mut settings = Settings::default();
-        let snapshots = capture(&original, &page, &settings);
+        let snapshots = capture(&original, &page);
         let mut cleaned = RgbImage::from_pixel(100, 80, Rgb([30; 3]));
         let records = restore(&mut cleaned, &snapshots, &settings);
         assert_eq!(cleaned.get_pixel(25, 25), original.get_pixel(25, 25));
@@ -276,7 +273,7 @@ mod tests {
             numeric_only: false,
             number_bbox: None,
             confidence: Some(0.95),
-            engines_agreed: false,
+            independently_confirmed: false,
         };
         let mut settings = Settings::default();
         assert!(!removable(&region, &settings));

@@ -1,5 +1,24 @@
 use super::*;
 
+fn export_button(
+    ui: &mut egui::Ui,
+    busy: bool,
+    selected: usize,
+    unconfirmed: usize,
+) -> egui::Response {
+    ui.add_enabled(
+        !busy && selected > 0 && unconfirmed == 0,
+        egui::Button::new(
+            RichText::new(tr(format!("Exportar {} telas em um ZIP  →", selected)))
+                .color(ui_kit::contrast_text(palette().accent))
+                .strong()
+                .size(18.),
+        )
+        .fill(palette().accent)
+        .min_size(Vec2::new(270., 50.)),
+    )
+}
+
 impl App {
     pub(super) fn export_screen(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Pronto para o PI Vision"));
@@ -181,14 +200,14 @@ impl App {
                 ui.add_space(4.);
                 if self.settings.output_format.jpeg() {
                     ui.label(
-                        RichText::new("displays/page_0001_TITULO_DA_TELA.jpg")
+                        RichText::new("displays/page_0001_SCREEN_TITLE.jpg")
                             .monospace()
                             .small(),
                     );
                 }
                 if self.settings.output_format.png() {
                     ui.label(
-                        RichText::new("displays/page_0001_TITULO_DA_TELA.png")
+                        RichText::new("displays/page_0001_SCREEN_TITLE.png")
                             .monospace()
                             .small(),
                     );
@@ -203,7 +222,7 @@ impl App {
                 );
                 ui.label(
                     RichText::new(tr(
-                        "O tamanho é validado. Telas que ultrapassarem o limite ou falharem serão listadas nos avisos.",
+                        "Telas que falharem serão listadas nos avisos. Confira o resultado da exportação.",
                     ))
                     .small()
                     .color(palette().muted),
@@ -232,20 +251,7 @@ impl App {
                 );
             });
         ui.add_space(16.);
-        if ui
-            .add_enabled(
-                !self.busy && n > 0 && blocked_pages.is_empty(),
-                egui::Button::new(
-                    RichText::new(tr(format!("Exportar {} telas em um ZIP  →", n)))
-                        .color(Color32::WHITE)
-                        .strong()
-                        .size(18.),
-                )
-                .fill(TEAL)
-                .min_size(Vec2::new(270., 50.)),
-            )
-            .clicked()
-        {
+        if export_button(ui, self.busy, n, blocked_pages.len()).clicked() {
             self.choose_export();
         }
     }
@@ -410,5 +416,27 @@ impl App {
                 self.save();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn export_control_stays_disabled_for_busy_empty_or_unconfirmed_selections() {
+        let context = egui::Context::default();
+        for (busy, selected, unconfirmed, enabled) in [
+            (true, 1, 0, false),
+            (false, 0, 0, false),
+            (false, 1, 1, false),
+            (false, 2, 0, true),
+        ] {
+            let _ = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    let button = export_button(ui, busy, selected, unconfirmed);
+                    assert_eq!(button.enabled(), enabled);
+                });
+            });
+        }
     }
 }

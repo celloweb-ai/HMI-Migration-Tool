@@ -111,10 +111,15 @@ pub fn with_document<T>(
     })
 }
 
-fn open_docx_archive(path: &Path) -> Result<zip::ZipArchive<File>> {
+fn enforce_source_size(path: &Path) -> Result<()> {
     if path.metadata()?.len() > 512 * 1024 * 1024 {
         bail!("Arquivo excede 512 MiB");
     }
+    Ok(())
+}
+
+fn open_docx_archive(path: &Path) -> Result<zip::ZipArchive<File>> {
+    enforce_source_size(path)?;
     let ar = zip::ZipArchive::new(File::open(path)?)?;
     if ar.len() > 20000 {
         bail!("DOCX contém mais de 20.000 membros");
@@ -211,9 +216,7 @@ fn normalize_docx_media_target(target: &str) -> Option<String> {
 pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
     let absolute = path.canonicalize()?;
     let path = absolute.as_path();
-    if path.metadata()?.len() > 512 * 1024 * 1024 {
-        bail!("Arquivo excede 512 MiB");
-    }
+    enforce_source_size(path)?;
     let ext = path
         .extension()
         .unwrap_or_default()

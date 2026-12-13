@@ -1,5 +1,21 @@
 use super::*;
 
+/// Command-line diagnostics are isolated from document and editing state.
+pub(super) struct Diagnostics {
+    pub(super) smoke: Option<UiSmoke>,
+    pub(super) screenshot: Option<PathBuf>,
+    pub(super) capture_sent: bool,
+}
+impl Diagnostics {
+    pub(super) fn new(screenshot: Option<PathBuf>) -> Self {
+        Self {
+            smoke: None,
+            screenshot,
+            capture_sent: false,
+        }
+    }
+}
+
 pub(super) struct UiSmoke {
     pub(super) directory: PathBuf,
     pub(super) stage: usize,
@@ -188,7 +204,7 @@ impl App {
         self.range = range_text(&self.pages);
         self.set_focus(0);
         self.preferences_path = None;
-        self.ui_smoke = Some(UiSmoke {
+        self.diagnostics.smoke = Some(UiSmoke {
             directory,
             stage: 0,
             frames: 0,
@@ -201,7 +217,7 @@ impl App {
 
     pub(super) fn configure_smoke_stage(&mut self, ctx: &egui::Context) {
         let (stage, initial_crop) = {
-            let smoke = self.ui_smoke.as_ref().unwrap();
+            let smoke = self.diagnostics.smoke.as_ref().unwrap();
             (smoke.stage, smoke.initial_crop)
         };
         let (_, language, theme, about, step) = SMOKE_STAGES[stage];
@@ -270,7 +286,7 @@ impl App {
                 ],
                 filters_applied: vec![
                     "Background Snap (#C0C0C0 / paleta ±4)".into(),
-                    "Area Filter (<12 px órfãos)".into(),
+                    "Area Filter (escala da tela)".into(),
                     "Grayscale Guard (AA neutro)".into(),
                     "Unsharp Mask (força 40%, σ=1.1)".into(),
                 ],
@@ -281,7 +297,7 @@ impl App {
     }
 
     pub(super) fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
-        let Some(smoke) = self.ui_smoke.as_mut() else {
+        let Some(smoke) = self.diagnostics.smoke.as_mut() else {
             return;
         };
         smoke.frames += 1;

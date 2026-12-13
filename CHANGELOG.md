@@ -1,12 +1,25 @@
 # Histórico — HMI Migration Tool
 
-A versão de desenvolvimento é **4.0.0**, ainda em implementação. A versão anterior 3.1.1 teve CI aprovado. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para distinguir a versão estável da migração em andamento.
+A versão desta branch é **4.0.0**. A versão anterior 3.1.1 teve CI aprovado. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
 
-## 4.0.0 — Migração em andamento
+## 4.0.0 — Refatoração
 
 - Remove assets de projeto e define contrato neutro para segmentação opcional.
 - Adiciona gate de neutralidade para a árvore atual e o pacote.
-- As demais frentes e a aceitação final estão em implementação; veja [Refatoração 4.0](docs/REFATORACAO_4.0.md).
+- Preserva selos PSD/HIPPS/ESD e limites L/LL/H/HH por padrão, com neutralização explícita e registrada.
+- Exporta ZIP somente com PNG/JPG, sem teto artificial de JPG, com cinco resoluções tipadas e placeholders opcionais.
+- Separa inventários CSV/XLSX/JSON e compartilha as coordenadas finais entre revisão, exportação e QA.
+- Unifica carga nativa, recorte, rotação e enquadramento; converte ICC para sRGB e respeita transformações de mídia DOCX.
+- Preserva títulos longos por geometria quando o OCR não encontra a linha inteira e distingue baselines de texto/unidades de tubulações na remoção numérica.
+- Remove super-resolução generativa e nitidez automática; aplica filtros opcionais em ordem definida e fundo uniforme por último.
+- Consolida OCR multilíngue em PP-OCRv6 Tiny/Small com tiles nativos, confirmação em lote, texto PDF e deskew independente.
+- Adiciona cache SHA-256, modo somente RAM, limpeza de cache, coalescência de prévias e caches limitados em memória.
+- Separa os runtimes CPU e DirectML; mantém CPU como caminho padrão sem GPU dedicada adequada.
+- Modulariza limpeza, geometria, estado de diagnóstico e serialização; centraliza tratamento de erros de tarefas.
+- Amplia autoteste visual, testes de CLI/exportação e integridade do pacote; veja [Refatoração 4.0](docs/REFATORACAO_4.0.md).
+- Validação local: 150 testes unitários comuns, CLI real, contrato ONNX sintético, 11 testes Python e 20 estados da interface aprovados. Auditorias de dependências/licenças passaram após atualizar os parsers e a biblioteca de fontes compatível.
+- Benchmark final de três rodadas: mediana OCR de 41,663 s para 8,196 s (80,3% menor), com 43 tags e 21 valores correspondentes; PT-BR 13/13 no fixture neutro. Veja [método e limites](docs/VALIDACAO_4.0.md).
+- Pacote portátil aprovado nos 15 checks do autoteste, verificação de DLLs e neutralidade, com resumos vinculados ao hash do executável e imagens de ajuda 4.0 embutidas.
 
 ## 3.1.1 — Auditoria de qualidade, consistência e recursos
 
@@ -26,7 +39,7 @@ A versão de desenvolvimento é **4.0.0**, ainda em implementação. A versão a
 
 ## 3.1.0 — Segmentação colaborativa ONNX v10
 
-- Integra o modelo local opcional neutra v10 ao mesmo ambiente ONNX Runtime do OCR.
+- Integrava um modelo local opcional ao mesmo ambiente ONNX Runtime do OCR. Seus pesos foram retirados da árvore atual na 4.0, que usa contrato neutro opcional.
 - Processa tiles sobrepostos e reutiliza a segmentação durante ajustes de filtros.
 - Adiciona proteção de tubulações, texto estático e símbolos e limpeza complementar de valores, badges e alarmes.
 - Preserva o título, as decisões manuais e os controles globais de remoção.

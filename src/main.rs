@@ -3,6 +3,7 @@ mod app;
 mod branding;
 mod cache;
 mod cli;
+mod cv;
 mod experion_theme;
 mod export;
 mod history;

@@ -84,7 +84,7 @@ pub(super) fn fuse_detections_with_verifier(
         let primary = &expanded[i];
         let mut reg = primary.region.clone();
         // PDF character geometry is direct source evidence, without an ML recognition guess.
-        reg.engines_agreed |= primary.engine == Engine::PdfNative && reg.numeric_only;
+        reg.independently_confirmed |= primary.engine == Engine::PdfNative && reg.numeric_only;
         let mut from_unit_split = primary.from_unit_split;
 
         // When primary (Paddle / native PDF) detections exist, drop full-page secondary noise words
@@ -121,7 +121,7 @@ pub(super) fn fuse_detections_with_verifier(
                                 used[j] = true;
                                 from_unit_split |= other.from_unit_split;
                                 if independent_evidence {
-                                    reg.engines_agreed = true;
+                                    reg.independently_confirmed = true;
                                     reg.confidence = Some(
                                         reg.confidence
                                             .unwrap_or(0.8)
@@ -145,7 +145,7 @@ pub(super) fn fuse_detections_with_verifier(
                     && other.region.text.eq_ignore_ascii_case(&reg.text)
                 {
                     used[j] = true;
-                    reg.engines_agreed |= primary.engine != other.engine;
+                    reg.independently_confirmed |= primary.engine != other.engine;
                 }
             }
         }
@@ -156,7 +156,7 @@ pub(super) fn fuse_detections_with_verifier(
     let mut regions: Vec<Region> = fused.iter().map(|(r, _)| r.clone()).collect();
     merge_split_tags(&mut regions);
 
-    // Apply contextual qualification & dual-engine consensus gating for automatic removal.
+    // Apply contextual qualification and independent-crop confirmation for automatic removal.
     let snapshot = regions.clone();
     for reg in &mut regions {
         if reg.kind == Kind::Status {
@@ -183,7 +183,7 @@ pub(super) fn fuse_detections_with_verifier(
             let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
             reg.remove = conf_ok
                 && !inline_prose
-                && (long_state || is_timer || in_cell || reg.engines_agreed);
+                && (long_state || is_timer || in_cell || reg.independently_confirmed);
             continue;
         }
         if reg.kind != Kind::Value || !reg.numeric_only {
@@ -355,7 +355,8 @@ pub(super) fn fuse_detections_with_verifier(
             && !oversized_integer;
         // Cropped recognition has already run once as a batch before fusion.
         let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
-        reg.remove = reg.numeric_only && reg.engines_agreed && context_qualified && conf_ok;
+        reg.remove =
+            reg.numeric_only && reg.independently_confirmed && context_qualified && conf_ok;
     }
 
     // Promote faceplate-adjacent mode/limit/interlock flags (`B`, `L`, `H`, `LL`, `HH`, `M`, `M*`,
@@ -372,8 +373,7 @@ pub(super) fn fuse_detections_with_verifier(
         for py in y0..y1 {
             for px in x0..x1 {
                 total += 1;
-                let [r, g, b] = rgb.get_pixel(px, py).0;
-                if r > 135 && g < 95 && b < 95 && r > g.saturating_add(45) {
+                if crate::cv::is_red(rgb.get_pixel(px, py).0) {
                     red += 1;
                 }
             }
@@ -433,7 +433,7 @@ pub(super) fn fuse_detections_with_verifier(
         if adj_faceplate && !inside_multiword_label {
             reg.kind = Kind::Status;
             reg.remove = true;
-            reg.engines_agreed = true;
+            reg.independently_confirmed = true;
         }
     }
 

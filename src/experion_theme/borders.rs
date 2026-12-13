@@ -1,0 +1,415 @@
+use super::*;
+
+/// Remove colored SCADA alarm/status highlight borders (cyan/blue, yellow/amber, red, green,
+/// magenta) around indicator pills, valves, vessel level bars, and top navigation tabs, while
+/// preserving neutral gray borders, crossing pipes/signal lines, solid badges (`PSD`, `R U T O`),
+/// non-border colored pipes, and `Kind::Protect` regions.
+pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Settings) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let scale = crate::cv::Scale::for_page(w, h, page);
+    if w < 24 || h < 24 {
+        return;
+    }
+    let protect_boxes = collect_protect_boxes(page);
+
+    let src = img.clone();
+    let mut sat_mask = vec![false; w * h];
+    let mut hue_grid = vec![4u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let p = src.get_pixel(x as u32, y as u32).0;
+            if sat(p) >= 22 {
+                let idx = y * w + x;
+                sat_mask[idx] = true;
+                hue_grid[idx] = hue_bucket(p);
+            }
+        }
+    }
+
+    struct BorderComp {
+        minx: usize,
+        miny: usize,
+        maxx: usize,
+        maxy: usize,
+        hue: u8,
+        pts: Vec<(usize, usize)>,
+        alive: bool,
+    }
+
+    let mut comps: Vec<BorderComp> = Vec::new();
+    let mut vis = vec![false; w * h];
+    let mut fill = crate::cv::components::FloodFill::default();
+    for y0 in 0..h {
+        for x0 in 0..w {
+            let start = y0 * w + x0;
+            if !sat_mask[start] || vis[start] {
+                continue;
+            }
+            let seed_hue = hue_grid[start];
+            let component = fill.take((w, h), (x0, y0), &mut vis, 2, |nx, ny, dx, dy| {
+                let index = ny * w + nx;
+                let hue = hue_grid[index];
+                sat_mask[index]
+                    && (hue == seed_hue
+                        || (dx.abs() <= 1 && dy.abs() <= 1 && seed_hue <= 1 && hue <= 1))
+            });
+            let (minx, miny, maxx, maxy) = component.bounds;
+            let pts = component.points;
+            if pts.len() >= scale.area(18.) {
+                comps.push(BorderComp {
+                    minx,
+                    miny,
+                    maxx,
+                    maxy,
+                    hue: seed_hue,
+                    pts,
+                    alive: true,
+                });
+            }
+        }
+    }
+
+    let max_w = (w * 45 / 100).max(scale.pixels(320.));
+    let max_h = (h * 45 / 100).max(scale.pixels(260.));
+    let is_merge_candidate = |c: &BorderComp| -> bool {
+        if !c.alive {
+            return false;
+        }
+        let bw = c.maxx - c.minx + 1;
+        let bh = c.maxy - c.miny + 1;
+        if bw > max_w || bh > max_h || bw < scale.pixels(4.) || bh < scale.pixels(4.) {
+            return false;
+        }
+        let fill = c.pts.len() as f32 / (bw * bh) as f32;
+        if fill > 0.48 {
+            return false;
+        }
+        let band = (bw.min(bh) / 5).clamp(scale.pixels(2.), scale.pixels(5.));
+        let interior = c
+            .pts
+            .iter()
+            .filter(|&&(px, py)| {
+                px > c.minx + band && px + band < c.maxx && py > c.miny + band && py + band < c.maxy
+            })
+            .count() as f32
+            / c.pts.len() as f32;
+        interior <= 0.25
+    };
+
+    let mut cand_flag: Vec<bool> = comps.iter().map(is_merge_candidate).collect();
+    loop {
+        let mut active: Vec<usize> = (0..comps.len()).filter(|&i| cand_flag[i]).collect();
+        active.sort_unstable_by_key(|&i| comps[i].minx);
+        let mut merged_any = false;
+        for pos_i in 0..active.len() {
+            let i = active[pos_i];
+            if !cand_flag[i] {
+                continue;
+            }
+            for &j in active.iter().skip(pos_i + 1) {
+                if !cand_flag[j] {
+                    continue;
+                }
+                if comps[j].minx > comps[i].maxx + scale.pixels(3.) {
+                    break;
+                }
+                if comps[i].hue != comps[j].hue {
+                    continue;
+                }
+                let a = &comps[i];
+                let b = &comps[j];
+                if a.maxy + scale.pixels(3.) < b.miny || b.maxy + scale.pixels(3.) < a.miny {
+                    continue;
+                }
+                let u_minx = a.minx.min(b.minx);
+                let u_miny = a.miny.min(b.miny);
+                let u_maxx = a.maxx.max(b.maxx);
+                let u_maxy = a.maxy.max(b.maxy);
+                if u_maxx - u_minx + 1 > max_w || u_maxy - u_miny + 1 > max_h {
+                    continue;
+                }
+                let moved_pts = std::mem::take(&mut comps[j].pts);
+                comps[j].alive = false;
+                cand_flag[j] = false;
+                comps[i].minx = u_minx;
+                comps[i].miny = u_miny;
+                comps[i].maxx = u_maxx;
+                comps[i].maxy = u_maxy;
+                comps[i].pts.extend(moved_pts);
+                cand_flag[i] = is_merge_candidate(&comps[i]);
+                merged_any = true;
+                if !cand_flag[i] {
+                    break;
+                }
+            }
+        }
+        if !merged_any {
+            break;
+        }
+    }
+
+    let mut border_mask = vec![false; w * h];
+    for c in &comps {
+        if !c.alive || c.pts.len() < scale.area(35.) {
+            continue;
+        }
+        let bw = c.maxx - c.minx + 1;
+        let bh = c.maxy - c.miny + 1;
+        if bw < scale.pixels(16.) || bh < scale.pixels(14.) {
+            continue;
+        }
+        let fill = c.pts.len() as f32 / (bw * bh) as f32;
+        let band = (bw.min(bh) / 5).clamp(scale.pixels(3.), scale.pixels(5.));
+        let mut top_seen = vec![false; bw];
+        let mut bot_seen = vec![false; bw];
+        let mut left_seen = vec![false; bh];
+        let mut right_seen = vec![false; bh];
+        let mut interior_cnt = 0usize;
+        for &(px, py) in &c.pts {
+            if py <= c.miny + band {
+                top_seen[px - c.minx] = true;
+            }
+            if py >= c.maxy.saturating_sub(band) {
+                bot_seen[px - c.minx] = true;
+            }
+            if px <= c.minx + band {
+                left_seen[py - c.miny] = true;
+            }
+            if px >= c.maxx.saturating_sub(band) {
+                right_seen[py - c.miny] = true;
+            }
+            if px > c.minx + band && px + band < c.maxx && py > c.miny + band && py + band < c.maxy
+            {
+                interior_cnt += 1;
+            }
+        }
+        let top_cols = top_seen.iter().filter(|&&v| v).count() as f32 / bw as f32;
+        let bot_cols = bot_seen.iter().filter(|&&v| v).count() as f32 / bw as f32;
+        let left_rows = left_seen.iter().filter(|&&v| v).count() as f32 / bh as f32;
+        let right_rows = right_seen.iter().filter(|&&v| v).count() as f32 / bh as f32;
+        let interior = interior_cnt as f32 / c.pts.len() as f32;
+
+        let fill_cap = if bh <= scale.pixels(22.) { 0.48 } else { 0.36 };
+        let closed_rect = bw <= max_w
+            && bh <= max_h
+            && fill <= fill_cap
+            && interior <= 0.22
+            && top_cols >= 0.68
+            && bot_cols >= 0.68
+            && left_rows >= 0.52
+            && right_rows >= 0.52
+            && (left_rows.max(right_rows) >= 0.65 || left_rows.min(right_rows) >= 0.55);
+        let three_side_pill = bw <= max_w
+            && bh <= (h * 55 / 1000).max(scale.pixels(55.))
+            && bw >= bh * 2
+            && fill <= 0.34
+            && interior <= 0.22
+            && top_cols >= 0.85
+            && bot_cols >= 0.85
+            && left_rows.max(right_rows) >= 0.80;
+        let top_tab = c.miny < (h * 8 / 100).max(scale.pixels(60.))
+            && bh <= (h * 55 / 1000).max(scale.pixels(55.))
+            && fill <= 0.30
+            && interior <= 0.22
+            && top_cols >= 0.85
+            && left_rows >= 0.85
+            && right_rows >= 0.85;
+
+        if closed_rect || three_side_pill || top_tab {
+            for &(px, py) in &c.pts {
+                if !is_protected_pixel(px, py, w, h, &protect_boxes) {
+                    border_mask[py * w + px] = true;
+                }
+            }
+        }
+    }
+
+    if !border_mask.iter().any(|&v| v) {
+        return;
+    }
+
+    // 1-px anti-aliasing halo dilation around confirmed border pixels.
+    let base_mask = border_mask.clone();
+    for y in 0..h {
+        for x in 0..w {
+            if !base_mask[y * w + x] {
+                continue;
+            }
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        let (ux, uy) = (nx as usize, ny as usize);
+                        let nidx = uy * w + ux;
+                        if !border_mask[nidx]
+                            && !is_protected_pixel(ux, uy, w, h, &protect_boxes)
+                            && sat(src.get_pixel(ux as u32, uy as u32).0) >= 10
+                        {
+                            border_mask[nidx] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Coarse dominant background luma so parallel dark lines never bleed into erased borders.
+    let mut bg_lums = Vec::new();
+    let mut sy = 0usize;
+    while sy < h {
+        let mut sx = 0usize;
+        while sx < w {
+            let p = src.get_pixel(sx as u32, sy as u32).0;
+            if sat(p) < 22 {
+                bg_lums.push(luma(p));
+            }
+            sx += 4;
+        }
+        sy += 4;
+    }
+    let dom_lum = if bg_lums.is_empty() {
+        luma(crate::processing::dominant(&src))
+    } else {
+        bg_lums.sort_unstable();
+        bg_lums[bg_lums.len() / 2]
+    };
+
+    let find_clean =
+        |x: usize, y: usize, dx: i32, dy: i32, max_step: usize| -> Option<(usize, [u8; 3])> {
+            for step in 1..=max_step {
+                let nx = x as i32 + dx * step as i32;
+                let ny = y as i32 + dy * step as i32;
+                if nx < 0 || ny < 0 || (nx as usize) >= w || (ny as usize) >= h {
+                    break;
+                }
+                let (ux, uy) = (nx as usize, ny as usize);
+                if !border_mask[uy * w + ux] {
+                    let p = src.get_pixel(ux as u32, uy as u32).0;
+                    if sat(p) < 22 {
+                        return Some((step, p));
+                    }
+                }
+            }
+            None
+        };
+
+    let blend_pair = |a: (usize, [u8; 3]), b: (usize, [u8; 3])| -> [u8; 3] {
+        let la = luma(a.1);
+        let lb = luma(b.1);
+        if la.abs_diff(lb) <= 35 {
+            let denom = (a.0 + b.0) as f32;
+            [
+                ((b.0 as f32 * a.1[0] as f32 + a.0 as f32 * b.1[0] as f32) / denom)
+                    .round()
+                    .clamp(0., 255.) as u8,
+                ((b.0 as f32 * a.1[1] as f32 + a.0 as f32 * b.1[1] as f32) / denom)
+                    .round()
+                    .clamp(0., 255.) as u8,
+                ((b.0 as f32 * a.1[2] as f32 + a.0 as f32 * b.1[2] as f32) / denom)
+                    .round()
+                    .clamp(0., 255.) as u8,
+            ]
+        } else if la.abs_diff(dom_lum) <= lb.abs_diff(dom_lum) {
+            a.1
+        } else {
+            b.1
+        }
+    };
+
+    for y in 0..h {
+        for x in 0..w {
+            if !border_mask[y * w + x] {
+                continue;
+            }
+            let mut h_run = 1usize;
+            for step in 1..=scale.pixels(4.) {
+                if x >= step && border_mask[y * w + (x - step)] {
+                    h_run += 1;
+                } else {
+                    break;
+                }
+            }
+            for step in 1..=scale.pixels(4.) {
+                if x + step < w && border_mask[y * w + (x + step)] {
+                    h_run += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut v_run = 1usize;
+            for step in 1..=scale.pixels(4.) {
+                if y >= step && border_mask[(y - step) * w + x] {
+                    v_run += 1;
+                } else {
+                    break;
+                }
+            }
+            for step in 1..=scale.pixels(4.) {
+                if y + step < h && border_mask[(y + step) * w + x] {
+                    v_run += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let mut out_px = None;
+            if v_run <= scale.pixels(6.) && h_run > v_run + 1 {
+                if let (Some(up), Some(down)) = (
+                    find_clean(x, y, 0, -1, scale.pixels(6.)),
+                    find_clean(x, y, 0, 1, scale.pixels(6.)),
+                ) {
+                    out_px = Some(blend_pair(up, down));
+                }
+            } else if h_run <= scale.pixels(6.) && v_run > h_run + 1 {
+                if let (Some(left), Some(right)) = (
+                    find_clean(x, y, -1, 0, scale.pixels(6.)),
+                    find_clean(x, y, 1, 0, scale.pixels(6.)),
+                ) {
+                    out_px = Some(blend_pair(left, right));
+                }
+            }
+
+            let final_rgb = if let Some(px) = out_px {
+                px
+            } else {
+                let mut ch = [Vec::new(), Vec::new(), Vec::new()];
+                for rad in [scale.pixels(2.) as i32, scale.pixels(4.) as i32] {
+                    for dy in -rad..=rad {
+                        for dx in -rad..=rad {
+                            let nx = x as i32 + dx;
+                            let ny = y as i32 + dy;
+                            if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                                let (ux, uy) = (nx as usize, ny as usize);
+                                if !border_mask[uy * w + ux] {
+                                    let p = src.get_pixel(ux as u32, uy as u32).0;
+                                    if sat(p) < 22 {
+                                        for c in 0..3 {
+                                            ch[c].push(p[c]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !ch[0].is_empty() {
+                        break;
+                    }
+                }
+                if ch[0].is_empty() {
+                    [dom_lum; 3]
+                } else {
+                    for v in &mut ch {
+                        v.sort_unstable();
+                    }
+                    [
+                        ch[0][ch[0].len() / 2],
+                        ch[1][ch[1].len() / 2],
+                        ch[2][ch[2].len() / 2],
+                    ]
+                }
+            };
+            img.put_pixel(x as u32, y as u32, Rgb(final_rgb));
+        }
+    }
+}

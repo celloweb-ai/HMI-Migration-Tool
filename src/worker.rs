@@ -696,7 +696,7 @@ mod tests {
             numeric_only: false,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "OVERVIEW: GAS DEHYDRATION".into(),
             kind: Kind::Label,
             rect: BoxN {
@@ -807,7 +807,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(1.0),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "12.5".into(),
             rect: BoxN {
                 x: 0.4,

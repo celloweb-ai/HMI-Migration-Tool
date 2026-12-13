@@ -72,7 +72,8 @@ impl Layer {
         let (w, h) = self.source.dimensions();
         for region in &page.regions {
             if !super::region_is_removable(region, page, settings)
-                || (region.kind == Kind::Value && !(region.engines_agreed || region.manual))
+                || (region.kind == Kind::Value
+                    && !(region.independently_confirmed || region.manual))
             {
                 continue;
             }
@@ -405,6 +406,7 @@ impl Layer {
             88.,
             (x0 as usize, y0 as usize, x1 as usize, y1 as usize),
             (width.min(height.saturating_mul(2)).max(1), height.max(1)),
+            &[], // This path uses the per-pixel protection map above.
         );
         let mut erase = Vec::new();
         for seed in 0..candidate.len() {
@@ -606,13 +608,14 @@ mod tests {
             h: 30. / 100.,
         };
         let mut heuristic = source.clone();
-        super::super::remove_ink_with_protection(&mut heuristic, target, &[], &[], None);
+        super::super::remove_ink_with_protection(&mut heuristic, target, &[], &[], &[], None);
         assert_eq!(heuristic.get_pixel(46, 47).0, [217; 3]);
         assert_eq!(heuristic.get_pixel(81, 47).0, [217; 3]);
         let mut collaborative = source;
         super::super::remove_ink_with_protection(
             &mut collaborative,
             target,
+            &[],
             &[],
             &[],
             Some(&layer),
@@ -661,7 +664,7 @@ mod tests {
                 numeric_only: !partial_protection,
                 number_bbox: None,
                 confidence: Some(0.6),
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "28".into(),
                 rect: if partial_protection {
                     BoxN::default()
@@ -731,7 +734,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: None,
-            engines_agreed: false,
+            independently_confirmed: false,
             text: "28".into(),
             rect: BoxN {
                 x: 0.1,
@@ -764,7 +767,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28".into(),
             rect: BoxN {
                 x: 0.18,
@@ -803,7 +806,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28".into(),
             rect: BoxN {
                 x: 0.18,
@@ -851,7 +854,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28".into(),
             rect: BoxN {
                 x: 0.16,
@@ -897,7 +900,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28".into(),
             rect: BoxN {
                 x: 0.12,
@@ -933,7 +936,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(0.9),
-            engines_agreed: false,
+            independently_confirmed: false,
             text: "4".into(),
             rect: BoxN {
                 x: 0.18,
@@ -985,7 +988,7 @@ mod tests {
             numeric_only: false,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: false,
+            independently_confirmed: false,
             text: "ALM".into(),
             rect: BoxN {
                 x: 0.2,

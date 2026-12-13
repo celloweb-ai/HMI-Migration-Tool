@@ -43,7 +43,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: None,
-            engines_agreed: false,
+            independently_confirmed: false,
             text: "12.5".into(),
             rect: BoxN {
                 x: 0.2,

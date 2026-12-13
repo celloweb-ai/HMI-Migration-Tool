@@ -152,7 +152,7 @@ mod tests {
             remove: true,
             numeric_only: true,
             confidence: Some(0.9),
-            engines_agreed: false,
+            independently_confirmed: false,
         });
         let mut session = Session {
             version: PIPELINE_VERSION,

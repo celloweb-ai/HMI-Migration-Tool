@@ -43,8 +43,8 @@ impl App {
         self.thumbs.clear();
         self.lru.clear();
         self.visible_thumbs.clear();
-        let _ = self.tx.send(Task::Thumbnails(vec![], vec![]));
-        let _ = self.tx.send(Task::ReleaseDocuments);
+        let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
+        let _ = self.send_task(Task::ReleaseDocuments);
         self.focus = None;
         self.thumb_zoom = None;
         self.thumb_zoom_tex = None;
@@ -137,8 +137,8 @@ impl App {
                 self.thumbs.clear();
                 self.lru.clear();
                 self.visible_thumbs.clear();
-                let _ = self.tx.send(Task::Thumbnails(vec![], vec![]));
-                let _ = self.tx.send(Task::ReleaseDocuments);
+                let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
+                let _ = self.send_task(Task::ReleaseDocuments);
                 self.thumb_zoom = None;
                 self.thumb_zoom_tex = None;
                 self.thumb_zoom_loading = None;

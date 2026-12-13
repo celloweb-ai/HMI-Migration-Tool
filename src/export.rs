@@ -481,6 +481,54 @@ mod tests {
     use crate::model::PIPELINE_VERSION;
     use crate::model::{BoxN, Region, Source};
     #[test]
+    fn jpeg_larger_than_two_megabytes_keeps_requested_dimensions_and_quality() {
+        let directory = std::env::temp_dir().join(format!("hmi-large-jpeg-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let input = directory.join("noise.bmp");
+        image::RgbImage::from_fn(1920, 1080, |x, y| {
+            let mut n = x.wrapping_add(y.wrapping_mul(1920)).wrapping_add(1);
+            n ^= n << 13;
+            n ^= n >> 17;
+            n ^= n << 5;
+            image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
+        })
+        .save(&input)
+        .unwrap();
+        let mut page = Page::new(0, "Detailed image".into(), Source::Image(input));
+        page.selected = true;
+        page.analyzed = true;
+        page.analysis_source_version = Some(page.source.version().unwrap());
+        let mut settings = Settings::default();
+        settings.apply_preset_original();
+        settings.resolution = crate::model::OutputResolution::FullHd1920x1080;
+        settings.output_format = crate::model::OutputFormat::Jpeg;
+        settings.quality = 100;
+        let destination = directory.join("images.zip");
+        export(
+            vec![page],
+            settings,
+            &destination,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .unwrap();
+        let mut archive = zip::ZipArchive::new(fs::File::open(destination).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut member = archive.by_index(0).unwrap();
+        assert!(member.name().unwrap().ends_with(".jpg"));
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut member, &mut bytes).unwrap();
+        assert!(
+            bytes.len() > 2 * 1024 * 1024,
+            "JPEG was silently compressed to an artificial size cap"
+        );
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1920, 1080));
+        drop(member);
+        drop(archive);
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
     fn export_batches_bound_large_images_without_serializing_small_batches() {
         let path = std::env::temp_dir().join(format!(
             "hmi-batch-memory-{}-{}.png",
@@ -541,7 +589,7 @@ mod tests {
                 numeric_only: kind == Kind::Value,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: kind == Kind::Value,
+                independently_confirmed: kind == Kind::Value,
                 text: text.into(),
                 kind,
                 rect: BoxN {
@@ -587,7 +635,7 @@ mod tests {
                     numeric_only: false,
                     number_bbox: None,
                     confidence: Some(0.95),
-                    engines_agreed: true,
+                    independently_confirmed: true,
                     text: "PT-101".into(),
                     rect: BoxN {
                         x: 0.1,
@@ -603,7 +651,7 @@ mod tests {
                     numeric_only: confirmed,
                     number_bbox: None,
                     confidence: Some(0.95),
-                    engines_agreed: confirmed,
+                    independently_confirmed: confirmed,
                     text: if confirmed {
                         "12.5".into()
                     } else {
@@ -623,7 +671,7 @@ mod tests {
                     numeric_only: false,
                     number_bbox: None,
                     confidence: Some(0.95),
-                    engines_agreed: true,
+                    independently_confirmed: true,
                     text: "Bar".into(),
                     rect: BoxN {
                         x: 0.55,

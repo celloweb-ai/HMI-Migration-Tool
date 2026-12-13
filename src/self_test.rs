@@ -7,6 +7,7 @@ use std::{
     path::Path,
     sync::{atomic::AtomicBool, Arc},
 };
+mod rendering;
 
 pub fn run(directory: &Path) -> Result<()> {
     ensure!(
@@ -33,6 +34,14 @@ pub fn run(directory: &Path) -> Result<()> {
             "Tag de demonstração ausente: {expected}"
         );
     }
+    ensure!(
+        image_page
+            .regions
+            .iter()
+            .any(|r| r.kind == Kind::Interlock && r.text.trim() == "PSD"),
+        "OCR não preservou a semântica do selo PSD na tela de demonstração"
+    );
+    rendering::verify(directory)?;
 
     let pdf_path = directory.join("native-text.pdf");
     write_pdf(&pdf_path)?;
@@ -145,7 +154,7 @@ pub fn run(directory: &Path) -> Result<()> {
         directory.join("self-test.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"), "passed": true,
-            "checks": ["paddle_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "image_only_zip", "no_overwrite", "generic_region_block", "cancel_cleanup"],
+            "checks": ["paddle_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "image_only_zip", "no_overwrite", "generic_region_block", "cancel_cleanup", "pixel_fidelity", "psd_preservation", "uniform_background_no_halos", "final_coordinates", "geometry_qa_gate"],
             "exported": report.exported, "tags": report.tags
         }))?,
     )?;

@@ -1,0 +1,146 @@
+//! Deterministic visual acceptance, independent of OCR model confidence.
+use super::*;
+use crate::processing;
+use image::{DynamicImage, Rgb, RgbImage};
+
+pub(super) fn verify(directory: &Path) -> Result<()> {
+    let mut source = RgbImage::from_pixel(1920, 1080, Rgb([192; 3]));
+    for y in 100..140 {
+        for x in 100..200 {
+            source.put_pixel(
+                x,
+                y,
+                Rgb(if (112..118).contains(&x) {
+                    [255; 3]
+                } else {
+                    [205, 15, 15]
+                }),
+            );
+        }
+    }
+    for y in 400..460 {
+        for x in 500..600 {
+            source.put_pixel(x, y, Rgb([15, 180, 190]));
+        }
+    }
+    for y in 200..900 {
+        source.put_pixel(800, y, Rgb([70; 3]));
+    }
+    let rectangle = |x: f32, y: f32, w: f32, h: f32| BoxN {
+        x: x / 1920.,
+        y: y / 1080.,
+        w: w / 1920.,
+        h: h / 1080.,
+    };
+    let region = |text: &str, kind, rect| Region {
+        text: text.into(),
+        kind,
+        rect,
+        manual: false,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: Some(1.),
+        independently_confirmed: true,
+    };
+    let mut page = Page::new(
+        0,
+        "Visual acceptance".into(),
+        Source::Image("synthetic.png".into()),
+    );
+    page.regions = vec![
+        region("PSD", Kind::Interlock, rectangle(100., 100., 100., 40.)),
+        region(
+            "Protected symbol",
+            Kind::Protect,
+            rectangle(500., 400., 100., 60.),
+        ),
+    ];
+    let mut original = Settings::default();
+    original.apply_preset_original();
+    original.resolution = OutputResolution::FullHd1920x1080;
+    let image = DynamicImage::ImageRgb8(source.clone());
+    let untouched = processing::render_final(&image, &page, &original);
+    ensure!(
+        untouched.image == source,
+        "O preset Original alterou pixels nativos"
+    );
+    ensure!(
+        untouched.qa.passed,
+        "QA não respeitou as proteções no preset Original"
+    );
+    untouched.image.save(directory.join("pixel-fidelity.png"))?;
+
+    let settings = Settings {
+        resolution: OutputResolution::FullHd1920x1080,
+        trim_system_chrome: false,
+        deskew: false,
+        onnx_seg_mode: OnnxSegMode::Off,
+        ..Settings::default()
+    };
+    let cleaned = processing::render_final(&image, &page, &settings);
+    for y in 100..140 {
+        for x in 100..200 {
+            ensure!(
+                cleaned.image.get_pixel(x, y) == source.get_pixel(x, y),
+                "A limpeza alterou o selo PSD"
+            );
+        }
+    }
+    for y in 0..1080 {
+        for x in 0..1920 {
+            if source.get_pixel(x, y).0 == [192; 3] {
+                ensure!(
+                    cleaned.image.get_pixel(x, y).0 == [192; 3],
+                    "Halo ou ruído introduzido no fundo #C0C0C0"
+                );
+            }
+        }
+    }
+    ensure!(cleaned.qa.passed, "QA ignorou a proteção de selo/símbolo");
+    cleaned.image.save(directory.join("safety-seals.png"))?;
+
+    page.crop = BoxN {
+        x: 0.1,
+        y: 0.1,
+        w: 0.8,
+        h: 0.8,
+    };
+    page.angle = 2.5;
+    let rotated = processing::render_final(
+        &image,
+        &page,
+        &Settings {
+            deskew: true,
+            ..settings
+        },
+    );
+    let final_box = rotated
+        .geometry
+        .map_rect(page.regions[1].rect)
+        .context("Box final ausente")?;
+    let center_x = ((final_box.x + final_box.w / 2.) * 1920.) as u32;
+    let center_y = ((final_box.y + final_box.h / 2.) * 1080.) as u32;
+    ensure!(
+        rotated.image.get_pixel(center_x, center_y).0 == [15, 180, 190],
+        "Coordenadas finais divergiram dos pixels"
+    );
+    ensure!(
+        rotated.qa.passed,
+        "QA pós-crop/rotação não transformou as proteções"
+    );
+    rotated.image.save(directory.join("geometry-qa.png"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn portable_visual_checks_preserve_pixels_seals_background_and_final_coordinates() {
+        let directory = std::env::temp_dir().join(format!("hmi-visual-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        verify(&directory).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

@@ -16,11 +16,11 @@ use oar_ocr::{
 use rayon::prelude::*;
 
 pub(super) const ASSETS: [&str; 3] = [
-    "pp-ocrv6_medium_det.onnx",
-    "pp-ocrv6_medium_rec.onnx",
+    "pp-ocrv6_tiny_det.onnx",
+    "pp-ocrv6_small_rec.onnx",
     "ppocrv6_dict.txt",
 ];
-pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-Medium/multilingual-50/PT-BR/v2";
+pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v3";
 
 struct Backend {
     pages: Vec<OAROCR>,
@@ -131,7 +131,11 @@ fn starts(length: u32) -> (u32, Vec<u32>) {
     }
     let count = length.div_ceil(1792).max(2);
     // 15% overlap between neighboring tiles, independent of canvas size.
+    // Prefer actual neighboring pixels to artificial padding at the detector stride.
+    // Small, complete images still use native_tile's padding without any resizing.
     let tile = ((length as f64 / (count as f64 - (count - 1) as f64 * 0.15)).ceil() as u32)
+        .div_ceil(32)
+        .saturating_mul(32)
         .min(2048)
         .min(length);
     let starts = (0..count)
@@ -150,6 +154,24 @@ fn inference_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+fn native_tile(
+    source: &RgbImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    background: [u8; 3],
+) -> RgbImage {
+    let tile = image::imageops::crop_imm(source, x, y, width, height).to_image();
+    let padded = (width.div_ceil(32) * 32, height.div_ceil(32) * 32);
+    if padded == (width, height) {
+        return tile;
+    }
+    let mut output = RgbImage::from_pixel(padded.0, padded.1, image::Rgb(background));
+    image::imageops::replace(&mut output, &tile, 0, 0);
+    output
+}
+
 pub(super) fn page(
     models: &Path,
     rgb: &RgbImage,
@@ -158,12 +180,12 @@ pub(super) fn page(
     let _timing = timing::stage("paddle_native_tiles");
     let engine = engine(models)?;
     timing::device(engine.device);
+    let background = processing::dominant(rgb);
     let mut masked;
     let raster = if native.is_empty() {
         rgb
     } else {
         masked = rgb.clone();
-        let background = processing::dominant(rgb);
         for token in native {
             if !token.rect.valid() {
                 continue;
@@ -188,7 +210,7 @@ pub(super) fn page(
             .par_iter()
             .enumerate()
             .map(|(index, &(x, y))| {
-                let tile = image::imageops::crop_imm(raster, x, y, tw, th).to_image();
+                let tile = native_tile(raster, x, y, tw, th, background);
                 let predictions = engine.pages[index % engine.pages.len()]
                     .predict(vec![tile])
                     .context("Falha na inferência PaddleOCR")?;
@@ -389,10 +411,25 @@ pub(super) fn confirmations(
 mod tests {
     use super::*;
     #[test]
+    fn detector_stride_padding_preserves_every_native_pixel() {
+        let source = RgbImage::from_fn(127, 91, |x, y| {
+            image::Rgb([x as u8, y as u8, (x + y) as u8])
+        });
+        let padded = native_tile(&source, 0, 0, 127, 91, [192; 3]);
+        assert_eq!(padded.dimensions(), (128, 96));
+        for (x, y, pixel) in source.enumerate_pixels() {
+            assert_eq!(padded.get_pixel(x, y), pixel);
+        }
+        assert_eq!(padded.get_pixel(127, 95).0, [192; 3]);
+    }
+    #[test]
     fn native_tiles_cover_large_canvases_without_exceeding_model_limit() {
         for length in [64, 1024, 1973, 3590, 9000, 16000] {
             let (tile, starts) = starts(length);
             assert!(tile <= 2048 && starts[0] == 0 && starts.last().unwrap() + tile == length);
+            if length > 1024 {
+                assert_eq!(tile % 32, 0);
+            }
             for pair in starts.windows(2) {
                 assert!(pair[0] + tile >= pair[1]);
             }

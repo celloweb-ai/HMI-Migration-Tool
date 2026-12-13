@@ -1,6 +1,6 @@
 # Guia de uso — HMI Migration Tool 4.0
 
-Guia em atualização durante a migração 4.0.0. O fluxo compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
+O fluxo da versão 4.0.0 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
 
 ## Entradas
 
@@ -8,8 +8,34 @@ PDF, PNG, JPG/JPEG, BMP, TIF/TIFF e imagens raster de DOCX. Não há importaçã
 
 ## Revisão
 
-Inclua o título no recorte. Confira regiões de valor e preserve selos estáticos. Use Dois painéis ou Comparação, zoom, divisória e navegação para avaliar os pixels. Uma região numérica sem confirmação não autoriza repintar um retângulo inteiro.
+Inclua o título no recorte. Confira regiões de valor e preserve selos estáticos. Use Dois painéis ou Comparação, zoom, divisória e arraste para avaliar os pixels. Os controles ficam na área das imagens. Uma região numérica sem confirmação não autoriza repintar um retângulo inteiro.
+
+Marque os valores a remover e desmarque os que devem permanecer. A preservação manual tem prioridade sobre uma remoção sobreposta. PSD/HIPPS/ESD e limites L/LL/H/HH são tipos semânticos próprios e permanecem por padrão. A neutralização explícita de selos conserva o identificador e registra a ação; não é uma inferência de estado operacional.
+
+O preset Original desliga limpeza e filtros. Os demais presets oferecem remoção numérica, estados dinâmicos e bordas. Os padrões de controles Station são configuráveis (`CTRL:*`, `SHOW *`, `LOCAL`, `REMOTE`); `*` ao final representa prefixo. A segmentação é complementar e opcional.
+
+## Qualidade e fundo
+
+PDFs são renderizados com PDFium em alta definição, respeitando o orçamento de pixels. Raster mantém os pixels nativos para OCR e limpeza. ICC RGB/cinza é convertido a sRGB; mídia DOCX respeita recorte, rotação e espelhamento da ocorrência.
+
+Escolha Original, Silver #C0C0C0, ISA-101 #D9D9D9 ou PI Vision Dark #1E1E1E. Hex e conta-gotas acompanham a mesma cor. O denoise é opcional e ocorre após o reconhecimento; Dark-Boost protege o fundo; nitidez é opt-in; Grayscale Guard acompanha apenas o modo monocromático; a uniformização do fundo é a última passagem. Ampliação não recria detalhes ausentes na origem.
+
+## Inventário separado
+
+Na etapa 3, exporte CSV UTF-8, XLSX ou JSON. As caixas normalizadas e em pixels se referem exatamente à imagem final após crop, trim, deskew e letterbox. Preserve os IDs, origem e geometria ao editar. Altere as coordenadas normalizadas ou em pixels; se alterar ambas, devem concordar. A importação valida o arquivo inteiro antes de modificar a revisão e recusa origens alteradas ou coordenadas incompatíveis. Veja [templates](../templates/README.md).
+
+Placeholders Off/contorno/preenchimento neutro podem marcar áreas numéricas removidas. Eles respeitam a região confirmada e as proteções estáticas.
+
+## Exportação
+
+O ZIP da etapa 4 contém exclusivamente PNG ou JPG normalizados. PNG é o padrão. JPG aceita qualidade ajustável sem teto de 2 MB. Resoluções: PI Vision 3072×1806, Experion 3702×1940, Full HD 1920×1080, QHD 2560×1440 e UHD 3840×2160. O enquadramento preserva proporções. A revisão exibe as mesmas dimensões finais usadas na exportação.
+
+## Privacidade e diagnóstico
+
+O processamento é local. O cache OCR estável usa SHA-256 da origem, motor e modelos. A opção somente RAM impede persistência do cache de OCR e miniaturas; Limpar cache remove arquivos conhecidos do cache, preservando documentos, sessões e inventários. Sessões continuam referenciando os arquivos originais.
+
+CPU é o caminho padrão em máquinas sem GPU dedicada adequada. DirectML usa runtime próprio; falhas de sessão permitem fallback CPU. `HMI_MIGRATION_FORCE_CPU=1` força CPU; `HMI_MIGRATION_DIRECTML=1` permite ensaio explícito em GPU integrada. Não há medição concluída de aceleração GPU nesta rodada.
 
 ## Estado da implementação
 
-Veja a [matriz da refatoração](REFATORACAO_4.0.md), o [contrato opcional](SEGMENTACAO_ONNX_V10.md) e o [estado atual](ESTADO_ATUAL.md). A documentação final de opções, inventários e compatibilidade será consolidada após os testes de integração.
+Veja a [matriz da refatoração](REFATORACAO_4.0.md), o [contrato opcional](SEGMENTACAO_ONNX.md) e as verificações em [Estado atual](ESTADO_ATUAL.md).

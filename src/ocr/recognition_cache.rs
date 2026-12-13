@@ -19,9 +19,9 @@ const DISK_LIMIT: u64 = 64 * 1024 * 1024;
 const FILE_LIMIT: usize = 1000;
 #[cfg(test)]
 const MODEL_FILES: [&str; 4] = [
-    "pp-ocrv6_medium_det.onnx",
-    "pp-ocrv6_medium_rec.onnx",
-    "ppocrv6_dict.txt",
+    super::paddle::ASSETS[0],
+    super::paddle::ASSETS[1],
+    super::paddle::ASSETS[2],
     "onnxruntime.dll",
 ];
 
@@ -296,7 +296,7 @@ mod tests {
             numeric_only: true,
             number_bbox: Some(rect),
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28".into(),
             rect,
             kind: Kind::Value,

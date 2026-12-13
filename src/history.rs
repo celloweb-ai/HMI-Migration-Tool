@@ -117,7 +117,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: None,
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "label".repeat(200),
                 rect: BoxN::default(),
                 kind: Kind::Label,

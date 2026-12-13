@@ -1,4 +1,5 @@
 mod resolution;
+mod source_path;
 use anyhow::{bail, Result};
 pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
@@ -24,12 +25,14 @@ pub struct DocxTransform {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Source {
-    Image(PathBuf),
+    Image(#[serde(serialize_with = "source_path::serialize")] PathBuf),
     Pdf {
+        #[serde(serialize_with = "source_path::serialize")]
         path: PathBuf,
         page: u16,
     },
     Docx {
+        #[serde(serialize_with = "source_path::serialize")]
         path: PathBuf,
         member: String,
         #[serde(default)]
@@ -201,8 +204,9 @@ pub struct Region {
     pub number_bbox: Option<BoxN>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
-    #[serde(default)]
-    pub engines_agreed: bool,
+    /// Independent cropped recognition or native PDF character geometry.
+    #[serde(default, alias = "engines_agreed")]
+    pub independently_confirmed: bool,
     pub text: String,
     pub rect: BoxN,
     pub kind: Kind,
@@ -339,7 +343,7 @@ impl Page {
                     region.text.clear();
                     region.number_bbox = None;
                     region.numeric_only = false;
-                    region.engines_agreed = false;
+                    region.independently_confirmed = false;
                     region.confidence = None;
                 }
             }
@@ -385,24 +389,6 @@ impl Page {
                 region.manual = true;
                 matched += 1;
             }
-        }
-        matched
-    }
-    #[cfg(test)]
-    pub fn resolve_manual_value_area(&mut self, rect: BoxN, remove: bool) -> usize {
-        let matched = self.match_manual_value_area(rect, remove);
-        if matched == 0 {
-            self.regions.push(Region {
-                manual: true,
-                remove,
-                numeric_only: false,
-                number_bbox: None,
-                confidence: None,
-                engines_agreed: false,
-                text: String::new(),
-                rect,
-                kind: Kind::Value,
-            });
         }
         matched
     }
@@ -767,6 +753,18 @@ pub fn selected_pages(pages: &[Page]) -> Vec<Page> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_engine_confirmation_survives_the_single_engine_schema_migration() {
+        let region: Region = serde_json::from_value(serde_json::json!({
+            "text":"28","kind":"Value","rect":{"x":0.1,"y":0.1,"w":0.1,"h":0.1},
+            "numeric_only":true,"engines_agreed":true
+        }))
+        .unwrap();
+        assert!(region.independently_confirmed);
+        let saved = serde_json::to_value(region).unwrap();
+        assert_eq!(saved["independently_confirmed"], true);
+        assert!(saved.get("engines_agreed").is_none());
+    }
 
     fn audit_reading() -> Region {
         let rect = BoxN {
@@ -784,7 +782,7 @@ mod tests {
             manual: true,
             remove: false,
             confidence: Some(0.9),
-            engines_agreed: true,
+            independently_confirmed: true,
         }
     }
 
@@ -897,8 +895,6 @@ mod tests {
         };
         assert_eq!(page.match_manual_value_area(rect, true), 0);
         assert!(page.regions.is_empty());
-        assert_eq!(page.resolve_manual_value_area(rect, true), 0);
-        assert_eq!(page.regions.len(), 1);
         let zero_parent = BoxN {
             x: 0.5,
             y: 0.5,
@@ -1074,16 +1070,19 @@ mod tests {
         assert!(!legacy.warnings.is_empty());
 
         let mut page = Page::new(0, "P".into(), Source::Image("a.png".into()));
-        let matched = page.resolve_manual_value_area(
-            BoxN {
-                x: 0.2,
-                y: 0.2,
-                w: 0.2,
-                h: 0.08,
-            },
-            true,
-        );
-        assert_eq!(matched, 0);
+        let mut pending = audit_reading();
+        pending.rect = BoxN {
+            x: 0.2,
+            y: 0.2,
+            w: 0.2,
+            h: 0.08,
+        };
+        pending.manual = true;
+        pending.remove = true;
+        pending.text.clear();
+        pending.number_bbox = None;
+        pending.numeric_only = false;
+        page.regions.push(pending);
         assert!(!page.regions[0].numeric_only);
         assert!(page.regions[0].blocks_export());
 
@@ -1099,7 +1098,7 @@ mod tests {
                 h: 0.04,
             }),
             confidence: Some(0.95),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28".into(),
             rect: BoxN {
                 x: 0.25,
@@ -1119,7 +1118,7 @@ mod tests {
         // Drawing directly over existing OCR numeric region updates it without creating a generic rectangle.
         ocr_num.remove = false;
         page.regions = vec![ocr_num];
-        let hit = page.resolve_manual_value_area(
+        let hit = page.match_manual_value_area(
             BoxN {
                 x: 0.24,
                 y: 0.21,

@@ -2,6 +2,35 @@ use crate::localization::tr;
 use crate::preferences::palette;
 use eframe::egui::{self, Color32, Response, RichText, Stroke, StrokeKind, Vec2};
 
+pub fn embedded_fonts() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    // Hack supplies UI arrows/bullets missing from the default proportional family.
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("Hack".into());
+    fonts
+}
+
+pub fn contrast_text(fill: Color32) -> Color32 {
+    let linear = |channel: u8| {
+        let value = f32::from(channel) / 255.;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance =
+        0.2126 * linear(fill.r()) + 0.7152 * linear(fill.g()) + 0.0722 * linear(fill.b());
+    if luminance > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     Color32::from_rgba_unmultiplied(
@@ -25,6 +54,11 @@ pub fn anim_button(
     let label_str = label.into();
     let id = ui.id().with(id_salt);
     let fill_hover = lerp_color(base_fill, Color32::WHITE, 0.14);
+    let text_color = if text_color == Color32::WHITE {
+        contrast_text(base_fill)
+    } else {
+        text_color
+    };
     let btn = egui::Button::new(RichText::new(label_str).strong().color(text_color))
         .fill(base_fill)
         .stroke(Stroke::new(1.0_f32, lerp_color(p.border, p.accent, 0.25)))
@@ -68,7 +102,7 @@ pub fn anim_toggle_pill(
         .animate_value_with_time(id.with("sel"), target_selected, 0.16);
     let fill = lerp_color(p.inactive, active_fill, sel_t);
     let text_color = if selected {
-        Color32::WHITE
+        contrast_text(active_fill)
     } else {
         lerp_color(p.text, Color32::WHITE, sel_t * 0.85)
     };
@@ -228,8 +262,8 @@ pub fn gradient_slider(
         );
         painter.rect_filled(rail, 5., tone(lerp_color(p.inactive, p.border, 0.35)));
         if x > left {
-            let purple = tone(Color32::from_rgb(121, 55, 163));
-            let red = tone(Color32::from_rgb(234, 48, 88));
+            let purple = tone(p.violet);
+            let red = tone(p.danger);
             let mut mesh = egui::Mesh::default();
             mesh.colored_vertex(egui::pos2(left, y - 4.), purple);
             mesh.colored_vertex(egui::pos2(x, y - 4.), red);
@@ -299,6 +333,23 @@ pub fn percent_slider(ui: &mut egui::Ui, value: &mut u8) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bundled_proportional_fallback_covers_navigation_and_status_symbols() {
+        use ab_glyph::Font;
+        let definitions = embedded_fonts();
+        let family = &definitions.families[&egui::FontFamily::Proportional];
+        for character in "←→↔●◀▶✔".chars() {
+            assert!(
+                family.iter().any(|name| {
+                    let data = &definitions.font_data[name];
+                    ab_glyph::FontRef::try_from_slice(&data.font)
+                        .is_ok_and(|font| font.glyph_id(character).0 != 0)
+                }),
+                "Missing bundled glyph: {character}"
+            );
+        }
+    }
+
     #[test]
     fn advanced_sliders_do_not_widen_the_tools_panel() {
         let ctx = egui::Context::default();

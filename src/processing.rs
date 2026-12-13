@@ -1,11 +1,18 @@
 use crate::model::{BoxN, Kind, Page, Settings};
+mod area;
 mod filters;
+pub(crate) use area::apply_area_filter;
+mod faceplate;
+use faceplate::clean_status_badge_box;
 mod geometry;
 mod placeholders;
+#[cfg(test)]
+mod regression;
+mod title;
 pub(crate) use geometry::ImageGeometry;
 mod segmentation;
 #[cfg(test)]
-use filters::{apply_background_snap, apply_dark_boost, apply_grayscale_guard, enhance_detail};
+use filters::{apply_background_snap, apply_dark_boost, apply_grayscale_guard};
 #[cfg(test)]
 pub(crate) use filters::{apply_post_filters_proxy, fit};
 pub use filters::{fit_with_report, PostProcessReport};
@@ -665,21 +672,23 @@ fn is_canvas_valve_percent_unit(
         return false;
     }
     // Sample strictly inside the horizontal center band (never vertical padding that hits pill borders):
-    // canvas valves sit on gray canvas (~192, med_lum <= 202), NOT inside light controller pills (>= 221).
+    // Canvas-mounted values share the actual source background, unlike filled faceplates.
     let w = w_u32 as usize;
     let (x0, y0, x1, y1) = local.to_pixel_rect(w_u32, h_u32);
     let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
     let bh = (y1 - y0).max(1);
     let band_y0 = (y0 + bh / 4).min(y1.saturating_sub(1));
     let band_y1 = y1.saturating_sub(bh / 4).max(band_y0 + 1);
-    let sx0 = x0.saturating_sub(6);
-    let sx1 = (x1 + 6).min(w);
+    let scale = crate::cv::Scale::for_glyph(bh as f32);
+    let canvas = dominant(img);
+    let sx0 = x0.saturating_sub(scale.pixels(6.));
+    let sx1 = (x1 + scale.pixels(6.)).min(w);
     let mut lums = Vec::new();
     for yy in band_y0..band_y1 {
         for xx in sx0..sx1 {
             let p = img.get_pixel(xx as u32, yy as u32).0;
             let lum = luma(p);
-            if lum >= 140 {
+            if px_sat(p) <= 24 && lum.abs_diff(luma(canvas)) <= 36 {
                 lums.push(lum);
             }
         }
@@ -689,7 +698,7 @@ fn is_canvas_valve_percent_unit(
     }
     lums.sort_unstable();
     let med_lum = lums[lums.len() / 2];
-    med_lum <= 202
+    med_lum.abs_diff(luma(canvas)) <= 14
 }
 
 #[cfg(test)]
@@ -782,7 +791,8 @@ fn station_bounds_with_title(img: &RgbImage, page: &Page) -> ((u32, u32, u32, u3
                     && r.w * fw > 0.)
                     .then_some(r)
             })
-            .max_by(|a, b| a.h.total_cmp(&b.h));
+            .max_by(|a, b| a.h.total_cmp(&b.h))
+            .or_else(|| title::fallback_title(img, canvas_top));
         if let Some(title) = title {
             let bottom = trim.1 + trim.3;
             trim.1 = trim
@@ -860,7 +870,7 @@ pub(crate) fn clean_with_geometry(
     }
     let page = adjusted_page.as_ref();
 
-    let safety_snapshots = crate::safety::capture(&img, page, settings);
+    let safety_snapshots = crate::safety::capture(&img, page);
     if settings.trim_system_chrome {
         crate::experion_theme::clean_popup_chrome(&mut img, page);
     }
@@ -932,6 +942,14 @@ pub(crate) fn clean_with_geometry(
         })
         .map(|(_, r)| r.rect.local(page.crop))
         .collect();
+    // A unit is text evidence even when its own removal is enabled. Do not let
+    // a value + unit baseline masquerade as a process line during either pass.
+    let line_text_boxes: Vec<BoxN> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind != Kind::Value)
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .collect();
 
     // Step 1: Pixel-accurate ink removal and local indicator background infill
     // BEFORE colored border cleanup, monochrome conversion, or global background transfer.
@@ -953,6 +971,7 @@ pub(crate) fn clean_with_geometry(
             target,
             &hard_protected_boxes,
             &soft_unit_boxes,
+            &line_text_boxes,
             seg_layer.as_ref(),
         );
         if region.kind == Kind::Status {
@@ -1002,19 +1021,7 @@ pub(crate) fn clean_with_geometry(
         layer.confirm_snapshot(before, &img);
     }
     if settings.remove_values || settings.remove_dynamic_status {
-        let before_faceplates = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
-        clean_faceplate_residuals(
-            &mut img,
-            page,
-            settings,
-            &hard_protected_boxes,
-            &soft_unit_boxes,
-            &canvas_valve_pct,
-            seg_layer.as_ref(),
-        );
-        // Pipeline stage [Area Filter]: remove orphan specks (< 12 px) via connected-component
-        // labelling around newly-cleaned OCR regions while preserving dashed lines & borders.
-        emit_trace(&mut trace, "faceplate-residuals", &img);
+        let before_area = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
         apply_area_filter(
             &mut img,
             page,
@@ -1023,7 +1030,7 @@ pub(crate) fn clean_with_geometry(
             &soft_unit_boxes,
             &canvas_valve_pct,
         );
-        if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_faceplates) {
+        if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_area) {
             layer.confirm_snapshot(before, &img);
         }
     }
@@ -1335,23 +1342,56 @@ fn mark_long_lines(
     ink_thresh: f32,
     (sx0, sy0, sx1, sy1): (usize, usize, usize, usize),
     (core_w, core_h): (usize, usize),
+    excluded_text: &[BoxN],
 ) -> Vec<bool> {
+    let scale = crate::cv::Scale::for_glyph(core_h as f32);
+    let edge_probe = scale.pixels(2.);
+    let stroke_width = scale.pixels(4.);
     let sw = sx1 - sx0;
     let sh = sy1 - sy0;
     let mut line_protected = vec![false; sw * sh];
     let (w, h) = (img.width() as usize, img.height() as usize);
+    let text_boxes: Vec<_> = excluded_text
+        .iter()
+        .map(|rect| rect.to_pixel_rect(w as u32, h as u32))
+        .filter(|&(x0, y0, x1, y1)| {
+            let rx = core_w.max(core_h * 3);
+            let ry = (core_h * 2).max(scale.pixels(16.));
+            x1 as usize >= sx0.saturating_sub(rx)
+                && (x0 as usize) < sx1.saturating_add(rx)
+                && y1 as usize >= sy0.saturating_sub(ry)
+                && (y0 as usize) < sy1.saturating_add(ry)
+        })
+        .collect();
+    let in_text = |x: usize, y: usize| {
+        text_boxes.iter().any(|&(x0, y0, x1, y1)| {
+            x >= x0 as usize && x < x1 as usize && y >= y0 as usize && y < y1 as usize
+        })
+    };
 
     let is_line_stroke = |x: usize, y: usize| -> bool {
+        // Adjacent unit/label baselines are text, not evidence of a crossing pipe.
+        if in_text(x, y) {
+            return false;
+        }
         let p = img.get_pixel(x as u32, y as u32).0;
         let d_bg = color_dist_f(p, bg_plane.eval(x as f32, y as f32));
         if d_bg >= ink_thresh * 0.72 {
             return true;
         }
         // Also detect borders along color transitions where bg differs on the other side.
-        let left = img.get_pixel(x.saturating_sub(2) as u32, y as u32).0;
-        let right = img.get_pixel((x + 2).min(w - 1) as u32, y as u32).0;
-        let up = img.get_pixel(x as u32, y.saturating_sub(2) as u32).0;
-        let down = img.get_pixel(x as u32, (y + 2).min(h - 1) as u32).0;
+        let left = img
+            .get_pixel(x.saturating_sub(edge_probe) as u32, y as u32)
+            .0;
+        let right = img
+            .get_pixel((x + edge_probe).min(w - 1) as u32, y as u32)
+            .0;
+        let up = img
+            .get_pixel(x as u32, y.saturating_sub(edge_probe) as u32)
+            .0;
+        let down = img
+            .get_pixel(x as u32, (y + edge_probe).min(h - 1) as u32)
+            .0;
         (color_dist(p, up) >= 24.0 && color_dist(p, down) >= 24.0)
             || (color_dist(p, left) >= 24.0 && color_dist(p, right) >= 24.0)
     };
@@ -1359,9 +1399,9 @@ fn mark_long_lines(
     // Extended scan margins to see long indicator frames and process pipes continuing past the number.
     let ext_x0 = sx0.saturating_sub(core_w.max(core_h * 3));
     let ext_x1 = (sx1 + core_w.max(core_h * 3)).min(w);
-    let min_hline = (core_w + (core_h * 3 / 4).max(4))
-        .max(core_h * 2 + 6)
-        .max(20);
+    let min_hline = (core_w + (core_h * 3 / 4).max(scale.pixels(4.)))
+        .max(core_h * 2 + scale.pixels(6.))
+        .max(scale.pixels(20.));
 
     for y in sy0..sy1 {
         let mut x = ext_x0;
@@ -1396,7 +1436,7 @@ fn mark_long_lines(
                     total_cols += 1;
                     let p_ref = img.get_pixel(cx as u32, y as u32).0;
                     let mut span = 1usize;
-                    for dy in 1..=4 {
+                    for dy in 1..=stroke_width {
                         if y >= dy
                             && is_line_stroke(cx, y - dy)
                             && color_dist(p_ref, img.get_pixel(cx as u32, (y - dy) as u32).0)
@@ -1407,7 +1447,7 @@ fn mark_long_lines(
                             break;
                         }
                     }
-                    for dy in 1..=4 {
+                    for dy in 1..=stroke_width {
                         if y + dy < h
                             && is_line_stroke(cx, y + dy)
                             && color_dist(p_ref, img.get_pixel(cx as u32, (y + dy) as u32).0)
@@ -1418,7 +1458,7 @@ fn mark_long_lines(
                             break;
                         }
                     }
-                    if span <= 4 {
+                    if span <= stroke_width {
                         thin_cols += 1;
                     }
                 }
@@ -1432,16 +1472,17 @@ fn mark_long_lines(
         }
     }
 
-    let ext_y0 = sy0.saturating_sub((core_h * 2).max(16));
-    let ext_y1 = (sy1 + (core_h * 2).max(16)).min(h);
-    let min_vline = ((core_h as f32 * 1.45).round() as usize).max(18);
+    let ext_y0 = sy0.saturating_sub((core_h * 2).max(scale.pixels(16.)));
+    let ext_y1 = (sy1 + (core_h * 2).max(scale.pixels(16.))).min(h);
+    let min_vline = ((core_h as f32 * 1.45).round() as usize).max(scale.pixels(18.));
     // A one-row gap between a heading and its value must not join their glyphs into a
     // protected "pipe". Sample actual ink here, not color transitions across that gap.
     let vertical_ink = |x: usize, y: usize| {
-        color_dist_f(
-            img.get_pixel(x as u32, y as u32).0,
-            bg_plane.eval(x as f32, y as f32),
-        ) >= ink_thresh * 0.72
+        !in_text(x, y)
+            && color_dist_f(
+                img.get_pixel(x as u32, y as u32).0,
+                bg_plane.eval(x as f32, y as f32),
+            ) >= ink_thresh * 0.72
     };
 
     for x in sx0..sx1 {
@@ -1476,7 +1517,7 @@ fn mark_long_lines(
                     total_rows += 1;
                     let p_ref = img.get_pixel(x as u32, cy as u32).0;
                     let mut span = 1usize;
-                    for dx in 1..=4 {
+                    for dx in 1..=stroke_width {
                         if x >= dx
                             && is_line_stroke(x - dx, cy)
                             && color_dist(p_ref, img.get_pixel((x - dx) as u32, cy as u32).0)
@@ -1487,7 +1528,7 @@ fn mark_long_lines(
                             break;
                         }
                     }
-                    for dx in 1..=4 {
+                    for dx in 1..=stroke_width {
                         if x + dx < w
                             && is_line_stroke(x + dx, cy)
                             && color_dist(p_ref, img.get_pixel((x + dx) as u32, cy as u32).0)
@@ -1498,7 +1539,7 @@ fn mark_long_lines(
                             break;
                         }
                     }
-                    if span <= 4 {
+                    if span <= stroke_width {
                         thin_rows += 1;
                     }
                 }
@@ -1520,6 +1561,7 @@ fn remove_ink_with_protection(
     local_rect: BoxN,
     hard_protected_boxes: &[BoxN],
     soft_unit_boxes: &[BoxN],
+    line_text_boxes: &[BoxN],
     seg: Option<&segmentation::Layer>,
 ) {
     let (w, h) = (img.width() as usize, img.height() as usize);
@@ -1538,10 +1580,15 @@ fn remove_ink_with_protection(
 
     let core_w = (cx1 - cx0).max(1);
     let core_h = (cy1 - cy0).max(1);
+    let scale = crate::cv::Scale::for_glyph(core_h as f32);
 
     // Height-proportional padding recovers clipped boundary digits without crossing into adjacent units/tags.
-    let pad_x = ((core_h as f32) * 0.35).round().clamp(3.0, 16.0) as usize;
-    let pad_y = ((core_h as f32) * 0.22).round().clamp(2.0, 10.0) as usize;
+    let pad_x = ((core_h as f32) * 0.35)
+        .round()
+        .clamp(scale.pixels(3.) as f32, scale.pixels(16.) as f32) as usize;
+    let pad_y = ((core_h as f32) * 0.22)
+        .round()
+        .clamp(scale.pixels(2.) as f32, scale.pixels(10.) as f32) as usize;
 
     let sx0 = cx0.saturating_sub(pad_x);
     let sy0 = cy0.saturating_sub(pad_y);
@@ -1557,14 +1604,14 @@ fn remove_ink_with_protection(
 
     // Estimate initial background strictly inside the vertical middle band of the glyph core
     // so outer SCADA canvas above/below oversized OCR boxes never outweighs pill interiors.
-    let init_x0 = cx0.saturating_sub(2).max(sx0);
-    let init_x1 = (cx1 + 2).min(sx1);
-    let init_y0 = if core_h >= 12 {
+    let init_x0 = cx0.saturating_sub(scale.pixels(2.)).max(sx0);
+    let init_x1 = (cx1 + scale.pixels(2.)).min(sx1);
+    let init_y0 = if core_h >= scale.pixels(12.) {
         (cy0 + core_h / 4).min(cy1.saturating_sub(1))
     } else {
         cy0
     };
-    let init_y1 = if core_h >= 12 {
+    let init_y1 = if core_h >= scale.pixels(12.) {
         cy1.saturating_sub(core_h / 4).max(init_y0 + 1)
     } else {
         cy1
@@ -1581,12 +1628,23 @@ fn remove_ink_with_protection(
     };
     let init_ink_thresh = (init_noise_sigma * 3.5).clamp(22.0, 48.0);
 
+    let line_exclusions: Vec<_> = all_init_prot
+        .iter()
+        .copied()
+        .chain(
+            line_text_boxes
+                .iter()
+                .copied()
+                .filter(|r| r.iou(local_rect) < 0.5),
+        )
+        .collect();
     let mut line_protected = mark_long_lines(
         img,
         init_bg_plane,
         init_ink_thresh,
         (sx0, sy0, sx1, sy1),
         (core_w, core_h),
+        &line_exclusions,
     );
 
     // Seal the indicator interior chamber at detected horizontal/vertical frame lines so outer canvas pixels
@@ -1598,7 +1656,7 @@ fn remove_ink_with_protection(
     let mid_lx = (lcx0 + lcx1) / 2;
     let mid_ly = (lcy0 + lcy1) / 2;
 
-    let h_wall_req = ((sw * 55) / 100).max(14);
+    let h_wall_req = ((sw * 55) / 100).max(scale.pixels(14.));
     let mut ch_y0 = 0usize;
     for ly in (0..mid_ly).rev() {
         let wall_px = (0..sw).filter(|&lx| line_protected[ly * sw + lx]).count();
@@ -1618,7 +1676,7 @@ fn remove_ink_with_protection(
 
     // Inside a horizontally sealed SCADA indicator pill, external dashed signal lines touching
     // the top/bottom pill border must not protect interior digit strokes (`0` in `0.0`).
-    if ch_y0 > 0 && ch_y1 < sh && ch_y1 > ch_y0 + 4 {
+    if ch_y0 > 0 && ch_y1 < sh && ch_y1 > ch_y0 + scale.pixels(4.) {
         let ch_h = ch_y1 - ch_y0;
         let orig_lp = line_protected.clone();
         for lx in lcx0..lcx1 {
@@ -1661,7 +1719,7 @@ fn remove_ink_with_protection(
         }
     }
 
-    if ch_y0 > 0 && ch_y1 < sh && ch_x1 > ch_x0 + 4 {
+    if ch_y0 > 0 && ch_y1 < sh && ch_x1 > ch_x0 + scale.pixels(4.) {
         let ch_w = ch_x1 - ch_x0;
         let orig_lp_h = line_protected.clone();
         for ly in lcy0..lcy1 {
@@ -1902,10 +1960,12 @@ fn remove_ink_with_protection(
         return;
     }
 
-    let max_comp_h = ((core_h as f32) * 1.65).ceil().max(12.0) as usize;
+    let max_comp_h = ((core_h as f32) * 1.65)
+        .ceil()
+        .max(scale.pixels(12.) as f32) as usize;
     let max_comp_w = ((core_w as f32) * 1.6 + (core_h as f32) * 2.5)
         .ceil()
-        .max(24.0) as usize;
+        .max(scale.pixels(24.) as f32) as usize;
 
     let comp_protected = |c: &Comp| -> bool {
         if c.touches_hard {
@@ -2125,9 +2185,13 @@ fn remove_in_pill_alarm_icons(
         .ceil()
         .clamp((cy0 + 1) as f32, h as f32) as usize;
     let core_h = (cy1 - cy0).max(4);
+    let scale = crate::cv::Scale::for_glyph(core_h as f32);
+    let tone = crate::cv::Tone::new(img);
 
-    let pad_y = ((core_h as f32) * 0.70).round().clamp(8.0, 28.0) as usize;
-    let search_left = (core_h * 7).clamp(40, 240);
+    let pad_y = ((core_h as f32) * 0.70)
+        .round()
+        .clamp(scale.pixels(8.) as f32, scale.pixels(28.) as f32) as usize;
+    let search_left = (core_h * 7).clamp(scale.pixels(40.), scale.pixels(240.));
     let sx0 = cx0.saturating_sub(search_left);
     let sy0 = cy0.saturating_sub(pad_y);
     let sy1 = (cy1 + pad_y).min(h);
@@ -2146,8 +2210,8 @@ fn remove_in_pill_alarm_icons(
     let band_y1 = (cy1.saturating_sub(core_h / 4)).max(band_y0 + 1);
     let (bg_plane, noise_sigma) =
         estimate_local_bg_plane(img, cx0, band_y0, cx1.min(w), band_y1.min(h), &all_prot);
-    let mean_lum = luma(bg_plane.mean.map(|v| v.round().clamp(0., 255.) as u8));
-    if mean_lum < 200 {
+    let mean_lum = tone.luma(bg_plane.mean.map(|v| v.round().clamp(0., 255.) as u8));
+    if mean_lum < tone.surface_min(200) {
         return;
     }
     let thresh = (noise_sigma * 3.5).clamp(24.0, 48.0);
@@ -2162,7 +2226,7 @@ fn remove_in_pill_alarm_icons(
                 let s = p.iter().copied().max().unwrap_or(0) - p.iter().copied().min().unwrap_or(0);
                 color_dist_f(p, bg_plane.eval(gx as f32, gy as f32)) >= thresh * 0.72
                     || s >= 35
-                    || luma(p) <= 170
+                    || tone.luma(p) <= 170
             })
             .count();
         cnt >= req_h
@@ -2210,7 +2274,7 @@ fn remove_in_pill_alarm_icons(
             }
             if color_dist_f(p, bg_plane.eval(gx as f32, gy as f32)) >= thresh * 0.72
                 || s >= 35
-                || luma(p) <= 170
+                || tone.luma(p) <= 170
             {
                 full_px += 1;
             }
@@ -2224,8 +2288,8 @@ fn remove_in_pill_alarm_icons(
                 outside_non_bg += 1;
             }
             let s = p.iter().copied().max().unwrap_or(0) - p.iter().copied().min().unwrap_or(0);
-            let l = luma(p);
-            if s < 22 && l >= 140 && l <= mean_lum.saturating_sub(14) {
+            let l = tone.luma(p);
+            if s < 22 && color_dist(p, tone.canvas()) <= 12. && (l.abs_diff(mean_lum) >= 14) {
                 outer_canvas_px += 1;
             }
         }
@@ -2391,7 +2455,7 @@ fn remove_in_pill_alarm_icons(
     for gy in inner_y0..inner_y1 {
         for gx in ix0..cx1.min(w) {
             let p = img.get_pixel(gx as u32, gy as u32).0;
-            if px_sat(p) <= 8 && (200..=245).contains(&luma(p)) {
+            if px_sat(p) <= 8 && (200..=245).contains(&tone.luma(p)) {
                 background_samples.push(p);
             }
         }
@@ -2455,791 +2519,6 @@ pub(crate) fn median_rgb_of(samples: &[[u8; 3]], fallback: [u8; 3]) -> [u8; 3] {
     c1.sort_unstable();
     c2.sort_unstable();
     [c0[c0.len() / 2], c1[c1.len() / 2], c2[c2.len() / 2]]
-}
-
-/// Remove solid dark-gray mode squares (`[M]`, `[M*]`) inside bright faceplates as well as thin
-/// outline boxes around dynamic canvas badges (`MOS`, `MSUO`, `[B]`, `LL`, `HH`, `SI`) without
-/// erasing crossing process pipes or protected labels/units.
-fn px_cleanup_protected(
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-    hard: &[BoxN],
-    soft: &[BoxN],
-    seg: Option<&segmentation::Layer>,
-) -> bool {
-    px_protected(x, y, w, h, hard, soft) || seg.is_some_and(|layer| layer.protects(x, y))
-}
-
-fn clean_status_badge_box(
-    img: &mut RgbImage,
-    local_rect: BoxN,
-    text: &str,
-    hard_protected: &[BoxN],
-    soft_units: &[BoxN],
-    seg: Option<&segmentation::Layer>,
-) {
-    let up = text.trim().to_ascii_uppercase();
-    let is_flag = matches!(
-        up.as_str(),
-        "M" | "M*" | "B" | "SI" | "MOS" | "ASUO" | "MSUO"
-    );
-    if !is_flag || !local_rect.valid() {
-        return;
-    }
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w < 16 || h < 16 {
-        return;
-    }
-    let cx0 = (local_rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-    let cy0 = (local_rect.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-    let cx1 = ((local_rect.x + local_rect.w) * w as f32)
-        .ceil()
-        .clamp((cx0 + 1) as f32, w as f32) as usize;
-    let cy1 = ((local_rect.y + local_rect.h) * h as f32)
-        .ceil()
-        .clamp((cy0 + 1) as f32, h as f32) as usize;
-
-    // 1. Dark-gray `[M]` / `[M*]` square sitting inside a bright faceplate pill (`luma >= 200` to left).
-    if matches!(up.as_str(), "M" | "M*" | "L" | "H" | "B") {
-        let mut left_samples = Vec::new();
-        let lx0 = cx0.saturating_sub(28);
-        let lx1 = cx0.saturating_sub(4);
-        for gy in cy0..cy1 {
-            for gx in lx0..lx1 {
-                let p = img.get_pixel(gx as u32, gy as u32).0;
-                if luma(p) >= 200 && px_sat(p) <= 16 {
-                    left_samples.push(p);
-                }
-            }
-        }
-        if left_samples.len() >= 12 {
-            let faceplate_bg = median_rgb_of(&left_samples, [221, 221, 221]);
-            let sx0 = cx0.saturating_sub(6);
-            let sy0 = cy0.saturating_sub(5);
-            let sx1 = (cx1 + 6).min(w);
-            let sy1 = (cy1 + 5).min(h);
-            let mut dark_pts = Vec::new();
-            for gy in sy0..sy1 {
-                for gx in sx0..sx1 {
-                    let p = img.get_pixel(gx as u32, gy as u32).0;
-                    let lum = luma(p);
-                    if (75..=165).contains(&lum) && px_sat(p) <= 18 {
-                        dark_pts.push((gx, gy));
-                    }
-                }
-            }
-            if dark_pts.len() >= 36 {
-                let minx = dark_pts.iter().map(|&(x, _)| x).min().unwrap_or(cx0);
-                let maxx = dark_pts.iter().map(|&(x, _)| x).max().unwrap_or(cx1 - 1);
-                let miny = dark_pts.iter().map(|&(_, y)| y).min().unwrap_or(cy0);
-                let maxy = dark_pts.iter().map(|&(_, y)| y).max().unwrap_or(cy1 - 1);
-                let sq_w = maxx - minx + 1;
-                let sq_h = maxy - miny + 1;
-                if (7..=28).contains(&sq_w) && (7..=28).contains(&sq_h) {
-                    // Trim outer 1px if it touches top/bottom bright-to-gray faceplate frame.
-                    for gy in miny..=maxy {
-                        for gx in minx..=maxx {
-                            if !px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, seg)
-                            {
-                                img.put_pixel(gx as u32, gy as u32, Rgb(faceplate_bg));
-                            }
-                        }
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    // 2. Boxed dynamic badges on neutral canvas (`MOS`, `MSUO`, `B`, `LL`, `HH`, `SI`).
-    if !matches!(
-        up.as_str(),
-        "MOS" | "ASUO" | "MSUO" | "B" | "LL" | "HH" | "SI"
-    ) {
-        return;
-    }
-    let rx0 = cx0.saturating_sub(5);
-    let ry0 = cy0.saturating_sub(5);
-    let rx1 = (cx1 + 5).min(w);
-    let ry1 = (cy1 + 5).min(h);
-    let ox0 = cx0.saturating_sub(11);
-    let oy0 = cy0.saturating_sub(11);
-    let ox1 = (cx1 + 11).min(w);
-    let oy1 = (cy1 + 11).min(h);
-    let mut ring_samples = Vec::new();
-    for gy in oy0..oy1 {
-        for gx in ox0..ox1 {
-            if gx >= rx0 && gx < rx1 && gy >= ry0 && gy < ry1 {
-                continue;
-            }
-            let p = img.get_pixel(gx as u32, gy as u32).0;
-            if px_sat(p) <= 16 && luma(p) >= 155 {
-                ring_samples.push(p);
-            }
-        }
-    }
-    if ring_samples.len() < 20 {
-        return;
-    }
-    let canvas_bg = median_rgb_of(&ring_samples, [192, 192, 192]);
-    let canvas_lum = luma(canvas_bg);
-    if !(155..=215).contains(&canvas_lum) {
-        return;
-    }
-    let bw = cx1 - cx0;
-    let bh = cy1 - cy0;
-    let max_h_span = bw + 14;
-    let max_v_span = bh + 14;
-    let is_outline_px = |gx: usize, gy: usize| -> bool {
-        let p = img.get_pixel(gx as u32, gy as u32).0;
-        color_dist(p, canvas_bg) >= 18.0 && px_sat(p) <= 24
-    };
-    let mut to_clear = Vec::new();
-    for gy in ry0..ry1 {
-        for gx in rx0..rx1 {
-            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, seg)
-                || !is_outline_px(gx, gy)
-            {
-                continue;
-            }
-            let mut h_span = 1usize;
-            for step in 1..=max_h_span {
-                if gx >= step && is_outline_px(gx - step, gy) {
-                    h_span += 1;
-                } else {
-                    break;
-                }
-            }
-            for step in 1..=max_h_span {
-                if gx + step < w && is_outline_px(gx + step, gy) {
-                    h_span += 1;
-                } else {
-                    break;
-                }
-            }
-            let mut v_span = 1usize;
-            for step in 1..=max_v_span {
-                if gy >= step && is_outline_px(gx, gy - step) {
-                    v_span += 1;
-                } else {
-                    break;
-                }
-            }
-            for step in 1..=max_v_span {
-                if gy + step < h && is_outline_px(gx, gy + step) {
-                    v_span += 1;
-                } else {
-                    break;
-                }
-            }
-            if h_span < max_h_span && v_span < max_v_span {
-                to_clear.push((gx, gy));
-            }
-        }
-    }
-    for (gx, gy) in to_clear {
-        img.put_pixel(gx as u32, gy as u32, Rgb(canvas_bg));
-    }
-}
-
-/// Clean remaining residues tied to framed instrument faceplates:
-/// 1) Isolated dark strokes/dots left of units inside the faceplate (`..` before `MMSCFD`, `~` before `MMSCF`)
-/// 2) Embedded dark `[M]` squares and OCR-missed right-edge flags (`L`, `H`, `B`) outside the faceplate wall
-/// 3) Disconnected micro-artifacts (`area < 15 px`) on the canvas near faceplates (e.g., risquinho below `LI-1131-06`)
-fn clean_faceplate_residuals(
-    img: &mut RgbImage,
-    page: &Page,
-    settings: &Settings,
-    hard_protected: &[BoxN],
-    soft_units: &[BoxN],
-    canvas_valve_pct: &[bool],
-    seg: Option<&segmentation::Layer>,
-) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w < 32 || h < 32 {
-        return;
-    }
-
-    // Geometry may locate fragments, but only a confirmed semantic removal
-    // authorizes painting. Unknown glyphs beside a readout remain untouched.
-    let allowed: Vec<BoxN> = page
-        .regions
-        .iter()
-        .filter_map(|region| {
-            if crate::safety::is_safety(region) {
-                return None;
-            }
-            let rect = if settings.remove_values && region.authorized_for_removal() {
-                region.effective_numeric_rect()
-            } else if settings.remove_dynamic_status
-                && region.remove
-                && region.kind == Kind::Status
-                && crate::safety::confirmed(region)
-            {
-                region.rect
-            } else {
-                return None;
-            };
-            rect.clipped_local(page.crop)
-        })
-        .collect();
-    if allowed.is_empty() {
-        return;
-    }
-    let authorized = |x: usize, y: usize| {
-        allowed.iter().any(|r| {
-            let (x0, y0, x1, y1) = r.to_pixel_rect(w as u32, h as u32);
-            x >= x0 as usize && x < x1 as usize && y >= y0 as usize && y < y1 as usize
-        })
-    };
-
-    let canvas_dominant = dominant(img);
-    if luma(canvas_dominant) >= 245 && px_sat(canvas_dominant) <= 10 {
-        // Uniform white page/test fixture with no shaded SCADA canvas framing.
-        return;
-    }
-
-    let mut visited_micro = vec![false; w * h];
-
-    for (idx, reg) in page.regions.iter().enumerate() {
-        if reg.kind != Kind::Unit
-            || suspect_duplicate_unit(reg, page)
-            || canvas_valve_pct.get(idx).copied().unwrap_or(false)
-        {
-            continue;
-        }
-        let ur = reg.rect.local(page.crop);
-        if !ur.valid() {
-            continue;
-        }
-        let ux0 = (ur.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-        let uy0 = (ur.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-        let ux1 = ((ur.x + ur.w) * w as f32)
-            .ceil()
-            .clamp((ux0 + 1) as f32, w as f32) as usize;
-        let uy1 = ((ur.y + ur.h) * h as f32)
-            .ceil()
-            .clamp((uy0 + 1) as f32, h as f32) as usize;
-        let uh = (uy1 - uy0).max(4);
-        let mid_y = (uy0 + uy1) / 2;
-
-        // Sample faceplate interior bright background near the unit (`luma >= 200, sat <= 16`).
-        let mut bright_samples = Vec::new();
-        let band_y0 = uy0 + uh / 5;
-        let band_y1 = uy1.saturating_sub(uh / 5).max(band_y0 + 1);
-        for gy in band_y0..band_y1 {
-            for gx in ux0.saturating_sub(24)..(ux1 + 4).min(w) {
-                let p = img.get_pixel(gx as u32, gy as u32).0;
-                if luma(p) >= 200 && px_sat(p) <= 16 {
-                    bright_samples.push(p);
-                }
-            }
-        }
-        if bright_samples.len() < 12 {
-            continue;
-        }
-        let faceplate_bg = median_rgb_of(&bright_samples, [221, 221, 221]);
-        if luma(faceplate_bg) < 208 {
-            continue;
-        }
-
-        // Locate horizontal top & bottom frame borders strictly outside the unit glyph rows.
-        let v_lim = (uh * 3 + 8).clamp(14, 48);
-        let span_x0 = ux0.saturating_sub(6);
-        let span_x1 = (ux1 + 6).min(w).max(span_x0 + 4);
-        let req_row = ((span_x1 - span_x0) * 55 / 100).max(2);
-        let is_frame_row = |gy: usize| -> bool {
-            let dark_or_edge = (span_x0..span_x1)
-                .filter(|&gx| {
-                    let p = img.get_pixel(gx as u32, gy as u32).0;
-                    luma(p) <= 198 || color_dist(p, faceplate_bg) >= 20.0
-                })
-                .count();
-            dark_or_edge >= req_row
-        };
-        let top_search_hi = uy0.min(mid_y);
-        let mut top_wall = None;
-        for gy in (mid_y.saturating_sub(v_lim)..=top_search_hi).rev() {
-            if is_frame_row(gy) {
-                top_wall = Some(gy);
-                break;
-            }
-        }
-        let bot_search_lo = (uy1.saturating_sub(1)).max(mid_y + 1);
-        let mut bot_wall = None;
-        for gy in bot_search_lo..(mid_y + v_lim).min(h) {
-            if is_frame_row(gy) {
-                bot_wall = Some(gy);
-                break;
-            }
-        }
-        let (Some(top_w), Some(bot_w)) = (top_wall, bot_wall) else {
-            continue;
-        };
-        let row_y0 = top_w + 2;
-        let row_y1 = bot_w.saturating_sub(1);
-        if row_y1 <= row_y0 + 4 || row_y1 - row_y0 > uh * 4 + 16 {
-            continue;
-        }
-        let row_h = row_y1 - row_y0;
-
-        // Walk left from `ux0` to find faceplate left wall (`luma <= 185` or canvas transition).
-        let left_lim = (uh * 16).clamp(90, 360);
-        let mut left_wall: Option<usize> = None;
-        for gx in (ux0.saturating_sub(left_lim)..ux0).rev() {
-            let dark_hits = (row_y0..row_y1)
-                .filter(|&gy| luma(img.get_pixel(gx as u32, gy as u32).0) <= 185)
-                .count();
-            let canvas_hits = (row_y0..row_y1)
-                .filter(|&gy| luma(img.get_pixel(gx as u32, gy as u32).0) < 198)
-                .count();
-            if dark_hits * 100 >= row_h * 55 || canvas_hits * 100 >= row_h * 60 {
-                left_wall = Some(gx);
-                break;
-            }
-        }
-
-        // Walk right from `ux1` to find faceplate outer right wall (skipping embedded `[M]` squares
-        // by verifying outer canvas `165..198` sits 2..=4 px beyond the wall).
-        let right_lim = (uh * 6).clamp(40, 140);
-        let mut right_wall: Option<usize> = None;
-        for gx in ux1..(ux1 + right_lim).min(w) {
-            let dark_hits = (row_y0..row_y1)
-                .filter(|&gy| luma(img.get_pixel(gx as u32, gy as u32).0) <= 185)
-                .count();
-            let canvas_hits = (row_y0..row_y1)
-                .filter(|&gy| luma(img.get_pixel(gx as u32, gy as u32).0) < 198)
-                .count();
-            let probe1 = (gx + 2).min(w - 1);
-            let probe2 = (gx + 4).min(w - 1);
-            let outer_canvas = (row_y0..row_y1)
-                .filter(|&gy| {
-                    let p1 = luma(img.get_pixel(probe1 as u32, gy as u32).0);
-                    let p2 = luma(img.get_pixel(probe2 as u32, gy as u32).0);
-                    (165..198).contains(&p1) && (165..198).contains(&p2)
-                })
-                .count();
-            if (dark_hits * 100 >= row_h * 55 || canvas_hits * 100 >= row_h * 65)
-                && outer_canvas * 100 >= row_h * 55
-            {
-                right_wall = Some(gx);
-                break;
-            }
-        }
-
-        // (a) Remove leftover dark fragments/dots left of engineering units inside the faceplate.
-        if settings.remove_values {
-            if let Some(lw) = left_wall.filter(|&lw| ux0 > lw + 3) {
-                let sx0 = lw + 1;
-                let sx1 = ux0.saturating_sub(1);
-                let sy0 = row_y0.max(uy0.saturating_sub(4));
-                let sy1 = row_y1.min(uy1 + 4);
-                if sx1 > sx0 + 1 && sy1 > sy0 + 2 {
-                    let sw = sx1 - sx0;
-                    let sh = sy1 - sy0;
-                    let mut mask = vec![false; sw * sh];
-                    let mut vis = vec![false; sw * sh];
-                    for ly in 0..sh {
-                        let gy = sy0 + ly;
-                        for lx in 0..sw {
-                            let gx = sx0 + lx;
-                            // Keep semantic protection in the paint decision, not in
-                            // component connectivity. Splitting a frame at protected
-                            // pixels makes its remaining end look like an orphan glyph.
-                            if px_protected(gx, gy, w, h, hard_protected, soft_units) {
-                                continue;
-                            }
-                            let p = img.get_pixel(gx as u32, gy as u32).0;
-                            // A darker canvas next to an oversized unit box is a surface,
-                            // not residual text. Seed only from actual dark character ink.
-                            if luma(p).saturating_add(40) < luma(faceplate_bg)
-                                && color_dist(p, faceplate_bg) >= 22.0
-                            {
-                                mask[ly * sw + lx] = true;
-                            }
-                        }
-                    }
-                    let mut q = std::collections::VecDeque::new();
-                    let mut clear_mask = vec![false; sw * sh];
-                    for ly in 0..sh {
-                        for lx in 0..sw {
-                            let si = ly * sw + lx;
-                            if !mask[si] || vis[si] {
-                                continue;
-                            }
-                            vis[si] = true;
-                            q.clear();
-                            q.push_back((lx, ly));
-                            let mut pts = Vec::new();
-                            let (mut bx0, mut bx1, mut by0, mut by1) = (lx, lx, ly, ly);
-                            while let Some((px, py)) = q.pop_front() {
-                                pts.push((px, py));
-                                bx0 = bx0.min(px);
-                                bx1 = bx1.max(px);
-                                by0 = by0.min(py);
-                                by1 = by1.max(py);
-                                for dy in -1i32..=1 {
-                                    for dx in -1i32..=1 {
-                                        if dx == 0 && dy == 0 {
-                                            continue;
-                                        }
-                                        let nx = px as i32 + dx;
-                                        let ny = py as i32 + dy;
-                                        if nx >= 0
-                                            && ny >= 0
-                                            && (nx as usize) < sw
-                                            && (ny as usize) < sh
-                                        {
-                                            let ni = ny as usize * sw + nx as usize;
-                                            if mask[ni] && !vis[ni] {
-                                                vis[ni] = true;
-                                                q.push_back((nx as usize, ny as usize));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            let cw = bx1 - bx0 + 1;
-                            let ch = by1 - by0 + 1;
-                            let max_cw = (uh * 3).max(30);
-                            let max_ch = uh + 6;
-                            let max_area = (uh * uh * 2).max(260);
-                            // A frame or signal line clipped by this search window is not
-                            // an orphan glyph. It must never be repainted as faceplate fill.
-                            let touches_edge =
-                                bx0 == 0 || by0 == 0 || bx1 + 1 == sw || by1 + 1 == sh;
-                            let thin_line = (cw >= uh * 2 && ch <= 4) || (ch >= uh && cw <= 2);
-                            if !touches_edge
-                                && !thin_line
-                                && cw <= max_cw
-                                && ch <= max_ch
-                                && pts.len() <= max_area
-                            {
-                                for &(px, py) in &pts {
-                                    clear_mask[py * sw + px] = true;
-                                }
-                            }
-                        }
-                    }
-                    let base_clear = clear_mask.clone();
-                    for ly in 0..sh {
-                        for lx in 0..sw {
-                            if !base_clear[ly * sw + lx] {
-                                continue;
-                            }
-                            for dy in -1i32..=1 {
-                                for dx in -1i32..=1 {
-                                    let nx = lx as i32 + dx;
-                                    let ny = ly as i32 + dy;
-                                    if nx >= 0
-                                        && ny >= 0
-                                        && (nx as usize) < sw
-                                        && (ny as usize) < sh
-                                    {
-                                        let (ulx, uly) = (nx as usize, ny as usize);
-                                        let (gx, gy) = (sx0 + ulx, sy0 + uly);
-                                        if !px_cleanup_protected(
-                                            gx,
-                                            gy,
-                                            w,
-                                            h,
-                                            hard_protected,
-                                            soft_units,
-                                            seg,
-                                        ) {
-                                            let p = img.get_pixel(gx as u32, gy as u32).0;
-                                            if color_dist(p, faceplate_bg) >= 10.0 {
-                                                clear_mask[uly * sw + ulx] = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    for ly in 0..sh {
-                        for lx in 0..sw {
-                            if clear_mask[ly * sw + lx]
-                                && authorized(sx0 + lx, sy0 + ly)
-                                && !px_cleanup_protected(
-                                    sx0 + lx,
-                                    sy0 + ly,
-                                    w,
-                                    h,
-                                    hard_protected,
-                                    soft_units,
-                                    seg,
-                                )
-                            {
-                                img.put_pixel(
-                                    (sx0 + lx) as u32,
-                                    (sy0 + ly) as u32,
-                                    Rgb(faceplate_bg),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !settings.remove_dynamic_status {
-            continue;
-        }
-
-        // (b1) Embedded dark-gray `[M]` square inside the right end of the faceplate.
-        if let Some(rw_found) = right_wall.filter(|&rw| rw > ux1 + 4) {
-            let mx0 = ux1 + 1;
-            let mx1 = rw_found;
-            let my0 = row_y0;
-            let my1 = row_y1;
-            let mw = mx1 - mx0;
-            let mh = my1 - my0;
-            if mw >= 8 && mh >= 7 {
-                let mut m_vis = vec![false; mw * mh];
-                let mut mq = std::collections::VecDeque::new();
-                for ly in 0..mh {
-                    for lx in 0..mw {
-                        if m_vis[ly * mw + lx] {
-                            continue;
-                        }
-                        let (gx, gy) = (mx0 + lx, my0 + ly);
-                        if px_protected(gx, gy, w, h, hard_protected, soft_units) {
-                            continue;
-                        }
-                        let p = img.get_pixel(gx as u32, gy as u32).0;
-                        let lum = luma(p);
-                        if !(75..=168).contains(&lum) || px_sat(p) > 20 {
-                            continue;
-                        }
-                        m_vis[ly * mw + lx] = true;
-                        mq.clear();
-                        mq.push_back((lx, ly));
-                        let (mut bx0, mut bx1, mut by0, mut by1) = (lx, lx, ly, ly);
-                        let mut area = 0usize;
-                        while let Some((px, py)) = mq.pop_front() {
-                            area += 1;
-                            bx0 = bx0.min(px);
-                            bx1 = bx1.max(px);
-                            by0 = by0.min(py);
-                            by1 = by1.max(py);
-                            for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
-                                let nx = px as i32 + dx;
-                                let ny = py as i32 + dy;
-                                if nx >= 0 && ny >= 0 && (nx as usize) < mw && (ny as usize) < mh {
-                                    let (ulx, uly) = (nx as usize, ny as usize);
-                                    if !m_vis[uly * mw + ulx] {
-                                        let np =
-                                            img.get_pixel((mx0 + ulx) as u32, (my0 + uly) as u32).0;
-                                        let nl = luma(np);
-                                        if (75..=168).contains(&nl) && px_sat(np) <= 20 {
-                                            m_vis[uly * mw + ulx] = true;
-                                            mq.push_back((ulx, uly));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let sbw = bx1 - bx0 + 1;
-                        let sbh = by1 - by0 + 1;
-                        if (8..=28).contains(&sbw) && (7..=28).contains(&sbh) && area >= 30 {
-                            for py in by0..=by1 {
-                                for px in bx0..=bx1 {
-                                    let (fgx, fgy) = (mx0 + px, my0 + py);
-                                    if authorized(fgx, fgy)
-                                        && !px_protected(fgx, fgy, w, h, hard_protected, soft_units)
-                                    {
-                                        img.put_pixel(fgx as u32, fgy as u32, Rgb(faceplate_bg));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // (c) Micro-artifact sweep (`area < 15 px`) on `#C0C0C0` canvas around faceplates
-        //     without disturbing dashed process signal lines.
-        let lw_bound = left_wall.unwrap_or(ux0);
-        let rw_bound = right_wall.unwrap_or(ux1).max(ux1);
-        let mx0 = lw_bound.saturating_sub(14);
-        let mx1 = (rw_bound + 48).min(w);
-        let my0 = top_w.saturating_sub(26);
-        let my1 = (bot_w + 30).min(h);
-        let canvas_lum = luma(canvas_dominant);
-        if mx1 > mx0 + 8 && my1 > my0 + 8 {
-            let mw = mx1 - mx0;
-            let mh = my1 - my0;
-            let mut s_vis = vec![false; mw * mh];
-            let mut sq = std::collections::VecDeque::new();
-            for ly in 1..mh.saturating_sub(1) {
-                for lx in 1..mw.saturating_sub(1) {
-                    let gx = mx0 + lx;
-                    let gy = my0 + ly;
-                    if s_vis[ly * mw + lx] || visited_micro[gy * w + gx] {
-                        continue;
-                    }
-                    if gx + 1 >= lw_bound
-                        && gx <= rw_bound + 1
-                        && gy + 1 >= top_w
-                        && gy <= bot_w + 1
-                    {
-                        continue;
-                    }
-                    if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, seg) {
-                        continue;
-                    }
-                    let p = img.get_pixel(gx as u32, gy as u32).0;
-                    if px_sat(p) > 25 || luma(p).abs_diff(canvas_lum) < 24 {
-                        continue;
-                    }
-                    s_vis[ly * mw + lx] = true;
-                    sq.clear();
-                    sq.push_back((lx, ly));
-                    let mut pts = Vec::new();
-                    let (mut bx0, mut bx1, mut by0, mut by1) = (lx, lx, ly, ly);
-                    let mut hit_boundary = false;
-                    while let Some((px, py)) = sq.pop_front() {
-                        pts.push((px, py));
-                        bx0 = bx0.min(px);
-                        bx1 = bx1.max(px);
-                        by0 = by0.min(py);
-                        by1 = by1.max(py);
-                        if px == 0 || py == 0 || px + 1 >= mw || py + 1 >= mh {
-                            hit_boundary = true;
-                        }
-                        for dy in -1i32..=1 {
-                            for dx in -1i32..=1 {
-                                if dx == 0 && dy == 0 {
-                                    continue;
-                                }
-                                let nx = px as i32 + dx;
-                                let ny = py as i32 + dy;
-                                if nx >= 0 && ny >= 0 && (nx as usize) < mw && (ny as usize) < mh {
-                                    let (ulx, uly) = (nx as usize, ny as usize);
-                                    let (ngx, ngy) = (mx0 + ulx, my0 + uly);
-                                    if !s_vis[uly * mw + ulx] {
-                                        let np = img.get_pixel(ngx as u32, ngy as u32).0;
-                                        if px_sat(np) <= 25 && luma(np).abs_diff(canvas_lum) >= 24 {
-                                            s_vis[uly * mw + ulx] = true;
-                                            sq.push_back((ulx, uly));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let sbw = bx1 - bx0 + 1;
-                    let sbh = by1 - by0 + 1;
-                    if hit_boundary || pts.len() >= 15 || sbw > 10 || sbh > 10 {
-                        continue;
-                    }
-                    let gbx0 = mx0 + bx0;
-                    let gbx1 = mx0 + bx1;
-                    let gby0 = my0 + by0;
-                    let gby1 = my0 + by1;
-                    let touches_prot_or_frame = (gbx0.saturating_sub(2)..=(gbx1 + 2).min(w - 1))
-                        .any(|gx| {
-                            (gby0.saturating_sub(2)..=(gby1 + 2).min(h - 1)).any(|gy| {
-                                px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, seg)
-                                    || (gx >= lw_bound
-                                        && gx <= rw_bound
-                                        && gy >= top_w
-                                        && gy <= bot_w)
-                            })
-                        });
-                    if touches_prot_or_frame {
-                        continue;
-                    }
-                    let gcx = (gbx0 + gbx1) / 2;
-                    let gcy = (gby0 + gby1) / 2;
-                    let in_faceplate_frame = |gx: usize, gy: usize| -> bool {
-                        gx >= lw_bound && gx <= rw_bound && gy >= top_w && gy <= bot_w
-                    };
-                    let is_dark_non_frame = |gx: usize, gy: usize| -> bool {
-                        !in_faceplate_frame(gx, gy)
-                            && luma(img.get_pixel(gx as u32, gy as u32).0).abs_diff(canvas_lum)
-                                >= 24
-                    };
-                    let dash_h = (gbx0.saturating_sub(14)..gbx0.saturating_sub(2))
-                        .chain((gbx1 + 3)..=(gbx1 + 14).min(w - 1))
-                        .any(|gx| {
-                            (gcy.saturating_sub(1)..=(gcy + 1).min(h - 1)).any(|gy| {
-                                is_dark_non_frame(gx, gy)
-                                    && (1..=3).any(|d| !is_dark_non_frame(gx, gy.saturating_sub(d)))
-                                    && (1..=3)
-                                        .any(|d| gy + d >= h || !is_dark_non_frame(gx, gy + d))
-                            })
-                        });
-                    let dash_v = (gby0.saturating_sub(14)..gby0.saturating_sub(2))
-                        .chain((gby1 + 3)..=(gby1 + 14).min(h - 1))
-                        .any(|gy| {
-                            (gcx.saturating_sub(1)..=(gcx + 1).min(w - 1)).any(|gx| {
-                                is_dark_non_frame(gx, gy)
-                                    && (1..=3).any(|d| !is_dark_non_frame(gx.saturating_sub(d), gy))
-                                    && (1..=3)
-                                        .any(|d| gx + d >= w || !is_dark_non_frame(gx + d, gy))
-                            })
-                        });
-                    if dash_h || dash_v {
-                        continue;
-                    }
-                    let mut ring = Vec::new();
-                    let mut ring_total = 0usize;
-                    for gy in gby0.saturating_sub(4)..=(gby1 + 4).min(h - 1) {
-                        for gx in gbx0.saturating_sub(4)..=(gbx1 + 4).min(w - 1) {
-                            if gx + 1 >= gbx0 && gx <= gbx1 + 1 && gy + 1 >= gby0 && gy <= gby1 + 1
-                            {
-                                continue;
-                            }
-                            ring_total += 1;
-                            let np = img.get_pixel(gx as u32, gy as u32).0;
-                            if px_sat(np) <= 16 && luma(np).abs_diff(canvas_lum) <= 14 {
-                                ring.push(np);
-                            }
-                        }
-                    }
-                    if ring_total == 0 || ring.len() * 100 < ring_total * 80 {
-                        continue;
-                    }
-                    let bg = median_rgb_of(&ring, canvas_dominant);
-                    for &(px, py) in &pts {
-                        let gx = mx0 + px;
-                        let gy = my0 + py;
-                        visited_micro[gy * w + gx] = true;
-                        for dy in -1i32..=1 {
-                            for dx in -1i32..=1 {
-                                let nx = gx as i32 + dx;
-                                let ny = gy as i32 + dy;
-                                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
-                                    let (ugx, ugy) = (nx as usize, ny as usize);
-                                    if authorized(ugx, ugy)
-                                        && !px_cleanup_protected(
-                                            ugx,
-                                            ugy,
-                                            w,
-                                            h,
-                                            hard_protected,
-                                            soft_units,
-                                            seg,
-                                        )
-                                    {
-                                        let np = img.get_pixel(ugx as u32, ugy as u32).0;
-                                        if color_dist(np, bg) >= 10.0 {
-                                            img.put_pixel(ugx as u32, ugy as u32, Rgb(bg));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Split `"28 DegC"` or `"-0.00 Bar"` into separate number and unit boxes ONLY when
@@ -3794,11 +3073,6 @@ pub(crate) fn denoise_edges_with_strength(img: &RgbImage, strength: u8) -> RgbIm
     )
 }
 
-#[cfg(test)]
-pub fn denoise_edges(img: &RgbImage) -> RgbImage {
-    denoise_edges_with_strength(img, 40)
-}
-
 pub fn rotate(img: &RgbImage, degrees: f32, bg: [u8; 3]) -> RgbImage {
     use imageproc::geometric_transformations::{
         rotate_about_center_no_crop, Border, Interpolation,
@@ -3818,166 +3092,87 @@ pub(crate) fn luma(pixel: [u8; 3]) -> u8 {
     ((54 * pixel[0] as u32 + 183 * pixel[1] as u32 + 19 * pixel[2] as u32 + 128) >> 8) as u8
 }
 
-/// Automatic Area Filter: remove orphan micro-specks (`area < 12 px`) around newly-cleaned OCR
-/// regions using `imageproc::region_labelling::connected_components`, preserving protected regions,
-/// outer frame edges, and collinear dashed control lines (`- - -`).
-pub(crate) fn apply_area_filter(
-    img: &mut RgbImage,
-    page: &Page,
-    settings: &Settings,
-    hard_protected: &[BoxN],
-    soft_units: &[BoxN],
-    canvas_valve_pct: &[bool],
-) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    if w < 16 || h < 16 {
-        return;
-    }
-    let dom = dominant(img);
-    if luma(dom) >= 245 && px_sat(dom) <= 10 {
-        return;
-    }
-
-    for (idx, reg) in page.regions.iter().enumerate() {
-        let rm = region_is_removable(reg, page, settings)
-            || canvas_valve_pct.get(idx).copied().unwrap_or(false);
-        if !rm {
-            continue;
-        }
-        let lr = if reg.kind == Kind::Unit || reg.kind == Kind::Status {
-            reg.rect.local(page.crop)
-        } else {
-            reg.effective_numeric_rect().local(page.crop)
-        };
-        if !lr.valid() {
-            continue;
-        }
-        let px0 = ((lr.x * w as f32).floor() as usize).saturating_sub(5);
-        let py0 = ((lr.y * h as f32).floor() as usize).saturating_sub(5);
-        let px1 = (((lr.x + lr.w) * w as f32).ceil() as usize + 5).min(w);
-        let py1 = (((lr.y + lr.h) * h as f32).ceil() as usize + 5).min(h);
-        let pw = px1.saturating_sub(px0);
-        let ph = py1.saturating_sub(py0);
-        if pw < 5 || ph < 5 {
-            continue;
-        }
-
-        // Compute median neutral background inside patch.
-        let mut bg_samples = Vec::new();
-        for gy in py0..py1 {
-            for gx in px0..px1 {
-                if px_protected(gx, gy, w, h, hard_protected, soft_units) {
-                    continue;
-                }
-                let p = img.get_pixel(gx as u32, gy as u32).0;
-                if px_sat(p) <= 18 && luma(p) >= 165 {
-                    bg_samples.push(p);
-                }
-            }
-        }
-        if bg_samples.len() < 12 {
-            continue;
-        }
-        let local_bg = median_rgb_of(&bg_samples, dom);
-        let mask = image::GrayImage::from_fn(pw as u32, ph as u32, |lx, ly| {
-            let gx = px0 + lx as usize;
-            let gy = py0 + ly as usize;
-            if px_protected(gx, gy, w, h, hard_protected, soft_units) {
-                return image::Luma([0]);
-            }
-            let p = img.get_pixel(gx as u32, gy as u32).0;
-            if color_dist(p, local_bg) >= 24.0 {
-                image::Luma([255])
-            } else {
-                image::Luma([0])
-            }
-        });
-        let labels = imageproc::region_labelling::connected_components(
-            &mask,
-            imageproc::region_labelling::Connectivity::Eight,
-            image::Luma([0u8]),
-        );
-        let max_label = labels.pixels().map(|p| p.0[0]).max().unwrap_or(0);
-        if max_label == 0 {
-            continue;
-        }
-
-        struct CompBox {
-            area: usize,
-            minx: usize,
-            miny: usize,
-            maxx: usize,
-            maxy: usize,
-            touches_edge: bool,
-        }
-        let mut stats: Vec<CompBox> = (0..=max_label as usize)
-            .map(|_| CompBox {
-                area: 0,
-                minx: pw,
-                miny: ph,
-                maxx: 0,
-                maxy: 0,
-                touches_edge: false,
-            })
-            .collect();
-        for (lx, ly, lp) in labels.enumerate_pixels() {
-            let lbl = lp.0[0] as usize;
-            if lbl == 0 {
-                continue;
-            }
-            let st = &mut stats[lbl];
-            st.area += 1;
-            let (ux, uy) = (lx as usize, ly as usize);
-            st.minx = st.minx.min(ux);
-            st.miny = st.miny.min(uy);
-            st.maxx = st.maxx.max(ux);
-            st.maxy = st.maxy.max(uy);
-            if ux == 0 || uy == 0 || ux + 1 == pw || uy + 1 == ph {
-                st.touches_edge = true;
-            }
-        }
-
-        let mut erase_lbl = vec![false; stats.len()];
-        for (lbl, st) in stats.iter().enumerate().skip(1) {
-            if st.area == 0 || st.area >= 12 || st.touches_edge {
-                continue;
-            }
-            let gbx0 = px0 + st.minx;
-            let gbx1 = px0 + st.maxx;
-            let gby0 = py0 + st.miny;
-            let gby1 = py0 + st.maxy;
-            let touches_prot = (gbx0.saturating_sub(1)..=(gbx1 + 1).min(w - 1)).any(|gx| {
-                (gby0.saturating_sub(1)..=(gby1 + 1).min(h - 1))
-                    .any(|gy| px_protected(gx, gy, w, h, hard_protected, soft_units))
-            });
-            if touches_prot {
-                continue;
-            }
-            let gcx = (gbx0 + gbx1) / 2;
-            let gcy = (gby0 + gby1) / 2;
-            let collinear_h = (gbx0.saturating_sub(12)..gbx0.saturating_sub(2))
-                .chain((gbx1 + 3)..=(gbx1 + 12).min(w - 1))
-                .any(|gx| color_dist(img.get_pixel(gx as u32, gcy as u32).0, local_bg) >= 24.0);
-            let collinear_v = (gby0.saturating_sub(12)..gby0.saturating_sub(2))
-                .chain((gby1 + 3)..=(gby1 + 12).min(h - 1))
-                .any(|gy| color_dist(img.get_pixel(gcx as u32, gy as u32).0, local_bg) >= 24.0);
-            if !collinear_h && !collinear_v {
-                erase_lbl[lbl] = true;
-            }
-        }
-
-        for (lx, ly, lp) in labels.enumerate_pixels() {
-            let lbl = lp.0[0] as usize;
-            if lbl != 0 && erase_lbl[lbl] {
-                img.put_pixel((px0 as u32) + lx, (py0 as u32) + ly, Rgb(local_bg));
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_cleanup_retains_units_and_background_across_silver_isa_and_dark_sources() {
+        for (background, ink) in [
+            ([192; 3], [20; 3]),
+            ([217; 3], [20; 3]),
+            ([30; 3], [220; 3]),
+        ] {
+            let mut source = RgbImage::from_pixel(320, 180, Rgb(background));
+            for (offset, rows) in [(0, [7u8, 1, 7, 4, 7]), (10, [7u8, 5, 7, 5, 7])] {
+                for (y, row) in rows.into_iter().enumerate() {
+                    for x in 0..3 {
+                        if row & (1 << x) != 0 {
+                            for yy in 0..2 {
+                                for xx in 0..2 {
+                                    source.put_pixel(
+                                        64 + offset + x * 2 + xx,
+                                        60 + y as u32 * 2 + yy,
+                                        Rgb(ink),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for y in 60..70 {
+                source.put_pixel(104, y, Rgb(ink));
+            }
+            let rect = BoxN {
+                x: 63. / 320.,
+                y: 59. / 180.,
+                w: 18. / 320.,
+                h: 12. / 180.,
+            };
+            let mut page = Page::new(0, "Theme".into(), Source::Image("theme.png".into()));
+            page.regions = vec![
+                Region {
+                    manual: true,
+                    remove: true,
+                    numeric_only: true,
+                    number_bbox: Some(rect),
+                    confidence: Some(1.),
+                    independently_confirmed: true,
+                    text: "28".into(),
+                    kind: Kind::Value,
+                    rect,
+                },
+                Region {
+                    manual: false,
+                    remove: false,
+                    numeric_only: false,
+                    number_bbox: None,
+                    confidence: Some(1.),
+                    independently_confirmed: false,
+                    text: "°C".into(),
+                    kind: Kind::Unit,
+                    rect: BoxN {
+                        x: 100. / 320.,
+                        y: 58. / 180.,
+                        w: 10. / 320.,
+                        h: 14. / 180.,
+                    },
+                },
+            ];
+            let settings = Settings {
+                trim_system_chrome: false,
+                remove_dynamic_status: false,
+                remove_colored_borders: false,
+                clean_experion_controls: false,
+                deskew: false,
+                ..heuristic_settings()
+            };
+            let output = clean(&DynamicImage::ImageRgb8(source), &page, &settings);
+            assert_eq!(output.get_pixel(65, 61).0, background);
+            assert_eq!(output.get_pixel(104, 65).0, ink);
+            assert_eq!(output.get_pixel(150, 90).0, background);
+        }
+    }
     fn heuristic_settings() -> Settings {
         Settings {
             onnx_seg_mode: crate::model::OnnxSegMode::Off,
@@ -4001,7 +3196,7 @@ mod tests {
                 numeric_only: kind == Kind::Value,
                 number_bbox: None,
                 confidence: Some(0.99),
-                engines_agreed: true,
+                independently_confirmed: true,
                 kind,
                 text: text.into(),
                 rect: BoxN { x, y, w, h },
@@ -4045,7 +3240,7 @@ mod tests {
             w: 30. / 400.,
             h: 45. / 160.,
         };
-        remove_ink_with_protection(&mut img, rect, &[], &[], None);
+        remove_ink_with_protection(&mut img, rect, &[], &[], &[], None);
         assert_eq!(
             img.get_pixel(150, 64).0,
             [192, 192, 192],
@@ -4090,7 +3285,7 @@ mod tests {
             w: 0.15,
             h: 29. / 160.,
         };
-        remove_ink_with_protection(&mut img, number, &[heading], &[], None);
+        remove_ink_with_protection(&mut img, number, &[heading], &[], &[], None);
         for y in 70..90 {
             for x in 110..123 {
                 assert_eq!(
@@ -4136,7 +3331,7 @@ mod tests {
         for y in 2..39 {
             image.put_pixel(20, y, Rgb([30; 3]));
         }
-        let output = denoise_edges(&image);
+        let output = denoise_edges_with_strength(&image, 40);
         for y in 3..38 {
             assert!(
                 output.get_pixel(20, y)[0] < 35,
@@ -4153,13 +3348,19 @@ mod tests {
     }
     #[test]
     fn adaptive_detail_leaves_flat_colors_unchanged_and_caps_halos() {
+        let settings = Settings {
+            sharpness: true,
+            detail: 100,
+            unsharp_radius: 0.9,
+            ..Settings::default()
+        };
         let mut flat = RgbImage::from_pixel(32, 32, Rgb([70, 120, 180]));
         let reference = flat.clone();
-        enhance_detail(&mut flat, 100);
+        filters::apply_unsharp_mask(&mut flat, &settings, false);
         assert_eq!(flat, reference);
         let mut edge = RgbImage::from_fn(32, 32, |x, _| Rgb([if x < 16 { 80 } else { 180 }; 3]));
         let before = edge.clone();
-        enhance_detail(&mut edge, 100);
+        filters::apply_unsharp_mask(&mut edge, &settings, false);
         assert!(edge.get_pixel(15, 16)[0] < before.get_pixel(15, 16)[0]);
         for (a, b) in edge.pixels().zip(before.pixels()) {
             for c in 0..3 {
@@ -4182,7 +3383,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "14".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4198,7 +3399,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "bar".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -4239,7 +3440,7 @@ mod tests {
             numeric_only: false,
             number_bbox: None,
             confidence: None,
-            engines_agreed: false,
+            independently_confirmed: false,
             text: "protegido".into(),
             kind: Kind::Protect,
             rect: BoxN {
@@ -4350,7 +3551,7 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28".into(),
             kind: Kind::Value,
             rect: BoxN {
@@ -4366,7 +3567,7 @@ mod tests {
         keep.manual = true;
         keep.remove = false;
         keep.confidence = Some(0.4);
-        keep.engines_agreed = false;
+        keep.independently_confirmed = false;
         page.regions = vec![removal, keep];
         let settings = Settings {
             background: None,
@@ -4400,7 +3601,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: None,
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "14.85".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4416,7 +3617,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: None,
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "68.2".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4432,7 +3633,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: None,
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "overlap".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4684,7 +3885,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "-0.00".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4700,7 +3901,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "Bar".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -4711,7 +3912,8 @@ mod tests {
                 },
             },
         ];
-        let out = clean(&DynamicImage::ImageRgb8(img), &page, &heuristic_settings());
+        let source = DynamicImage::ImageRgb8(img);
+        let out = clean(&source, &page, &heuristic_settings());
         // Core and clipped right digit pixels removed and reconstructed close to local gradient.
         for &(px, py) in &[(85, 55), (123, 55)] {
             let got = out.get_pixel(px, py).0;
@@ -4735,6 +3937,19 @@ mod tests {
         assert_eq!(out.get_pixel(150, 55).0, [30, 30, 30]);
         // Indicator gradient outside ink mask survived untouched (not replaced by global canvas color).
         assert_eq!(out.get_pixel(200, 80).0, grad(200, 80));
+        let doubled = source.resize_exact(600, 320, image::imageops::FilterType::Nearest);
+        let out = clean(&doubled, &page, &heuristic_settings());
+        for &(x, y) in &[(85, 55), (123, 55)] {
+            let got = out.get_pixel(x * 2, y * 2).0;
+            for (actual, expected) in got.into_iter().zip(grad(x, y)) {
+                assert!(actual.abs_diff(expected) <= 12, "scaled digit at {x},{y}");
+            }
+        }
+        assert_eq!(out.get_pixel(150 * 2, 55 * 2).0, [30; 3]);
+        assert_eq!(out.get_pixel(200 * 2, 80 * 2).0, grad(200, 80));
+        for x in 42 * 2..238 * 2 {
+            assert_eq!(out.get_pixel(x, 40 * 2).0, [20, 25, 30]);
+        }
     }
 
     #[test]
@@ -4755,7 +3970,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "1".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4771,7 +3986,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: None,
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "legacy".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4891,7 +4106,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: Some(0.99),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "5".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4907,7 +4122,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: Some(0.99),
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "%".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -5054,7 +4269,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "1.24".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -5070,7 +4285,7 @@ mod tests {
                 numeric_only: true,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "0.0".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -5086,7 +4301,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: Some(0.95),
-                engines_agreed: true,
+                independently_confirmed: true,
                 text: "OFF".into(),
                 kind: Kind::Status,
                 rect: BoxN {
@@ -5195,7 +4410,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_faceplate_residuals_preserves_unconfirmed_limit_and_static_geometry() {
+    fn area_cleanup_preserves_unconfirmed_limit_and_static_geometry() {
         let mut img = RgbImage::from_pixel(320, 140, Rgb([192, 192, 192]));
         // Draw faceplate frame x=40..=210, y=40..=72 with bright interior #DDDDDD
         for y in 40..=72 {
@@ -5286,7 +4501,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: Some(0.99),
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "DAY".into(),
                 kind: Kind::Label,
                 rect: BoxN {
@@ -5302,7 +4517,7 @@ mod tests {
                 numeric_only: false,
                 number_bbox: None,
                 confidence: Some(0.99),
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: "MMSCFD".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -5328,43 +4543,31 @@ mod tests {
             connected_frame.put_pixel(x, 52, Rgb([130; 3]));
         }
         let mut no_model = connected_frame.clone();
-        clean_faceplate_residuals(
+        apply_area_filter(
             &mut no_model,
             &page,
             &settings,
             &hard_prot,
             &soft_units,
             &[false, false],
-            None,
         );
-        let partial_static = segmentation::Layer::static_test_prediction(
-            &connected_frame,
-            BoxN {
-                x: 40. / 320.,
-                y: 48. / 140.,
-                w: 60. / 320.,
-                h: 9. / 140.,
-            },
-        );
-        clean_faceplate_residuals(
+        apply_area_filter(
             &mut connected_frame,
             &page,
             &settings,
             &hard_prot,
             &soft_units,
             &[false, false],
-            Some(&partial_static),
         );
         assert_eq!(no_model.get_pixel(105, 52).0, [130; 3]);
         assert_eq!(connected_frame.get_pixel(105, 52).0, [130; 3]);
-        clean_faceplate_residuals(
+        apply_area_filter(
             &mut img,
             &page,
             &settings,
             &hard_prot,
             &soft_units,
             &[false, false],
-            None,
         );
 
         let mut collaborative = source_for_seg.clone();
@@ -5378,14 +4581,13 @@ mod tests {
             },
         );
         let before = layer.snapshot(&collaborative, None);
-        clean_faceplate_residuals(
+        apply_area_filter(
             &mut collaborative,
             &page,
             &settings,
             &hard_prot,
             &soft_units,
             &[false, false],
-            Some(&layer),
         );
         layer.confirm_snapshot(before, &collaborative);
         layer.apply(&mut collaborative, &page, &settings);
@@ -5423,7 +4625,7 @@ mod tests {
 
     #[test]
     fn area_filter_removes_orphan_specks_under_12px_preserving_dashes() {
-        let mut img = RgbImage::from_pixel(160, 80, Rgb([192, 192, 192]));
+        let mut img = RgbImage::from_pixel(1600, 900, Rgb([192, 192, 192]));
         // Orphan 2x3 speck inside a removed Value region at x=50..52, y=35..38
         for y in 35..38 {
             for x in 50..52 {
@@ -5443,19 +4645,34 @@ mod tests {
             numeric_only: true,
             number_bbox: None,
             confidence: Some(0.95),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "12.5".into(),
             kind: Kind::Value,
             rect: BoxN {
-                x: 30.0 / 160.0,
-                y: 25.0 / 80.0,
-                w: 50.0 / 160.0,
-                h: 40.0 / 80.0,
+                x: 30.0 / 1600.0,
+                y: 25.0 / 900.0,
+                w: 50.0 / 1600.0,
+                h: 40.0 / 900.0,
             },
         });
-        apply_area_filter(&mut img, &page, &heuristic_settings(), &[], &[], &[false]);
-        assert_eq!(img.get_pixel(51, 36).0, [192, 192, 192]);
-        assert_eq!(img.get_pixel(46, 55).0, [25, 25, 25]);
+        for factor in [1, 2] {
+            let mut scaled = imageops::resize(
+                &img,
+                1600 * factor,
+                900 * factor,
+                imageops::FilterType::Nearest,
+            );
+            apply_area_filter(
+                &mut scaled,
+                &page,
+                &heuristic_settings(),
+                &[],
+                &[],
+                &[false],
+            );
+            assert_eq!(scaled.get_pixel(51 * factor, 36 * factor).0, [192; 3]);
+            assert_eq!(scaled.get_pixel(46 * factor, 55 * factor).0, [25; 3]);
+        }
     }
 
     #[test]

@@ -446,7 +446,7 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
         region.rect = rect;
         region.manual = true;
         region.remove = row.remove;
-        region.engines_agreed = false;
+        region.independently_confirmed = false;
         if changed {
             region.number_bbox = None;
             region.refresh_numeric_confirmation();
@@ -496,7 +496,7 @@ mod tests {
             numeric_only: true,
             number_bbox: Some(number),
             confidence: Some(0.99),
-            engines_agreed: true,
+            independently_confirmed: true,
             text: "28.5".into(),
             rect,
             kind: Kind::Value,

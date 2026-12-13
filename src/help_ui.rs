@@ -74,7 +74,7 @@ impl App {
                 ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
                     for (tab, label, color) in [
-                        (HelpTab::Steps, "Passo a passo", TEAL),
+                        (HelpTab::Steps, "Passo a passo", palette().accent),
                         (HelpTab::PrecisionCrop, "Recorte preciso", palette().accent_alt),
                         (HelpTab::FiltersQa, "Filtros e QA Gate", palette().violet),
                         (HelpTab::QualityExport, "Qualidade e exportação", palette().emerald),
@@ -113,7 +113,7 @@ impl App {
                         egui::Button::new(
                             RichText::new(tr("Fechar")).strong().color(Color32::WHITE),
                         )
-                        .fill(TEAL),
+                        .fill(palette().accent),
                     )
                     .clicked()
                 {
@@ -194,9 +194,9 @@ impl App {
             "3",
             "Etapa 3 — Configurar, filtros e revisão QA",
             &[
-                "Clique em Extrair tags do lote (OCR) para reconhecer tags, unidades, valores dinâmicos, timers (02:00:00) e flags (M/L/SI/MOS/MSUO) gerando a prévia limpa.",
-                "Escolha um preset rápido (Padrão AVEVA PI Vision #C0C0C0, PDF Escaneado / JPG ou Original) e abra Ajustes Avançados se precisar calibrar Bilateral Denoise, Dark-Boost, Unsharp Mask ou Super-resolução.",
-                "A prévia roda em proxy HD (até 4096 px) com debounce para resposta imediata e exibe o painel QA Review (QA Gate), permitindo clicar nos alertas para comparar Original vs. Normalizada.",
+                "Extraia as tags por OCR multilíngue ou revise uma tela para iniciar o reconhecimento automático. Confira os valores confirmados e as proteções antes de exportar.",
+                "Escolha um preset rápido e ajuste os filtros opcionais. A nitidez começa desligada e o preset Original preserva os pixels sem limpeza.",
+                "Prévia e exportação usam a mesma geometria final. Arraste o divisor na imagem para comparar as camadas; arraste o fundo para navegar e use os controles de zoom.",
             ],
             shots[2].as_ref(),
         );
@@ -206,7 +206,7 @@ impl App {
             "Etapa 4 — Exportar ZIP (JPG e PNG)",
             &[
                 "Escolha PI Vision 3072×1806, Experion 3702×1940, Full HD, QHD ou 4K. Exporte em PNG sem perdas ou JPG.",
-                "Marque se deseja incluir a lista de tags originais em .txt e/ou .xlsx no mesmo pacote.",
+                "O ZIP contém somente imagens. Exporte ou importe o inventário separado em CSV, XLSX ou JSON na etapa 3.",
                 "Clique em Exportar telas em um ZIP. O ZIP contém somente imagens; confira os avisos do QA e dos filtros na interface.",
             ],
             shots[3].as_ref(),
@@ -220,15 +220,15 @@ impl App {
             "Limpeza Experion PKS → AVEVA PI Vision",
             &[
                 "Recorte automático das barras superiores do Experion Station (abas, paginação << < 1 > >>) e remoção de bordas residuais de 1–3 px.",
-                "Remoção de triângulos de alarme ativos (▲ e ▼ amarelos/verdes/ciano com !), neutralização de selos vermelhos (PSD, U, T, R, L) para cinza #878787 mantendo letras brancas, limpeza de réguas de nível em vasos e ocultação opcional de SHOW * / CTRL : LOCAL | REMOTE.",
-                "Limpeza de timers dinâmicos (02:00:00), flags de modo/qualidade (B, L, H, LL, HH, M, SI, MOS, MSUO), fragmentos à esquerda das unidades e 0% ao lado de válvulas.",
+                "Selos PSD/HIPPS/ESD e limites L/LL/H/HH são preservados por padrão. A neutralização de cor exige uma opção explícita e fica registrada; o identificador permanece visível.",
+                "A remoção de valores exige confirmação numérica. Status reconhecidos seguem suas opções de remoção; símbolos não reconhecidos não são apagados apenas pela forma.",
             ],
             None,
         );
         Self::help_section(
             ui,
             "2",
-            "Ordem fixa do pipeline e filtros automáticos",
+            "Ordem do pipeline e filtros opcionais",
             &[
                 "Sequência: recorte com título → limpeza OCR/CV → paleta e fundo → rotação sem corte → Lanczos3 → denoise opcional → Dark-Boost → nitidez opcional → cinza monocromático opcional → uniformização final do fundo.",
                 "A nitidez começa desligada. O Grayscale Guard só atua na conversão monocromática. O preset Original desliga os filtros e as limpezas.",
@@ -241,7 +241,7 @@ impl App {
             "3",
             "Filtros manuais, Presets e QA Gate",
             &[
-                "Ajustes Avançados reúne Bilateral Denoise (ideal para PDFs escaneados/JPGs), Dark-Boost (luminância < 110), Força/Raio do Unsharp Mask e Real-ESRGAN 4× (Automático < 1400 px, Forçar ou Desativado).",
+                "Ajustes Avançados reúne redução de ruído opcional, reforço de traços escuros, força/raio da nitidez e uniformização final do fundo.",
                 "O QA Gate valida dimensões, barras superiores e resíduos de cores. As proteções são transformadas para as coordenadas finais e o resultado aparece na revisão e na exportação.",
             ],
             None,

@@ -162,8 +162,7 @@ pub fn shared_ort_environment(models: &Path) -> Result<ort::environment::Environ
     if let Some(env) = ENV.get() {
         return Ok(env.clone());
     }
-    let runtime = device::runtime_dir(models);
-    let dll = runtime.join("onnxruntime.dll");
+    let mut runtime = device::runtime_dir(models);
     #[cfg(windows)]
     if runtime != models && runtime.join("DirectML.dll").is_file() {
         use std::os::windows::ffi::OsStrExt;
@@ -187,11 +186,21 @@ pub fn shared_ort_environment(models: &Path) -> Result<ort::environment::Environ
                     None,
                     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
                 )
+            };
+            match module {
+                Ok(module) => {
+                    let _ = DIRECTML.set(module.0 as usize);
+                }
+                Err(error) => {
+                    timing::warning(format!(
+                        "Runtime DirectML indisponível; usando CPU: {error}"
+                    ));
+                    runtime = models.to_owned();
+                }
             }
-            .context("Não foi possível carregar DirectML.dll")?;
-            let _ = DIRECTML.set(module.0 as usize);
         }
     }
+    let dll = runtime.join("onnxruntime.dll");
     let env = ort::init_from(&dll)
         .map_err(|e| anyhow::anyhow!("Falha ao carregar ONNX Runtime {}: {e}", dll.display()))?
         .build()
@@ -646,7 +655,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             numeric_only: true,
                             number_bbox: Some(num_box),
                             confidence: Some(det.confidence),
-                            engines_agreed: false,
+                            independently_confirmed: false,
                             text: parsed.numeric_text,
                             rect: num_box,
                             kind: Kind::Value,
@@ -663,7 +672,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             numeric_only: false,
                             number_bbox: None,
                             confidence: Some(det.confidence),
-                            engines_agreed: false,
+                            independently_confirmed: false,
                             text: unit_str.clone(),
                             rect: unit_box,
                             kind: Kind::Unit,
@@ -683,7 +692,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                         numeric_only: false,
                         number_bbox: None,
                         confidence: Some(det.confidence),
-                        engines_agreed: false,
+                        independently_confirmed: false,
                         text: trimmed.to_owned(),
                         rect: det.rect,
                         kind: Kind::Value,
@@ -702,7 +711,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                 numeric_only: true,
                 number_bbox: Some(det.rect),
                 confidence: Some(det.confidence),
-                engines_agreed: false,
+                independently_confirmed: false,
                 text: parsed.numeric_text.clone(),
                 rect: det.rect,
                 kind: Kind::Value,
@@ -760,7 +769,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             numeric_only: true,
                             number_bbox: Some(num_box),
                             confidence: Some(det.confidence),
-                            engines_agreed: false,
+                            independently_confirmed: false,
                             text: p_head.numeric_text.clone(),
                             rect: num_box,
                             kind: Kind::Value,
@@ -777,7 +786,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             numeric_only: false,
                             number_bbox: None,
                             confidence: Some(det.confidence),
-                            engines_agreed: false,
+                            independently_confirmed: false,
                             text: tail_trimmed.to_owned(),
                             rect: badge_box,
                             kind: Kind::Label,
@@ -800,7 +809,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
             numeric_only: false,
             number_bbox: None,
             confidence: Some(det.confidence),
-            engines_agreed: false,
+            independently_confirmed: false,
             text: trimmed.to_owned(),
             rect: det.rect,
             kind,
@@ -904,9 +913,9 @@ fn merge_split_tags(regions: &mut Vec<Region>) {
                                     numeric_only: false,
                                     number_bbox: None,
                                     confidence: regions[ids[0]].confidence,
-                                    engines_agreed: ids
+                                    independently_confirmed: ids
                                         .iter()
-                                        .any(|&id| regions[id].engines_agreed),
+                                        .any(|&id| regions[id].independently_confirmed),
                                     text: tag,
                                     rect,
                                     kind: Kind::Tag,
@@ -999,12 +1008,6 @@ fn patch_token_agrees(expected: &ParsedNumeric, raw: &str, allow_extensions: boo
         }
     }
     false
-}
-
-#[cfg(test)]
-fn fuse_detections(detections: Vec<Detection>, rgb: &RgbImage) -> Vec<Region> {
-    let pills = detect_indicator_pill_boxes(rgb);
-    fuse_detections_with_verifier(detections, rgb, &pills)
 }
 
 pub(crate) fn recognize_with_pdf(
@@ -1227,7 +1230,8 @@ mod tests {
             },
         ];
         let _session = timing::start();
-        let regions = fuse_detections(detections, &image);
+        let regions =
+            fuse_detections_with_verifier(detections, &image, &detect_indicator_pill_boxes(&image));
         assert!(!regions.iter().find(|r| r.text == "1").unwrap().remove);
         assert!(
             !last_timing_report()
@@ -1316,7 +1320,7 @@ mod tests {
                 });
             }
         }
-        let regions = fuse_detections(dets, &img);
+        let regions = fuse_detections_with_verifier(dets, &img, &detect_indicator_pill_boxes(&img));
         assert!(
             !regions.iter().find(|r| r.text == "4").unwrap().remove,
             "A tag near a valve symbol must not authorize erasing its geometry"
@@ -1478,10 +1482,10 @@ mod tests {
             },
         ];
 
-        let regions = fuse_detections(dets, &img);
+        let regions = fuse_detections_with_verifier(dets, &img, &detect_indicator_pill_boxes(&img));
         let r14 = regions.iter().find(|r| r.text == "14.85").unwrap();
         assert!(r14.numeric_only);
-        assert!(r14.engines_agreed);
+        assert!(r14.independently_confirmed);
         assert!(r14.remove);
 
         let r171 = regions.iter().find(|r| r.text == "171").unwrap();
@@ -1492,7 +1496,7 @@ mod tests {
 
         let r99 = regions.iter().find(|r| r.text == "99.9").unwrap();
         assert!(r99.numeric_only);
-        assert!(!r99.engines_agreed);
+        assert!(!r99.independently_confirmed);
         assert!(
             !r99.remove,
             "single-engine candidate must stay unchecked for user review"
@@ -1551,7 +1555,13 @@ mod tests {
         for r in &page.regions {
             println!(
                 "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind, r.remove, r.numeric_only, r.engines_agreed, r.confidence, r.rect, r.text
+                r.kind,
+                r.remove,
+                r.numeric_only,
+                r.independently_confirmed,
+                r.confidence,
+                r.rect,
+                r.text
             );
         }
 
@@ -1603,7 +1613,7 @@ mod tests {
         {
             println!(
                 "  crop field_{crop_idx}.png -> text={:?} remove={} agreed={}",
-                r.text, r.remove, r.engines_agreed
+                r.text, r.remove, r.independently_confirmed
             );
             let lr = r.rect.local(page.crop);
             let x0 = ((lr.x * bw as f32) as i32 - 30).clamp(0, bw as i32 - 1) as u32;
@@ -1690,7 +1700,13 @@ mod tests {
         for r in &page.regions {
             println!(
                 "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind, r.remove, r.numeric_only, r.engines_agreed, r.confidence, r.rect, r.text
+                r.kind,
+                r.remove,
+                r.numeric_only,
+                r.independently_confirmed,
+                r.confidence,
+                r.rect,
+                r.text
             );
         }
 
@@ -1809,7 +1825,13 @@ mod tests {
         for r in &page.regions {
             println!(
                 "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind, r.remove, r.numeric_only, r.engines_agreed, r.confidence, r.rect, r.text
+                r.kind,
+                r.remove,
+                r.numeric_only,
+                r.independently_confirmed,
+                r.confidence,
+                r.rect,
+                r.text
             );
         }
 
@@ -1942,7 +1964,13 @@ mod tests {
         for r in &page.regions {
             println!(
                 "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind, r.remove, r.numeric_only, r.engines_agreed, r.confidence, r.rect, r.text
+                r.kind,
+                r.remove,
+                r.numeric_only,
+                r.independently_confirmed,
+                r.confidence,
+                r.rect,
+                r.text
             );
         }
 
@@ -2041,7 +2069,13 @@ mod tests {
         for r in &page.regions {
             println!(
                 "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind, r.remove, r.numeric_only, r.engines_agreed, r.confidence, r.rect, r.text
+                r.kind,
+                r.remove,
+                r.numeric_only,
+                r.independently_confirmed,
+                r.confidence,
+                r.rect,
+                r.text
             );
         }
 
