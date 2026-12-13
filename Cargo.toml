@@ -6,11 +6,11 @@ description = "HMI Migration Tool: preparação offline de displays industriais 
 license = "MIT"
 
 [dependencies]
-ab_glyph = "=0.2.32"
+ab_glyph = "=0.2.33"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 csv = "=1.4.0"
-calamine = "=0.38.0"
+calamine = "=0.39.0"
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tiff"] }
 imageproc = { version = "=0.27.0", default-features = false }
