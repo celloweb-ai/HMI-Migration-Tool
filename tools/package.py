@@ -16,6 +16,11 @@ except ImportError:
     from windows_icon import embed_icon
 
 ROOT = Path(__file__).resolve().parents[1]
+def copy_unblock_scripts(destination):
+    """Ship the destination-side MOTW helpers before hashing and archiving."""
+    for filename in ("Desbloquear.ps1", "Desbloquear.cmd"):
+        shutil.copy2(ROOT / "tools" / filename, destination / filename)
+
 def publish_directory(staging, destination, release_root):
     """Publish a fresh tree; preserve older generated packages for recovery."""
     release_root = release_root.resolve()
@@ -65,6 +70,7 @@ def main():
             shutil.copy2(src_dll, DEST / dll_name)
     for filename in ("LEIA-ME.md", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"):
         shutil.copy2(ROOT / filename, DEST / filename)
+    copy_unblock_scripts(DEST)
     models = ROOT / "runtime/models"
     manifest = json.loads((models / "manifest.json").read_text(encoding="utf-8"))
     (DEST / "models").mkdir(exist_ok=True)
