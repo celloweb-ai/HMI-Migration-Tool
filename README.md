@@ -1,12 +1,18 @@
-# HMI Migration Tool 4.0
+# HMI Migration Tool 4.1
 
 [![CI Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml/badge.svg)](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml)
 
-Aplicativo desktop Rust para preparar fundos raster de displays Honeywell Experion PKS e AVEVA PI Vision. A versão **4.0.0** reúne a refatoração de segurança, fidelidade, OCR e exportação. A aceitação e a publicação desta branch são registradas em [Estado atual](docs/ESTADO_ATUAL.md).
+Aplicativo desktop Rust para preparar fundos raster de displays Honeywell Experion PKS e AVEVA PI Vision. A versão **4.1.0** traz a interface neumórfica sobre a base de segurança, fidelidade, OCR e exportação da 4.0. A aceitação e a publicação desta branch são registradas em [Estado atual](docs/ESTADO_ATUAL.md).
 
 Entradas mantidas: PDF, PNG/JPG/JPEG/BMP/TIF/TIFF e imagens raster incorporadas em DOCX. WebP, GIF, EMF e WMF não integram o escopo. Os documentos e inventários do usuário permanecem locais.
 
-## Refatoração 4.0
+## Interface 4.1
+
+Temas pérola e grafite, superfícies com sombras suaves, seleções rebaixadas e sliders com trilho em gradiente e valor editável. Privacidade, idioma, tema e ajuda ficam no cabeçalho; as quatro etapas têm uma barra própria. Zoom, arraste e divisória continuam na área das imagens. Os controles preservam teclado, foco visível e estados desabilitados. Veja [validação 4.1](docs/VALIDACAO_4.1.md).
+
+![Revisão com tema claro](assets/help/step3_review.png)
+
+## Base de processamento 4.0
 
 O ZIP exportado contém somente imagens **PNG sem perdas (padrão)** ou **JPG**. As resoluções disponíveis são PI Vision 3072×1806 (padrão), Experion 3702×1940, Full HD 1920×1080, QHD 2560×1440 e UHD 3840×2160. A proporção da origem é preservada por letterbox; não há limite artificial de 2 MB para JPG.
 
@@ -14,7 +20,7 @@ Prévia, exportação, inventários e QA compartilham a geometria de recorte, re
 
 O OCR usa **PaddleOCR PP-OCRv6 Tiny + Small multilíngue**, em tiles nativos sobrepostos, confirmação rec-only em lote e aproveitamento de texto vetorial PDF. O cache usa SHA-256 e pode ser limpo ou limitado à RAM. DirectML é opcional, com runtime separado e fallback CPU; a medição de desempenho disponível foi feita em CPU. Veja [Refatoração 4.0](docs/REFATORACAO_4.0.md).
 
-Na comparação local de três rodadas, a mediana de OCR caiu de 41,7 s para 8,2 s (**80,3%**), mantendo 43 tags e os 21 valores confirmados da referência. O fixture PT-BR teve 13/13 itens reconhecidos. O [relatório de validação](docs/VALIDACAO_4.0.md) descreve método, testes e limites.
+No benchmark histórico da **4.0**, em três rodadas locais, a mediana de OCR caiu de 41,7 s para 8,2 s (**80,3%**), mantendo 43 tags e os 21 valores confirmados da referência. O fixture PT-BR teve 13/13 itens reconhecidos. O [relatório de validação](docs/VALIDACAO_4.0.md) descreve método, testes e limites.
 
 Na etapa 3, os inventários CSV UTF-8, XLSX e JSON são exportados/importados separadamente do ZIP. Sessões guardam referências às origens e decisões de revisão; não incorporam os documentos. Os [templates](templates/README.md) descrevem os formatos.
 
@@ -29,7 +35,7 @@ O fixture ONNX em `tests/fixtures/` é sintético, não treinado, e serve apenas
 Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
 
 ```powershell
-Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.0.0_Windows_x64_Portatil.zip'
+Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.0_Windows_x64_Portatil.zip'
 ```
 
 Extraia todo o pacote, execute **`Desbloquear.cmd`** por duplo clique e depois abra `HMI_Migration_Tool.exe`. O script remove a marca de download dos arquivos da própria pasta e subpastas, informa falhas e retorna código diferente de zero se algum arquivo não puder ser processado. Se o Actions entregar um ZIP externo contendo o `Portatil.zip`, desbloqueie cada ZIP antes da respectiva extração.
@@ -51,7 +57,8 @@ O CI verifica neutralidade da árvore versionada e do pacote. A neutralidade da 
 - [Guia de uso](docs/GUIA_DE_USO.md)
 - [Manual rápido](LEIA-ME.md)
 - [Estado atual](docs/ESTADO_ATUAL.md)
-- [Validação 4.0](docs/VALIDACAO_4.0.md)
+- [Validação 4.1](docs/VALIDACAO_4.1.md)
+- [Validação histórica 4.0](docs/VALIDACAO_4.0.md)
 - [Segmentação opcional](docs/SEGMENTACAO_ONNX.md)
 - [Histórico](CHANGELOG.md)
 

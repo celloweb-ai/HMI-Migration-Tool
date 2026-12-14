@@ -1,6 +1,12 @@
-# Guia de uso — HMI Migration Tool 4.0
+# Guia de uso — HMI Migration Tool 4.1
 
-O fluxo da versão 4.0.0 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
+O fluxo da versão 4.1.0 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
+
+## Navegação e controles
+
+O cabeçalho reúne Privacidade, idioma, tema claro/escuro, Ajuda e Sobre. A barra abaixo contém as quatro etapas e indica a etapa atual. Os temas pérola e grafite usam cartões elevados, seleções rebaixadas e contornos de foco visíveis.
+
+Use Tab/Shift+Tab para mover o foco e Espaço/Enter nos controles nativos. Nos sliders, arraste o botão circular ou use as setas quando o trilho estiver em foco; o campo numérico ao lado aceita edição direta. Controles desabilitados permanecem inativos. Na comparação, arraste a divisória para revelar cada imagem; os botões de zoom e enquadramento ficam junto às imagens.
 
 ## Entradas
 
@@ -38,4 +44,4 @@ CPU é o caminho padrão em máquinas sem GPU dedicada adequada. DirectML usa ru
 
 ## Estado da implementação
 
-Veja a [matriz da refatoração](REFATORACAO_4.0.md), o [contrato opcional](SEGMENTACAO_ONNX.md) e as verificações em [Estado atual](ESTADO_ATUAL.md).
+Veja a [matriz da refatoração](REFATORACAO_4.0.md), o [contrato opcional](SEGMENTACAO_ONNX.md) e as verificações em [Estado atual](ESTADO_ATUAL.md) e [Validação 4.1](VALIDACAO_4.1.md).

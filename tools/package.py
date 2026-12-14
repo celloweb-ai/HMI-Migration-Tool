@@ -95,6 +95,7 @@ def main():
         shutil.copy2(optional, DEST / "models" / optional.name)
     shutil.copytree(ROOT / "docs", DEST / "docs", dirs_exist_ok=True)
     shutil.copytree(ROOT / "templates", DEST / "templates")
+    shutil.copytree(ROOT / "assets/help", DEST / "assets/help")
     shutil.copy2(ROOT / "assets/Demo_Separacao.jpg", DEST / "Demo_Separacao.jpg")
     shutil.copy2(icon,DEST / "HMI_Migration_Tool.ico")
     (DEST / "Abrir_HMI_Migration_Tool.cmd").write_bytes(b'@echo off\r\nstart "HMI Migration Tool" "%~dp0HMI_Migration_Tool.exe"\r\n')

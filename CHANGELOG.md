@@ -1,6 +1,17 @@
 # Histórico — HMI Migration Tool
 
-A versão desta branch é **4.0.0**. A versão anterior 3.1.1 teve CI aprovado. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+A versão atual é **4.1.0**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+
+## 4.1.0 — Interface neumórfica
+
+- Introduz temas pérola e grafite, sombras opostas suaves, cartões elevados e seleções rebaixadas.
+- Centraliza a decoração em componentes que preservam respostas, IDs, foco e interações nativas do egui.
+- Separa os controles globais no cabeçalho e a navegação entre etapas, evitando sobreposição na janela mínima.
+- Uniformiza sliders com trilho em gradiente, botão circular elevado e valor editável; amplia os controles pequenos de zoom.
+- Mantém a geometria e os pixels das imagens, o título, a divisória e o arraste da comparação.
+- Acrescenta regressões de teclado, controles desabilitados e contraste nos dois temas; atualiza a ajuda embutida e os manuais.
+- Usa objetos de inicialização fornecidos pelo Rust no build GNU local, evitando mistura de CRTs com toolchains MinGW UCRT; o caminho MSVC do CI permanece inalterado.
+- Não altera dependências nem os motores de processamento/OCR. O benchmark de desempenho da 4.0 continua registrado como histórico. Veja [validação 4.1](docs/VALIDACAO_4.1.md).
 
 ## 4.0.0 — Refatoração
 

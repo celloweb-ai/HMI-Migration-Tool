@@ -1,6 +1,6 @@
-# HMI Migration Tool 4.0 — Manual rápido
+# HMI Migration Tool 4.1 — Manual rápido
 
-Versão 4.0.0. O aplicativo prepara imagens de fundo para Experion PKS e PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável.
+Versão 4.1.0. O aplicativo prepara imagens de fundo para Experion PKS e PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável.
 
 ## Desbloqueio do pacote no Windows
 
@@ -9,7 +9,7 @@ O pacote é destinado ao uso interno. Use a origem autorizada pela organização
 1. Depois de baixar o ZIP pelo navegador e **antes de extrair**, abra suas Propriedades, marque **Desbloquear** e clique em Aplicar. A opção aparece quando o arquivo possui a marca de download. Em PowerShell, a alternativa é:
 
    ```powershell
-   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.0.0_Windows_x64_Portatil.zip'
+   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.0_Windows_x64_Portatil.zip'
    ```
 
 2. Extraia todo o ZIP. Se o download do Actions vier em um ZIP externo contendo o `Portatil.zip`, desbloqueie também o ZIP interno antes de extraí-lo.
@@ -40,6 +40,8 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 4. Exporte PNG sem perdas (padrão) ou JPG. O ZIP contém somente imagens. PI Vision 3072×1806 é a resolução padrão; Experion, Full HD, QHD e UHD também estão disponíveis.
 
 Inventários CSV/XLSX/JSON são operações separadas na etapa 3, com coordenadas da imagem final. Para editar um inventário, exporte primeiro a revisão atual e preserve os campos de identidade e geometria. Existem exemplos em `templates/` no repositório.
+
+Idioma, temas claro/escuro, ajuda e Privacidade ficam no cabeçalho. As etapas têm uma barra própria. Sliders aceitam arraste e teclado; o campo ao lado permite editar o valor diretamente.
 
 Em Privacidade, use somente RAM ou limpe o cache OCR em disco. Isso não exclui sessões ou inventários salvos explicitamente. O OCR funciona localmente com modelos multilíngues incluídos. Nitidez fica desligada por padrão; experimente ajustes moderados somente quando a origem precisar.
 
