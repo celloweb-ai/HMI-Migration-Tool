@@ -38,7 +38,7 @@ impl App {
         let has_inventory = self.has_selected_inventory_cached();
         Self::section_card(ui, "Análise e tags", |ui| {
             if ui
-                .add_enabled(
+                .soft_add_enabled(
                     !self.busy,
                     egui::Button::new(
                         RichText::new(tr("Extrair tags do lote (OCR)"))
@@ -88,7 +88,7 @@ impl App {
             );
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(tr("Padrão AVEVA PI Vision #C0C0C0"))
+                    .soft_button(tr("Padrão AVEVA PI Vision #C0C0C0"))
                     .on_hover_text(tr(
                         "Ativa limpeza completa Experion → PI Vision com resolução 3072×1806 e filtros automáticos",
                     ))
@@ -98,7 +98,7 @@ impl App {
                     self.report = None;
                 }
                 if ui
-                    .button(tr("PDF Escaneado / JPG"))
+                    .soft_button(tr("PDF Escaneado / JPG"))
                     .on_hover_text(tr(
                         "Ativa redução de ruído leve, sem Dark-Boost ou nitidez automática",
                     ))
@@ -108,7 +108,7 @@ impl App {
                     self.report = None;
                 }
                 if ui
-                    .button(tr("Original"))
+                    .soft_button(tr("Original"))
                     .on_hover_text(tr(
                         "Mantém o estilo original sem alteração de paleta, preservando controles e fundo",
                     ))
@@ -154,18 +154,18 @@ impl App {
                     ValuePlaceholder::Outline => "Caixa neutra contornada",
                     ValuePlaceholder::Filled => "Caixa neutra preenchida",
                 }))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
+                .soft_show_ui(ui, |ui| {
+                    ui.soft_selectable_value(
                         &mut self.settings.value_placeholder,
                         ValuePlaceholder::Off,
                         tr("Sem placeholder"),
                     );
-                    ui.selectable_value(
+                    ui.soft_selectable_value(
                         &mut self.settings.value_placeholder,
                         ValuePlaceholder::Outline,
                         tr("Caixa neutra contornada"),
                     );
-                    ui.selectable_value(
+                    ui.soft_selectable_value(
                         &mut self.settings.value_placeholder,
                         ValuePlaceholder::Filled,
                         tr("Caixa neutra preenchida"),
@@ -245,13 +245,13 @@ impl App {
                         "Neutralizar cor dos selos (com registro)"
                     }
                 }))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
+                .soft_show_ui(ui, |ui| {
+                    ui.soft_selectable_value(
                         &mut self.settings.safety_seals,
                         crate::safety::SealPolicy::Preserve,
                         tr("Preservar selos PSD/HIPPS/ESD"),
                     );
-                    ui.selectable_value(
+                    ui.soft_selectable_value(
                         &mut self.settings.safety_seals,
                         crate::safety::SealPolicy::Neutralize,
                         tr("Neutralizar cor dos selos (com registro)"),
@@ -273,8 +273,10 @@ impl App {
                 ui.label(tr("Uma regra por linha. * aceita qualquer sufixo."));
                 let mut patterns = self.settings.interactive_controls.join("\n");
                 if ui
-                    .add(
+                    .soft_input_enabled(
+                        true,
                         egui::TextEdit::multiline(&mut patterns)
+                            .margin(egui::Margin::symmetric(10, 6))
                             .desired_rows(4)
                             .char_limit(4096),
                     )
@@ -297,7 +299,11 @@ impl App {
                     crate::model::OnnxSegMode::ForceOn,
                     crate::model::OnnxSegMode::Off,
                 ] {
-                    ui.selectable_value(&mut self.settings.onnx_seg_mode, mode, tr(mode.name()));
+                    ui.soft_selectable_value(
+                        &mut self.settings.onnx_seg_mode,
+                        mode,
+                        tr(mode.name()),
+                    );
                 }
             });
             ui.label(
@@ -328,14 +334,14 @@ impl App {
             egui::ComboBox::from_id_salt("background")
                 .selected_text(tr(bg_name(current)))
                 .width(240.)
-                .show_ui(ui, |ui| {
+                .soft_show_ui(ui, |ui| {
                     for (label, color) in [
                         (tr("Original"), None),
                         (tr("ISA-101 · #D9D9D9"), Some([217, 217, 217])),
                         (tr("PI Vision Dark · #1E1E1E"), Some([30, 30, 30])),
                         (tr("Experion PKS Silver · #C0C0C0"), Some([192, 192, 192])),
                     ] {
-                        ui.selectable_value(&mut self.settings.background, color, label);
+                        ui.soft_selectable_value(&mut self.settings.background, color, label);
                     }
                 });
             if current != self.settings.background {
@@ -352,14 +358,19 @@ impl App {
                         self.hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
                     }
                 }
-                let r = ui.add(egui::TextEdit::singleline(&mut self.hex).desired_width(90.));
+                let r = ui.soft_input_enabled(
+                    true,
+                    egui::TextEdit::singleline(&mut self.hex)
+                        .margin(egui::Margin::symmetric(10, 6))
+                        .desired_width(90.),
+                );
                 if r.changed() {
                     if let Some(rgb) = parse_hex(&self.hex) {
                         self.settings.background = Some(rgb);
                     }
                 }
                 if ui
-                    .selectable_label(self.eyedropper, tr("Conta-gotas"))
+                    .soft_selectable_label(self.eyedropper, tr("Conta-gotas"))
                     .on_hover_text(tr(
                         "Clique na imagem ORIGINAL para capturar uma cor de fundo",
                     ))
@@ -461,7 +472,7 @@ impl App {
                         }
                     }
                     if ui
-                        .button(tr("Restaurar Padrão"))
+                        .soft_button(tr("Restaurar Padrão"))
                         .on_hover_text(tr(
                             "Restaura os filtros de pós-processamento para o padrão recomendado",
                         ))
@@ -499,7 +510,7 @@ impl App {
                 } else {
                     for reason in &qa.reasons {
                         if ui
-                            .button(
+                            .soft_button(
                                 RichText::new(format!("⚠ {} — {}", tr(reason), tr("comparar →")))
                                     .small()
                                     .color(p.warning),
@@ -593,7 +604,7 @@ impl App {
                     ),
                 ] {
                     if ui
-                        .selectable_label(self.draw == Some(kind), tr(format!("+ {}", kind.name())))
+                        .soft_selectable_label(self.draw == Some(kind), tr(format!("+ {}", kind.name())))
                         .on_hover_text(tr(tip))
                         .clicked()
                     {
@@ -613,7 +624,7 @@ impl App {
                     .stroke(Stroke::new(1.0_f32, kind_color(kind)))
                     .corner_radius(6.)
                     .inner_margin(6.)
-                    .show(ui, |ui| {
+                    .soft_show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(
@@ -624,7 +635,7 @@ impl App {
                                 .strong()
                                 .color(kind_color(kind)),
                             );
-                            if ui.small_button(tr("Cancelar (Esc)")).clicked() {
+                            if ui.soft_small_button(tr("Cancelar (Esc)")).clicked() {
                                 self.draw = None;
                             }
                         });
@@ -669,7 +680,7 @@ impl App {
                                 .strong()
                                 .color(p.warning),
                         );
-                        if ui.small_button(tr("Revisar bloqueio →")).clicked() {
+                        if ui.soft_small_button(tr("Revisar bloqueio →")).clicked() {
                             self.focus_region(page_idx, block_idx);
                         }
                     });

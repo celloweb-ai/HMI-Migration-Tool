@@ -79,36 +79,52 @@ impl Preferences {
         } else {
             egui::Visuals::light()
         };
+        style.spacing.button_padding = egui::vec2(12., 8.);
+        style.spacing.interact_size.y = 32.;
+        style.spacing.scroll.bar_width = 10.;
+        style.spacing.scroll.handle_min_length = 28.;
         style.visuals.override_text_color = Some(colors.text);
         style.visuals.panel_fill = colors.panel;
         style.visuals.window_fill = colors.panel;
         style.visuals.extreme_bg_color = colors.input_bg;
-        style.visuals.window_stroke = egui::Stroke::new(1.0_f32, colors.border);
-        style.visuals.window_corner_radius = egui::CornerRadius::same(12);
-        style.visuals.menu_corner_radius = egui::CornerRadius::same(8);
-        style.visuals.selection.bg_fill = if self.theme == Theme::Dark {
-            Color32::from_rgb(13, 112, 119)
-        } else {
-            Color32::from_rgb(194, 229, 226)
+        style.visuals.faint_bg_color = colors.subtle;
+        style.visuals.window_stroke = egui::Stroke::new(0.7_f32, colors.border);
+        style.visuals.window_corner_radius = egui::CornerRadius::same(18);
+        style.visuals.menu_corner_radius = egui::CornerRadius::same(12);
+        style.visuals.window_shadow = egui::epaint::Shadow {
+            offset: [6, 9],
+            blur: 28,
+            spread: 0,
+            color: colors.shadow_dark,
         };
-        style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, colors.text);
-        let radius = egui::CornerRadius::same(6);
+        style.visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [3, 5],
+            blur: 16,
+            spread: 0,
+            color: colors.shadow_dark,
+        };
+        style.visuals.selection.bg_fill = colors.active;
+        style.visuals.selection.stroke = egui::Stroke::new(1.5_f32, colors.accent);
+        let radius = egui::CornerRadius::same(10);
         style.visuals.widgets.noninteractive.corner_radius = radius;
-        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, colors.border);
-        style.visuals.widgets.inactive.bg_fill = colors.inactive;
-        style.visuals.widgets.inactive.weak_bg_fill = colors.inactive;
-        style.visuals.widgets.inactive.corner_radius = radius;
-        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, colors.border);
-        style.visuals.widgets.hovered.bg_fill = colors.hover;
-        style.visuals.widgets.hovered.weak_bg_fill = colors.hover;
-        style.visuals.widgets.hovered.corner_radius = radius;
-        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, colors.accent);
-        style.visuals.widgets.active.bg_fill = colors.active;
-        style.visuals.widgets.active.weak_bg_fill = colors.active;
-        style.visuals.widgets.active.corner_radius = radius;
-        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, colors.accent);
-        style.visuals.widgets.open.corner_radius = radius;
-        style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, colors.accent);
+        style.visuals.widgets.noninteractive.bg_fill = colors.panel;
+        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.7_f32, colors.border);
+        style.visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, colors.muted);
+        for (widget, fill) in [
+            (&mut style.visuals.widgets.inactive, colors.inactive),
+            (&mut style.visuals.widgets.hovered, colors.hover),
+            (&mut style.visuals.widgets.active, colors.active),
+            (&mut style.visuals.widgets.open, colors.active),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+            widget.corner_radius = radius;
+            widget.bg_stroke = egui::Stroke::new(0.7_f32, colors.border);
+            widget.fg_stroke = egui::Stroke::new(1.5_f32, colors.text);
+        }
+        style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, colors.control_edge);
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, colors.accent);
+        style.visuals.widgets.open.bg_stroke = egui::Stroke::new(1.2_f32, colors.accent);
         let egui_theme = if self.theme == Theme::Dark {
             egui::Theme::Dark
         } else {
@@ -142,52 +158,61 @@ pub struct Palette {
     pub success: Color32,
     pub input_bg: Color32,
     pub subtle: Color32,
+    pub shadow_light: Color32,
+    pub shadow_dark: Color32,
+    pub control_edge: Color32,
 }
 pub fn palette() -> Palette {
     match THEME.with(Cell::get) {
         Theme::Light => Palette {
-            text: rgb(18, 40, 48),
-            muted: rgb(88, 108, 120),
-            accent: rgb(11, 127, 138),
-            accent_alt: rgb(59, 91, 219),
-            emerald: rgb(14, 159, 110),
-            amber: rgb(217, 119, 6),
-            violet: rgb(124, 58, 237),
-            header_top: rgb(14, 38, 49),
-            panel: Color32::WHITE,
-            background: rgb(242, 246, 250),
-            canvas: rgb(230, 237, 243),
-            border: rgb(206, 219, 229),
-            inactive: rgb(238, 244, 248),
-            hover: rgb(210, 237, 239),
-            active: rgb(186, 226, 229),
-            warning: rgb(180, 83, 9),
-            danger: rgb(205, 50, 50),
-            success: rgb(222, 247, 236),
-            input_bg: rgb(252, 253, 255),
-            subtle: rgb(235, 242, 247),
+            text: rgb(39, 54, 74),
+            muted: rgb(78, 93, 113),
+            accent: rgb(0, 99, 106),
+            accent_alt: rgb(66, 83, 174),
+            emerald: rgb(0, 104, 72),
+            amber: rgb(134, 71, 8),
+            violet: rgb(111, 66, 166),
+            header_top: rgb(232, 236, 242),
+            panel: rgb(232, 236, 242),
+            background: rgb(232, 236, 242),
+            canvas: rgb(218, 225, 235),
+            border: rgb(182, 194, 210),
+            inactive: rgb(232, 236, 242),
+            hover: rgb(239, 243, 247),
+            active: rgb(209, 227, 231),
+            warning: rgb(134, 71, 8),
+            danger: rgb(174, 44, 65),
+            success: rgb(218, 237, 229),
+            input_bg: rgb(222, 229, 238),
+            subtle: rgb(235, 239, 244),
+            shadow_light: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+            shadow_dark: Color32::from_rgba_unmultiplied(157, 174, 197, 175),
+            control_edge: rgb(114, 132, 154),
         },
         Theme::Dark => Palette {
-            text: rgb(232, 241, 246),
-            muted: rgb(155, 178, 194),
-            accent: rgb(56, 217, 200),
-            accent_alt: rgb(116, 143, 252),
-            emerald: rgb(52, 211, 153),
-            amber: rgb(251, 191, 36),
-            violet: rgb(167, 139, 250),
-            header_top: rgb(12, 24, 34),
-            panel: rgb(22, 34, 50),
-            background: rgb(14, 22, 33),
-            canvas: rgb(29, 43, 61),
-            border: rgb(55, 76, 98),
-            inactive: rgb(31, 47, 66),
-            hover: rgb(38, 72, 86),
-            active: rgb(26, 92, 102),
-            warning: rgb(251, 191, 36),
-            danger: rgb(248, 113, 113),
-            success: rgb(20, 64, 54),
-            input_bg: rgb(17, 27, 40),
-            subtle: rgb(27, 41, 59),
+            text: rgb(232, 239, 247),
+            muted: rgb(173, 189, 208),
+            accent: rgb(87, 222, 207),
+            accent_alt: rgb(153, 172, 255),
+            emerald: rgb(109, 224, 174),
+            amber: rgb(245, 197, 119),
+            violet: rgb(199, 170, 255),
+            header_top: rgb(38, 46, 59),
+            panel: rgb(38, 46, 59),
+            background: rgb(38, 46, 59),
+            canvas: rgb(27, 34, 45),
+            border: rgb(73, 87, 107),
+            inactive: rgb(38, 46, 59),
+            hover: rgb(47, 58, 74),
+            active: rgb(34, 65, 73),
+            warning: rgb(245, 197, 119),
+            danger: rgb(255, 146, 158),
+            success: rgb(32, 67, 58),
+            input_bg: rgb(30, 38, 50),
+            subtle: rgb(40, 49, 63),
+            shadow_light: Color32::from_rgba_unmultiplied(88, 106, 132, 105),
+            shadow_dark: Color32::from_rgba_unmultiplied(4, 9, 17, 180),
+            control_edge: rgb(128, 150, 178),
         },
     }
 }

@@ -17,15 +17,15 @@ impl App {
                         .small()
                         .color(palette().muted),
                 );
-                ui.selectable_value(&mut self.review_comparison, false, tr("Dois painéis"))
+                ui.soft_selectable_value(&mut self.review_comparison, false, tr("Dois painéis"))
                     .on_hover_text(tr("Mostra ORIGINAL e NORMALIZADA lado a lado"));
-                ui.selectable_value(&mut self.review_comparison, true, tr("Comparação"))
+                ui.soft_selectable_value(&mut self.review_comparison, true, tr("Comparação"))
                     .on_hover_text(tr(
                         "Sobrepõe ORIGINAL e NORMALIZADA com divisória arrastável",
                     ));
                 if !self.review_comparison {
                     ui.separator();
-                    ui.checkbox(&mut self.sync_views, tr("Sincronizar zoom"));
+                    ui.soft_checkbox(&mut self.sync_views, tr("Sincronizar zoom"));
                     ui_kit::help_tip(
                         ui,
                         "Mantém o mesmo nível de zoom e enquadramento entre ORIGINAL e NORMALIZADA",
@@ -74,7 +74,7 @@ impl App {
                                     }
                                     ui.end_row();
                                     for row in rows {
-                                        if ui.selectable_label(false, &row.tag).clicked() {
+                                        if ui.soft_selectable_label(false, &row.tag).clicked() {
                                             let bbox = BoxN {
                                                 x: row.x,
                                                 y: row.y,
@@ -252,7 +252,7 @@ impl App {
                     .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr("Fechar")).clicked() {
+                    if ui.soft_button(tr("Fechar")).clicked() {
                         self.expanded = None;
                     }
                 });

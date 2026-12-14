@@ -1,3 +1,4 @@
+use crate::ui_kit::{FrameExt, NeumorphicUi};
 use crate::{localization::tr, preferences::palette};
 use eframe::egui::{self, Color32, Pos2, Rect, Response, RichText, TextureHandle, Vec2};
 
@@ -146,9 +147,9 @@ fn show_layers(
         egui::Frame::new()
             .fill(palette().panel)
             .stroke(egui::Stroke::new(1.0_f32, palette().border))
-            .corner_radius(8.)
+            .corner_radius(14.)
             .inner_margin(10.)
-            .show(ui, |ui| {
+            .soft_show(ui, |ui| {
                 ui.set_width((available.x - 22.).max(1.));
                 ui.set_height((available.y - 22.).max(80.));
                 let mut expand = false;
@@ -156,26 +157,26 @@ fn show_layers(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if expandable {
                             expand = ui
-                                .small_button("⛶")
+                                .soft_small_button("⛶")
                                 .on_hover_text(tr("Ampliar imagem"))
                                 .clicked();
                         }
                         if ui
-                            .small_button(tr("Ajustar"))
+                            .soft_small_button(tr("Ajustar"))
                             .on_hover_text(tr("Ajustar à janela (Ctrl+0)"))
                             .clicked()
                         {
                             state.fit();
                         }
                         if ui
-                            .small_button("100%")
+                            .soft_small_button("100%")
                             .on_hover_text(tr("Tamanho real (100%)"))
                             .clicked()
                         {
                             state.set_100();
                         }
                         if ui
-                            .small_button("+")
+                            .soft_small_button("+")
                             .on_hover_text(tr("Aumentar zoom"))
                             .clicked()
                         {
@@ -187,7 +188,7 @@ fn show_layers(
                                 .color(palette().muted),
                         );
                         if ui
-                            .small_button("−")
+                            .soft_small_button("−")
                             .on_hover_text(tr("Diminuir zoom"))
                             .clicked()
                         {

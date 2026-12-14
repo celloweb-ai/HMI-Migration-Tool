@@ -6,7 +6,7 @@ fn export_button(
     selected: usize,
     unconfirmed: usize,
 ) -> egui::Response {
-    ui.add_enabled(
+    ui.soft_add_enabled(
         !busy && selected > 0 && unconfirmed == 0,
         egui::Button::new(
             RichText::new(tr(format!("Exportar {} telas em um ZIP  →", selected)))
@@ -43,7 +43,7 @@ impl App {
                 })
                 .corner_radius(10.)
                 .inner_margin(22.)
-                .show(ui, |ui| {
+                .soft_show(ui, |ui| {
                     ui.label(
                         RichText::new(tr(if report.failed == 0 {
                             "Pacote gerado com sucesso"
@@ -85,7 +85,7 @@ impl App {
                             .color(palette().muted),
                         );
                     }
-                    if ui.button(tr("Abrir pasta de destino")).clicked() {
+                    if ui.soft_button(tr("Abrir pasta de destino")).clicked() {
                         let dir = report
                             .path
                             .parent()
@@ -153,9 +153,9 @@ impl App {
             egui::Frame::new()
                 .fill(palette().panel)
                 .stroke(Stroke::new(1.0_f32, palette().danger))
-                .corner_radius(8.)
+                .corner_radius(14.)
                 .inner_margin(12.)
-                .show(ui, |ui| {
+                .soft_show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(tr("Exportação bloqueada por regiões sem confirmação numérica"))
@@ -187,9 +187,9 @@ impl App {
         egui::Frame::new()
             .fill(palette().panel)
             .stroke(Stroke::new(1.0_f32, palette().border))
-            .corner_radius(8.)
+            .corner_radius(14.)
             .inner_margin(16.)
-            .show(ui, |ui| {
+            .soft_show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(tr("CONTEÚDO DO PACOTE"))
@@ -284,15 +284,19 @@ impl App {
         if compact {
             egui::ComboBox::from_id_salt("output_format")
                 .selected_text(tr(self.settings.output_format.name()))
-                .show_ui(ui, |ui| {
+                .soft_show_ui(ui, |ui| {
                     for (format, label, _) in options {
-                        ui.selectable_value(&mut self.settings.output_format, format, tr(label));
+                        ui.soft_selectable_value(
+                            &mut self.settings.output_format,
+                            format,
+                            tr(label),
+                        );
                     }
                 });
         } else {
             ui.horizontal_wrapped(|ui| {
                 for (format, label, tip) in options {
-                    ui.selectable_value(&mut self.settings.output_format, format, tr(label))
+                    ui.soft_selectable_value(&mut self.settings.output_format, format, tr(label))
                         .on_hover_text(tr(tip));
                 }
             });
@@ -315,22 +319,23 @@ impl App {
             self.resolution_selector(ui, true);
             ui.horizontal(|ui| {
                 ui.label(tr("Formato das imagens"));
-                ui_kit::help_tip(ui, "Escolha JPG compacto, PNG sem perdas ou ambos");
+                ui_kit::help_tip(ui, "Escolha JPG compacto ou PNG sem perdas");
             });
             self.output_format_selector(ui, true);
             ui.horizontal(|ui| {
-                let before_settings = self.settings.clone();
-                ui.add_enabled(
-                    self.settings.output_format.jpeg(),
-                    egui::Slider::new(&mut self.settings.quality, 92..=95)
-                        .text(tr("Qualidade JPG")),
-                );
-                if self.settings.quality != before_settings.quality {
-                    self.snapshot_settings_coalesced(&before_settings);
-                    self.report = None;
-                }
+                ui.label(tr("Qualidade JPG"));
                 ui_kit::help_tip(ui, "Qualidade alvo entre 92 e 95 para saída JPG");
             });
+            let before_settings = self.settings.clone();
+            let mut quality = f32::from(self.settings.quality);
+            ui.add_enabled_ui(self.settings.output_format.jpeg(), |ui| {
+                ui_kit::gradient_value_slider(ui, &mut quality, 92.0..=95.0, 1.0, "");
+            });
+            self.settings.quality = quality.round().clamp(92., 95.) as u8;
+            if self.settings.quality != before_settings.quality {
+                self.snapshot_settings_coalesced(&before_settings);
+                self.report = None;
+            }
             ui.label(
                 RichText::new(tr(
                     "Para maior fidelidade em textos pequenos e linhas coloridas, prefira PNG sem perdas. Os arquivos serão maiores.",
@@ -354,10 +359,10 @@ impl App {
             );
             let mut choose = None;
             ui.horizontal(|ui| {
-                if ui.button(tr("Selecionar todas")).clicked() {
+                if ui.soft_button(tr("Selecionar todas")).clicked() {
                     choose = Some(true);
                 }
-                if ui.button(tr("Nenhuma")).clicked() {
+                if ui.soft_button(tr("Nenhuma")).clicked() {
                     choose = Some(false);
                 }
             });
@@ -383,7 +388,10 @@ impl App {
                                 let badge = if page.analyzed { "●" } else { "○" };
                                 let mut sel = page.selected;
                                 if ui
-                                    .checkbox(&mut sel, format!("{badge}  {}", tr(&page.label)))
+                                    .soft_checkbox(
+                                        &mut sel,
+                                        format!("{badge}  {}", tr(&page.label)),
+                                    )
                                     .changed()
                                 {
                                     toggled_idx = Some((idx, sel));
@@ -412,7 +420,7 @@ impl App {
                 .color(palette().muted),
             );
             ui.add_space(4.);
-            if ui.button(tr("Salvar sessão de revisão")).clicked() {
+            if ui.soft_button(tr("Salvar sessão de revisão")).clicked() {
                 self.save();
             }
         });

@@ -234,6 +234,8 @@ impl App {
         self.thumb_zoom = None;
         self.report = None;
         self.errors.clear();
+        self.notice = "Processamento concluído. Confira os resultados e eventuais avisos.".into();
+        self.notice_kind = NoticeKind::Info;
         self.settings = Settings::default();
         self.go(step);
         self.normalized_view.fit();

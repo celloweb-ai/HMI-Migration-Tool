@@ -1,6 +1,8 @@
 use crate::localization::tr;
 use crate::preferences::palette;
 use eframe::egui::{self, Color32, Response, RichText, Stroke, StrokeKind, Vec2};
+mod neumorphic;
+pub use neumorphic::{ComboExt, FrameExt, NeumorphicUi};
 
 pub fn embedded_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
@@ -64,7 +66,7 @@ pub fn anim_button(
         .stroke(Stroke::new(1.0_f32, lerp_color(p.border, p.accent, 0.25)))
         .corner_radius(8.0)
         .min_size(min_size);
-    let resp = ui.add(btn);
+    let resp = ui.soft_add(btn);
     let anim =
         ui.ctx()
             .animate_bool_with_time(id.with("anim"), resp.hovered() && resp.enabled(), 0.14);
@@ -96,27 +98,27 @@ pub fn anim_toggle_pill(
     let p = palette();
     let label_str = label.into();
     let id = ui.id().with(id_salt);
-    let target_selected = if selected { 1.0 } else { 0.0 };
-    let sel_t = ui
-        .ctx()
-        .animate_value_with_time(id.with("sel"), target_selected, 0.16);
-    let fill = lerp_color(p.inactive, active_fill, sel_t);
-    let text_color = if selected {
-        contrast_text(active_fill)
+    let fill = if selected {
+        lerp_color(p.input_bg, active_fill, 0.12)
     } else {
-        lerp_color(p.text, Color32::WHITE, sel_t * 0.85)
+        p.panel
     };
+    let text_color = if selected { active_fill } else { p.text };
     let border = if selected {
-        active_fill
+        active_fill.gamma_multiply(0.65)
     } else {
-        lerp_color(p.border, active_fill, 0.25)
+        p.border
     };
     let btn = egui::Button::new(RichText::new(label_str).strong().color(text_color))
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(8.0)
         .min_size(Vec2::new(0.0, height));
-    let resp = ui.add(btn);
+    let resp = if selected {
+        ui.soft_input_enabled(true, btn)
+    } else {
+        ui.soft_add(btn)
+    };
     let hov_t =
         ui.ctx()
             .animate_bool_with_time(id.with("hov"), resp.hovered() && resp.enabled(), 0.12);
@@ -172,7 +174,7 @@ pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    ui.checkbox(value, tr(label))
+                    ui.soft_checkbox(value, tr(label))
                 },
             )
             .inner;
@@ -255,15 +257,10 @@ pub fn gradient_slider(
             egui::pos2(left - 4., y - 5.),
             egui::pos2(right + 4., y + 5.),
         );
-        painter.rect_filled(
-            rail.expand(1.),
-            6.,
-            tone(lerp_color(p.subtle, p.border, 0.55)),
-        );
-        painter.rect_filled(rail, 5., tone(lerp_color(p.inactive, p.border, 0.35)));
+        neumorphic::paint_surface(painter, rail, tone(p.input_bg), 5., true, enabled);
         if x > left {
-            let purple = tone(p.violet);
-            let red = tone(p.danger);
+            let purple = tone(p.accent_alt);
+            let red = tone(p.accent);
             let mut mesh = egui::Mesh::default();
             mesh.colored_vertex(egui::pos2(left, y - 4.), purple);
             mesh.colored_vertex(egui::pos2(x, y - 4.), red);
@@ -275,18 +272,16 @@ pub fn gradient_slider(
             painter.circle_filled(egui::pos2(left, y), 4., purple);
         }
         let center = egui::pos2(x, y);
-        painter.circle_filled(
-            center + egui::vec2(0., 1.),
-            11.5,
-            Color32::from_black_alpha(if ui.visuals().dark_mode { 64 } else { 22 }),
+        neumorphic::paint_surface(
+            painter,
+            egui::Rect::from_center_size(center, egui::vec2(22., 22.)),
+            tone(p.panel),
+            11.,
+            false,
+            enabled,
         );
-        painter.circle_filled(center, 11., tone(lerp_color(p.panel, p.hover, 0.7)));
-        painter.circle_stroke(
-            center,
-            10.,
-            Stroke::new(1.6_f32, tone(lerp_color(p.border, p.accent, 0.45))),
-        );
-        painter.circle_filled(center, 7.4, tone(lerp_color(p.panel, p.accent, 0.25)));
+        painter.circle_stroke(center, 9., Stroke::new(1.0_f32, tone(p.control_edge)));
+        painter.circle_filled(center, 4., tone(lerp_color(p.panel, p.accent, 0.3)));
         if response.has_focus() || response.hovered() || response.dragged() {
             painter.circle_stroke(center, 12.5, Stroke::new(1.5_f32, palette().accent));
         }
@@ -302,7 +297,7 @@ pub fn gradient_value_slider(
     suffix: &str,
 ) -> Response {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let number = ui.add_sized(
+        let number = ui.soft_input_sized(
             [58., 28.],
             egui::DragValue::new(value)
                 .range(range.clone())

@@ -108,10 +108,10 @@ impl App {
                     });
                 ui.separator();
                 if ui
-                    .add_sized(
+                    .soft_add_sized(
                         [ui.available_width(), 38.],
                         egui::Button::new(
-                            RichText::new(tr("Fechar")).strong().color(Color32::WHITE),
+                            RichText::new(tr("Fechar")).strong().color(ui_kit::contrast_text(palette().accent)),
                         )
                         .fill(palette().accent),
                     )
@@ -132,9 +132,9 @@ impl App {
         egui::Frame::new()
             .fill(palette().subtle)
             .stroke(Stroke::new(1.0_f32, palette().border))
-            .corner_radius(8.)
+            .corner_radius(14.)
             .inner_margin(12.)
-            .show(ui, |ui| {
+            .soft_show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
                     RichText::new(format!("{number}. {}", tr(title)))
@@ -156,7 +156,7 @@ impl App {
                         .stroke(Stroke::new(1.0_f32, palette().border))
                         .corner_radius(6.)
                         .inner_margin(4.)
-                        .show(ui, |ui| {
+                        .soft_show(ui, |ui| {
                             ui.add(egui::Image::new(tex).fit_to_exact_size(size));
                         });
                 }

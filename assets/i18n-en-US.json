@@ -367,7 +367,6 @@
   "Sobrepõe ORIGINAL e NORMALIZADA com divisória arrastável": "Overlays ORIGINAL and NORMALIZED with draggable split divider",
   "Mantém o mesmo nível de zoom e enquadramento entre ORIGINAL e NORMALIZADA": "Keeps the same zoom and pan framing between ORIGINAL and NORMALIZED",
   "Gera as duas versões de cada tela no mesmo pacote ZIP": "Generates both versions of each screen in the same ZIP package",
-  "Escolha JPG compacto, PNG sem perdas ou ambos": "Choose compact JPG, lossless PNG, or both",
   "Qualidade alvo entre 92 e 95 para saída JPG": "Target quality between 92 and 95 for JPG output",
   "Inclui arquivo .txt com as tags, unidades e coordenadas reconhecidas": "Includes .txt file with recognized tags, units, and coordinates",
   "Inclui planilha .xlsx estruturada com tags originais e resumo por tela": "Includes structured .xlsx spreadsheet with original tags and per-screen summary",
@@ -601,5 +600,6 @@
   "Confirmação numérica incompleta: {}": "Incomplete numeric confirmation: {}",
   "Inclinação indeterminada: confira o ajuste manual.": "Skew could not be determined: check the manual adjustment.",
   "DirectML indisponível para estes modelos; usando CPU: {}": "DirectML is unavailable for these models; using CPU: {}",
-  "Runtime DirectML indisponível; usando CPU: {}": "DirectML runtime is unavailable; using CPU: {}"
+  "Runtime DirectML indisponível; usando CPU: {}": "DirectML runtime is unavailable; using CPU: {}",
+  "Escolha JPG compacto ou PNG sem perdas": "Choose compact JPG or lossless PNG"
 }

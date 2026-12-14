@@ -1,4 +1,5 @@
 use crate::localization::tr;
+use crate::ui_kit::{ComboExt, FrameExt, NeumorphicUi};
 #[path = "app_canvas.rs"]
 mod app_canvas;
 #[path = "app_export_ui.rs"]
@@ -319,13 +320,13 @@ impl App {
                     Language::Portuguese => "pt-BR",
                     Language::English => "en-US",
                 })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
+                .soft_show_ui(ui, |ui| {
+                    ui.soft_selectable_value(
                         &mut self.preferences.language,
                         Language::Portuguese,
                         "Português (Brasil) · pt-BR",
                     );
-                    ui.selectable_value(
+                    ui.soft_selectable_value(
                         &mut self.preferences.language,
                         Language::English,
                         "English (US) · en-US",
@@ -343,13 +344,13 @@ impl App {
                         Language::Portuguese => "Português (Brasil) · pt-BR",
                         Language::English => "English (US) · en-US",
                     })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
+                    .soft_show_ui(ui, |ui| {
+                        ui.soft_selectable_value(
                             &mut self.preferences.language,
                             Language::Portuguese,
                             "Português (Brasil) · pt-BR",
                         );
-                        ui.selectable_value(
+                        ui.soft_selectable_value(
                             &mut self.preferences.language,
                             Language::English,
                             "English (US) · en-US",
@@ -357,8 +358,8 @@ impl App {
                     });
                 ui.separator();
                 ui.label(tr("Tema"));
-                ui.selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"));
-                ui.selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"));
+                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"));
+                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"));
             });
         }
         self.privacy_controls(ui);
@@ -456,7 +457,7 @@ impl App {
                 );
                 ui.add_space(6.);
                 if ui
-                    .add_sized(
+                    .soft_add_sized(
                         [ui.available_width(), 40.],
                         egui::Button::new(
                             RichText::new(tr("Fechar"))
@@ -1283,105 +1284,34 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(p.header_top)
-                    .inner_margin(egui::Margin::symmetric(22, 10)),
+                    .inner_margin(egui::Margin::symmetric(22, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(egui::Image::new(&self.app_icon).fit_to_exact_size(Vec2::splat(36.)));
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .corner_radius(14.)
+                        .inner_margin(7.)
+                        .soft_show(ui, |ui| {
+                            ui.add(
+                                egui::Image::new(&self.app_icon)
+                                    .fit_to_exact_size(Vec2::splat(32.)),
+                            );
+                        });
+                    ui.add_space(4.);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(crate::branding::APP_NAME)
-                                .size(17.)
+                                .size(20.)
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(p.text),
                         );
                         ui.label(
                             RichText::new(tr("Do documento ao display industrial"))
-                                .size(11.5)
-                                .color(Color32::from_rgb(165, 205, 212)),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("RUST  /  v{}", env!("CARGO_PKG_VERSION")))
                                 .size(12.)
-                                .color(Color32::from_rgb(165, 195, 210)),
-                        );
-                        ui.label(
-                            RichText::new("●  100% LOCAL")
-                                .color(Color32::from_rgb(90, 232, 185))
-                                .strong()
-                                .size(12.),
+                                .color(p.muted),
                         );
                     });
-                });
-                let rect = ui.max_rect();
-                let stripe_y = rect.bottom() + 8.0;
-                let w = rect.width().max(1.0);
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(rect.left(), stripe_y),
-                        Pos2::new(rect.left() + w * 0.45, stripe_y),
-                    ],
-                    Stroke::new(2.5_f32, palette().accent),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(rect.left() + w * 0.45, stripe_y),
-                        Pos2::new(rect.left() + w * 0.78, stripe_y),
-                    ],
-                    Stroke::new(2.5_f32, p.accent_alt),
-                );
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(rect.left() + w * 0.78, stripe_y),
-                        Pos2::new(rect.right(), stripe_y),
-                    ],
-                    Stroke::new(2.5_f32, p.emerald),
-                );
-            });
-        egui::TopBottomPanel::top("steps")
-            .frame(
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::symmetric(14, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.set_min_height(36.);
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.spacing_mut().interact_size.y = 34.;
-                    let count = self.count();
-                    let step_colors = [palette().accent, p.accent_alt, p.violet, p.emerald];
-                    let step_tips = [
-                        "Etapa 1: abrir PDF, DOCX ou imagens e marcar páginas",
-                        "Etapa 2: recortar somente a área do display e listar números",
-                        "Etapa 3: revisar remoção de valores, unidades, fonte e fundo",
-                        "Etapa 4: escolher resolução e exportar pacote JPG/PNG",
-                    ];
-                    for (i, label) in STEPS.iter().enumerate() {
-                        let label = tr(label);
-                        let active = self.step == i;
-                        let enabled = !self.busy && (i == 0 || count > 0);
-                        let resp = ui
-                            .add_enabled_ui(enabled, |ui| {
-                                ui_kit::anim_toggle_pill(
-                                    ui,
-                                    &format!("nav-step-{i}"),
-                                    active,
-                                    format!("{}  {label}", i + 1),
-                                    step_colors[i],
-                                    34.0,
-                                    step_tips[i],
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text(tr("Selecione pelo menos uma tela na etapa 1"));
-                        if resp.clicked() {
-                            self.go(i);
-                        }
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().interact_size.y = 34.;
                         if ui_kit::anim_toggle_pill(
@@ -1390,7 +1320,7 @@ impl App {
                             self.show_about,
                             tr("Sobre"),
                             p.accent_alt,
-                            34.0,
+                            34.,
                             "Informações do aplicativo, versão e bibliotecas",
                         )
                         .clicked()
@@ -1402,8 +1332,8 @@ impl App {
                             "top-help",
                             self.show_help,
                             tr("Ajuda"),
-                            p.emerald,
-                            34.0,
+                            p.accent,
+                            34.,
                             "Guia passo a passo com exemplos e atalhos (F1)",
                         )
                         .clicked()
@@ -1411,6 +1341,71 @@ impl App {
                             self.show_help = true;
                         }
                         self.preferences_controls(ui, true);
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .size(12.)
+                                .color(p.muted),
+                        );
+                        egui::Frame::new()
+                            .fill(p.subtle)
+                            .corner_radius(12.)
+                            .inner_margin(egui::Margin::symmetric(12, 6))
+                            .soft_show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("●  100% LOCAL")
+                                        .color(p.emerald)
+                                        .strong()
+                                        .size(11.),
+                                );
+                            });
+                    });
+                });
+            });
+        egui::TopBottomPanel::top("steps")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.background)
+                    .inner_margin(egui::Margin::symmetric(22, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.set_min_height(36.);
+                    ui.spacing_mut().item_spacing.x = 9.;
+                    ui.spacing_mut().interact_size.y = 34.;
+                    let count = self.count();
+                    let step_tips = [
+                        "Etapa 1: abrir PDF, DOCX ou imagens e marcar páginas",
+                        "Etapa 2: recortar somente a área do display e listar números",
+                        "Etapa 3: revisar remoção de valores, unidades, fonte e fundo",
+                        "Etapa 4: escolher resolução e exportar pacote JPG/PNG",
+                    ];
+                    for (i, label) in STEPS.iter().enumerate() {
+                        let active = self.step == i;
+                        let enabled = !self.busy && (i == 0 || count > 0);
+                        let response = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                ui_kit::anim_toggle_pill(
+                                    ui,
+                                    &format!("nav-step-{i}"),
+                                    active,
+                                    format!("{:02}   {}", i + 1, tr(label)),
+                                    p.accent,
+                                    34.,
+                                    step_tips[i],
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text(tr("Selecione pelo menos uma tela na etapa 1"));
+                        if response.clicked() {
+                            self.go(i);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{:02} / {:02}", self.step + 1, STEPS.len()))
+                                .small()
+                                .color(p.muted),
+                        );
                     });
                 });
             });
@@ -1428,7 +1423,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(tr(&self.progress.2));
-                        if ui.button(tr("Cancelar")).clicked() {
+                        if ui.soft_button(tr("Cancelar")).clicked() {
                             self.cancel.store(true, Ordering::Relaxed);
                         }
                     });
@@ -1486,7 +1481,7 @@ impl App {
                             self.step == 3 && !self.blocked_pages_cached().is_empty();
                         if self.step == 3
                             && ui
-                                .add_enabled(
+                                .soft_add_enabled(
                                     !self.busy && self.count() > 0 && !export_blocked,
                                     egui::Button::new(
                                         RichText::new(tr(format!(
@@ -1510,7 +1505,7 @@ impl App {
                         }
                         if self.step < 3
                             && ui
-                                .add_enabled(
+                                .soft_add_enabled(
                                     !self.busy && self.count() > 0,
                                     egui::Button::new(
                                         RichText::new(tr("Avançar  →")).color(ui_kit::contrast_text(palette().accent)),
@@ -1528,7 +1523,7 @@ impl App {
                         }
                         if self.step > 0
                             && ui
-                                .add_enabled(!self.busy, egui::Button::new(tr("←  Voltar")))
+                                .soft_add_enabled(!self.busy, egui::Button::new(tr("←  Voltar")))
                                 .clicked()
                         {
                             let target = if self.count() == 0 { 0 } else { self.step - 1 };
@@ -1536,7 +1531,7 @@ impl App {
                         }
                         if self.step == 2
                             && ui
-                                .add_enabled(!self.busy, egui::Button::new(tr("Restaurar Padrão")))
+                                .soft_add_enabled(!self.busy, egui::Button::new(tr("Restaurar Padrão")))
                                 .on_hover_text(tr(
                                     "Restaura os filtros de pós-processamento para o padrão recomendado",
                                 ))
@@ -1546,7 +1541,7 @@ impl App {
                         }
                         if !self.errors.is_empty()
                             && ui
-                                .add(
+                                .soft_add(
                                     egui::Button::new(
                                         RichText::new(tr(format!(
                                             "⚠  {} avisos",
@@ -1602,7 +1597,7 @@ impl App {
                 self.dialog_import_images();
             }
             if ui
-                .add_enabled(
+                .soft_add_enabled(
                     !self.busy,
                     egui::Button::new(tr("Abrir sessão")).min_size(Vec2::new(0., 34.)),
                 )
@@ -1617,7 +1612,7 @@ impl App {
                 tr("Salvar sessão")
             };
             if ui
-                .add_enabled(
+                .soft_add_enabled(
                     !self.busy && !self.pages.is_empty(),
                     egui::Button::new(save_label).min_size(Vec2::new(0., 34.)),
                 )
@@ -1632,7 +1627,7 @@ impl App {
                 tr(format!("Desfazer ({})", self.history.len()))
             };
             if ui
-                .add_enabled(
+                .soft_add_enabled(
                     !self.busy && !self.history.is_empty(),
                     egui::Button::new(undo_label).min_size(Vec2::new(0., 34.)),
                 )
@@ -1643,7 +1638,7 @@ impl App {
             }
             if !self.pages.is_empty()
                 && ui
-                    .add_enabled(
+                    .soft_add_enabled(
                         !self.busy,
                         egui::Button::new(
                             RichText::new(tr("Limpar lista")).color(palette().danger),
@@ -1682,7 +1677,7 @@ impl App {
                 .stroke(Stroke::new(1.5_f32, palette().border))
                 .corner_radius(14.)
                 .inner_margin(40.)
-                .show(ui, |ui| {
+                .soft_show(ui, |ui| {
                     ui.set_min_width(ui.available_width() - 80.);
                     ui.vertical_centered(|ui| {
                         ui.horizontal(|ui| {
@@ -1702,7 +1697,7 @@ impl App {
                                     .stroke(Stroke::new(1.0_f32, *bcol))
                                     .corner_radius(6.)
                                     .inner_margin(egui::Margin::symmetric(10, 4))
-                                    .show(ui, |ui| {
+                                    .soft_show(ui, |ui| {
                                         ui.label(
                                             RichText::new(*fmt)
                                                 .strong()
@@ -1760,7 +1755,7 @@ impl App {
                                 self.dialog_import_images();
                             }
                             if ui
-                                .add(
+                                .soft_add(
                                     egui::Button::new(tr("Abrir demonstração"))
                                         .min_size(Vec2::new(165., 38.)),
                                 )
@@ -1793,9 +1788,9 @@ impl App {
                 ui,
                 "Selecione páginas individuais ou intervalos separados por vírgula (ex.: 1, 3-5).",
             );
-            let r = ui.add_enabled(
+            let r = ui.soft_input_enabled(
                 !self.busy,
-                egui::TextEdit::singleline(&mut self.range)
+                egui::TextEdit::singleline(&mut self.range).margin(egui::Margin::symmetric(10, 6))
                     .hint_text("1, 3-5")
                     .desired_width(210.),
             );
@@ -1883,9 +1878,9 @@ impl App {
                 ui,
                 "Pesquisa texto dentro do PDF ou ao redor das figuras do DOCX e leva direto à miniatura da página.",
             );
-            let search_resp = ui.add_enabled(
+            let search_resp = ui.soft_input_enabled(
                 !self.busy && !self.search_busy,
-                egui::TextEdit::singleline(&mut self.search_query)
+                egui::TextEdit::singleline(&mut self.search_query).margin(egui::Margin::symmetric(10, 6))
                     .hint_text(tr("Buscar texto no PDF ou DOCX…"))
                     .desired_width(240.),
             );
@@ -1913,7 +1908,7 @@ impl App {
                 self.run_search();
             }
             if ui
-                .add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("← Anterior")))
+                .soft_add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("← Anterior")))
                 .on_hover_text(tr("Ir para a página correspondente anterior"))
                 .clicked()
             {
@@ -1926,7 +1921,7 @@ impl App {
                 self.jump_to_match(prev);
             }
             if ui
-                .add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("Próximo →")))
+                .soft_add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("Próximo →")))
                 .on_hover_text(tr("Ir para a próxima página correspondente"))
                 .clicked()
             {
@@ -1956,7 +1951,7 @@ impl App {
             }
             if (!self.search_query.is_empty() || !self.search_last_query.is_empty())
                 && ui
-                    .small_button("×")
+                    .soft_small_button("×")
                     .on_hover_text(tr("Limpar busca"))
                     .clicked()
             {
@@ -1980,8 +1975,10 @@ impl App {
         ui.horizontal(|ui| {
             let filter_w =
                 (ui.available_width() - if self.filter.is_empty() { 0. } else { 170. }).max(120.);
-            ui.add(
+            ui.soft_input_enabled(
+                true,
                 egui::TextEdit::singleline(&mut self.filter)
+                    .margin(egui::Margin::symmetric(10, 6))
                     .hint_text(tr("Filtrar pelo nome do arquivo ou página…"))
                     .desired_width(filter_w),
             )
@@ -1990,7 +1987,7 @@ impl App {
             ));
             if !self.filter.is_empty() {
                 if ui
-                    .small_button("×")
+                    .soft_small_button("×")
                     .on_hover_text(tr("Limpar filtro"))
                     .clicked()
                 {
@@ -2063,7 +2060,7 @@ impl App {
                                 ))
                                 .corner_radius(10.)
                                 .inner_margin(10.)
-                                .show(ui, |ui| {
+                                .soft_show(ui, |ui| {
                                     ui.vertical(|ui| {
                                         ui.set_width((w - 22.).max(100.));
                                         let tex =
@@ -2136,7 +2133,7 @@ impl App {
                                             let badge_center =
                                                 Pos2::new(r.right() - 14., r.top() + 14.);
                                             ui.painter().circle_filled(badge_center, 10., palette().accent);
-                                            let check_stroke = Stroke::new(2.0_f32, Color32::WHITE);
+                                            let check_stroke = Stroke::new(2.0_f32, ui_kit::contrast_text(palette().accent));
                                             ui.painter().line_segment(
                                                 [
                                                     badge_center + Vec2::new(-4.5, 0.2),
@@ -2290,7 +2287,7 @@ impl App {
                             self.bump_content();
                         }
                         if ui
-                            .add_enabled(
+                            .soft_add_enabled(
                                 id + 1 < self.pages.len(),
                                 egui::Button::new(tr("Próxima →")),
                             )
@@ -2300,7 +2297,7 @@ impl App {
                             nav_target = Some(id + 1);
                         }
                         if ui
-                            .add_enabled(id > 0, egui::Button::new(tr("← Anterior")))
+                            .soft_add_enabled(id > 0, egui::Button::new(tr("← Anterior")))
                             .on_hover_text(tr("Visualizar página anterior"))
                             .clicked()
                         {
@@ -2351,9 +2348,9 @@ impl App {
         egui::Frame::new()
             .fill(palette().subtle)
             .stroke(Stroke::new(1.0_f32, palette().border))
-            .corner_radius(8.)
+            .corner_radius(14.)
             .inner_margin(10.)
-            .show(ui, |ui| {
+            .soft_show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if !title.is_empty() {
                     ui.label(
@@ -2399,13 +2396,13 @@ impl App {
         egui::Frame::new()
             .fill(palette().subtle)
             .stroke(Stroke::new(1.0_f32, palette().border))
-            .corner_radius(8.)
+            .corner_radius(14.)
             .inner_margin(10.)
-            .show(ui, |ui| {
+            .soft_show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(pos > 0 && !self.busy, egui::Button::new("←"))
+                        .soft_add_enabled(pos > 0 && !self.busy, egui::Button::new("←"))
                         .on_hover_text("Alt+← / PgUp")
                         .clicked()
                     {
@@ -2415,7 +2412,7 @@ impl App {
                         RichText::new(tr(format!("Tela {} de {}", pos + 1, ids.len()))).strong(),
                     );
                     if ui
-                        .add_enabled(pos + 1 < ids.len() && !self.busy, egui::Button::new("→"))
+                        .soft_add_enabled(pos + 1 < ids.len() && !self.busy, egui::Button::new("→"))
                         .on_hover_text("Alt+→ / PgDn")
                         .clicked()
                     {
@@ -2485,9 +2482,9 @@ impl App {
                         ui,
                         "Alterna a edição numérica entre pixels inteiros (px) e porcentagem (%)",
                     );
-                    ui.selectable_value(&mut self.crop_in_pixels, false, "%")
+                    ui.soft_selectable_value(&mut self.crop_in_pixels, false, "%")
                         .on_hover_text(tr("Coordenadas em porcentagem (%)"));
-                    ui.selectable_value(&mut self.crop_in_pixels, true, "px")
+                    ui.soft_selectable_value(&mut self.crop_in_pixels, true, "px")
                         .on_hover_text(tr("Coordenadas exatas em pixels (px)"));
                 });
             });
@@ -2516,7 +2513,7 @@ impl App {
                             ] {
                                 ui.label(label);
                                 if ui
-                                    .add_enabled(
+                                    .soft_input_enabled(
                                         !self.busy,
                                         egui::DragValue::new(val)
                                             .speed(0.5)
@@ -2555,7 +2552,7 @@ impl App {
                                 ui.label(label);
                                 let mut n = *v * 100.;
                                 if ui
-                                    .add_enabled(
+                                    .soft_input_enabled(
                                         !self.busy,
                                         egui::DragValue::new(&mut n)
                                             .speed(0.05)
@@ -2603,7 +2600,7 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(
+                        .soft_add_enabled(
                             !self.busy && self.pixels.is_some(),
                             egui::Button::new(tr("Remover bordas brancas")),
                         )
@@ -2627,7 +2624,7 @@ impl App {
                         }
                     }
                     if ui
-                        .add_enabled(
+                        .soft_add_enabled(
                             !self.busy,
                             egui::Button::new(tr("Copiar recorte para selecionadas")),
                         )
@@ -2648,7 +2645,7 @@ impl App {
                         );
                     }
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new(tr("Usar página inteira")))
+                        .soft_add_enabled(!self.busy, egui::Button::new(tr("Usar página inteira")))
                         .clicked()
                     {
                         self.snapshot();
@@ -2667,7 +2664,10 @@ impl App {
                     (Some(Kind::Value), "Marcar valor"),
                     (Some(Kind::Protect), "Preservar área"),
                 ] {
-                    if ui.selectable_label(self.draw == mode, tr(label)).clicked() {
+                    if ui
+                        .soft_selectable_label(self.draw == mode, tr(label))
+                        .clicked()
+                    {
                         self.draw = mode;
                         self.drag = None;
                         self.eyedropper = false;
@@ -2695,7 +2695,7 @@ impl App {
         let before = self.settings.resolution;
         ui.horizontal_wrapped(|ui| {
             for resolution in OutputResolution::ALL {
-                ui.selectable_value(
+                ui.soft_selectable_value(
                     &mut self.settings.resolution,
                     resolution,
                     tr(resolution.name(compact)),
@@ -2723,7 +2723,7 @@ impl App {
                     .stroke(Stroke::new(1.5_f32, palette().accent))
                     .corner_radius(6.)
                     .inner_margin(8.)
-                    .show(ui, |ui| {
+                    .soft_show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             ui.label(
@@ -2734,7 +2734,7 @@ impl App {
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
-                                    .small_button("×")
+                                    .soft_small_button("×")
                                     .on_hover_text(tr("Fechar edição da região (Esc)"))
                                     .clicked()
                                 {
@@ -2755,7 +2755,7 @@ impl App {
                         changed |= text_changed;
                         egui::ComboBox::from_id_salt("region-kind")
                             .selected_text(tr(reg.kind.name()))
-                            .show_ui(ui, |ui| {
+                            .soft_show_ui(ui, |ui| {
                                 for k in [
                                     Kind::Label,
                                     Kind::Tag,
@@ -2767,7 +2767,7 @@ impl App {
                                     Kind::Protect,
                                 ] {
                                     changed |= ui
-                                        .selectable_value(&mut reg.kind, k, tr(k.name()))
+                                        .soft_selectable_value(&mut reg.kind, k, tr(k.name()))
                                         .changed();
                                 }
                             });
@@ -2779,7 +2779,7 @@ impl App {
                         }
                         if reg.kind == Kind::Value {
                             changed |= ui
-                                .checkbox(&mut reg.remove, tr("Remover este valor"))
+                                .soft_checkbox(&mut reg.remove, tr("Remover este valor"))
                                 .changed();
                             if reg.numeric_only {
                                 ui.label(
@@ -2824,7 +2824,7 @@ impl App {
                                                     .filter(|c| !c.is_whitespace())
                                                     .count();
                                                 if ui
-                                                    .button(tr("Separar número e unidade"))
+                                                    .soft_button(tr("Separar número e unidade"))
                                                     .on_hover_text(tr(
                                                         "Divide automaticamente número e unidade usando os pixels da imagem.",
                                                     ))
@@ -2868,7 +2868,7 @@ impl App {
                                     }
                                 } else if reg.text.trim().is_empty()
                                     && ui
-                                        .add_enabled(
+                                        .soft_add_enabled(
                                             !self.busy,
                                             egui::Button::new(tr("Reconhecer texto (OCR)")),
                                         )
@@ -2889,7 +2889,7 @@ impl App {
                             }
                         } else if reg.kind == Kind::Status {
                             changed |= ui
-                                .checkbox(&mut reg.remove, tr("Remover este status"))
+                                .soft_checkbox(&mut reg.remove, tr("Remover este status"))
                                 .changed();
                             let status_msg = if reg.remove && self.settings.remove_dynamic_status {
                                 "Status dinâmico será apagado preservando a caixa"
@@ -2928,7 +2928,7 @@ impl App {
                             self.invalidate();
                         }
                         if ui
-                            .button(
+                            .soft_button(
                                 RichText::new(tr("Excluir caixa (Del)")).color(palette().danger),
                             )
                             .clicked()
@@ -3188,7 +3188,7 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button(tr("Tentar miniaturas novamente")).clicked() {
+                        if ui.soft_button(tr("Tentar miniaturas novamente")).clicked() {
                             self.thumbs.retain(|_, texture| texture.is_some());
                             self.lru.retain(|id| self.thumbs.contains_key(id));
                             self.visible_thumbs.clear();
@@ -3197,7 +3197,7 @@ impl eframe::App for App {
                                 NoticeKind::Info,
                             );
                         }
-                        if ui.button(tr("Limpar avisos")).clicked() {
+                        if ui.soft_button(tr("Limpar avisos")).clicked() {
                             self.errors.clear();
                         }
                     });
@@ -3234,22 +3234,22 @@ impl eframe::App for App {
                         tr("Há alterações não salvas nesta sessão.")
                     });
                     ui.horizontal(|ui| {
-                        if ui.button(tr("Continuar trabalhando")).clicked() {
+                        if ui.soft_button(tr("Continuar trabalhando")).clicked() {
                             self.confirm_close = false;
                         }
                         if self.busy {
-                            if ui.button(tr("Cancelar processamento")).clicked() {
+                            if ui.soft_button(tr("Cancelar processamento")).clicked() {
                                 self.cancel.store(true, Ordering::Relaxed);
                                 self.confirm_close = false;
                             }
                         } else {
-                            if ui.button(tr("Salvar e fechar")).clicked() {
+                            if ui.soft_button(tr("Salvar e fechar")).clicked() {
                                 self.save();
                                 if !self.dirty {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
-                            if ui.button(tr("Fechar sem salvar")).clicked() {
+                            if ui.soft_button(tr("Fechar sem salvar")).clicked() {
                                 self.dirty = false;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -3364,10 +3364,10 @@ fn stat(ui: &mut egui::Ui, label: impl AsRef<str>, value: &str) {
 fn stat_colored(ui: &mut egui::Ui, label: impl AsRef<str>, value: &str, color: Color32) {
     egui::Frame::new()
         .fill(palette().panel)
-        .corner_radius(8.)
+        .corner_radius(14.)
         .stroke(Stroke::new(1.0_f32, palette().border))
         .inner_margin(16.)
-        .show(ui, |ui| {
+        .soft_show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_min_width(145.);
                 ui.label(RichText::new(label.as_ref()).small().color(palette().muted));

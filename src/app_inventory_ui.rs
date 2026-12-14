@@ -3,7 +3,7 @@ use super::*;
 impl App {
     pub(super) fn inventory_buttons(&mut self, ui: &mut egui::Ui, has_regions: bool) {
         if ui
-            .add_enabled(
+            .soft_add_enabled(
                 has_regions && !self.busy,
                 egui::Button::new(tr("Exportar inventário…")),
             )
@@ -24,7 +24,7 @@ impl App {
             }
         }
         if ui
-            .add_enabled(
+            .soft_add_enabled(
                 has_regions && !self.busy,
                 egui::Button::new(tr("Importar inventário…")),
             )
