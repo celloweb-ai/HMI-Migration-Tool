@@ -296,23 +296,27 @@ pub fn gradient_value_slider(
     step: f64,
     suffix: &str,
 ) -> Response {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let number = ui.soft_input_sized(
-            [58., 28.],
-            egui::DragValue::new(value)
-                .range(range.clone())
-                .speed(step)
-                .suffix(suffix),
-        );
-        ui.spacing_mut().slider_width = ui.available_width().max(48.);
-        let slider = gradient_slider(ui, value, range, step);
-        let changed = slider.changed() || number.changed();
-        let mut response = slider.union(number);
-        if changed {
-            response.mark_changed();
-        }
-        response
-    })
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 32.),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let number = ui.soft_input_sized(
+                [58., 28.],
+                egui::DragValue::new(value)
+                    .range(range.clone())
+                    .speed(step)
+                    .suffix(suffix),
+            );
+            ui.spacing_mut().slider_width = ui.available_width().max(48.);
+            let slider = gradient_slider(ui, value, range, step);
+            let changed = slider.changed() || number.changed();
+            let mut response = slider.union(number);
+            if changed {
+                response.mark_changed();
+            }
+            response
+        },
+    )
     .inner
 }
 
@@ -328,6 +332,32 @@ pub fn percent_slider(ui: &mut egui::Ui, value: &mut u8) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sliders_follow_their_labels_inside_enabled_scopes() {
+        let ctx = egui::Context::default();
+        let mut value = 95.;
+        for enabled in [false, true] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1120., 740.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let label = ui.label("JPG quality");
+                        let row = ui.add_enabled_ui(enabled, |ui| {
+                            gradient_value_slider(ui, &mut value, 92.0..=95.0, 1., "")
+                        });
+                        assert!(row.inner.rect.top() - label.rect.bottom() <= 16.);
+                        assert!(row.response.rect.height() <= 36.);
+                    });
+                },
+            );
+        }
+    }
     #[test]
     fn bundled_proportional_fallback_covers_navigation_and_status_symbols() {
         use ab_glyph::Font;
