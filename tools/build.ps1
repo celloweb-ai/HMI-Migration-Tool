@@ -13,6 +13,10 @@ if ($rustHost -like '*windows-gnu') {
     $env:AR = (Resolve-Path '.dev/zig-ar.cmd').Path
     $env:CFLAGS = '-fno-sanitize=undefined'
     $env:ZIG_GLOBAL_CACHE_DIR = Join-Path $PWD '.dev/zig-cache'
+    # Keep Rust's MSVCRT startup objects separate from external UCRT MinGW toolchains.
+    if ($env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS -notmatch 'link-self-contained') {
+        $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS -C link-self-contained=yes".Trim()
+    }
 }
 $env:CARGO_INCREMENTAL = '0'
 python (Join-Path $PSScriptRoot 'fetch_assets.py') --verify-optional --offline
