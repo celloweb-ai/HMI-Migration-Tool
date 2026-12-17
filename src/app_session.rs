@@ -1,6 +1,13 @@
 use super::*;
 use crate::session::{load_validated_session, write_session_file};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReplaceDecision {
+    Save,
+    Discard,
+    Cancel,
+}
+
 impl App {
     pub fn configure_start(&mut self, step: Option<usize>, session: Option<PathBuf>) {
         if let Some(path) = session {
@@ -39,6 +46,9 @@ impl App {
     /// Clears every piece of per-project UI/worker state so nothing from a previous document
     /// (textures, search hits, selections, in-flight results) can leak into the next one.
     pub(super) fn reset_project_state(&mut self) {
+        self.project_generation = self.project_generation.wrapping_add(1);
+        self.pending_import = None;
+        self.preview_inflight = false;
         self.undo_coalescing.reset();
         self.thumbs.clear();
         self.lru.clear();
@@ -96,6 +106,7 @@ impl App {
     }
 
     pub(super) fn push_snapshot(&mut self, settings: Settings) {
+        self.report = None;
         self.text_edit_session = None;
         self.history.push_back(Session {
             version: PIPELINE_VERSION,
@@ -129,6 +140,9 @@ impl App {
                     .iter()
                     .zip(&self.pages)
                     .all(|(a, b)| a.source == b.source);
+            self.project_generation = self.project_generation.wrapping_add(1);
+            self.pending_import = None;
+            self.preview_inflight = false;
             self.pages = s.pages;
             self.settings = s.settings;
             self.session_path = s.session_path;
@@ -215,26 +229,74 @@ impl App {
         }
     }
 
+    fn replacement_decision(&self) -> ReplaceDecision {
+        if !self.dirty {
+            return ReplaceDecision::Discard;
+        }
+        let save = tr("Salvar");
+        let discard = tr("Descartar alterações");
+        let cancel = tr("Cancelar");
+        match rfd::MessageDialog::new()
+            .set_title(tr("Há alterações não salvas nesta sessão."))
+            .set_description(tr("Deseja salvar o projeto atual antes de abrir outro?"))
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                save.clone(),
+                discard.clone(),
+                cancel,
+            ))
+            .show()
+        {
+            rfd::MessageDialogResult::Custom(label) if label == save => ReplaceDecision::Save,
+            rfd::MessageDialogResult::Custom(label) if label == discard => ReplaceDecision::Discard,
+            rfd::MessageDialogResult::Yes => ReplaceDecision::Save,
+            rfd::MessageDialogResult::No => ReplaceDecision::Discard,
+            _ => ReplaceDecision::Cancel,
+        }
+    }
+    pub(super) fn resolve_replacement(&mut self, decision: ReplaceDecision) -> bool {
+        if decision == ReplaceDecision::Cancel {
+            return false;
+        }
+        if decision == ReplaceDecision::Save && self.dirty {
+            self.save();
+            return !self.dirty;
+        }
+        true
+    }
+    pub(super) fn allow_project_replacement(&mut self) -> bool {
+        let decision = self.replacement_decision();
+        self.resolve_replacement(decision)
+    }
+    pub(super) fn open_session(
+        &mut self,
+        path: PathBuf,
+        decision: ReplaceDecision,
+    ) -> anyhow::Result<bool> {
+        let session = load_validated_session(&path)?;
+        if !self.resolve_replacement(decision) {
+            return Ok(false);
+        }
+        self.snapshot();
+        self.pages = session.pages;
+        self.settings = session.settings;
+        self.reset_project_state();
+        if !self.pages.is_empty() {
+            self.set_focus(0);
+        }
+        self.session_path = Some(path);
+        self.step = 0;
+        self.dirty = false;
+        self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
+        Ok(true)
+    }
     pub(super) fn open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(tr("Sessão PI Vision"), &["pivision"])
             .pick_file()
         {
-            match load_validated_session(&path) {
-                Ok(s) => {
-                    self.snapshot();
-                    self.pages = s.pages;
-                    self.settings = s.settings;
-                    self.reset_project_state();
-                    if !self.pages.is_empty() {
-                        self.set_focus(0);
-                    }
-                    self.session_path = Some(path);
-                    self.step = 0;
-                    self.dirty = false;
-                    self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
-                }
-                Err(e) => self.error(tr(format!("Erro ao abrir: {e:#}"))),
+            let decision = self.replacement_decision();
+            if let Err(error) = self.open_session(path, decision) {
+                self.error(tr(format!("Erro ao abrir: {error:#}")));
             }
         }
     }

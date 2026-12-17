@@ -16,6 +16,9 @@ mod app_session;
 mod app_smoke;
 #[path = "help_ui.rs"]
 mod help_ui;
+#[cfg(test)]
+#[path = "app_regression.rs"]
+mod regression;
 use crate::localization::Language;
 use crate::preferences::{palette, Preferences, Theme};
 use crate::session::Session;
@@ -31,7 +34,6 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, Sender},
         Arc,
     },
     time::{Duration, Instant},
@@ -94,8 +96,10 @@ pub struct App {
     thumb_zoom_tex: Option<(usize, TextureHandle)>,
     thumb_zoom_loading: Option<usize>,
     thumb_zoom_view: crate::viewer::ViewState,
-    tx: Sender<Task>,
-    rx: Receiver<Message>,
+    tx: worker::TaskSender,
+    rx: worker::MessageReceiver,
+    project_generation: u64,
+    pending_import: Option<bool>,
     cancel: Arc<AtomicBool>,
     busy: bool,
     progress: (usize, usize, String),
@@ -182,6 +186,24 @@ impl App {
         preferences.apply(ctx);
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = worker::start(ctx.clone(), cancel.clone());
+        let mut app = Self::with_worker(ctx, preferences, screenshot, tx, rx, cancel);
+        app.preferences_path = Some(preferences_path);
+        if !paths.is_empty() {
+            app.import(paths);
+        }
+        if let Some(error) = preferences_error {
+            app.error(error);
+        }
+        app
+    }
+    fn with_worker(
+        ctx: &egui::Context,
+        preferences: Preferences,
+        screenshot: Option<PathBuf>,
+        tx: worker::TaskSender,
+        rx: worker::MessageReceiver,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         let icon = crate::branding::icon();
         let app_icon = ctx.load_texture(
             "application-icon",
@@ -191,9 +213,9 @@ impl App {
             ),
             egui::TextureOptions::LINEAR,
         );
-        let mut app = Self {
+        Self {
             preferences,
-            preferences_path: Some(preferences_path),
+            preferences_path: None,
             show_about: false,
             app_icon,
             diagnostics: app_smoke::Diagnostics::new(screenshot),
@@ -223,6 +245,8 @@ impl App {
             thumb_zoom_view: Default::default(),
             tx,
             rx,
+            project_generation: 0,
+            pending_import: None,
             cancel,
             busy: false,
             progress: (0, 0, String::new()),
@@ -273,14 +297,7 @@ impl App {
             source_exists_cache: HashMap::new(),
             text_edit_session: None,
             demo_temp_paths: Vec::new(),
-        };
-        if !paths.is_empty() {
-            app.import(paths);
         }
-        if let Some(error) = preferences_error {
-            app.error(error);
-        }
-        app
     }
     fn preferences_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
         let before = self.preferences.clone();
@@ -503,9 +520,13 @@ impl App {
         }
     }
     fn invalidate(&mut self) {
+        self.invalidate_view();
+        self.report = None;
+        self.dirty = true;
+    }
+    fn invalidate_view(&mut self) {
         self.rev += 1;
         self.preview_due = Some(Instant::now() + Duration::from_millis(120));
-        self.dirty = true;
         self.bump_content();
     }
     fn bump_content(&mut self) {
@@ -707,7 +728,6 @@ impl App {
         }
         if self.focus != Some(i) {
             self.undo_coalescing.reset();
-            let dirty = self.dirty;
             self.focus = Some(i);
             self.original = None;
             self.comparison_original = None;
@@ -724,14 +744,12 @@ impl App {
             self.normalized_view.fit();
             self.comparison_view.fit();
             self.expanded_view.fit();
-            self.invalidate();
-            self.dirty = dirty;
+            self.invalidate_view();
         }
     }
     fn go(&mut self, step: usize) {
         if self.step != step {
             self.undo_coalescing.reset();
-            let dirty = self.dirty;
             self.step = step;
             self.draw = None;
             self.drag = None;
@@ -746,12 +764,11 @@ impl App {
             self.selected_region = None;
             self.highlighted_bbox = None;
             self.pending_zoom = None;
-            self.invalidate();
-            self.dirty = dirty;
+            self.invalidate_view();
         }
     }
     fn send_task(&mut self, task: Task) -> bool {
-        if self.tx.send(task).is_ok() {
+        if self.tx.send((self.project_generation, task)).is_ok() {
             return true;
         }
         self.busy = false;
@@ -781,21 +798,19 @@ impl App {
             );
             return;
         }
-        self.snapshot();
         let current_has_doc = self
             .pages
             .iter()
             .any(|p| matches!(p.source, Source::Pdf { .. } | Source::Docx { .. }));
         let replace = is_doc || current_has_doc;
-        if replace {
-            self.pages.clear();
-            self.session_path = None;
-            self.reset_project_state();
+        if replace && !self.allow_project_replacement() {
+            return;
         }
         if let Some(msg) = warn {
             self.set_notice(tr(msg), NoticeKind::Warning);
         }
         let start = if replace { 0 } else { self.pages.len() };
+        self.pending_import = Some(replace);
         self.dispatch(Task::Import(chosen, start));
     }
     fn dialog_import(&mut self) {
@@ -902,7 +917,12 @@ impl App {
     fn receive(&mut self, ctx: &egui::Context) {
         loop {
             let msg = match self.rx.try_recv() {
-                Ok(msg) => msg,
+                Ok((generation, msg)) => {
+                    if generation != self.project_generation {
+                        continue;
+                    }
+                    msg
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.recover_worker(ctx);
@@ -911,6 +931,38 @@ impl App {
             };
             match msg {
                 Message::Imported(mut pages, errors) => {
+                    self.busy = false;
+                    let Some(replace) = self.pending_import.take() else {
+                        continue;
+                    };
+                    let total =
+                        pages
+                            .len()
+                            .saturating_add(if replace { 0 } else { self.pages.len() });
+                    if pages.is_empty()
+                        || self.cancel.load(Ordering::Relaxed)
+                        || total > crate::session::MAX_PAGES
+                    {
+                        for error in errors {
+                            self.error(error);
+                        }
+                        if total > crate::session::MAX_PAGES {
+                            self.error(tr("Projeto excede 10.000 páginas"));
+                        }
+                        if self.cancel.load(Ordering::Relaxed) {
+                            self.set_notice(
+                                tr("Importação cancelada. O projeto anterior foi mantido."),
+                                NoticeKind::Info,
+                            );
+                        }
+                        continue;
+                    }
+                    self.snapshot();
+                    if replace {
+                        self.pages.clear();
+                        self.session_path = None;
+                        self.reset_project_state();
+                    }
                     let old = self.pages.len();
                     for p in &mut pages {
                         p.selected = false;
@@ -1048,6 +1100,8 @@ impl App {
                                 {
                                     if current.id == page.id && current.source == page.source {
                                         *current = *page;
+                                        self.dirty = true;
+                                        self.report = None;
                                         self.bump_content();
                                     }
                                 }

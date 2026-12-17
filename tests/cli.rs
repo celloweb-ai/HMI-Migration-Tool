@@ -22,6 +22,7 @@ fn command_line_version_help_and_invalid_routes_exit_before_gui_startup() {
         &["--unknown-option"][..],
         &["--page", "0", "--inspect", "unused", "missing.pdf"][..],
         &["--self-test", "unused", "--ui-smoke", "unused"][..],
+        &["--session", "saved.pivision", "input.pdf"][..],
     ] {
         assert!(!run(arguments).status.success());
     }

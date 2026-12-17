@@ -19,7 +19,7 @@ pub struct Cli {
     pub page: Option<u16>,
     /// Input files opened in the graphical workflow.
     pub files: Vec<PathBuf>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "files")]
     pub session: Option<PathBuf>,
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=3))]
     pub step: Option<u8>,

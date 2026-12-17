@@ -601,5 +601,9 @@
   "Inclinação indeterminada: confira o ajuste manual.": "Skew could not be determined: check the manual adjustment.",
   "DirectML indisponível para estes modelos; usando CPU: {}": "DirectML is unavailable for these models; using CPU: {}",
   "Runtime DirectML indisponível; usando CPU: {}": "DirectML runtime is unavailable; using CPU: {}",
-  "Escolha JPG compacto ou PNG sem perdas": "Choose compact JPG or lossless PNG"
+  "Escolha JPG compacto ou PNG sem perdas": "Choose compact JPG or lossless PNG",
+  "Deseja salvar o projeto atual antes de abrir outro?": "Do you want to save the current project before opening another one?",
+  "Descartar alterações": "Discard changes",
+  "Importação cancelada. O projeto anterior foi mantido.": "Import cancelled. The previous project was kept.",
+  "Projeto excede 10.000 páginas": "Project exceeds 10,000 pages"
 }

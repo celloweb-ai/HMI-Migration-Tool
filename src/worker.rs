@@ -203,7 +203,9 @@ pub(crate) fn compute_auto_crop(source: &Source, img: &DynamicImage) -> BoxN {
     }
 }
 
-pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Receiver<Message>) {
+pub type TaskSender = Sender<(u64, Task)>;
+pub type MessageReceiver = Receiver<(u64, Message)>;
+pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, MessageReceiver) {
     let (tx, rx) = mpsc::channel();
     let (out, input) = mpsc::channel();
     std::thread::spawn(move || {
@@ -217,22 +219,23 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
         let mut preview_analysis: AnalysisCache = None;
         let mut original_preview: OriginalCache = None;
         let mut scheduler = Scheduler::default();
-        let send = |msg| {
-            let _ = out.send(msg);
-            ctx.request_repaint();
-        };
         loop {
             if scheduler.empty() {
                 match rx.recv() {
-                    Ok(task) => scheduler.enqueue(task),
+                    Ok((generation, task)) => scheduler.enqueue_project(generation, task),
                     Err(_) => break,
                 }
             }
-            while let Ok(task) = rx.try_recv() {
-                scheduler.enqueue(task);
+            while let Ok((generation, task)) = rx.try_recv() {
+                scheduler.enqueue_project(generation, task);
             }
             let Some(work) = scheduler.next() else {
                 continue;
+            };
+            let generation = scheduler.generation;
+            let send = |msg| {
+                let _ = out.send((generation, msg));
+                ctx.request_repaint();
             };
             let task = match work {
                 Work::Thumbnail(page, visible) => {
@@ -520,6 +523,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
 
 #[derive(Default)]
 struct Scheduler {
+    generation: u64,
     jobs: VecDeque<Task>,
     visible: VecDeque<Page>,
     prefetch: VecDeque<Page>,
@@ -529,6 +533,18 @@ enum Work {
     Thumbnail(Box<Page>, bool),
 }
 impl Scheduler {
+    fn enqueue_project(&mut self, generation: u64, task: Task) {
+        if generation < self.generation {
+            return;
+        }
+        if generation != self.generation {
+            *self = Self {
+                generation,
+                ..Self::default()
+            };
+        }
+        self.enqueue(task);
+    }
     fn enqueue(&mut self, task: Task) {
         match task {
             Task::Thumbnails(visible, prefetch) => {
@@ -569,6 +585,19 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_new_project_replaces_queued_work_and_rejects_old_generations() {
+        let mut scheduler = Scheduler::default();
+        scheduler.enqueue_project(1, Task::Analyze(vec![page(0)]));
+        scheduler.enqueue_project(2, Task::ReleaseDocuments);
+        scheduler.enqueue_project(1, Task::Analyze(vec![page(1)]));
+        assert_eq!(scheduler.generation, 2);
+        assert_eq!(scheduler.jobs.len(), 1);
+        assert!(
+            matches!(scheduler.next(),Some(Work::Task(task)) if matches!(*task,Task::ReleaseDocuments))
+        );
+        assert!(scheduler.empty());
+    }
     #[test]
     fn latest_preview_replaces_queued_previews_without_discarding_other_work() {
         let mut scheduler = Scheduler::default();
