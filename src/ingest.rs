@@ -414,9 +414,15 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
             return Ok(vec![]);
         }
         let text_page = pdf.text()?;
+        // Use PDFium's own page-to-device transform (including /Rotate and CropBox).
+        // A large square device preserves subpixel precision in normalized coordinates
+        // without allocating a bitmap or depending on the chosen render resolution.
+        const DEVICE: i32 = 100_000;
+        let coordinates = PdfRenderConfig::new().set_target_size(DEVICE, DEVICE);
         let mut tokens = Vec::new();
         let mut cur_chars: Vec<(char, BoxN)> = Vec::new();
         let mut cur_text = String::new();
+        let mut previous_raw: Option<(f32, f32, f32, f32)> = None;
 
         let flush = |cur_text: &mut String,
                      cur_chars: &mut Vec<(char, BoxN)>,
@@ -455,27 +461,42 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
 
         for ch in text_page.chars().iter() {
             let Some(c) = ch.unicode_char() else {
+                previous_raw = None;
                 flush(&mut cur_text, &mut cur_chars, &mut tokens);
                 continue;
             };
             if c.is_whitespace() || c.is_control() {
+                previous_raw = None;
                 flush(&mut cur_text, &mut cur_chars, &mut tokens);
                 continue;
             }
             let Ok(bounds) = ch.tight_bounds() else {
+                previous_raw = None;
                 flush(&mut cur_text, &mut cur_chars, &mut tokens);
                 continue;
             };
-            let gx0 = (bounds.left().value / width).clamp(0., 1.);
-            let gx1 = (bounds.right().value / width).clamp(0., 1.);
-            let gy0 = ((height - bounds.top().value) / height).clamp(0., 1.);
-            let gy1 = ((height - bounds.bottom().value) / height).clamp(0., 1.);
+            let mut gx0 = 1.0_f32;
+            let mut gy0 = 1.0_f32;
+            let mut gx1 = 0.0_f32;
+            let mut gy1 = 0.0_f32;
+            for x in [bounds.left(), bounds.right()] {
+                for y in [bounds.bottom(), bounds.top()] {
+                    let (px, py) = pdf.points_to_pixels(x, y, &coordinates)?;
+                    let nx = (px as f32 / DEVICE as f32).clamp(0., 1.);
+                    let ny = (py as f32 / DEVICE as f32).clamp(0., 1.);
+                    gx0 = gx0.min(nx);
+                    gy0 = gy0.min(ny);
+                    gx1 = gx1.max(nx);
+                    gy1 = gy1.max(ny);
+                }
+            }
             if gx1 <= gx0 || gy1 <= gy0 {
                 continue;
             }
             let cx = (gx0 + gx1) * 0.5;
             let cy = (gy0 + gy1) * 0.5;
             if !crop.contains(cx, cy) {
+                previous_raw = None;
                 flush(&mut cur_text, &mut cur_chars, &mut tokens);
                 continue;
             }
@@ -491,20 +512,27 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
                 w: ((cx1 - cx0) / crop.w).clamp(0.0001, 1. - lx),
                 h: ((cy1 - cy0) / crop.h).clamp(0.0001, 1. - ly),
             };
-            if let Some((_, prev)) = cur_chars.last() {
-                let prev_cy = prev.y + prev.h * 0.5;
-                let cur_cy = local_box.y + local_box.h * 0.5;
-                let max_h = prev.h.max(local_box.h).max(0.002);
-                let gap = local_box.x - (prev.x + prev.w);
-                if (cur_cy - prev_cy).abs() > max_h * 0.65
+            let raw = (
+                bounds.left().value,
+                bounds.bottom().value,
+                bounds.width().value,
+                bounds.height().value,
+            );
+            // Group characters in page space before the page rotation changes the
+            // reading direction. The output boxes remain in rendered image space.
+            if let Some(prev) = previous_raw {
+                let max_h = prev.3.max(raw.3).max(0.001);
+                let gap = raw.0 - (prev.0 + prev.2);
+                if (raw.1 + raw.3 * 0.5 - prev.1 - prev.3 * 0.5).abs() > max_h * 0.65
                     || gap > max_h * 0.65
-                    || local_box.x + local_box.w * 0.5 < prev.x
+                    || raw.0 + raw.2 * 0.5 < prev.0
                 {
                     flush(&mut cur_text, &mut cur_chars, &mut tokens);
                 }
             }
             cur_text.push(c);
             cur_chars.push((c, local_box));
+            previous_raw = Some(raw);
         }
         flush(&mut cur_text, &mut cur_chars, &mut tokens);
         Ok(tokens)
@@ -726,6 +754,8 @@ fn scan_image_objects(
     Ok(())
 }
 
+#[cfg(test)]
+mod regression;
 #[cfg(test)]
 mod tests {
     use super::*;

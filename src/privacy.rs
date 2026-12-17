@@ -28,6 +28,9 @@ fn root() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| crate::preferences::app_data_dir().join("cache"))
 }
+pub(crate) fn thumbnail_root() -> PathBuf {
+    root().join("thumbnails-v5")
+}
 fn clear_directory(directory: &Path, extension: &str, digits: &[usize]) -> Result<usize> {
     let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -62,10 +65,21 @@ pub fn clear_ocr() -> Result<usize> {
 }
 pub fn clear_automatic() -> Result<usize> {
     let count = clear_ocr()?;
-    let thumbnail_root = std::env::var_os("HMI_MIGRATION_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root().join("thumbnails-v4"));
-    Ok(count + clear_directory(&thumbnail_root, "png", &[16])?)
+    let _io = disk_io();
+    let entries = match std::fs::read_dir(thumbnail_root()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(count),
+        Err(error) => return Err(error.into()),
+    };
+    let mut removed = count;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && crate::cache::owned_thumbnail(&entry.path()) {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 #[cfg(test)]
 mod tests {

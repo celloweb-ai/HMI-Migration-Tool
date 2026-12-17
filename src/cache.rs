@@ -49,14 +49,7 @@ impl ThumbnailCache {
         }
     }
     pub fn local() -> Self {
-        if let Some(root) = std::env::var_os("HMI_MIGRATION_CACHE_DIR") {
-            return Self::new(PathBuf::from(root));
-        }
-        Self::new(
-            crate::preferences::app_data_dir()
-                .join("cache")
-                .join("thumbnails-v4"),
-        )
+        Self::new(crate::privacy::thumbnail_root())
     }
     fn key(&self, source: &Source) -> Result<PathBuf> {
         let metadata = source.path().metadata()?;
@@ -65,7 +58,9 @@ impl ThumbnailCache {
         serde_json::to_string(source)?.hash(&mut hash);
         metadata.len().hash(&mut hash);
         metadata.modified().ok().hash(&mut hash);
-        Ok(self.root.join(format!("{:016x}.png", hash.finish())))
+        Ok(self
+            .root
+            .join(format!("hmi-thumb-{:016x}.png", hash.finish())))
     }
     pub fn load(
         &mut self,
@@ -149,7 +144,7 @@ impl ThumbnailCache {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
-            if path.extension().is_some_and(|e| e == "png") && file_type.is_file() {
+            if owned_thumbnail(&path) && file_type.is_file() {
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
@@ -176,6 +171,14 @@ impl ThumbnailCache {
         self.writes_since_scan = 0;
         Ok(())
     }
+}
+pub(crate) fn owned_thumbnail(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "png")
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("hmi-thumb-"))
+            .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 fn read_thumbnail(path: &Path) -> Result<DynamicImage> {
     if path.metadata()?.len() > 8 * 1024 * 1024 {
@@ -247,6 +250,10 @@ mod tests {
         let (root, source) = fixture("corruption");
         let mut cache = ThumbnailCache::new(root.join("cache"));
         let first = cache.key(&source).unwrap();
+        let unrelated = cache.root.join("important_user_image.png");
+        let hash_named = cache.root.join("0123456789abcdef.png");
+        fs::write(&unrelated, b"user data").unwrap();
+        fs::write(&hash_named, b"another user image").unwrap();
         fs::write(&first, b"broken png").unwrap();
         cache.load(&source, || Ok(image())).unwrap();
         assert!(read_thumbnail(&first).is_ok());
@@ -257,6 +264,8 @@ mod tests {
         cache.load(&other, || Ok(image())).unwrap();
         assert!(!first.exists());
         assert!(cache.key(&other).unwrap().exists());
+        assert!(unrelated.exists());
+        assert!(hash_named.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }

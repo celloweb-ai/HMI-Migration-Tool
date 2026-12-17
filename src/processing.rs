@@ -1054,7 +1054,7 @@ pub(crate) fn clean_with_geometry(
         emit_trace(&mut trace, "onnx_seg_cleanup", &img);
     }
 
-    crate::safety::restore_static(&mut img, &safety_snapshots);
+    let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     // Step 2: Experion ISA-101 monochrome palette conversion or optional global background transfer.
     if settings.experion_monochrome {
         crate::experion_theme::apply_experion_monochrome(&mut img, page, settings);
@@ -1122,7 +1122,6 @@ pub(crate) fn clean_with_geometry(
     }
 
     placeholders::draw(&mut img, page, settings, &hard_protected_boxes);
-    let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     if geometry.rotation != 0. {
         img = rotate(&img, geometry.rotation, eff_bg);
     }
