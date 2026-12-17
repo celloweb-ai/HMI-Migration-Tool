@@ -208,7 +208,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
     let (out, input) = mpsc::channel();
     std::thread::spawn(move || {
         let mut thumbnails = ThumbnailCache::local();
-        type TextKey = (PathBuf, u64, Option<std::time::SystemTime>);
+        type TextKey = (PathBuf, SourceVersion);
         const TEXT_CACHE_CAP: usize = 16;
         let mut pdf_text_cache: HashMap<TextKey, Vec<String>> = HashMap::new();
         let mut pdf_text_order: VecDeque<TextKey> = VecDeque::new();
@@ -289,9 +289,8 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                             if !hit {
                                 match &page.source {
                                     Source::Pdf { path, page: idx } => {
-                                        if let Ok(meta) = path.metadata() {
-                                            let key =
-                                                (path.clone(), meta.len(), meta.modified().ok());
+                                        if let Ok(version) = page.source.version() {
+                                            let key = (path.clone(), version);
                                             if !pdf_text_cache.contains_key(&key) {
                                                 if let Ok(texts) =
                                                     ingest::extract_pdf_page_texts(path)
@@ -320,9 +319,8 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (Sender<Task>, Rece
                                         }
                                     }
                                     Source::Docx { path, member, .. } => {
-                                        if let Ok(meta) = path.metadata() {
-                                            let key =
-                                                (path.clone(), meta.len(), meta.modified().ok());
+                                        if let Ok(version) = page.source.version() {
+                                            let key = (path.clone(), version);
                                             if !docx_text_cache.contains_key(&key) {
                                                 if let Ok(map) =
                                                     ingest::extract_docx_figure_texts(path)
@@ -630,6 +628,22 @@ mod tests {
         assert_ne!(v1, v2);
         assert!(!Arc::ptr_eq(&first, &changed));
         assert_eq!(changed.width(), 128);
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let mut reviewed = Page::new(0, "same metadata".into(), source.clone());
+        reviewed.analyzed = true;
+        image::RgbImage::from_pixel(128, 64, image::Rgb([200, 210, 220]))
+            .save(&path)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert!(reviewed.needs_ocr());
+        let (replaced, _) = load_cached_original(&source, &mut cache).unwrap();
+        assert!(!Arc::ptr_eq(&changed, &replaced));
+        assert_eq!(replaced.to_rgb8().get_pixel(0, 0).0, [200, 210, 220]);
         std::fs::remove_file(path).unwrap();
     }
     fn heuristic_settings() -> Settings {

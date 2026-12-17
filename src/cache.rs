@@ -52,12 +52,11 @@ impl ThumbnailCache {
         Self::new(crate::privacy::thumbnail_root())
     }
     fn key(&self, source: &Source) -> Result<PathBuf> {
-        let metadata = source.path().metadata()?;
+        let version = source.version()?;
         let mut hash = DefaultHasher::new();
         "thumbnail-v4-rgb-260".hash(&mut hash);
         serde_json::to_string(source)?.hash(&mut hash);
-        metadata.len().hash(&mut hash);
-        metadata.modified().ok().hash(&mut hash);
+        version.hash(&mut hash);
         Ok(self
             .root
             .join(format!("hmi-thumb-{:016x}.png", hash.finish())))

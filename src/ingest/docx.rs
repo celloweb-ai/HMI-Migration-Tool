@@ -125,7 +125,11 @@ pub(super) fn apply(image: DynamicImage, transform: DocxTransform) -> Result<Dyn
                 nw <= 16000 && nh <= 16000 && nw * nh <= MAX_PIXELS,
                 "Rotação DOCX excede os limites de imagem"
             );
-            DynamicImage::ImageRgb8(crate::processing::rotate(&image.to_rgb8(), angle, [255; 3]))
+            DynamicImage::ImageRgb8(crate::processing::rotate(
+                &super::opaque(&image, [255; 3]),
+                angle,
+                [255; 3],
+            ))
         }
     })
 }

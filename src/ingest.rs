@@ -1,4 +1,4 @@
-use crate::model::{BoxN, Page, Source};
+use crate::model::{BoxN, Page, Source, SourceVersion};
 mod color;
 mod docx;
 use anyhow::{bail, Context, Result};
@@ -12,7 +12,6 @@ use std::{
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::SystemTime,
 };
 
 pub const MAX_PIXELS: u64 = 36_000_000;
@@ -68,8 +67,7 @@ fn library_error(path: &Path, detail: &str) -> String {
 
 struct OpenDocument {
     path: PathBuf,
-    length: u64,
-    modified: Option<SystemTime>,
+    version: SourceVersion,
     document: PdfDocument<'static>,
 }
 thread_local! { static DOCUMENTS: RefCell<Vec<OpenDocument>> = const { RefCell::new(Vec::new()) }; }
@@ -82,13 +80,17 @@ pub fn with_document<T>(
     path: &Path,
     read: impl FnOnce(&PdfDocument<'static>) -> Result<T>,
 ) -> Result<T> {
-    let meta = path.metadata()?;
-    let modified = meta.modified().ok();
+    let version = Source::Pdf {
+        path: path.to_owned(),
+        page: 0,
+    }
+    .version()?;
     DOCUMENTS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(index) = cache.iter().position(|entry| {
-            entry.path == path && entry.length == meta.len() && entry.modified == modified
-        }) {
+        if let Some(index) = cache
+            .iter()
+            .position(|entry| entry.path == path && entry.version == version)
+        {
             let entry = cache.remove(index);
             cache.push(entry);
         } else {
@@ -102,8 +104,7 @@ pub fn with_document<T>(
                 .context("Não foi possível abrir PDF (protegido, em uso ou inválido)")?;
             cache.push(OpenDocument {
                 path: path.to_path_buf(),
-                length: meta.len(),
-                modified,
+                version,
                 document,
             });
         }
@@ -227,6 +228,10 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
     match ext.as_str() {
         "pdf" => {
             let count = with_document(path, |doc| Ok(doc.pages().len()))?;
+            anyhow::ensure!(
+                usize::from(count) <= crate::session::MAX_PAGES,
+                "Documento excede 10.000 páginas"
+            );
             for i in 0..count {
                 pages.push(Page::new(
                     start + pages.len(),
@@ -285,9 +290,7 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
         }
         "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" => {
             let (w, h) = image::image_dimensions(path)?;
-            if u64::from(w) * u64::from(h) > MAX_PIXELS {
-                bail!("Imagem excede 36 milhões de pixels");
-            }
+            validate_dimensions(w, h)?;
             pages.push(Page::new(
                 start,
                 file.to_string(),
@@ -305,6 +308,32 @@ pub fn load(source: &Source, max_width: u32) -> Result<DynamicImage> {
 /// Canonical pixels for OCR, review and export; thumbnail limits never enter this path.
 pub fn load_native(source: &Source) -> Result<DynamicImage> {
     load_scaled(source, 16000, 600., 16000)
+}
+
+pub(crate) fn opaque(image: &DynamicImage, background: [u8; 3]) -> image::RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    image::RgbImage::from_fn(image.width(), image.height(), |x, y| {
+        use image::GenericImageView;
+        let p = image.get_pixel(x, y);
+        let alpha = u32::from(p[3]);
+        image::Rgb(std::array::from_fn(|c| {
+            ((u32::from(p[c]) * alpha + u32::from(background[c]) * (255 - alpha) + 127) / 255) as u8
+        }))
+    })
+}
+
+fn validate_dimensions(w: u32, h: u32) -> Result<()> {
+    anyhow::ensure!(
+        w > 0 && h > 0 && w <= 16000 && h <= 16000,
+        "Dimensões da imagem excedem o limite de 16.000 pixels por eixo"
+    );
+    anyhow::ensure!(
+        u64::from(w) * u64::from(h) <= MAX_PIXELS,
+        "Imagem excede 36 milhões de pixels"
+    );
+    Ok(())
 }
 pub fn load_for_export(
     source: &Source,
@@ -355,6 +384,11 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
             )?
         }
     };
+    let img = if img.color().has_alpha() {
+        DynamicImage::ImageRgb8(opaque(&img, [255; 3]))
+    } else {
+        img
+    };
     if img.width() == 0 || img.height() == 0 {
         bail!("Imagem vazia");
     }
@@ -373,9 +407,7 @@ fn decode<R: std::io::BufRead + std::io::Seek>(mut reader: ImageReader<R>) -> Re
     reader.limits(limits);
     let mut decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
-    if u64::from(w) * u64::from(h) > MAX_PIXELS {
-        bail!("Imagem excede 36 milhões de pixels");
-    }
+    validate_dimensions(w, h)?;
     let orientation = decoder.orientation().ok();
     let profile = decoder
         .icc_profile()

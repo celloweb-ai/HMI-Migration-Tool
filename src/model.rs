@@ -1,17 +1,20 @@
 mod resolution;
 mod source_path;
+mod source_revision;
 use anyhow::{bail, Result};
 pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 9;
+pub const PIPELINE_VERSION: u32 = 10;
 
 /// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SourceVersion {
     length: u64,
     modified: Option<SystemTime>,
+    #[serde(default)]
+    sha256: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,11 +44,7 @@ pub enum Source {
 }
 impl Source {
     pub fn version(&self) -> std::io::Result<SourceVersion> {
-        let metadata = self.path().metadata()?;
-        Ok(SourceVersion {
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
+        source_revision::read(self.path())
     }
     pub fn path(&self) -> &PathBuf {
         match self {
@@ -815,6 +814,7 @@ mod tests {
             page.analysis_source_version = (!legacy).then_some(SourceVersion {
                 length: 1,
                 modified: None,
+                sha256: None,
             });
             page.regions.push(audit_reading());
             page.angle = 1.7;
@@ -829,6 +829,7 @@ mod tests {
                 SourceVersion {
                     length: 2,
                     modified: None,
+                    sha256: None,
                 },
             );
             assert_eq!(page.regions.len(), 1);

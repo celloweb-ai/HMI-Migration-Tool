@@ -555,6 +555,24 @@ fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Se
         || (settings.remove_dynamic_status && region.kind == Kind::Status && region.remove)
 }
 
+pub(crate) fn removal_action(
+    region: &crate::model::Region,
+    page: &Page,
+    settings: &Settings,
+) -> &'static str {
+    if !region_is_removable(region, page, settings) {
+        return "preserved";
+    }
+    if crate::safety::is_safety(region) {
+        return "remove_limit";
+    }
+    match region.kind {
+        Kind::Unit => "remove_unit",
+        Kind::Status => "remove_status",
+        _ => "remove_value",
+    }
+}
+
 fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) -> bool {
     if crate::safety::is_safety(region) {
         return !crate::safety::removable(region, settings);
@@ -809,7 +827,7 @@ pub(crate) fn prepare_canvas(
     page: &Page,
     settings: &Settings,
 ) -> (RgbImage, ImageGeometry, u32) {
-    let mut img = crop(original, page.crop).to_rgb8();
+    let mut img = crate::ingest::opaque(&crop(original, page.crop), [255; 3]);
     if img.width() == 0 || img.height() == 0 {
         let geometry = ImageGeometry::new(
             (original.width(), original.height()),

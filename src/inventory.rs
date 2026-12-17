@@ -102,16 +102,8 @@ pub fn collect(
                 .find(|r| r.rect == region.rect && r.text == region.text);
             let action = if let Some(record) = record {
                 record.action
-            } else if region.authorized_for_removal() && settings.remove_values {
-                "remove_value"
-            } else if crate::safety::is_safety(region) && crate::safety::removable(region, settings)
-            {
-                "remove_limit"
-            } else if region.kind == Kind::Status && region.remove && settings.remove_dynamic_status
-            {
-                "remove_status"
             } else {
-                "preserved"
+                crate::processing::removal_action(region, page, settings)
             };
             rows.push(Row {
                 schema: 1,
@@ -260,18 +252,44 @@ pub fn decode(bytes: &[u8], extension: &str) -> Result<Vec<Row>> {
             );
             let mut workbook: calamine::Xlsx<_> =
                 calamine::open_workbook_from_rs(std::io::Cursor::new(bytes))?;
-            let range = workbook
-                .worksheet_range_at(0)
-                .context("Planilha de inventário ausente")??;
-            ensure!(
-                range.height() <= MAX_ROWS + 1 && range.width() <= 64,
-                "Planilha de inventário excessiva"
-            );
-            let mut csv = csv::Writer::from_writer(Vec::new());
-            for row in range.rows() {
-                csv.write_record(row.iter().map(ToString::to_string))?;
+            let sheet = workbook
+                .sheet_names()
+                .first()
+                .cloned()
+                .context("Planilha de inventário ausente")?;
+            // Read sparse cells before creating any dense range. A tiny XLSX may
+            // contain a cell at the far edge of Excel's coordinate space.
+            let mut reader = workbook.worksheet_cells_reader(&sheet)?;
+            let mut csv = csv::Writer::from_writer(crate::bounded_io::LimitedWriter::new(
+                Vec::new(),
+                MAX_BYTES,
+            ));
+            let mut current = 0;
+            let mut values: Vec<String> = Vec::new();
+            while let Some(cell) = reader.next_cell()? {
+                let (row, column) = cell.get_position();
+                ensure!(
+                    row as usize <= MAX_ROWS && column < 64,
+                    "Planilha de inventário excessiva"
+                );
+                ensure!(row >= current, "Linhas XLSX fora de ordem");
+                while current < row {
+                    csv.write_record(&values)?;
+                    values.clear();
+                    current += 1;
+                }
+                ensure!(
+                    column as usize >= values.len(),
+                    "Células XLSX duplicadas ou fora de ordem"
+                );
+                values.resize(column as usize + 1, String::new());
+                values[column as usize] =
+                    calamine::Data::from(cell.get_value().clone()).to_string();
             }
-            parse_csv(&csv.into_inner()?)?
+            if !values.is_empty() {
+                csv.write_record(&values)?;
+            }
+            parse_csv(&csv.into_inner()?.into_inner())?
         }
         _ => anyhow::bail!("Formato de inventário: use CSV, XLSX ou JSON"),
     };
@@ -441,14 +459,16 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             "A região foi alterada após a exportação do inventário"
         );
         let changed = region.text != row.text || region.kind != row.kind || region.rect != rect;
-        region.text = row.text.clone();
-        region.kind = row.kind;
-        region.rect = rect;
-        region.manual = true;
-        region.remove = row.remove;
-        region.independently_confirmed = false;
-        if changed {
-            region.number_bbox = None;
+        if changed || region.remove != row.remove {
+            region.text = row.text.clone();
+            region.kind = row.kind;
+            region.rect = rect;
+            region.manual = true;
+            region.remove = row.remove;
+            if changed {
+                region.independently_confirmed = false;
+                region.number_bbox = None;
+            }
             region.refresh_numeric_confirmation();
         }
     }
@@ -595,5 +615,101 @@ mod tests {
         let mut bom = vec![0xef, 0xbb, 0xbf];
         bom.extend(encode(&[row], "csv").unwrap());
         assert_eq!(decode(&bom, "csv").unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    use crate::model::{Region, Source};
+    fn fixture(name: &str, kind: Kind, text: &str) -> (std::path::PathBuf, Page) {
+        let path = std::env::temp_dir().join(format!(
+            "hmi-inventory-regression-{}-{name}.bmp",
+            std::process::id()
+        ));
+        image::RgbImage::from_pixel(100, 100, image::Rgb([192; 3]))
+            .save(&path)
+            .unwrap();
+        let mut page = Page::new(0, name.into(), Source::Image(path.clone()));
+        page.analyzed = true;
+        page.regions.push(Region {
+            text: text.into(),
+            kind,
+            rect: BoxN {
+                x: 0.2,
+                y: 0.2,
+                w: 0.2,
+                h: 0.1,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+        });
+        (path, page)
+    }
+    #[test]
+    fn unchanged_inventory_does_not_turn_automatic_tags_into_manual_overrides() {
+        let (path, page) = fixture("unchanged", Kind::Tag, "PT-100");
+        let cancel = AtomicBool::new(false);
+        let rows = collect(
+            std::slice::from_ref(&page),
+            &Settings::default(),
+            &cancel,
+            |_, _, _| {},
+        )
+        .unwrap();
+        let mut updated = apply(&rows, std::slice::from_ref(&page), &cancel)
+            .unwrap()
+            .remove(0);
+        assert!(!updated.regions[0].manual);
+        assert!(updated.regions[0].independently_confirmed);
+        let mut detected = updated.regions[0].clone();
+        detected.text = "PT-200".into();
+        updated.replace_ocr_regions(vec![detected]);
+        assert_eq!(updated.regions[0].text, "PT-200");
+        let mut edited = rows;
+        edited[0].text = "PT-300".into();
+        let changed = apply(&edited, &[page], &cancel).unwrap();
+        assert!(changed[0].regions[0].manual);
+        assert_eq!(changed[0].regions[0].text, "PT-300");
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn unit_policy_in_the_inventory_matches_the_renderer() {
+        let (path, page) = fixture("unit", Kind::Unit, "bar");
+        let cancel = AtomicBool::new(false);
+        let mut settings = Settings::default();
+        settings.apply_preset_original();
+        for remove in [false, true] {
+            settings.remove_units = remove;
+            let rows = collect(
+                std::slice::from_ref(&page),
+                &settings,
+                &cancel,
+                |_, _, _| {},
+            )
+            .unwrap();
+            assert_eq!(
+                rows[0].policy_action,
+                if remove { "remove_unit" } else { "preserved" }
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn sparse_xlsx_coordinates_are_rejected_before_dense_materialization() {
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.write_string(0, 0, "schema").unwrap();
+        sheet.write_string(1_000_000, 16_000, "1").unwrap();
+        let bytes = workbook.save_to_buffer().unwrap();
+        assert!(bytes.len() < 10_000);
+        let error = decode(&bytes, "xlsx").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Planilha de inventário excessiva"));
     }
 }

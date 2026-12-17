@@ -19,10 +19,12 @@ pub(crate) struct Session {
     pub session_path: Option<PathBuf>,
 }
 
-fn session_is_valid(session: &Session) -> bool {
-    (1..=PIPELINE_VERSION).contains(&session.version)
-        && session.pages.len() <= 10000
-        && session.pages.iter().all(|page| {
+pub(crate) const MAX_PAGES: usize = 10_000;
+const MAX_SESSION: u64 = 128 * 1024 * 1024;
+fn data_is_valid(version: u32, pages: &[Page]) -> bool {
+    (1..=PIPELINE_VERSION).contains(&version)
+        && pages.len() <= MAX_PAGES
+        && pages.iter().all(|page| {
             page.crop.valid()
                 && page.pipeline_version <= PIPELINE_VERSION
                 && page.regions.len() <= 50000
@@ -38,8 +40,11 @@ fn session_is_valid(session: &Session) -> bool {
         })
 }
 
+fn session_is_valid(session: &Session) -> bool {
+    data_is_valid(session.version, &session.pages)
+}
+
 pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
-    const MAX_SESSION: u64 = 128 * 1024 * 1024;
     let file = File::open(path)?;
     ensure!(
         file.metadata()?.len() <= MAX_SESSION,
@@ -72,6 +77,10 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
 }
 
 pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Settings) -> Result<()> {
+    ensure!(
+        data_is_valid(PIPELINE_VERSION, pages),
+        "Sessão inválida ou excede os limites de páginas/regiões"
+    );
     #[derive(Serialize)]
     struct SavedSession<'a> {
         version: u32,
@@ -86,7 +95,7 @@ pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Setting
             .open(&temporary)?;
         let mut output = BufWriter::new(file);
         serde_json::to_writer_pretty(
-            &mut output,
+            crate::bounded_io::LimitedWriter::new(&mut output, MAX_SESSION),
             &SavedSession {
                 version: PIPELINE_VERSION,
                 pages,
@@ -109,6 +118,25 @@ pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Setting
 mod tests {
     use super::*;
     use crate::model::{BoxN, Kind, Region, Source};
+
+    #[test]
+    fn saving_rejects_unloadable_sessions_and_preserves_the_previous_file() {
+        let path = std::env::temp_dir().join(format!(
+            "hmi-bounded-session-{}.pivision",
+            std::process::id()
+        ));
+        let page = Page::new(0, "screen".into(), Source::Image("unused.png".into()));
+        let settings = Settings::default();
+        write_session_file(&path, std::slice::from_ref(&page), &settings).unwrap();
+        let previous = fs::read(&path).unwrap();
+        assert!(write_session_file(&path, &vec![page.clone(); MAX_PAGES + 1], &settings).is_err());
+        let mut invalid = page;
+        invalid.angle = 6.;
+        assert!(write_session_file(&path, &[invalid], &settings).is_err());
+        assert_eq!(fs::read(&path).unwrap(), previous);
+        assert_eq!(load_validated_session(&path).unwrap().pages.len(), 1);
+        fs::remove_file(path).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

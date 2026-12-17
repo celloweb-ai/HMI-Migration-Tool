@@ -7,6 +7,22 @@ fn font() -> FontRef<'static> {
 }
 
 #[test]
+fn transparent_pixels_are_composited_before_original_preset_rendering() {
+    let mut rgba = image::RgbaImage::from_pixel(2, 1, image::Rgba([200, 0, 0, 0]));
+    rgba.put_pixel(1, 0, image::Rgba([200, 0, 0, 128]));
+    let page = Page::new(
+        0,
+        "transparent".into(),
+        crate::model::Source::Image("unused.png".into()),
+    );
+    let mut settings = Settings::default();
+    settings.apply_preset_original();
+    let out = clean(&DynamicImage::ImageRgba8(rgba), &page, &settings);
+    assert_eq!(out.get_pixel(0, 0).0, [255; 3]);
+    assert_eq!(out.get_pixel(1, 0).0, [227, 127, 127]);
+}
+
+#[test]
 fn real_glyph_baselines_beside_units_do_not_become_protected_pipes() {
     for size in [18., 36.] {
         let mut source = RgbImage::from_pixel(640, 180, Rgb([221; 3]));

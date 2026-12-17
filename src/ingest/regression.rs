@@ -1,5 +1,14 @@
 use super::*;
 
+#[test]
+fn raster_admission_and_decoder_share_axis_limits() {
+    let path = std::env::temp_dir().join(format!("hmi-wide-raster-{}.bmp", std::process::id()));
+    image::RgbImage::new(16001, 2).save(&path).unwrap();
+    assert!(import(&path, 0).is_err());
+    assert!(load_native(&Source::Image(path.clone())).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
 fn pdf_fixture(angle: i32, cropped: bool) -> Vec<u8> {
     let content = b"BT /F1 24 Tf 100 100 Td (12345) Tj ET";
     let crop = if cropped {
