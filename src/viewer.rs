@@ -79,6 +79,47 @@ impl ViewState {
         ));
         self.just_synced = true;
     }
+    pub fn sync_geometry(
+        &mut self,
+        other: &Self,
+        geometry: Option<&crate::processing::ImageGeometry>,
+        to_output: bool,
+    ) {
+        let Some(geometry) = geometry else {
+            self.sync_from(other);
+            return;
+        };
+        let Some(scale) = other.scale else {
+            self.sync_from(other);
+            return;
+        };
+        let factor = geometry.fitted.2 as f32 / geometry.rotated_size.0.max(1) as f32;
+        self.scale = Some(
+            (if to_output {
+                scale / factor
+            } else {
+                scale * factor
+            })
+            .clamp(0.01, 8.),
+        );
+        let inset =
+            (other.last_size.max(other.last_viewport - Vec2::splat(16.)) - other.last_size) * 0.5;
+        let center = (other.scroll_offset + other.last_viewport * 0.5 - inset)
+            / other.last_size.max(Vec2::splat(1.));
+        let point = if to_output {
+            geometry.map_point((center.x, center.y))
+        } else {
+            geometry.unmap_point((center.x, center.y))
+        };
+        self.reset_scroll = false;
+        self.force_scroll = None;
+        self.target_scroll_frac = None;
+        self.focus_on(Vec2::new(point.0, point.1));
+    }
+    #[cfg(test)]
+    pub(crate) fn requested_center(&self) -> Option<Vec2> {
+        self.target_scroll_norm
+    }
 }
 pub struct ImageView {
     pub rect: Rect,
@@ -470,6 +511,33 @@ pub fn comparison_right(rect: Rect, split: f32) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn synchronized_zoom_maps_the_same_source_point_through_letterbox() {
+        use super::*;
+        let geometry =
+            crate::processing::ImageGeometry::new((2000, 400), (0, 0, 2000, 400), 0., (3072, 1806));
+        let original = ViewState {
+            scale: Some(2.),
+            last_size: Vec2::new(4000., 800.),
+            last_viewport: Vec2::new(800., 400.),
+            scroll_offset: Vec2::new(400., 0.),
+            ..Default::default()
+        };
+        let mut normalized = ViewState::default();
+        normalized.sync_geometry(&original, Some(&geometry), true);
+        assert!((normalized.scale.unwrap() - 2. / 1.536).abs() < 0.00001);
+        let center = normalized.requested_center().unwrap();
+        assert!((center.x - 0.2).abs() < 0.00001);
+        assert!((center.y - (596. + 0.25 * 614.) / 1806.).abs() < 0.00001);
+        normalized.last_size = Vec2::new(3072., 1806.) * normalized.scale.unwrap();
+        normalized.last_viewport = Vec2::new(800., 400.);
+        normalized.scroll_offset = center * normalized.last_size - normalized.last_viewport * 0.5;
+        let mut reverse = ViewState::default();
+        reverse.sync_geometry(&normalized, Some(&geometry), false);
+        assert!((reverse.scale.unwrap() - 2.).abs() < 0.00001);
+        let point = reverse.requested_center().unwrap();
+        assert!((point.x - 0.2).abs() < 0.00001 && (point.y - 0.25).abs() < 0.00001);
+    }
     use super::*;
     fn comparison_frame(
         ctx: &egui::Context,

@@ -51,6 +51,7 @@ fn automatic_analysis_marks_the_loaded_project_as_unsaved() {
         Message::Preview(
             7,
             Ok(worker::PreviewImages {
+                geometry: None,
                 analyzed_page: Some(Box::new(analyzed)),
                 original: Arc::new(crate::ingest::load_native(&src).unwrap()),
                 source_version: src.version().ok(),
@@ -177,4 +178,48 @@ fn export_status_survives_navigation_but_is_invalidated_by_an_edit() {
     app.invalidate();
     assert!(app.report.is_none());
     assert!(app.dirty);
+}
+
+#[test]
+fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached() {
+    let ctx = egui::Context::default();
+    let (mut app, _out, _work) = app(&ctx);
+    let mut page = Page::new(0, "wide".into(), Source::Image("unused.png".into()));
+    page.regions.push(Region {
+        text: "PT-100".into(),
+        kind: Kind::Tag,
+        rect: BoxN {
+            x: 0.1,
+            y: 0.1,
+            w: 0.05,
+            h: 0.05,
+        },
+        manual: false,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: Some(0.99),
+        independently_confirmed: false,
+    });
+    app.pages.push(page);
+    app.preview_geometry = Some(crate::processing::ImageGeometry::new(
+        (2000, 400),
+        (0, 0, 2000, 400),
+        0.,
+        (3072, 1806),
+    ));
+    app.focus_region(0, 0);
+    let center = app.normalized_view.requested_center().unwrap();
+    assert!((center.y - (596. + 0.125 * 614.) / 1806.).abs() < 0.00001);
+    assert_eq!(app.comparison_view.requested_center(), Some(center));
+    assert_eq!(app.tag_count(0), 1);
+    assert!(app.cached_tag_rows.is_none());
+    let first = app.tag_rows(0);
+    let second = app.tag_rows(0);
+    assert!(Arc::ptr_eq(&first, &second));
+    app.pages[0].regions[0].text = "PT-200".into();
+    app.invalidate();
+    let changed = app.tag_rows(0);
+    assert!(!Arc::ptr_eq(&first, &changed));
+    assert_eq!(changed[0].tag, "PT-200");
 }

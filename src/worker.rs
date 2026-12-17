@@ -61,6 +61,7 @@ pub enum Message {
     Error(String),
 }
 pub struct PreviewImages {
+    pub geometry: Option<processing::ImageGeometry>,
     pub analyzed_page: Option<Box<Page>>,
     pub original: Arc<DynamicImage>,
     pub source_version: Option<SourceVersion>,
@@ -83,6 +84,7 @@ pub(crate) fn render_preview(
     let source_version = page.source.version().ok();
     if full {
         return Ok(PreviewImages {
+            geometry: None,
             analyzed_page: None,
             comparison_original: None,
             original,
@@ -117,6 +119,7 @@ pub(crate) fn render_preview(
     let qa = processed.qa;
     let report = processed.report;
     Ok(PreviewImages {
+        geometry: Some(processed.geometry),
         warning: page.warnings.join(" · "),
         analyzed_page: needs_ocr.then(|| Box::new(page)),
         original,

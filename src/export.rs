@@ -33,6 +33,12 @@ pub struct TagRow {
     pub w: f32,
     pub h: f32,
 }
+pub fn tag_names(page: &Page) -> impl Iterator<Item = String> + '_ {
+    page.regions
+        .iter()
+        .filter(|r| r.kind == Kind::Tag)
+        .filter_map(|r| ocr::normalize_tag(&r.text))
+}
 pub fn tags(page: &Page) -> Vec<TagRow> {
     let tags_list: Vec<_> = page
         .regions
@@ -54,6 +60,13 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .iter()
         .filter_map(|r| {
             let tag = ocr::normalize_tag(&r.text)?;
+            let next_tag = tags_list
+                .iter()
+                .filter(|other| {
+                    other.rect.x > r.rect.x && (other.rect.y - r.rect.y).abs() < r.rect.h
+                })
+                .map(|other| other.rect.x)
+                .min_by(f32::total_cmp);
             let find = |candidates: &[&crate::model::Region]| {
                 candidates
                     .iter()
@@ -62,11 +75,7 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
                         v.rect.x >= r.rect.x + r.rect.w - 0.005
                             && (v.rect.y - r.rect.y).abs() < r.rect.h.max(v.rect.h) * 0.7
                             && v.rect.x - r.rect.x < 0.5
-                            && !tags_list.iter().any(|other| {
-                                other.rect.x > r.rect.x
-                                    && other.rect.x < v.rect.x
-                                    && (other.rect.y - r.rect.y).abs() < r.rect.h
-                            })
+                            && next_tag.is_none_or(|barrier| v.rect.x <= barrier)
                     })
                     .min_by(|a, b| a.rect.x.total_cmp(&b.rect.x))
                     .map(|v| v.text.clone())
@@ -247,7 +256,7 @@ pub fn export(
     let guard = Partial(partial.clone());
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut rows = vec![];
+    let mut unique_tags = HashSet::new();
     let mut warnings = vec![];
     let mut exported = 0;
     let mut used_stems = HashSet::new();
@@ -259,7 +268,7 @@ pub fn export(
         stem: String,
         jpeg: Option<Vec<u8>>,
         png_bytes: Option<Vec<u8>>,
-        tags: Vec<TagRow>,
+        tags: Vec<String>,
         extra_warnings: Vec<String>,
         post_report: processing::PostProcessReport,
     }
@@ -322,7 +331,7 @@ pub fn export(
                     "O arquivo de origem mudou durante a exportação. Refaça a revisão."
                 );
                 check_cancel()?;
-                let tag_rows = tags(&p);
+                let tag_rows = tag_names(&p).collect();
                 let stem = display_stem(&p, *i);
                 let original = ingest::load_for_export(&p.source, settings_ref)?;
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
@@ -397,7 +406,7 @@ pub fn export(
                         zip.write_all(&png)?;
                     }
                     filters_seen.extend(rp.post_report.filters_applied);
-                    rows.extend(rp.tags);
+                    unique_tags.extend(rp.tags);
                     warnings.extend(rp.extra_warnings);
                     warnings.extend(
                         rp.page
@@ -417,11 +426,7 @@ pub fn export(
     if exported == 0 {
         bail!("Nenhuma tela foi exportada. {}", warnings.join(" | "));
     }
-    let unique = rows
-        .iter()
-        .map(|r| &r.tag)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+    let unique = unique_tags.len();
     let filters_summary: Vec<String> = filters_seen.into_iter().collect();
     let file = zip.finish()?;
     file.sync_all()?;

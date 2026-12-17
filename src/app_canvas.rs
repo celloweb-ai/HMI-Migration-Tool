@@ -52,71 +52,60 @@ impl App {
                 });
             }
             if let Some(i) = self.focus {
-                let rows = export::tags(&self.pages[i]);
-                egui::CollapsingHeader::new(tr(format!(
-                    "Tags originais · {} ocorrências",
-                    rows.len()
-                )))
-                .default_open(false)
-                .show(ui, |ui| {
-                    egui::ScrollArea::both()
-                        .id_salt("tag-table")
-                        .max_height(112.)
-                        .show(ui, |ui| {
-                            egui::Grid::new("original-tags")
-                                .striped(true)
-                                .min_col_width(110.)
-                                .show(ui, |ui| {
-                                    for label in
-                                        ["Tag", "Unidade", "Valor original", "X / Y original"]
-                                    {
-                                        ui.label(RichText::new(tr(label)).strong());
-                                    }
-                                    ui.end_row();
-                                    for row in rows {
-                                        if ui.soft_selectable_label(false, &row.tag).clicked() {
-                                            let bbox = BoxN {
-                                                x: row.x,
-                                                y: row.y,
-                                                w: row.w,
-                                                h: row.h,
-                                            };
-                                            self.highlighted_bbox = Some(bbox);
-                                            let tag_idx =
-                                                self.pages[i].regions.iter().position(|r| {
-                                                    r.kind == Kind::Tag && r.rect == bbox
-                                                });
-                                            self.selected_region = tag_idx.or_else(|| {
-                                                let wanted = crate::ocr::normalize_tag(&row.tag);
-                                                self.pages[i].regions.iter().position(|r| {
-                                                    wanted.is_some()
-                                                        && r.kind == Kind::Tag
-                                                        && crate::ocr::normalize_tag(&r.text)
-                                                            == wanted
-                                                })
-                                            });
-                                            self.original_view.focus_on(Vec2::new(
-                                                bbox.x + bbox.w / 2.,
-                                                bbox.y + bbox.h / 2.,
-                                            ));
-                                            let local_b = bbox.local(self.pages[i].crop);
-                                            self.normalized_view.focus_on(Vec2::new(
-                                                local_b.x + local_b.w / 2.,
-                                                local_b.y + local_b.h / 2.,
-                                            ));
-                                            self.comparison_view.focus_on(Vec2::new(
-                                                local_b.x + local_b.w / 2.,
-                                                local_b.y + local_b.h / 2.,
-                                            ));
+                let count = self.tag_count(i);
+                egui::CollapsingHeader::new(tr(format!("Tags originais · {} ocorrências", count)))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let rows = self.tag_rows(i);
+                        egui::ScrollArea::both()
+                            .id_salt("tag-table")
+                            .max_height(112.)
+                            .show(ui, |ui| {
+                                egui::Grid::new("original-tags")
+                                    .striped(true)
+                                    .min_col_width(110.)
+                                    .show(ui, |ui| {
+                                        for label in
+                                            ["Tag", "Unidade", "Valor original", "X / Y original"]
+                                        {
+                                            ui.label(RichText::new(tr(label)).strong());
                                         }
-                                        ui.label(&row.unit);
-                                        ui.label(&row.value);
-                                        ui.label(format!("{:.3} / {:.3}", row.x, row.y));
                                         ui.end_row();
-                                    }
-                                });
-                        });
-                });
+                                        for row in rows.iter() {
+                                            if ui.soft_selectable_label(false, &row.tag).clicked() {
+                                                let bbox = BoxN {
+                                                    x: row.x,
+                                                    y: row.y,
+                                                    w: row.w,
+                                                    h: row.h,
+                                                };
+                                                self.highlighted_bbox = Some(bbox);
+                                                let tag_idx =
+                                                    self.pages[i].regions.iter().position(|r| {
+                                                        r.kind == Kind::Tag && r.rect == bbox
+                                                    });
+                                                self.selected_region = tag_idx.or_else(|| {
+                                                    let wanted =
+                                                        crate::ocr::normalize_tag(&row.tag);
+                                                    self.pages[i].regions.iter().position(|r| {
+                                                        wanted.is_some()
+                                                            && r.kind == Kind::Tag
+                                                            && crate::ocr::normalize_tag(&r.text)
+                                                                == wanted
+                                                    })
+                                                });
+                                                if let Some(region) = self.selected_region {
+                                                    self.focus_region(i, region);
+                                                }
+                                            }
+                                            ui.label(&row.unit);
+                                            ui.label(&row.value);
+                                            ui.label(format!("{:.3} / {:.3}", row.x, row.y));
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    });
             }
         } else {
             ui.horizontal_wrapped(|ui| {
@@ -199,9 +188,17 @@ impl App {
                 }
                 if self.sync_views {
                     if orig_view.changed {
-                        self.normalized_view.sync_from(&self.original_view);
+                        self.normalized_view.sync_geometry(
+                            &self.original_view,
+                            self.preview_geometry.as_ref(),
+                            true,
+                        );
                     } else if norm_view.changed {
-                        self.original_view.sync_from(&self.normalized_view);
+                        self.original_view.sync_geometry(
+                            &self.normalized_view,
+                            self.preview_geometry.as_ref(),
+                            false,
+                        );
                     }
                 }
             });

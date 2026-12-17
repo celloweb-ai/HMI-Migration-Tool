@@ -108,6 +108,7 @@ pub struct App {
     visible_thumbs: Vec<usize>,
     original: Option<TextureHandle>,
     preview_source_version: Option<SourceVersion>,
+    preview_geometry: Option<crate::processing::ImageGeometry>,
     cleaned: Option<TextureHandle>,
     comparison_original: Option<TextureHandle>,
     review_comparison: bool,
@@ -147,6 +148,8 @@ pub struct App {
     content_rev: u64,
     cached_blocked: Option<(u64, Vec<String>)>,
     cached_has_inventory: Option<(u64, bool)>,
+    cached_tag_count: Option<(u64, usize, usize)>,
+    cached_tag_rows: Option<(u64, usize, Arc<Vec<export::TagRow>>)>,
     source_exists_cache: HashMap<PathBuf, (bool, Instant)>,
     text_edit_session: Option<(usize, usize)>,
     demo_temp_paths: Vec<PathBuf>,
@@ -255,6 +258,7 @@ impl App {
             visible_thumbs: Vec::new(),
             original: None,
             preview_source_version: None,
+            preview_geometry: None,
             cleaned: None,
             comparison_original: None,
             review_comparison: false,
@@ -294,6 +298,8 @@ impl App {
             content_rev: 0,
             cached_blocked: None,
             cached_has_inventory: None,
+            cached_tag_count: None,
+            cached_tag_rows: None,
             source_exists_cache: HashMap::new(),
             text_edit_session: None,
             demo_temp_paths: Vec::new(),
@@ -502,21 +508,19 @@ impl App {
             .and_then(|p| p.regions.get(reg_idx))
         {
             let rect = reg.rect;
-            let crop = self.pages[page_idx].crop;
-            let local_b = rect.local(crop);
             self.selected_region = Some(reg_idx);
             self.highlighted_bbox = Some(rect);
             self.scroll_to_region_editor = true;
             self.original_view
                 .focus_on(Vec2::new(rect.x + rect.w / 2., rect.y + rect.h / 2.));
-            self.normalized_view.focus_on(Vec2::new(
-                local_b.x + local_b.w / 2.,
-                local_b.y + local_b.h / 2.,
-            ));
-            self.comparison_view.focus_on(Vec2::new(
-                local_b.x + local_b.w / 2.,
-                local_b.y + local_b.h / 2.,
-            ));
+            if let Some(mapped) = self
+                .preview_geometry
+                .and_then(|geometry| geometry.map_rect(rect))
+            {
+                let center = Vec2::new(mapped.x + mapped.w / 2., mapped.y + mapped.h / 2.);
+                self.normalized_view.focus_on(center);
+                self.comparison_view.focus_on(center);
+            }
         }
     }
     fn invalidate(&mut self) {
@@ -531,6 +535,42 @@ impl App {
     }
     fn bump_content(&mut self) {
         self.content_rev = self.content_rev.wrapping_add(1);
+    }
+    fn tag_count(&mut self, index: usize) -> usize {
+        if self
+            .cached_tag_count
+            .as_ref()
+            .is_none_or(|(rev, i, _)| *rev != self.content_rev || *i != index)
+        {
+            self.cached_tag_count = Some((
+                self.content_rev,
+                index,
+                export::tag_names(&self.pages[index]).count(),
+            ));
+        }
+        self.cached_tag_count
+            .as_ref()
+            .map_or(0, |(_, _, count)| *count)
+    }
+    fn tag_rows(&mut self, index: usize) -> Arc<Vec<export::TagRow>> {
+        if self
+            .cached_tag_rows
+            .as_ref()
+            .is_none_or(|(rev, i, _)| *rev != self.content_rev || *i != index)
+        {
+            self.cached_tag_rows = Some((
+                self.content_rev,
+                index,
+                Arc::new(export::tags(&self.pages[index])),
+            ));
+        }
+        Arc::clone(
+            &self
+                .cached_tag_rows
+                .as_ref()
+                .expect("Tag rows were initialized")
+                .2,
+        )
     }
     fn snapshot_settings_coalesced(&mut self, before: &Settings) {
         let key = u64::from(self.settings.denoise_strength != before.denoise_strength)
@@ -732,6 +772,7 @@ impl App {
             self.original = None;
             self.comparison_original = None;
             self.cleaned = None;
+            self.preview_geometry = None;
             self.pixels = None;
             self.preview_qa = None;
             self.preview_filters.clear();
@@ -758,6 +799,7 @@ impl App {
             self.normalized_view.fit();
             self.comparison_view.fit();
             self.cleaned = None;
+            self.preview_geometry = None;
             self.comparison_original = None;
             self.preview_qa = None;
             self.preview_filters.clear();
@@ -1083,6 +1125,7 @@ impl App {
                     }
                     match result {
                         Ok(crate::worker::PreviewImages {
+                            geometry,
                             analyzed_page,
                             original: a,
                             source_version,
@@ -1092,6 +1135,7 @@ impl App {
                             qa_gate,
                             filters_applied,
                         }) => {
+                            self.preview_geometry = geometry;
                             // OCR and its pixels belong to this exact revision. Apply both together;
                             // an independent Updated message would invalidate and discard the image.
                             if let Some(page) = analyzed_page {
@@ -1127,6 +1171,7 @@ impl App {
                             self.original = None;
                             self.comparison_original = None;
                             self.cleaned = None;
+                            self.preview_geometry = None;
                             self.pixels = None;
                             self.preview_qa = None;
                             self.preview_filters.clear();

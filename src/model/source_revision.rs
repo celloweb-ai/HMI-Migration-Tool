@@ -36,7 +36,7 @@ fn stamp(file: &File) -> io::Result<Option<Stamp>> {
                 std::mem::size_of::<FILE_BASIC_INFO>() as u32,
             )
         };
-        if result.is_err() {
+        if result.is_err() || info.ChangeTime == 0 {
             return Ok(None);
         }
         i128::from(info.ChangeTime)

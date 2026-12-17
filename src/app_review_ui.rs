@@ -56,11 +56,12 @@ impl App {
             if let Some(i) = self.focus {
                 let src_path = self.pages[i].source.path().to_path_buf();
                 let src_exists = self.source_exists_cached(&src_path);
+                let tag_count = self.tag_count(i);
                 let p = &self.pages[i];
                 ui.label(
                     RichText::new(tr(format!(
                         "{} tags · {} regiões",
-                        export::tags(p).len(),
+                        tag_count,
                         p.regions.len()
                     )))
                     .strong()

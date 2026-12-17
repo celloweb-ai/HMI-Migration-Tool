@@ -70,6 +70,7 @@ impl App {
         self.original = None;
         self.comparison_original = None;
         self.cleaned = None;
+        self.preview_geometry = None;
         self.pixels = None;
         self.preview_qa = None;
         self.preview_filters.clear();
@@ -168,6 +169,7 @@ impl App {
             self.original = None;
             self.comparison_original = None;
             self.cleaned = None;
+            self.preview_geometry = None;
             self.pixels = None;
             self.preview_qa = None;
             self.preview_filters.clear();

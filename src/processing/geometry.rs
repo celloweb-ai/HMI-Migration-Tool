@@ -95,6 +95,28 @@ impl ImageGeometry {
         }
     }
 
+    pub fn map_point(&self, point: (f32, f32)) -> (f32, f32) {
+        let (x, y) = self.point(
+            point.0 * self.source_size.0 as f32,
+            point.1 * self.source_size.1 as f32,
+            false,
+        );
+        (
+            x / self.output_size.0.max(1) as f32,
+            y / self.output_size.1.max(1) as f32,
+        )
+    }
+    pub fn unmap_point(&self, point: (f32, f32)) -> (f32, f32) {
+        let (x, y) = self.point(
+            point.0 * self.output_size.0 as f32,
+            point.1 * self.output_size.1 as f32,
+            true,
+        );
+        (
+            x / self.source_size.0.max(1) as f32,
+            y / self.source_size.1.max(1) as f32,
+        )
+    }
     pub fn map_rect(&self, rect: BoxN) -> Option<BoxN> {
         let source = rect
             .clipped_local(self.source_crop())?
