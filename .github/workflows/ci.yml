@@ -72,8 +72,23 @@ jobs:
             }
             finally { $archive.Dispose() }
           }
+      - name: Provision pinned installer compilers
+        run: python tools/provision_installers.py
+      - name: Build and validate MSI and Setup from the accepted portable package
+        run: python tools/installers.py
+      - name: Exercise installed MSI and Setup payloads and uninstall
+        shell: pwsh
+        run: |
+          $appVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          ./tools/test_installers.ps1 -PackageDirectory "release/HMI_Migration_Tool_${appVersion}_Windows_x64"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: HMI-Migration-Tool-Windows-x64
-          path: release/HMI_Migration_Tool_*_Portatil.zip
+          path: |
+            release/HMI_Migration_Tool_*_Portatil.zip
+            release/HMI_Migration_Tool_*.msi
+            release/HMI_Migration_Tool_*_Setup.exe
+            release/HMI_Migration_Tool_*.sha256
+            release/HMI_Migration_Tool_*_Installers.json
+            release/HMI_Migration_Tool_*_InstallationTests.json
           if-no-files-found: error
