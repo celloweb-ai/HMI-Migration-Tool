@@ -644,7 +644,7 @@ mod tests {
     #[test]
     fn source_pixel_cache_reuses_storage_and_reloads_changed_files() {
         let path = std::env::temp_dir().join(format!(
-            "hmi-frame-cache-{}-{}.png",
+            "hmi-frame-cache-{}-{}.bmp",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -667,6 +667,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &changed));
         assert_eq!(changed.width(), 128);
         let modified = path.metadata().unwrap().modified().unwrap();
+        let length = path.metadata().unwrap().len();
         let mut reviewed = Page::new(0, "same metadata".into(), source.clone());
         reviewed.analyzed = true;
         image::RgbImage::from_pixel(128, 64, image::Rgb([200, 210, 220]))
@@ -679,6 +680,7 @@ mod tests {
             .set_times(std::fs::FileTimes::new().set_modified(modified))
             .unwrap();
         assert!(reviewed.needs_ocr());
+        assert_eq!(path.metadata().unwrap().len(), length);
         let (replaced, _) = load_cached_original(&source, &mut cache).unwrap();
         assert!(!Arc::ptr_eq(&changed, &replaced));
         assert_eq!(replaced.to_rgb8().get_pixel(0, 0).0, [200, 210, 220]);

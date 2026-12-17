@@ -15,6 +15,7 @@ use std::{
 };
 
 pub const MAX_PIXELS: u64 = 36_000_000;
+pub(crate) const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER: u64 = 80 * 1024 * 1024;
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 static PDFIUM_INIT: Mutex<()> = Mutex::new(());
@@ -113,7 +114,7 @@ pub fn with_document<T>(
 }
 
 fn enforce_source_size(path: &Path) -> Result<()> {
-    if path.metadata()?.len() > 512 * 1024 * 1024 {
+    if path.metadata()?.len() > MAX_SOURCE_BYTES {
         bail!("Arquivo excede 512 MiB");
     }
     Ok(())

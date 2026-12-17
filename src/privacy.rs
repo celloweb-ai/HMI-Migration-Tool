@@ -64,8 +64,13 @@ pub fn clear_ocr() -> Result<usize> {
         + clear_directory(&root.join("ocr-v3"), "json", &[64])?)
 }
 pub fn clear_automatic() -> Result<usize> {
-    let count = clear_ocr()?;
+    let mut count = clear_ocr()?;
     let _io = disk_io();
+    // Only the old dedicated default namespace is known to belong to the app.
+    // Never infer ownership of legacy PNGs in a user-configured shared root.
+    if std::env::var_os("HMI_MIGRATION_CACHE_DIR").is_none() {
+        count += clear_directory(&root().join("thumbnails-v4"), "png", &[16])?;
+    }
     let entries = match std::fs::read_dir(thumbnail_root()) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(count),

@@ -75,12 +75,20 @@ pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
         }
     }
     let metadata = file.metadata()?;
+    if metadata.len() > crate::ingest::MAX_SOURCE_BYTES {
+        return Err(io::Error::other("Arquivo excede 512 MiB"));
+    }
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 131072];
+    let mut total = 0u64;
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
+        }
+        total += count as u64;
+        if total > crate::ingest::MAX_SOURCE_BYTES {
+            return Err(io::Error::other("Arquivo excede 512 MiB"));
         }
         hash.update(&buffer[..count]);
     }

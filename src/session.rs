@@ -21,8 +21,10 @@ pub(crate) struct Session {
 
 pub(crate) const MAX_PAGES: usize = 10_000;
 const MAX_SESSION: u64 = 128 * 1024 * 1024;
-fn data_is_valid(version: u32, pages: &[Page]) -> bool {
+fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
     (1..=PIPELINE_VERSION).contains(&version)
+        && settings.onnx_seg_threshold.is_finite()
+        && settings.unsharp_radius.is_finite()
         && pages.len() <= MAX_PAGES
         && pages.iter().all(|page| {
             page.crop.valid()
@@ -41,7 +43,7 @@ fn data_is_valid(version: u32, pages: &[Page]) -> bool {
 }
 
 fn session_is_valid(session: &Session) -> bool {
-    data_is_valid(session.version, &session.pages)
+    data_is_valid(session.version, &session.pages, &session.settings)
 }
 
 pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
@@ -78,7 +80,7 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
 
 pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Settings) -> Result<()> {
     ensure!(
-        data_is_valid(PIPELINE_VERSION, pages),
+        data_is_valid(PIPELINE_VERSION, pages, settings),
         "Sessão inválida ou excede os limites de páginas/regiões"
     );
     #[derive(Serialize)]
@@ -133,6 +135,9 @@ mod tests {
         let mut invalid = page;
         invalid.angle = 6.;
         assert!(write_session_file(&path, &[invalid], &settings).is_err());
+        let mut non_finite = settings.clone();
+        non_finite.unsharp_radius = f32::NAN;
+        assert!(write_session_file(&path, &[], &non_finite).is_err());
         assert_eq!(fs::read(&path).unwrap(), previous);
         assert_eq!(load_validated_session(&path).unwrap().pages.len(), 1);
         fs::remove_file(path).unwrap();
