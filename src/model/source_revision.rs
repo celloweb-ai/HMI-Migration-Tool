@@ -7,7 +7,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -17,6 +17,20 @@ struct Stamp {
     changed: i128,
 }
 thread_local! {static CACHE:RefCell<VecDeque<(PathBuf,Stamp,SourceVersion)>>=const {RefCell::new(VecDeque::new())};}
+
+fn cacheable(stamp: &Stamp) -> bool {
+    // ChangeTime can have coarser resolution than rapid writes (including on
+    // Windows CI volumes). Never reuse a digest within the timestamp's settling
+    // window, even when length and the restored modification time also agree.
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return false;
+    };
+    #[cfg(windows)]
+    let changed_ns = (stamp.changed - 116_444_736_000_000_000) * 100;
+    #[cfg(not(windows))]
+    let changed_ns = stamp.changed;
+    changed_ns > 0 && now.as_nanos() as i128 - changed_ns > 3_000_000_000
+}
 
 fn stamp(file: &File) -> io::Result<Option<Stamp>> {
     let metadata = file.metadata()?;
@@ -62,7 +76,7 @@ fn stamp(file: &File) -> io::Result<Option<Stamp>> {
 pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
     let mut file = File::open(path)?;
     let before = stamp(&file)?;
-    if let Some(stamp) = before.as_ref() {
+    if let Some(stamp) = before.as_ref().filter(|s| cacheable(s)) {
         if let Some(found) = CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             let index = cache.iter().position(|(p, s, _)| p == path && s == stamp)?;
@@ -102,7 +116,7 @@ pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
         modified: metadata.modified().ok(),
         sha256: Some(hash.finalize().into()),
     };
-    if let Some(stamp) = before {
+    if let Some(stamp) = before.filter(cacheable) {
         CACHE.with(|cache| {
             let mut cache = cache.borrow_mut();
             cache.retain(|(p, _, _)| p != path);

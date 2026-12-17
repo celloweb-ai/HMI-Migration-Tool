@@ -17,7 +17,7 @@ Versão dos fontes: **4.1.1**, pipeline interno **10**. A rodada corrige os 23 f
 
 ## Validação e distribuição
 
-A suíte local do conjunto de correções passou com **176 testes unitários e um teste de CLI**, zero falhas, Clippy sem avisos e **18 testes Python**. O contrato ONNX sintético passou em execução separada. A receita dos instaladores foi exercitada localmente sobre o portátil anterior aceito: 709 arquivos do MSI conferidos e MSI incorporado no Setup idêntico. Isso valida a receita; não apresenta o payload anterior como binário corrigido.
+A suíte local do conjunto de correções passou com **176 testes unitários e um teste de CLI**, zero falhas, Clippy sem avisos e **18 testes Python**. O contrato ONNX sintético passou em execução separada. O portátil 4.1.1 passou no autoteste e no gate de neutralidade. A receita dos instaladores foi exercitada localmente sobre esse pacote: 711 arquivos do MSI conferidos e MSI incorporado no Setup idêntico. A instalação/desinstalação real pertence à aceitação do CI descartável.
 
 O [workflow Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml) registra a aceitação do SHA enviado. Mantém Rust 1.99.1, fmt, Clippy, testes, cargo-audit, cargo-deny e aceitação do portátil. Acrescenta geração/validação de MSI/Setup e instalação/desinstalação em ambiente descartável. O artefato `HMI-Migration-Tool-Windows-x64` reúne os formatos e relatórios. Consulte a execução correspondente ao commit desejado; um resultado verde anterior não valida o commit novo.
 
