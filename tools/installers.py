@@ -41,6 +41,10 @@ def verify_payload(payload,version):
     return files
 
 def generate_wix(payload,version,files):
+    # Windows temporary directories may use a short (8.3) alias, while the
+    # verified file list is canonical. Compare only canonical paths.
+    payload = Path(payload).resolve()
+    files = [Path(path).resolve() for path in files]
     root = ET.Element(f'{{{NS}}}Wix')
     package = node(root, 'Package', Name=NAME, Manufacturer='celloweb-ai', Version=version,
                    Language='1046', Scope='perUser', InstallerVersion='500',

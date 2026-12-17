@@ -22,6 +22,10 @@ class InstallerTest(unittest.TestCase):
     def test_msi_and_setup_use_the_current_version_and_the_same_platform_floor(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.fixture(directory); files = verify_payload(root, '4.1.1')
+            # An aliased root must agree with the canonical verified file list.
+            alias = root / '..' / root.name
+            self.assertEqual(ET.tostring(generate_wix(alias, '4.1.1', files)),
+                             ET.tostring(generate_wix(root.resolve(), '4.1.1', files)))
             tree = generate_wix(root, '4.1.1', files); ns = {'w': NS}
             package = tree.find('w:Package', ns)
             self.assertEqual(package.attrib['Version'], '4.1.1')
