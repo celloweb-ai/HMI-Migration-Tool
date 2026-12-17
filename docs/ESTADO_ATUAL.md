@@ -1,28 +1,32 @@
-# Estado atual — HMI Migration Tool 4.1
+# Estado atual — HMI Migration Tool 4.1.1
 
-Versão: **4.1.0**, baseada na 4.0.0. Atualização: **14 de dezembro de 2026**. A interface foi remodelada em estilo neumórfico; a base de processamento da 4.0 foi preservada. As verificações desta versão estão em [Validação 4.1](VALIDACAO_4.1.md); o benchmark anterior está em [Validação histórica 4.0](VALIDACAO_4.0.md). O [workflow Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml) mostra o status do commit publicado.
+Versão dos fontes: **4.1.1**, pipeline interno **10**. A rodada corrige os 23 findings da auditoria da 4.1.0: 3 P1, 17 P2 e 3 P3. A interface neumórfica da 4.1 é mantida. Cada correção e sua regressão estão em [Correções da auditoria](CORRECOES_AUDITORIA_4.1.1.md).
 
-## Frentes
+## Comportamento atual
 
 | Frente | Estado |
 |---|---|
-| Neutralidade e contrato opcional | Assets sintéticos, contrato declarativo, capturas neutras e gate da árvore atual/pacote. |
-| Política de segurança e tipos semânticos | Selos e limites preservados por padrão; neutralização explícita e registrada; regressões aprovadas. |
-| Imagens, resoluções e inventários | ZIP somente PNG/JPG, cinco resoluções, placeholders e CSV/XLSX/JSON separados implementados. |
-| Fidelidade e geometria compartilhada | Fluxo comum de prévia/exportação/QA; título, ICC, DOCX, rotação, temas e escala cobertos por regressões. |
-| OCR, deskew, privacidade e performance | PP-OCRv6 Tiny/Small, tiles nativos alinhados, rec-only, SHA-256 e modo RAM; mediana de OCR 80,3% menor no benchmark histórico da 4.0, sem nova medição na 4.1. |
-| UI, arquitetura, testes e empacotamento | Temas pérola/grafite, cartões e controles neumórficos, cabeçalho separado da barra de etapas; 20 estados da interface conferidos; pacote novo exige integridade e aceitação do executável. |
+| Fidelidade | Bounds PDF transformados pelo PDFium, com rotação/CropBox; composição alpha; restauração safety sem tinta vizinha e anterior à transformação de contraste. |
+| Política safety | Selos/limites preservados por padrão; neutralização de selos separada da remoção de limites. |
+| Identidade e cache | SHA-256 com reuso condicionado ao ChangeTime do SO; diretório e nomes exclusivos de miniaturas. |
+| Sessões e tarefas | Troca transacional, importação com rollback, descarte de respostas antigas, OCR automático marca alterações e leitura/gravação compartilham limites. |
+| Inventários | Round-trip inalterado conserva proveniência; ações de unidade corretas; XLSX lido por células com limites prévios. |
+| Revisão e performance | Foco/sincronização pela geometria final; associações de tags sob demanda e em cache por revisão; exportação acumula apenas nomes. |
+| Cancelamento | Verificações entre tiles e lotes rec-only; chamadas nativas já iniciadas podem precisar terminar. |
+| Distribuição | Receitas de portátil/MSI/Setup versionadas; requisito de Windows mínimo comum; CI verifica payload e instala/testa/desinstala no runner. |
 
-## Evidências e limites
+## Validação e distribuição
 
-A última suíte completa passou com **154 testes unitários e um teste de CLI**, zero falhas e Clippy sem avisos. O contrato ONNX sintético também passou em execução própria. Os 15 testes Python também passaram, incluindo remoção real de MOTW no Windows. Cinco testes adicionais dependem do PDF real, indisponível neste checkout.
+A suíte local do conjunto de correções passou com **176 testes unitários e um teste de CLI**, zero falhas, Clippy sem avisos e **18 testes Python**. O contrato ONNX sintético passou em execução separada. A receita dos instaladores foi exercitada localmente sobre o portátil anterior aceito: 709 arquivos do MSI conferidos e MSI incorporado no Setup idêntico. Isso valida a receita; não apresenta o payload anterior como binário corrigido.
 
-O portátil passou nas 15 verificações de OCR/exportação e renderização, incluindo PSD, identidade de pixels, fundo sem halos e coordenadas finais. O relatório `self-test.json`, a integridade das DLLs e o gate de neutralidade foram conferidos no pacote gerado.
+O [workflow Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml) registra a aceitação do SHA enviado. Mantém Rust 1.99.1, fmt, Clippy, testes, cargo-audit, cargo-deny e aceitação do portátil. Acrescenta geração/validação de MSI/Setup e instalação/desinstalação em ambiente descartável. O artefato `HMI-Migration-Tool-Windows-x64` reúne os formatos e relatórios. Consulte a execução correspondente ao commit desejado; um resultado verde anterior não valida o commit novo.
 
-O benchmark histórico da 4.0 usa uma captura raster real e um fixture PT-BR, com CPU, mesmas configurações e cache isolado. A mediana de três rodadas passou de 41,663 s para 8,196 s, mantendo 43 tags e 21 valores correspondentes em texto/posição, sem valores extras. A inspeção dos pixels confirmou o título e a limpeza dos valores confirmados; candidatos ambíguos ficam para revisão manual. PT-BR: 13/13 itens. Não há resultado concluído de aceleração DirectML nem validação do PDF original completo nesta rodada.
+As instruções estão em [Instaladores Windows](INSTALADORES_WINDOWS.md). A publicação de release/tag é separada da atualização dos fontes e dos artefatos do CI. Os relatórios dos pacotes identificam versão e hashes; a publicação deve usar esses mesmos arquivos aceitos.
 
-As auditorias de dependências e licenças passaram novamente na 4.1, sem alterações de dependências. As atualizações dos parsers JSON/planilhas e da biblioteca de fontes ocorreram na 4.0. Permanecem seis avisos de manutenção de dependências transitivas sem atualização corretiva disponível; nenhuma vulnerabilidade foi suprimida para aprovar os checks.
+## Evidências históricas e limites
 
-O fixture de segmentação é sintético e não treinado. Não há pesos de cliente na distribuição nova. O gate inspeciona arquivos atuais versionados e o pacote; histórico Git e artefatos anteriores exigem tratamento separado.
+O benchmark da 4.0 reduziu a mediana de OCR de 41,663 s para 8,196 s em três rodadas locais, mantendo 43 tags e 21 valores da referência; PT-BR: 13/13 itens. São resultados históricos, não uma nova medição da 4.1.1. Veja [Validação 4.0](VALIDACAO_4.0.md) e [Validação da interface 4.1.0](VALIDACAO_4.1.md).
 
-O achado N16 mantém o escopo existente de importação. Leia [Refatoração 4.0](REFATORACAO_4.0.md) para a cobertura dos demais achados e das verificações.
+Cinco testes opcionais dependem do PDF real ausente deste checkout. O fixture ONNX é sintético e não comprova precisão de pesos treinados de produção. Não há nova matriz de GPU, ARM64 ou execução em Windows anterior ao requisito suportado. O QA de cores/dimensões não certifica sozinho nitidez ou remoção semântica completa.
+
+Não há pesos de cliente na distribuição padrão. O gate de neutralidade examina a árvore atual e o pacote; não elimina objetos históricos do Git ou artefatos antigos. WebP/GIF/EMF/WMF continuam fora do escopo aceito (N16). Não foram adicionadas dependências Rust/Python nesta rodada.

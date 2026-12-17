@@ -1,6 +1,16 @@
 # Histórico — HMI Migration Tool
 
-A versão atual é **4.1.0**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+A versão atual dos fontes é **4.1.1**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+
+## 4.1.1 — Correções da auditoria
+
+- Corrige coordenadas PDF com rotação/CropBox, preservação de limites, contraste, composição alpha e limpeza sem restauração de números vizinhos.
+- Isola a propriedade do cache de miniaturas e identifica origens por SHA-256 com cache de revisão baseado no sistema de arquivos.
+- Torna troca de projeto/importação transacional, rejeita respostas de gerações anteriores e acompanha análises automáticas no estado de salvamento.
+- Unifica limites de sessão/entrada, preserva proveniência do inventário e lê XLSX esparso sem materialização densa anterior à validação.
+- Usa geometria final no foco/sincronização, calcula associações de tags sob demanda e cancela OCR entre tiles/lotes.
+- Versiona a geração e validação de MSI/Setup no CI, com plataforma mínima compartilhada e teste real de instalação/desinstalação no runner.
+- Aumenta a suíte Rust de 154 para 176 testes unitários, mantendo o teste de CLI; a suíte Python passa de 15 para 18 casos. Veja [correções e evidências](docs/CORRECOES_AUDITORIA_4.1.1.md).
 
 ## 4.1.0 — Interface neumórfica
 

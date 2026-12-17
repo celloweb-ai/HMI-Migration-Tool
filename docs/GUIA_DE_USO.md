@@ -1,6 +1,6 @@
 # Guia de uso — HMI Migration Tool 4.1
 
-O fluxo da versão 4.1.0 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
+O fluxo da versão 4.1.1 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
 
 ## Navegação e controles
 
@@ -45,3 +45,13 @@ CPU é o caminho padrão em máquinas sem GPU dedicada adequada. DirectML usa ru
 ## Estado da implementação
 
 Veja a [matriz da refatoração](REFATORACAO_4.0.md), o [contrato opcional](SEGMENTACAO_ONNX.md) e as verificações em [Estado atual](ESTADO_ATUAL.md) e [Validação 4.1](VALIDACAO_4.1.md).
+
+## Sessões e privacidade na 4.1.1
+
+Abrir outro projeto oferece salvar, descartar ou cancelar quando houver alterações. Uma importação malsucedida mantém o projeto atual. O OCR automático passa a sinalizar alterações pendentes de salvamento; editar regiões invalida o sucesso de uma exportação anterior.
+
+As miniaturas novas usam um subdiretório exclusivo. A limpeza também reconhece o antigo diretório padrão do app. PNGs legados na raiz de uma pasta de cache personalizada exigem revisão manual: o aplicativo não presume que esses arquivos pertençam a ele.
+
+O cancelamento é cooperativo entre tiles e lotes de reconhecimento. Uma chamada nativa já em andamento pode precisar terminar antes de o pedido ser concluído.
+
+Veja [Instaladores Windows](INSTALADORES_WINDOWS.md) para MSI/Setup e [Correções da auditoria](CORRECOES_AUDITORIA_4.1.1.md) para os 23 findings tratados.
