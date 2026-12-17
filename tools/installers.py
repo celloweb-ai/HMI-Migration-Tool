@@ -62,6 +62,13 @@ def generate_wix(payload,version,files):
     node(package, 'Property', Id='ARPPRODUCTICON', Value='AppIcon')
     node(package, 'Property', Id='ARPNOMODIFY', Value='1')
     node(package, 'Property', Id='ARPURLINFOABOUT', Value='https://github.com/celloweb-ai/HMI-Migration-Tool')
+    remembered = node(package, 'Property', Id='HMI_SAVED_INSTALLFOLDER', Secure='yes')
+    node(remembered, 'RegistrySearch', Id='ReadInstalledFolder', Root='HKCU',
+         Key=r'Software\celloweb-ai\HMI Migration Tool', Name='InstallFolder',
+         Type='raw', Bitness='always64')
+    node(package, 'SetProperty', Id='INSTALLFOLDER', Value='[HMI_SAVED_INSTALLFOLDER]',
+         Before='CostInitialize', Sequence='both',
+         Condition='HMI_SAVED_INSTALLFOLDER AND NOT INSTALLFOLDER')
     local = node(package, 'StandardDirectory', Id='LocalAppDataFolder')
     programs = node(local, 'Directory', Id='UserPrograms', Name='Programs')
     installation = node(programs, 'Directory', Id='INSTALLFOLDER', Name=NAME)
@@ -116,6 +123,8 @@ def generate_wix(payload,version,files):
     node(shortcut, 'RemoveFolder', Id='RemoveAppMenu', On='uninstall')
     node(shortcut, 'RegistryValue', Root='HKCU', Key=r'Software\celloweb-ai\HMI Migration Tool',
          Name='InstalledVersion', Value=version, Type='string', KeyPath='yes')
+    node(shortcut, 'RegistryValue', Root='HKCU', Key=r'Software\celloweb-ai\HMI Migration Tool',
+         Name='InstallFolder', Value='[INSTALLFOLDER]', Type='string')
     components.append('StartMenuShortcut')
     feature = node(package, 'Feature', Id='Main', Title=NAME, Level='1')
     for component in components:

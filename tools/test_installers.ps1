@@ -27,7 +27,9 @@ function Verify-Installed([string]$Route) {
     $report = Get-Content -LiteralPath (Join-Path $acceptance 'self-test.json') -Raw | ConvertFrom-Json
     if (-not $report.passed) { throw 'Autoteste do aplicativo instalado falhou.' }
 }
+try {
 foreach ($route in @('msi','setup')) {
+    Write-Host "Testando instalação pela rota: $route"
     try {
         if ($route -eq 'msi') {
             Run-Hidden 'msiexec.exe' ('/i "' + $msi + '" /qn /norestart INSTALLFOLDER="' + $installed + '" /L*v "' + (Join-Path $testRoot 'msi-install.log') + '"')
@@ -36,11 +38,25 @@ foreach ($route in @('msi','setup')) {
             Run-Hidden $setup ('/S /D=' + $installed)
         }
         Verify-Installed $route
+        $remembered = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\celloweb-ai\HMI Migration Tool' -Name InstallFolder
+        if ($remembered.TrimEnd('\') -ne $installed.TrimEnd('\')) { throw 'Diretório de instalação não foi persistido.' }
     }
     finally {
         Run-Hidden 'msiexec.exe' ('/x "' + $msi + '" /qn /norestart /L*v "' + (Join-Path $testRoot ($route + '-uninstall.log')) + '"')
     }
-    if (Test-Path -LiteralPath (Join-Path $installed 'HMI_Migration_Tool.exe')) { throw 'Desinstalação manteve o executável.' }
+    foreach ($line in Get-Content -LiteralPath (Join-Path $package 'SHA256SUMS.txt')) {
+        $digest, $relative = $line -split '  ', 2
+        if (Test-Path -LiteralPath (Join-Path $installed $relative)) { throw "Desinstalação manteve arquivo do pacote: $relative" }
+    }
+    Write-Host "Payload, autoteste e desinstalação aprovados: $route"
     $results += @{route=$route;installed_payload_verified=$true;self_test_passed=$true;uninstall_passed=$true}
+}
+}
+catch {
+    foreach ($log in Get-ChildItem -LiteralPath $testRoot -File -Filter '*.log') {
+        Write-Host "Diagnóstico: $($log.Name)"
+        Get-Content -LiteralPath $log.FullName -Tail 100 | Write-Host
+    }
+    throw
 }
 $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $release ($stem + '_InstallationTests.json')) -Encoding utf8
