@@ -1,7 +1,8 @@
 use super::*;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-fn app(ctx: &egui::Context) -> (App, Sender<(u64, Message)>, Receiver<(u64, Task)>) {
+type Harness = (App, Sender<(u64, Message)>, Receiver<(u64, Task)>);
+fn app(ctx: &egui::Context) -> Harness {
     let (tx, work) = channel();
     let (out, rx) = channel();
     (

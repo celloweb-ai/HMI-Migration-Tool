@@ -315,7 +315,7 @@ pub fn export(
                 check_cancel()?;
                 let mut p = page_ref.clone();
                 if p.needs_ocr() {
-                    ocr::analyze(&mut p).context(
+                    ocr::analyze_with_cancel(&mut p,&cancel).context(
                         "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
                     )?;
                     let blocked_now = blocking_regions(&p);

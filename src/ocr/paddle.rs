@@ -176,9 +176,12 @@ pub(super) fn page(
     models: &Path,
     rgb: &RgbImage,
     native: &[PdfTextToken],
+    cancel: &AtomicBool,
 ) -> Result<Vec<Detection>> {
+    check_cancel(cancel)?;
     let _timing = timing::stage("paddle_native_tiles");
     let engine = engine(models)?;
+    check_cancel(cancel)?;
     timing::device(engine.device);
     let background = processing::dominant(rgb);
     let mut masked;
@@ -210,10 +213,12 @@ pub(super) fn page(
             .par_iter()
             .enumerate()
             .map(|(index, &(x, y))| {
+                check_cancel(cancel)?;
                 let tile = native_tile(raster, x, y, tw, th, background);
                 let predictions = engine.pages[index % engine.pages.len()]
                     .predict(vec![tile])
                     .context("Falha na inferência PaddleOCR")?;
+                check_cancel(cancel)?;
                 let mut detections = Vec::new();
                 for region in predictions
                     .into_iter()
@@ -300,6 +305,28 @@ pub(super) fn page(
 }
 
 pub(super) fn lines(models: &Path, rgb: &RgbImage, rectangles: &[BoxN]) -> Result<Vec<Detection>> {
+    lines_cancellable(models, rgb, rectangles, &AtomicBool::new(false))
+}
+fn recognition_batches<T, U>(
+    input: &[T],
+    cancel: &AtomicBool,
+    mut infer: impl FnMut(&[T]) -> Result<Vec<U>>,
+) -> Result<Vec<U>> {
+    let mut output = Vec::new();
+    for chunk in input.chunks(4) {
+        check_cancel(cancel)?;
+        output.extend(infer(chunk)?);
+        check_cancel(cancel)?;
+    }
+    Ok(output)
+}
+fn lines_cancellable(
+    models: &Path,
+    rgb: &RgbImage,
+    rectangles: &[BoxN],
+    cancel: &AtomicBool,
+) -> Result<Vec<Detection>> {
+    check_cancel(cancel)?;
     let _timing = timing::stage("paddle_rec_only_batch");
     if rectangles.is_empty() {
         return Ok(vec![]);
@@ -309,6 +336,7 @@ pub(super) fn lines(models: &Path, rgb: &RgbImage, rectangles: &[BoxN]) -> Resul
     let mut crops = Vec::new();
     let mut locations = Vec::new();
     for rect in rectangles.iter().filter(|r| r.valid()) {
+        check_cancel(cancel)?;
         let (x0, y0, x1, y1) = rect.to_pixel_rect(rgb.width(), rgb.height());
         crops.push(image::imageops::crop_imm(rgb, x0, y0, x1 - x0, y1 - y0).to_image());
         locations.push(BoxN {
@@ -318,15 +346,17 @@ pub(super) fn lines(models: &Path, rgb: &RgbImage, rectangles: &[BoxN]) -> Resul
             h: (y1 - y0) as f32 / rgb.height() as f32,
         });
     }
-    let readings = engine
-        .lines
-        .read_lines(
-            &crops,
-            RecognitionPreprocessing::Standard,
-            CtcDecoding::FrameSpans,
-            4,
-        )
-        .context("Falha no lote de reconhecimento de linhas")?;
+    let readings = recognition_batches(&crops, cancel, |batch| {
+        engine
+            .lines
+            .read_lines(
+                batch,
+                RecognitionPreprocessing::Standard,
+                CtcDecoding::FrameSpans,
+                4,
+            )
+            .context("Falha no lote de reconhecimento de linhas")
+    })?;
     let mut output = Vec::new();
     for (reading, location) in readings.into_iter().zip(locations) {
         let text = numeric::normalize_ocr_text(reading.text.trim());
@@ -368,6 +398,7 @@ pub(super) fn confirmations(
     rgb: &RgbImage,
     detections: &[Detection],
     pills: &[(usize, usize, usize, usize)],
+    cancel: &AtomicBool,
 ) -> Result<Vec<Detection>> {
     let mut rectangles = Vec::new();
     for detection in detections {
@@ -404,11 +435,32 @@ pub(super) fn confirmations(
             rectangles.push(rect);
         }
     }
-    lines(models, rgb, &rectangles)
+    lines_cancellable(models, rgb, &rectangles, cancel)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancellation_between_recognition_batches_prevents_the_next_native_call() {
+        use super::*;
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = recognition_batches(&[1, 2, 3, 4, 5, 6, 7, 8], &cancel, |batch| {
+            calls += 1;
+            assert_eq!(batch.len(), 4);
+            cancel.store(true, Ordering::Relaxed);
+            Ok(batch.to_vec())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        assert!(lines_cancellable(
+            Path::new("missing-models"),
+            &RgbImage::new(32, 32),
+            &[],
+            &cancel
+        )
+        .is_err());
+    }
     use super::*;
     #[test]
     fn detector_stride_padding_preserves_every_native_pixel() {

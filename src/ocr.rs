@@ -9,7 +9,10 @@ use image::{DynamicImage, RgbImage};
 use regex::Regex;
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 mod deskew;
@@ -1013,7 +1016,9 @@ fn patch_token_agrees(expected: &ParsedNumeric, raw: &str, allow_extensions: boo
 pub(crate) fn recognize_with_pdf(
     img: &DynamicImage,
     pdf_tokens: Vec<PdfTextToken>,
+    cancel: &AtomicBool,
 ) -> Result<(Vec<Region>, Option<f32>)> {
+    check_cancel(cancel)?;
     let _session = timing::start();
     let rgb = img.to_rgb8();
     let models = models_dir();
@@ -1021,6 +1026,7 @@ pub(crate) fn recognize_with_pdf(
         .as_deref()
         .and_then(|models| recognition_cache::Entry::for_input(&rgb, &pdf_tokens, models));
     if let Some(result) = cache.as_ref().and_then(|entry| entry.load()) {
+        check_cancel(cancel)?;
         timing::cache_hit();
         if result.1.is_none() {
             timing::warning("Inclinação indeterminada: confira o ajuste manual.".into());
@@ -1042,15 +1048,17 @@ pub(crate) fn recognize_with_pdf(
     let pills = detect_indicator_pill_boxes(&rgb);
     let mut complete = true;
     if let Some(models) = &models {
-        match paddle::page(models, &rgb, &pdf_tokens) {
+        match paddle::page(models, &rgb, &pdf_tokens, cancel) {
             Ok(raster) => detections.extend(raster),
+            Err(error) if cancel.load(Ordering::Relaxed) => return Err(error),
             Err(error) if !detections.is_empty() => {
                 complete = false;
                 timing::warning(format!("OCR raster incompleto: {error:#}"));
             }
             Err(error) => return Err(error),
         }
-        match paddle::confirmations(models, &rgb, &detections, &pills) {
+        check_cancel(cancel)?;
+        match paddle::confirmations(models, &rgb, &detections, &pills, cancel) {
             Ok(lines) => detections.extend(lines),
             Err(error) => {
                 complete = false;
@@ -1064,6 +1072,7 @@ pub(crate) fn recognize_with_pdf(
         );
     }
     let regions = {
+        check_cancel(cancel)?;
         let _timing = timing::stage("fusion");
         fuse_detections_with_verifier(detections, &rgb, &pills)
     };
@@ -1074,6 +1083,7 @@ pub(crate) fn recognize_with_pdf(
     if angle.is_none() {
         timing::warning("Inclinação indeterminada: confira o ajuste manual.".into());
     }
+    check_cancel(cancel)?;
     if complete {
         if let Some(cache) = cache {
             cache.store(&regions, angle);
@@ -1083,11 +1093,20 @@ pub(crate) fn recognize_with_pdf(
 }
 
 pub fn analyze(page: &mut Page) -> Result<()> {
+    analyze_with_cancel(page, &AtomicBool::new(false))
+}
+pub(super) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Processamento cancelado");
+    Ok(())
+}
+pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
+    check_cancel(cancel)?;
     let source_version = page.source.version()?;
     let original = ingest::load_native(&page.source)?;
+    check_cancel(cancel)?;
     let cropped = processing::crop(&original, page.crop);
     let pdf_tokens = ingest::extract_pdf_text_tokens(&page.source, page.crop).unwrap_or_default();
-    let (mut regions, angle) = recognize_with_pdf(&cropped, pdf_tokens)?;
+    let (mut regions, angle) = recognize_with_pdf(&cropped, pdf_tokens, cancel)?;
     for r in &mut regions {
         r.rect = r.rect.global(page.crop);
         r.number_bbox = r.number_bbox.map(|b| b.global(page.crop));
@@ -1096,11 +1115,28 @@ pub fn analyze(page: &mut Page) -> Result<()> {
         page.source.version()? == source_version,
         "O arquivo de origem mudou durante o OCR. Tente novamente."
     );
+    check_cancel(cancel)?;
     page.apply_ocr_result(regions, angle.unwrap_or(0.), source_version);
     if let Some(report) = timing::last_report() {
         page.warnings.extend(report.warnings);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_cancelled_ocr_request_never_reads_or_changes_the_page() {
+    let mut page = Page::new(
+        0,
+        "cancelled".into(),
+        crate::model::Source::Image("missing.bmp".into()),
+    );
+    let before = serde_json::to_vec(&page).unwrap();
+    let cancel = AtomicBool::new(true);
+    let error = analyze_with_cancel(&mut page, &cancel).unwrap_err();
+    assert!(error.to_string().contains("cancelado"));
+    assert_eq!(serde_json::to_vec(&page).unwrap(), before);
+    assert!(recognize_with_pdf(&DynamicImage::new_rgb8(32, 32), vec![], &cancel).is_err());
 }
 
 pub type ManualUnitMatch = (String, BoxN);

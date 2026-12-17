@@ -428,10 +428,16 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                                 if cancel.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                if let Err(error) = ocr::analyze(&mut page) {
+                                if let Err(error) = ocr::analyze_with_cancel(&mut page, &cancel) {
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return;
+                                    }
                                     page.analyzed = false;
                                     page.warnings = vec![format!("OCR: {error:#}")];
                                     send(Message::Error(format!("{}: {error:#}", page.label)));
+                                }
+                                if cancel.load(Ordering::Relaxed) {
+                                    return;
                                 }
                                 let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
                                 send(Message::Progress(
