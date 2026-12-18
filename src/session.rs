@@ -206,6 +206,8 @@ mod tests {
             numeric_only: true,
             confidence: Some(0.9),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
         let mut session = Session {

@@ -17,6 +17,8 @@ fn recognition_surface(rgb: &RgbImage, detections: &[Detection]) -> RgbImage {
             number_bbox: None,
             confidence: Some(d.confidence),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         })
         .collect();
@@ -154,6 +156,8 @@ fn confirmed_positions(detections: &[Detection], rgb: &RgbImage) -> Vec<Region> 
             number_bbox: None,
             confidence: Some(d.confidence),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
     }
@@ -553,6 +557,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         }];
         apply_positions(&mut wrapped, &detections, &rgb);

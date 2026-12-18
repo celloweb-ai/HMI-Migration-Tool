@@ -755,6 +755,8 @@ impl App {
                                     number_bbox: None,
                                     confidence: None,
                                     independently_confirmed: false,
+                                    uid: crate::model::new_region_id(),
+                                    removal_requested: false,
                                     review_choice: None,
                                     text: if kind == Kind::Tag {
                                         "TAG-000".into()

@@ -202,6 +202,8 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
             number_bbox: None,
             confidence: Some(proof.confidence),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
     }

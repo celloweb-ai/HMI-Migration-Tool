@@ -24,6 +24,10 @@ pub struct Row {
     pub schema: u32,
     pub page_id: usize,
     pub region_id: usize,
+    #[serde(default)]
+    pub region_uid: u64,
+    #[serde(default)]
+    pub region_revision: String,
     pub screen: String,
     pub kind: Kind,
     pub text: String,
@@ -104,7 +108,9 @@ pub fn collect(
                 crate::processing::removal_action(region, page, settings)
             };
             rows.push(Row {
-                schema: 1,
+                schema: 2,
+                region_uid: region.uid,
+                region_revision: region.revision(),
                 page_id: page.id,
                 region_id,
                 screen: page.label.clone(),
@@ -349,8 +355,8 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
     for row in rows {
         cancelled(cancel)?;
         ensure!(
-            row.schema == 1 && seen.insert((row.page_id, row.region_id)),
-            "Schema inválido ou região duplicada no inventário"
+            row.schema == 2 && row.region_uid != 0 && seen.insert((row.page_id, row.region_uid)),
+            "Inventário antigo, schema inválido ou região duplicada: exporte um novo inventário"
         );
         let index = *indices
             .get(&row.page_id)
@@ -441,19 +447,20 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             );
         }
         let rect = if normalized_changed {
-            geometry.unmap_rect(normalized)
+            geometry.unmap_edit(original, normalized)
         } else if pixels_changed {
-            geometry.unmap_rect(pixel_rect)
+            geometry.unmap_edit(original, pixel_rect)
         } else {
             Some(original)
         }
         .context("Coordenadas fora do recorte exportado")?;
         let region = page
             .regions
-            .get_mut(row.region_id)
+            .iter_mut()
+            .find(|r| r.uid == row.region_uid)
             .context("Região do inventário não existe")?;
         ensure!(
-            region.rect == original,
+            region.rect == original && region.revision() == row.region_revision,
             "A região foi alterada após a exportação do inventário"
         );
         let changed = region.text != row.text || region.kind != row.kind || region.rect != rect;
@@ -504,6 +511,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         };
         let mut first = Page::new(0, "first".into(), Source::Image(path.clone()));
@@ -592,6 +601,8 @@ mod tests {
             number_bbox: Some(number),
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28.5".into(),
             rect,
@@ -654,6 +665,8 @@ mod tests {
         let (x, y, x1, y1) = rect.to_pixel_rect(3072, 1806);
         let row = Row {
             schema: 1,
+            region_uid: 1,
+            region_revision: String::new(),
             page_id: 0,
             region_id: 0,
             screen: "Separação, \"gás\"\nPT-BR".into(),
@@ -723,6 +736,8 @@ mod regression {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
         (path, page)

@@ -279,7 +279,19 @@ impl App {
         if self.busy || self.step != 3 || self.checked_workflow_limit() != 3 {
             return false;
         }
-        self.dispatch(Task::Export(self.selected(), self.settings.clone(), path));
+        let Some(approved) = self
+            .review_validation
+            .as_ref()
+            .map(|v| v.configuration.clone())
+        else {
+            return false;
+        };
+        self.dispatch(Task::Export(
+            self.selected(),
+            self.settings.clone(),
+            path,
+            approved,
+        ));
         self.busy
     }
 

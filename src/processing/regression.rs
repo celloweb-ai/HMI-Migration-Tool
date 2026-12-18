@@ -23,6 +23,8 @@ fn valve_position_status_obeys_both_cleanup_switches_and_manual_keep() {
         number_bbox: None,
         confidence: Some(0.99),
         independently_confirmed: true,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
     };
     let mut settings = Settings::default();
@@ -83,6 +85,8 @@ fn real_glyph_baselines_beside_units_do_not_become_protected_pipes() {
             number_bbox: Some(bounds),
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             kind: Kind::Value,
@@ -209,6 +213,8 @@ fn raster_header_candidate_cannot_clip_a_complete_left_aligned_semantic_title() 
         number_bbox: None,
         confidence: Some(1.),
         independently_confirmed: true,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
     });
     let heading = title::heading_box(&source, &page, 40).unwrap();
@@ -257,6 +263,8 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
     }
@@ -282,6 +290,8 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
         number_bbox: None,
         confidence: None,
         independently_confirmed: false,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
     });
     for x in 20..700 {
@@ -409,6 +419,8 @@ fn per_region_unit_removal_overrides_legacy_global_policy_and_manual_keep_wins()
         number_bbox: None,
         confidence: None,
         independently_confirmed: false,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
     };
     page.regions.push(unit.clone());
@@ -482,6 +494,8 @@ fn identified_static_color_and_an_intentional_saturated_canvas_do_not_fail_qa() 
         number_bbox: None,
         confidence: Some(1.),
         independently_confirmed: true,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
     });
     let original = DynamicImage::ImageRgb8(source);
@@ -547,6 +561,8 @@ fn blank_station_rows_above_title_are_reclaimed_by_shared_geometry_with_protecti
         crate::model::Source::Image("unused".into()),
     );
     page.regions.push(crate::model::Region {
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
         manual: false,
         remove: false,

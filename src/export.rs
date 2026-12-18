@@ -275,6 +275,45 @@ pub fn export(
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(usize, usize, String),
 ) -> Result<ExportReport> {
+    export_impl(pages, settings, path, cancel, &mut progress, None)
+}
+
+pub fn export_reviewed(
+    pages: Vec<Page>,
+    settings: Settings,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    mut progress: impl FnMut(usize, usize, String),
+    approved: &str,
+) -> Result<ExportReport> {
+    export_impl(pages, settings, path, cancel, &mut progress, Some(approved))
+}
+
+fn export_impl(
+    pages: Vec<Page>,
+    settings: Settings,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    mut progress: impl FnMut(usize, usize, String),
+    approved: Option<&str>,
+) -> Result<ExportReport> {
+    let approved_pages = approved.map(|_| pages.clone());
+    let check_approval = || -> Result<()> {
+        if let (Some(expected), Some(snapshot)) = (approved, approved_pages.as_ref()) {
+            anyhow::ensure!(
+                snapshot
+                    .iter()
+                    .all(|p| !p.needs_ocr() && p.crop_confirmed()),
+                "A origem, o recorte ou o reconhecimento mudou. Refaça a revisão."
+            );
+            anyhow::ensure!(
+                review_configuration(snapshot, &settings) == expected,
+                "A origem, o modelo ou a política mudou. Refaça a revisão."
+            );
+        }
+        Ok(())
+    };
+    check_approval()?;
     let submitted_configuration = configuration(&pages, &settings);
     if path.exists() {
         bail!("O destino já existe. Escolha outro nome para preservar o ZIP anterior.");
@@ -357,6 +396,7 @@ pub fn export(
                 check_cancel()?;
                 let mut p = page_ref.clone();
                 if p.needs_ocr() {
+                    anyhow::ensure!(approved.is_none(), "A análise mudou. Refaça a revisão.");
                     ocr::analyze_with_cancel(&mut p,&cancel).context(
                         "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
                     )?;
@@ -386,14 +426,8 @@ pub fn export(
                 check_cancel()?;
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
 
-                let mut extra_warnings = vec![];
-                if !qa_gate.passed {
-                    extra_warnings.push(format!(
-                        "{}: QA Gate — {}",
-                        p.label,
-                        qa_gate.reasons.join("; ")
-                    ));
-                }
+                anyhow::ensure!(qa_gate.passed, "{}: QA Gate — {}", p.label, qa_gate.reasons.join("; "));
+                let extra_warnings = vec![];
                 check_cancel()?;
                 let mut encoded_jpg = vec![];
                 if settings_ref.output_format.jpeg() {
@@ -458,6 +492,9 @@ pub fn export(
                     );
                     exported += 1;
                 }
+                Err(e) if approved.is_some() => {
+                    bail!("{label_fallback}: {e:#}. Nenhum ZIP final foi gravado.")
+                }
                 Err(e) => warnings.push(format!("{label_fallback}: {e:#}")),
             }
         }
@@ -476,6 +513,7 @@ pub fn export(
     if cancel.load(Ordering::Relaxed) {
         bail!("Exportação cancelada");
     }
+    check_approval()?;
     // Atomic publication without overwriting a destination created concurrently.
     publish(&partial, path)
         .context("Não foi possível publicar o ZIP sem sobrescrever o destino")?;
@@ -552,6 +590,8 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(1.),
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
             };
             page.regions = vec![
@@ -676,6 +716,8 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: kind == Kind::Value,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: text.into(),
                 kind,
@@ -723,6 +765,8 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: true,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
                     review_choice: None,
                     text: "PT-101".into(),
                     rect: BoxN {
@@ -740,6 +784,8 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: confirmed,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
                     review_choice: None,
                     text: if confirmed {
                         "12.5".into()
@@ -761,6 +807,8 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: true,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
                     review_choice: None,
                     text: "Bar".into(),
                     rect: BoxN {

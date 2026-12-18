@@ -297,6 +297,8 @@ mod tests {
             number_bbox: Some(rect),
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect,

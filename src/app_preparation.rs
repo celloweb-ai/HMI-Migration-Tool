@@ -641,6 +641,8 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         };
         page.regions.push(region.clone());

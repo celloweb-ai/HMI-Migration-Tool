@@ -666,6 +666,8 @@ impl App {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: unit_text,
                 rect: unit_rect,
@@ -717,6 +719,8 @@ impl App {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: unit_str,
                 rect: ub,
@@ -745,6 +749,8 @@ impl App {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: String::new(),
             rect,
@@ -2832,6 +2838,7 @@ impl App {
                                                     {
                                                         self.snapshot();
                                                         let mut unit_reg = reg.clone();
+                                                        unit_reg.uid = crate::model::new_region_id();
                                                         unit_reg.kind = Kind::Unit;
                                                         unit_reg.text = unit_str;
                                                         unit_reg.rect = ub;

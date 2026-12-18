@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ReadoutLink {
     pub value: BoxN,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_uid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_uid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_uid: Option<u64>,
     pub tag: Option<BoxN>,
     pub unit: Option<BoxN>,
 }
@@ -40,8 +46,26 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
     values
         .iter()
         .map(|&(index, v)| {
-            if let Some(link) = page.readout_links.iter().find(|link| link.value == v.rect) {
-                let resolve = |rect: Option<BoxN>, kind| {
+            if let Some(link) = page.readout_links.iter().find(|link| {
+                link.value_uid.map_or_else(
+                    || {
+                        link.value == v.rect
+                            && values
+                                .iter()
+                                .filter(|(_, other)| other.rect == v.rect)
+                                .count()
+                                == 1
+                    },
+                    |id| id == v.uid,
+                )
+            }) {
+                let resolve = |uid: Option<u64>, rect: Option<BoxN>, kind| {
+                    if let Some(uid) = uid {
+                        return page
+                            .regions
+                            .iter()
+                            .position(|r| r.uid == uid && r.kind == kind);
+                    }
                     rect.and_then(|rect| {
                         let matches: Vec<_> = page
                             .regions
@@ -55,8 +79,8 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
                 };
                 return Occurrence {
                     value: index,
-                    tag: resolve(link.tag, Kind::Tag),
-                    unit: resolve(link.unit, Kind::Unit),
+                    tag: resolve(link.tag_uid, link.tag, Kind::Tag),
+                    unit: resolve(link.unit_uid, link.unit, Kind::Unit),
                 };
             }
             let unit = unique(
@@ -139,6 +163,9 @@ pub fn prospective_conflict(page: &Page, index: usize) -> Option<&'static str> {
 }
 pub fn issue(page: &Page, index: usize) -> Option<&'static str> {
     let r = page.regions.get(index)?;
+    if r.removal_requested && r.review_choice == Some(ReviewChoice::Pending) {
+        return Some("A remoção solicitada aguarda confirmação");
+    }
     if !r.remove {
         return None;
     }
@@ -165,7 +192,7 @@ pub fn choice(page: &Page, index: usize, settings: &Settings) -> ReviewChoice {
 }
 pub fn requested_issue(page: &Page, index: usize, settings: &Settings) -> Option<&'static str> {
     let r = page.regions.get(index)?;
-    let explicit = r.review_choice == Some(ReviewChoice::Remove);
+    let explicit = r.removal_requested || r.review_choice == Some(ReviewChoice::Remove);
     if (r.kind == Kind::Value && !settings.remove_values && !explicit)
         || (r.kind == Kind::Status && !settings.remove_dynamic_status && !explicit)
     {

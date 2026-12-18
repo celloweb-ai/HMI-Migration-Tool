@@ -397,6 +397,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
         let mut settings = Settings::default();
@@ -485,6 +487,8 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.99),
                     independently_confirmed: false,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
                     review_choice: None,
                 });
             }
@@ -537,6 +541,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.95),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         };
         let mut settings = Settings::default();
@@ -574,6 +580,8 @@ mod regression {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         };
         r.rect = BoxN {

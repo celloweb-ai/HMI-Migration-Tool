@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+#[cfg(test)]
+mod audit_fixes;
 mod bounded_io;
 mod branding;
 mod cache;

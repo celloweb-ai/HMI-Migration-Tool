@@ -153,6 +153,8 @@ mod tests {
             number_bbox: Some(BoxN::default()),
             confidence: Some(1.),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         };
         let mut first = Page::new(0, "first".into(), source.clone());

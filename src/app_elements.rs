@@ -12,7 +12,7 @@ pub(super) struct ElementReview {
     proposal: Option<BatchProposal>,
     continue_batch: bool,
     pub keyboard: bool,
-    anchors: Vec<BoxN>,
+    anchors: Vec<u64>,
     states: Arc<Vec<ReviewChoice>>,
     groups: Vec<String>,
     cache: Option<(u64, usize, Arc<Vec<crate::review::Occurrence>>)>,
@@ -53,17 +53,17 @@ impl App {
                 self.elements.selected.retain(|&i| {
                     regions
                         .get(i)
-                        .is_some_and(|r| self.elements.anchors.get(i) == Some(&r.rect))
+                        .is_some_and(|r| self.elements.anchors.get(i) == Some(&r.uid))
                 });
                 if self.selected_region.is_some_and(|i| {
                     regions
                         .get(i)
-                        .is_none_or(|r| self.elements.anchors.get(i) != Some(&r.rect))
+                        .is_none_or(|r| self.elements.anchors.get(i) != Some(&r.uid))
                 }) {
                     self.selected_region = None;
                 }
             }
-            self.elements.anchors = regions.iter().map(|r| r.rect).collect();
+            self.elements.anchors = regions.iter().map(|r| r.uid).collect();
             let links = Arc::new(crate::review::occurrences(&self.pages[page]));
             self.elements.states = Arc::new(
                 (0..regions.len())
@@ -217,6 +217,7 @@ impl App {
             ReviewChoice::Keep
         });
         let mut engineering = region;
+        engineering.uid = crate::model::new_region_id();
         engineering.kind = Kind::Unit;
         engineering.text = unit;
         engineering.rect = unit_box;
@@ -665,10 +666,16 @@ impl App {
             let value = self.pages[page].regions[index].rect;
             let link = crate::review::ReadoutLink {
                 value,
+                value_uid: Some(self.pages[page].regions[index].uid),
+                tag_uid: tag.map(|i| self.pages[page].regions[i].uid),
+                unit_uid: unit.map(|i| self.pages[page].regions[i].uid),
                 tag: tag.map(|i| self.pages[page].regions[i].rect),
                 unit: unit.map(|i| self.pages[page].regions[i].rect),
             };
-            self.pages[page].readout_links.retain(|o| o.value != value);
+            self.pages[page].readout_links.retain(|o| {
+                o.value_uid
+                    .map_or(o.value != value, |id| Some(id) != link.value_uid)
+            });
             self.pages[page].readout_links.push(link);
             self.invalidate();
         }

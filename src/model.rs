@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 14;
+pub const PIPELINE_VERSION: u32 = 15;
 
 /// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -195,6 +195,10 @@ impl Kind {
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Region {
+    #[serde(default = "new_region_id", deserialize_with = "read_region_id")]
+    pub uid: u64,
+    #[serde(default)]
+    pub removal_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_choice: Option<ReviewChoice>,
     #[serde(default)]
@@ -220,14 +224,38 @@ pub enum ReviewChoice {
     Remove,
     Pending,
 }
+static NEXT_REGION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub fn new_region_id() -> u64 {
+    NEXT_REGION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+fn read_region_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let id = u64::deserialize(d)?;
+    if id == 0 || id >= u64::MAX - 1 {
+        return Err(serde::de::Error::custom("Identidade de região inválida"));
+    }
+    NEXT_REGION_ID.fetch_max(id + 1, std::sync::atomic::Ordering::Relaxed);
+    Ok(id)
+}
 fn remove_default() -> bool {
     true
 }
 impl Region {
     pub fn choose(&mut self, choice: ReviewChoice) {
+        self.removal_requested = match choice {
+            ReviewChoice::Remove => true,
+            ReviewChoice::Keep => false,
+            ReviewChoice::Pending => self.removal_requested || self.remove,
+        };
         self.review_choice = Some(choice);
         self.remove = choice == ReviewChoice::Remove;
         self.manual = true;
+    }
+    pub fn revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(self).expect("region serialization"))
+        )
     }
     pub fn numeric_value(&self) -> bool {
         self.kind == Kind::Value && crate::numeric::parse_numeric_reading(&self.text).is_some()
@@ -355,7 +383,20 @@ impl Page {
         true
     }
     pub fn normalize_loaded_session(&mut self) {
+        let mut ids = std::collections::HashSet::new();
         for region in &mut self.regions {
+            if self.pipeline_version < 15
+                && region.manual
+                && region.kind == Kind::Value
+                && !region.numeric_only
+                && region.review_choice == Some(ReviewChoice::Pending)
+            {
+                region.removal_requested = true;
+            }
+            if !ids.insert(region.uid) {
+                region.uid = new_region_id();
+                ids.insert(region.uid);
+            }
             if let Some(choice) = region.review_choice {
                 region.choose(choice);
             }
@@ -464,6 +505,15 @@ impl Page {
     /// Keep explicit user decisions and resolve legacy/generic manual value masks into OCR numbers.
     pub fn replace_ocr_regions(&mut self, mut detected: Vec<Region>) {
         let manual: Vec<_> = self.regions.iter().filter(|r| r.manual).cloned().collect();
+        // Preserve the worker's identities when delivering the same recognition to
+        // the UI, but never collide with an unrelated manual/cache occurrence.
+        let mut used: std::collections::HashSet<_> = manual.iter().map(|r| r.uid).collect();
+        for r in &mut detected {
+            if !used.insert(r.uid) {
+                r.uid = new_region_id();
+                used.insert(r.uid);
+            }
+        }
         let mut unresolved_manual = Vec::new();
         let mut keep_manual = Vec::new();
         for m in manual {
@@ -477,6 +527,8 @@ impl Page {
                 let resolved_any = matches.len() == 1;
                 if let [index] = matches.as_slice() {
                     let r = &mut detected[*index];
+                    r.uid = m.uid;
+                    r.removal_requested = m.removal_requested;
                     r.remove = m.remove;
                     r.manual = true;
                     r.review_choice = m.review_choice;
@@ -898,6 +950,8 @@ mod tests {
             remove: false,
             confidence: Some(0.9),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         }
     }
@@ -1261,6 +1315,8 @@ mod tests {
             }),
             confidence: Some(0.95),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect: BoxN {

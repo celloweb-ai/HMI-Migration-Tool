@@ -36,7 +36,7 @@ pub enum Task {
     },
     ValidateReview(Vec<Page>, Settings, u64, Vec<PreparedValidation>),
     AutoCrop(Vec<Page>),
-    Export(Vec<Page>, Settings, PathBuf),
+    Export(Vec<Page>, Settings, PathBuf, String),
     ExportInventory(Vec<Page>, Settings, PathBuf),
     ImportInventory(Vec<Page>, PathBuf),
     ReleaseDocuments,
@@ -604,11 +604,15 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                     }
                     send(Message::Finished);
                 }
-                Task::Export(pages, settings, path) => {
-                    let result =
-                        export::export(pages, settings, &path, cancel.clone(), |i, n, s| {
-                            send(Message::Progress(i, n, s))
-                        });
+                Task::Export(pages, settings, path, approved) => {
+                    let result = export::export_reviewed(
+                        pages,
+                        settings,
+                        &path,
+                        cancel.clone(),
+                        |i, n, s| send(Message::Progress(i, n, s)),
+                        &approved,
+                    );
                     send(Message::Exported(result.map_err(|e| format!("{e:#}"))));
                 }
                 Task::ExportInventory(pages, settings, path) => {
@@ -926,6 +930,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "OVERVIEW: GAS DEHYDRATION".into(),
             kind: Kind::Label,
@@ -1039,6 +1045,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.0),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "12.5".into(),
             rect: BoxN {

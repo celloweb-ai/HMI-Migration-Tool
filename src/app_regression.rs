@@ -2,6 +2,40 @@ use super::*;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 type Harness = (App, Sender<(u64, Message)>, Receiver<(u64, Task)>);
+
+#[test]
+fn a04_selection_does_not_move_to_an_equal_bounds_protection_after_deletion() {
+    let ctx = egui::Context::default();
+    let (mut a, _, _) = app(&ctx);
+    let src = source("stable-region-id");
+    let mut p = Page::new(0, "selection".into(), src.clone());
+    for kind in [Kind::Value, Kind::Protect] {
+        p.regions.push(Region {
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
+            review_choice: None,
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: None,
+            independently_confirmed: false,
+            text: format!("{kind:?}"),
+            rect: BoxN::default(),
+            kind,
+        });
+    }
+    a.pages = vec![p];
+    a.set_focus(0);
+    a.select_element(0, 0, false);
+    a.element_states();
+    a.pages[0].regions.remove(0);
+    a.invalidate();
+    a.element_states();
+    assert!(a.elements.selected.is_empty());
+    assert!(a.selected_region.is_none());
+    std::fs::remove_file(src.path()).unwrap();
+}
 pub(super) fn app(ctx: &egui::Context) -> Harness {
     let (tx, work) = channel();
     let (out, rx) = channel();
@@ -204,6 +238,8 @@ fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached()
         number_bbox: None,
         confidence: Some(0.99),
         independently_confirmed: false,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
     });
     app.pages.push(page);
@@ -251,6 +287,8 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
         number_bbox: None,
         confidence: Some(1.),
         independently_confirmed: true,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
         review_choice: None,
     });
     app.pages = vec![page.clone()];
@@ -443,7 +481,7 @@ fn export_snapshot_reports_actual_png_then_jpg_and_rejects_duplicate_dispatches(
         let tasks: Vec<_> = work
             .try_iter()
             .filter_map(|(_, task)| {
-                if let Task::Export(p, s, path) = task {
+                if let Task::Export(p, s, path, _) = task {
                     Some((p, s, path))
                 } else {
                     None

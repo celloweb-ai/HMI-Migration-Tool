@@ -661,6 +661,8 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.6),
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: "28".into(),
                 rect: if partial_protection {
@@ -732,6 +734,8 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect: BoxN {
@@ -766,6 +770,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect: BoxN {
@@ -806,6 +812,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect: BoxN {
@@ -855,6 +863,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect: BoxN {
@@ -902,6 +912,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect: BoxN {
@@ -939,6 +951,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.9),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "4".into(),
             rect: BoxN {
@@ -992,6 +1006,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "ALM".into(),
             rect: BoxN {
