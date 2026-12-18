@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from installers import ROOT, NAME, build, executable
@@ -45,9 +46,15 @@ def main():
     print("Testing synthetic installer source/shortcut fixture, not the HMI application.", flush=True)
     build(payload, version, scratch, executable(ROOT / ".dev/installer-tools/wix/wix.exe"),
           executable(ROOT / ".dev/installer-tools/nsis/nsis-3.13/makensis.exe"), executable("7z"))
-    subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                    str(ROOT / "tools/test_installers.ps1"), "-PackageDirectory", str(payload)],
-                   check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    # Use the same PowerShell host as the full acceptance workflow and retain
+    # its diagnostics even when there is no attached console.
+    result = subprocess.run([str(executable("pwsh")), "-NoProfile", "-File",
+                             str(ROOT / "tools/test_installers.ps1"), "-PackageDirectory", str(payload)],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.buffer.flush()
+    result.check_returncode()
     print("MSI/Setup source-name, shortcut repair and uninstall fixture passed.", flush=True)
 
 
