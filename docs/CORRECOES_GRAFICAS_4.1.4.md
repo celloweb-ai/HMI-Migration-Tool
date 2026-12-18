@@ -1,0 +1,33 @@
+# Correções gráficas e seleção — 4.1.4 em desenvolvimento
+
+A base distribuída continua em 4.1.3. Esta rodada prepara a 4.1.4 na branch `fix/valve-status-square`, sem substituir a release anterior nem os pacotes de distribuição.
+
+## Comportamento
+
+| Área | Correção |
+| --- | --- |
+| Alertas junto a válvulas | Remove o quadrado vermelho com marca central e moldura comprovadas; preserva válvula, tubulação, identificadores e regiões mantidas. |
+| Estados R/U/T/O | Desenha quatro quadrados vazados, com letras e contornos cinza e interior igual ao canvas. Detecta espaçamentos entre células e distingue O de leituras OCR L/0. |
+| Nível | Retira o ponteiro achatado na base e seu traço separado, conservando trilhos, tampas, graduações e paredes do vaso. |
+| Preenchimento de válvulas | Neutraliza superfícies cinza fechadas comprovadas por pares de triângulos; conserva contornos e tubulações. |
+| Totalizadores | Completa franjas conectadas a leituras já apagadas em campos claros. Corrige a separação por tinta quando a confirmação do valor sobrepõe o começo da unidade. |
+| Qualidade BAD | Qualifica o status isolado junto a um campo de leitura; não promove prosa contendo BAD a uma remoção automática. |
+| MOS e alarmes | A lista **MOS e alarmes** oferece seleção por ocorrência: marcar retira; desmarcar mantém. **Ver na imagem** localiza o elemento. Há decisões por categoria, persistência e desfazer/refazer. |
+| Contornos da revisão | Marcações de seleção na imagem normalizada aparecem durante a interação, evitando confundi-las com resíduos da imagem. |
+
+A escolha explícita por ocorrência vale mesmo com a limpeza geral de status desligada. A prévia e a exportação usam a mesma política. Unidades L (litros) e h (horas) permanecem separadas de limites L/LL/H/HH; ESD/PSD/HIPPS não são apagados. A neutralização de cor segue a política de selos existente. Manter e Proteger continuam prioritários.
+
+Letras de alarme podem ter caixas OCR recortadas. Sua recuperação usa componentes pequenos e limitados; uma linha de processo ligada ao componente não é apagada automaticamente. A análise não é infalível: quando faltar uma detecção, a revisão manual de regiões continua disponível.
+
+O reconhecimento tem identidade v8, para revalidar classificações e geometrias antigas sem descartar decisões manuais compatíveis. O pipeline interno permanece em 15. Não há novos modelos ou dependências.
+
+## Validação
+
+- 262 testes Rust, 1 teste CLI e 17 testes Python passaram. Os 13 testes ignorados na execução padrão não são contados como aprovados.
+- Preparação com OCR real executada separadamente, incluindo reaproveitamento e equivalência da prévia com o PNG exportado.
+- Formatação, Clippy com `-D warnings` e verificação de neutralidade aprovados.
+- Pacote portátil compilado dos fontes e aprovado pelo `--self-test`, incluindo OCR, PNG/JPG, Excel, geometria e fidelidade.
+- Duas referências documentais locais passaram no QA final: zero remoções residuais detectadas e zero danos nas bordas estáticas ou regiões protegidas verificadas. Os casos visuais relatados foram conferidos também por pixels e recortes ampliados.
+- 20 cenários de interface concluídos sem erros nem gravação de preferências; integridade do ZIP e scripts de desbloqueio conferidos.
+
+Os documentos de referência e as imagens privadas não integram o repositório. GPU/DirectML, outras máquinas e documentos não examinados não foram certificados por esses ensaios. O CI remoto mantém seus próprios checks, incluindo segurança de dependências, portátil e instaladores; a validação local não substitui esse resultado.

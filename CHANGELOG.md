@@ -1,6 +1,17 @@
 # Histórico — HMI Migration Tool
 
-A versão atual dos fontes é **4.1.3**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+A versão atual dos fontes é **4.1.4 em desenvolvimento**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação.
+
+## 4.1.4 — em desenvolvimento
+
+- Limpeza localizada de alertas quadrados vermelhos junto a válvulas e de franjas de leituras confirmadas em campos claros.
+- Letras R/U/T/O em quatro quadrados vazados cinza, com correção contextual do reconhecimento de O como L/0.
+- Detecção dos espaçamentos reais entre as quatro células e recuperação da separação entre valor e unidade quando a confirmação OCR sobrepõe suas caixas.
+- Neutralização de preenchimentos cinza comprovados de válvulas e remoção de ponteiros de nível achatados na base.
+- BAD e limites de alarme confirmados L/LL/H/HH passam a seguir a limpeza de status, conforme a nova decisão de produto. Unidades L/h, identificadores e escolhas manuais continuam protegidos.
+- MOS e alarmes L/LL/H/HH têm seleção por ocorrência na revisão: marcar retira, desmarcar mantém. As decisões são persistentes, reversíveis e respeitadas pela prévia e pelo ZIP, inclusive com a limpeza geral de status desligada.
+- Seleções na imagem normalizada aparecem durante a interação com a imagem, evitando confundir contornos de revisão com resíduos da conversão.
+- Identidade do reconhecimento atualizada para revalidar classificações antigas, preservando decisões manuais compatíveis.
 
 ## 4.1.3 — correções da auditoria e revisão integrada
 

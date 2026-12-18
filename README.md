@@ -1,4 +1,4 @@
-# HMI Migration Tool 4.1.3
+# HMI Migration Tool 4.1.4 — em desenvolvimento
 
 [![CI Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml/badge.svg)](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml)
 
@@ -12,11 +12,15 @@ Confirmar recortes inicia automaticamente a preparação do lote com foco primei
 
 Em Revisar, a lista de pendências destaca a região e oferece decisões explícitas. Proteger e Manter têm prioridade. O comando **Exportar ZIP** acompanha a fila, valida a revisão e abre o destino. Origem ou política modificada, remoção solicitada não confirmada e falha de QA impedem publicar a revisão GUI. Não existe quarta tela de exportação.
 
+Em **MOS e alarmes**, cada ocorrência de M/MOS e dos limites L/LL/H/HH pode ser marcada para retirada ou desmarcada para manutenção no sinótico. **Ver na imagem** localiza o elemento. As escolhas ficam salvas na sessão, permitem desfazer/refazer e valem para a prévia e para as imagens exportadas. Unidades L (litros) e h (horas) não entram nessa lista.
+
 ## Saída e fidelidade
 
 Um ZIP contém **PNG sem perdas + JPG de qualidade 100 por tela**, na pasta `displays/`, e **Tags.xlsx** consolidado na raiz. Os dois formatos são codificados diretamente da mesma imagem RGB final. PNG preserva exatamente os pixels; JPG continua sendo compressão com perdas. Não há limite artificial de 2 MB.
 
-O perfil fixo é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham geometria. O título permanece centralizado; faixas superiores comprovadamente vazias são aproveitadas sem esticar símbolos. Leituras confirmadas são retiradas preservando unidade, limites, contornos e regiões protegidas. PSD vermelho acionado e células de estado de bombas são neutralizados sem apagar letras. Indicadores de nível ficam vazios, preservando paredes e graduações. ESD/HIPPS mantêm sua identificação; escolhas manuais prevalecem.
+O perfil fixo é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham geometria. O título permanece centralizado; faixas superiores comprovadamente vazias são aproveitadas sem esticar símbolos. Leituras confirmadas são retiradas preservando unidades, contornos e regiões protegidas. A limpeza de status retira BAD e os limites de alarme confirmados L/LL/H/HH; unidades L (litros) e h (horas) continuam protegidas. PSD vermelho acionado e preenchimentos comprovados de bombas e válvulas são neutralizados. R/U/T/O ficam em quatro quadrados vazados com letras e contornos cinza. Indicadores de nível ficam vazios, preservando paredes e graduações. ESD/HIPPS mantêm sua identificação; escolhas manuais prevalecem.
+
+Esta branch prepara a versão 4.1.4. A versão distribuída é a [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3); as correções desta rodada não substituem seus pacotes. Consulte a validação no estado atual.
 
 `Tags.xlsx` contém ocorrências de tags, valor original e unidade quando a associação é inequívoca, coordenadas normalizadas e em pixels e os nomes das duas imagens. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 

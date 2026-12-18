@@ -1,6 +1,6 @@
 # HMI Migration Tool 4.1 — Manual rápido
 
-Versão 4.1.3. O aplicativo prepara imagens de fundo para Experion PKS e PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável.
+Versão 4.1.4 em desenvolvimento. O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. Os pacotes distribuídos da versão 4.1.3 continuam independentes desta rodada.
 
 ## Desbloqueio do pacote no Windows
 
@@ -9,7 +9,7 @@ O pacote é destinado ao uso interno. Use a origem autorizada pela organização
 1. Depois de baixar o ZIP pelo navegador e **antes de extrair**, abra suas Propriedades, marque **Desbloquear** e clique em Aplicar. A opção aparece quando o arquivo possui a marca de download. Em PowerShell, a alternativa é:
 
    ```powershell
-   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.3_Windows_x64_Portatil.zip'
+   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.4_Windows_x64_Portatil.zip'
    ```
 
 2. Extraia todo o ZIP. Se o download do Actions vier em um ZIP externo contendo o `Portatil.zip`, desbloqueie também o ZIP interno antes de extraí-lo.
@@ -37,6 +37,8 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 1. Em **Selecionar telas**, use Adicionar arquivos e marque o lote. A abertura mostra todos os formatos aceitos. TIFF multipágina precisa ser separado em arquivos individuais.
 2. Em **Delimitar**, confira o recorte, incluindo o título, e use Confirmar recortes. A preparação começa automaticamente, com a tela em foco primeiro.
 3. Em **Revisar e exportar**, acompanhe OCR/reaproveitamento e telas prontas, confira a comparação e resolva as pendências. **Exportar ZIP** valida o lote e pede o destino na mesma etapa.
+
+   Em **MOS e alarmes**, marque uma ocorrência para retirá-la ou desmarque para mantê-la no sinótico. **Ver na imagem** destaca a região. As decisões permitem desfazer/refazer e são salvas na sessão; as imagens exportadas respeitam a mesma seleção. As unidades L (litros) e h (horas) permanecem separadas dos alarmes L/LL/H/HH.
 
 O ZIP contém um PNG sem perdas e um JPG de qualidade 100 por tela, além de Tags.xlsx consolidado. O perfil fixo é 3072 × 1806 px, com proporções preservadas. PNG é a referência de pixels; JPG ainda usa compressão com perdas.
 
