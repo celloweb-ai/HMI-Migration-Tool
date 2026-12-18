@@ -8,6 +8,8 @@ Novas sessões guardam a preferência ligada. Em Revisar → Ajustes Avançados,
 
 Se o modelo estiver ausente, inválido ou falhar, a análise e a exportação continuam pelas heurísticas. Os detalhes informam Modelo indisponível; a preferência continua salva. OCR permanece independente da segmentação.
 
+Confirmar recortes inicia automaticamente a preparação do lote. A segmentação recebe a mesma entrada recortada e tratada pelo render final; mapas compatíveis são reutilizados na revisão e exportação. `python tools/accept_preparation.py` exercita OCR real, cache e equivalência PNG com um modelo sintético isolado. Veja [preparação automática](PREPARACAO_AUTOMATICA_4.1.2.md).
+
 Sessões antigas mapeiam Auto e ForceOn para ligado; Off para desligado. O limiar antigo é ignorado. A gravação mantém somente o booleano da preferência, e desfazer/refazer preservam a mudança. O caminho interno de comparação fiel Original desliga segmentação; não existe botão de preset Original no novo fluxo.
 
 ## Contrato neutro

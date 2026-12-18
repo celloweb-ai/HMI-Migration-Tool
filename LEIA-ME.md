@@ -36,7 +36,7 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 
 1. Em **Selecionar telas**, use Adicionar arquivos e marque as telas do lote.
 2. Em **Delimitar**, confira o recorte e o título. Use Confirmar recortes para aceitar o lote.
-3. Em **Revisar**, confira leituras e proteções na comparação sincronizada. O OCR é automático; Validar e continuar analisa as telas pendentes e direciona aos bloqueios. A aparência original e as cores de PSD/HIPPS/ESD são preservadas por padrão.
+3. **Confirmar recortes** abre **Revisar** e inicia automaticamente a preparação do lote, priorizando a tela em foco. Confira as comparações já prontas enquanto as demais são processadas. O progresso indica telas prontas e o uso de ONNX ou heurísticas. Validar e continuar acompanha essa fila e direciona aos bloqueios. A aparência original e as cores de PSD/HIPPS/ESD são preservadas por padrão.
 4. Em **Exportar**, escolha PNG sem perdas (padrão) ou JPG com qualidade fixa de 95. O ZIP contém somente imagens em **3072 × 1806 px**, com proporções preservadas. Use Exportar ZIP e escolha o destino.
 
 Inventários CSV/XLSX/JSON são operações separadas no menu Inventário da revisão. Preserve os campos de identidade e geometria ao editar. Existem exemplos em `templates/` no repositório.

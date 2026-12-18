@@ -11,12 +11,14 @@ A versão atual dos fontes é **4.1.2**, sobre a base 4.0.0 aprovada no CI. O hi
 - Preserva as cores de PSD/ESD/HIPPS em novas sessões. A neutralização explícita de sessões antigas continua independente da limpeza de status.
 - Remove controles da faixa superior mantendo o título, que é centralizado por translação de pixels e incluído na geometria de inventário/revisão.
 - Acrescenta QA por referência para bordas estáticas, resíduos e leituras pendentes; `--inspect` registra evidências e retorna erro se o QA falhar.
-- Atualiza o pipeline para 13 e revalida análises antigas sem perder decisões manuais. Não acrescenta dependências.
+- Atualiza o pipeline para 14 e revalida análises antigas sem perder decisões manuais. Não acrescenta dependências.
 - Introduz quatro etapas com pré-requisitos, confirmação de recortes, validação do lote, retomada, desfazer/refazer e histórico do ZIP efetivamente gerado.
 - Fixa a saída em 3072 × 1806 px; mantém PNG padrão e JPG 95, com um único seletor de formato. Retira 16:9, bordas brancas e seletores de resolução.
 - Corrige identidade de figuras DOCX, admissão de mídia ilegível, crop PDF rotacionado, cobertura OCR entre tiles, limites de tag e associações de inventário por ocorrência.
 - Protege identificadores e contornos através do render final, uniformiza preenchimentos comprovados de bombas, recupera M/asteriscos e preserva a separação número/unidade.
 - Simplifica os ajustes novos e identifica efeitos legados sem os desativar silenciosamente. A chave ONNX usa 95% fixos, com fallback independente do OCR.
+- Prepara automaticamente o lote após confirmar recortes, prioriza a tela em foco e libera cada comparação pronta. Reaproveita OCR e segmentação compatíveis, acompanha a fila na validação e permite cancelar/retomar ou repetir falhas sem descartar telas concluídas.
+- Retira apenas faixas externas comprovadamente vazias acima do título, compartilhando a geometria entre comparação, inventário e saída, sem deformar o sinótico.
 - Veja a [matriz de implementação e validação](docs/FLUXO_E_FIDELIDADE_4.1.2.md) e as [correções visuais iniciais](docs/QUALIDADE_4.1.2.md).
 
 ## 4.1.1 — Correções da auditoria

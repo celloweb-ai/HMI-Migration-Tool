@@ -22,6 +22,8 @@ Prévia, exportação, inventários e QA compartilham a geometria de recorte, re
 
 O OCR usa **PaddleOCR PP-OCRv6 Tiny + Small multilíngue**, em tiles nativos sobrepostos, confirmação rec-only em lote e aproveitamento de texto vetorial PDF. O cache usa SHA-256 e pode ser limpo ou limitado à RAM. DirectML é opcional, com runtime separado e fallback CPU; a medição de desempenho disponível foi feita em CPU. Veja [Refatoração 4.0](docs/REFATORACAO_4.0.md).
 
+**Confirmar recortes** inicia a preparação automática do lote com prioridade para a tela em foco. Comparações prontas ficam disponíveis durante o processamento das demais. OCR e mapas ONNX compatíveis são reaproveitados na revisão e exportação; cancelamento preserva resultados válidos. Veja [preparação automática](docs/PREPARACAO_AUTOMATICA_4.1.2.md).
+
 No benchmark histórico da **4.0**, em três rodadas locais, a mediana de OCR caiu de 41,7 s para 8,2 s (**80,3%**), mantendo 43 tags e os 21 valores confirmados da referência. O fixture PT-BR teve 13/13 itens reconhecidos. O [relatório de validação](docs/VALIDACAO_4.0.md) descreve método, testes e limites.
 
 Na etapa 3, os inventários CSV UTF-8, XLSX e JSON são exportados/importados separadamente do ZIP. Sessões guardam referências às origens e decisões de revisão; não incorporam os documentos. Os [templates](templates/README.md) descrevem os formatos.

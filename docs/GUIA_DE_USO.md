@@ -12,11 +12,15 @@ Marque as telas desejadas na fila. Inspecione as miniaturas, use busca/filtro e 
 
 Confira a moldura de cada tela, incluindo o título e os selos. Use **Detectar molduras do lote**, as alças livres ou **Usar página inteira**. Em **Precisão e inclinação**, edite coordenadas em px/% e corrija uma inclinação excepcional. Não há trava 16:9 nem botão separado de remover bordas brancas. A análise de margens continua na sugestão automática.
 
-**Copiar recorte para selecionadas** aplica coordenadas normalizadas às telas selecionadas; confira fontes com dimensões diferentes. **Retirar interface da estação** remove barras e bordas reconhecidas, preservando o título. O título é centralizado usando os pixels da origem. Uma área Proteger na faixa impede sua movimentação. Use **Confirmar recortes** para aceitar o lote.
+**Copiar recorte para selecionadas** aplica coordenadas normalizadas às telas selecionadas; confira fontes com dimensões diferentes. **Retirar interface da estação** remove barras e bordas reconhecidas, preservando o título. O título é centralizado usando os pixels da origem. Uma área Proteger na faixa impede sua movimentação. Faixas externas comprovadamente vazias acima do título são retiradas antes do enquadramento proporcional; margens necessárias à proporção continuam. Use **Confirmar recortes** para aceitar o lote e iniciar sua preparação.
 
 ## 3. Revisar
 
-A tela em foco recebe OCR automaticamente quando necessário. **Reanalisar telas pendentes** aparece para análise ausente ou desatualizada. **Validar e continuar** completa a análise necessária de todas as telas selecionadas e verifica o render final. Uma pendência impede o avanço e direciona à tela/região correspondente. Corrija-a e repita a validação.
+**Confirmar recortes** abre esta etapa e prepara automaticamente as telas selecionadas. A tela em foco tem prioridade. Cada comparação fica disponível assim que sua tela termina; o restante continua em segundo plano. O progresso mostra quantas telas estão prontas e se foi usada segmentação ONNX ou a alternativa heurística.
+
+**Cancelar preparação** preserva os resultados concluídos; **Retomar preparação** continua os pendentes. Uma falha identifica a tela e oferece **Tentar novamente**. Voltar e avançar com os mesmos recortes reaproveita o OCR e as análises compatíveis. Confirmar um recorte alterado refaz as dependências somente daquela tela. Abrir uma sessão também reaproveita OCR compatível, reconstituindo a comparação quando necessário.
+
+**Validar e continuar** acompanha o trabalho já enfileirado e valida o QA da revisão preparada, sem repetir OCR ou segmentação válidos. Uma pendência impede o avanço e direciona à tela/região correspondente. Corrija-a e repita a validação. Alterações de origem, recorte, modelo ou política precisam aparecer na revisão antes da exportação.
 
 A comparação antes/depois compartilha enquadramento e zoom sincronizado por padrão. Botões junto às imagens oferecem zoom, ajuste à janela, ampliação e modo alternativo. Arraste a divisória para revelar as camadas; arraste o fundo ou use o botão do meio para navegar.
 
