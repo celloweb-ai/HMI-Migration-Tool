@@ -1,0 +1,99 @@
+===== probes-round2b.log =====
+
+running 18 tests
+test app::regression::audit_extra::audit_12_local_ocr_reports_remove_but_prior_keep_still_wins ... CONFIRMED: local OCR sets remove=true but stale Keep prevents removal
+ok
+test app::regression::audit_extra::audit_13_selection_moves_to_another_region_after_deletion_with_equal_bounds ... CONFIRMED: selection survives on a different equal-bounds region after deletion
+ok
+test audit_probes::audit_01_pending_requested_generic_is_not_an_export_blocker ... CONFIRMED: an unresolved requested removal becomes Pending/remove=false and passes export validation
+ok
+test audit_probes::audit_02_old_split_clones_remove_choice_into_kept_unit ... CONFIRMED: legacy split unit.remove=false changes to true on session normalization
+ok
+test audit_probes::audit_03_manual_area_remove_loses_to_previous_keep ... CONFIRMED: drawing removal reports a match but previous Keep still preserves pixels
+ok
+test audit_probes::audit_04_accepted_png_header_can_be_undecodable ... CONFIRMED: import accepts an undecodable truncated PNG
+ok
+test audit_probes::audit_05_export_reanalyzes_changed_reviewed_source_instead_of_rejecting ... CONFIRMED: a changed, unconfirmed source was re-OCRed and exported successfully: ["changed-reviewed-source: Origem revalidada: confira recortes e decisões manuais após atualizar o OCR.", "changed-reviewed-source: OCR não encontrou texto; revise as áreas manualmente."]
+ok
+test audit_probes::audit_06_failed_final_qa_does_not_stop_zip_publication ... FINAL QA: false ["pixels vermelhos residuais: 706568"]
+CONFIRMED: failing final QA still publishes a successful ZIP
+ok
+test audit_probes::audit_07_informational_pending_and_requested_pending_are_indistinguishable ... CONFIRMED: Pending loses the requested-removal provenance
+ok
+test audit_probes::audit_08_stale_inventory_can_replace_a_different_region_with_identical_bounds ... CONFIRMED: old region_id=0 replaced a different Protect region sharing the same rectangle
+ok
+test audit_probes::audit_09_rotated_inventory_translation_also_inflates_the_source_mask ... CONFIRMED: translation-only edit changes source mask from BoxN { x: 0.2, y: 0.3, w: 0.2, h: 0.04 } to BoxN { x: 0.20862393, y: 0.26708326, w: 0.20347299, h: 0.10945919 } (height +173.6%)
+ok
+test audit_probes::audit_10_global_value_switch_does_not_preserve_explicit_removals ... CONFIRMED: global value switch off leaves explicit Remove active; inspect's values-preserved uses this same switch
+ok
+test audit_probes::audit_11_tiff_multiple_pages_are_silently_reduced_to_one ... CONFIRMED: a two-page TIFF imports only one screen
+ok
+test hmi_seg::contract::audit_extra::audit_17_each_availability_check_rereads_and_hashes_the_whole_model ... CONFIRMED: 3 availability validations read/hash 100663296 bytes in 14.4260248s
+ok
+test model::source_revision::audit_extra::audit_15_seventeen_sources_thrash_the_sixteen_entry_digest_cache ... CONFIRMED: repeated scan of 16 sources hashes 0 bytes (4.2143ms); 17 sources hashes 17825792 bytes (2.3913524s)
+ok
+test ocr::engine_cache::audit_extra::audit_16_same_size_and_restored_mtime_keep_old_ocr_engine ... CONFIRMED: changed OCR model content has the same EngineCache key
+ok
+test processing::validation::tests::cleanup_audit_reports_remaining_ink_and_erased_static_frames ... ok
+test worker::audit_extra::audit_14_visible_thumbnails_wait_behind_the_entire_background_batch ... CONFIRMED: visible thumbnail delayed until all 10 queued preparations complete
+ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 244 filtered out; finished in 57.29s
+
+
+===== probes-round3.log =====
+
+running 23 tests
+test app::regression::audit_extra::audit_12_local_ocr_reports_remove_but_prior_keep_still_wins ... CONFIRMED: local OCR sets remove=true but stale Keep prevents removal
+ok
+test app::regression::audit_extra::audit_13_selection_moves_to_another_region_after_deletion_with_equal_bounds ... CONFIRMED: selection survives on a different equal-bounds region after deletion
+ok
+test audit_probes::audit_01_pending_requested_generic_is_not_an_export_blocker ... CONFIRMED: an unresolved requested removal becomes Pending/remove=false and passes export validation
+ok
+test audit_probes::audit_02_old_split_clones_remove_choice_into_kept_unit ... CONFIRMED: legacy split unit.remove=false changes to true on session normalization
+ok
+test audit_probes::audit_03_manual_area_remove_loses_to_previous_keep ... CONFIRMED: drawing removal reports a match but previous Keep still preserves pixels
+ok
+test audit_probes::audit_04_accepted_png_header_can_be_undecodable ... CONFIRMED: import accepts an undecodable truncated PNG
+ok
+test audit_probes::audit_05_export_reanalyzes_changed_reviewed_source_instead_of_rejecting ... CONFIRMED: a changed, unconfirmed source was re-OCRed and exported successfully: ["changed-reviewed-source: Origem revalidada: confira recortes e decisões manuais após atualizar o OCR.", "changed-reviewed-source: OCR não encontrou texto; revise as áreas manualmente."]
+ok
+test audit_probes::audit_06_failed_final_qa_does_not_stop_zip_publication ... FINAL QA: false ["pixels vermelhos residuais: 706568"]
+CONFIRMED: failing final QA still publishes a successful ZIP
+ok
+test audit_probes::audit_07_informational_pending_and_requested_pending_are_indistinguishable ... CONFIRMED: Pending loses the requested-removal provenance
+ok
+test audit_probes::audit_08_stale_inventory_can_replace_a_different_region_with_identical_bounds ... CONFIRMED: old region_id=0 replaced a different Protect region sharing the same rectangle
+ok
+test audit_probes::audit_09_rotated_inventory_translation_also_inflates_the_source_mask ... CONFIRMED: translation-only edit changes source mask from BoxN { x: 0.2, y: 0.3, w: 0.2, h: 0.04 } to BoxN { x: 0.20862393, y: 0.26708326, w: 0.20347299, h: 0.10945919 } (height +173.6%)
+ok
+test audit_probes::audit_10_global_value_switch_does_not_preserve_explicit_removals ... CONFIRMED: global value switch off leaves explicit Remove active; inspect's values-preserved uses this same switch
+ok
+test audit_probes::audit_11_tiff_multiple_pages_are_silently_reduced_to_one ... CONFIRMED: a two-page TIFF imports only one screen
+ok
+test audit_probes::audit_20_review_quadratic_work_is_visible_in_scaling_probe ... REVIEW SCALING (debug): 250 regions (4.2456ms, 14.3323ms); 1000 regions (71.191ms, 124.0056ms). Both loops scan the page per region.
+ok
+test audit_probes::audit_21_csv_exports_formula_text_without_spreadsheet_neutralization ... CONFIRMED: formula prefix is exported as an ordinary CSV cell; XLSX uses explicit string cells
+ok
+test audit_probes::audit_22_derived_inventory_edits_are_accepted_without_effect ... CONFIRMED: edits to value/unit/policy_action are accepted but ignored (derived columns need documentation)
+ok
+Segmentação local indisponível: Load model from $CHECKOUT\.dev\audit3\models\hmi_canvas_seg.onnx failed:Protobuf parsing failed.. Usando heurísticas.
+test hmi_seg::audit_extra::audit_19_repaired_model_stays_unavailable_after_a_failure_when_off ... CONFIRMED: repaired valid contract/model stays unavailable after prior failure (Off cannot enable UI toggle)
+ok
+test hmi_seg::contract::audit_extra::audit_17_each_availability_check_rereads_and_hashes_the_whole_model ... CONFIRMED: 3 availability validations read/hash 100663296 bytes in 19.5950369s
+ok
+test model::source_revision::audit_extra::audit_15_seventeen_sources_thrash_the_sixteen_entry_digest_cache ... CONFIRMED: repeated scan of 16 sources hashes 0 bytes (8.0409ms); 17 sources hashes 17825792 bytes (3.1641053s)
+ok
+test ocr::engine_cache::audit_extra::audit_16_same_size_and_restored_mtime_keep_old_ocr_engine ... CONFIRMED: changed OCR model content has the same EngineCache key
+ok
+test processing::validation::tests::cleanup_audit_reports_remaining_ink_and_erased_static_frames ... ok
+test worker::audit_extra::audit_14_visible_thumbnails_wait_behind_the_entire_background_batch ... CONFIRMED: visible thumbnail delayed until all 10 queued preparations complete
+ok
+test worker::preparation::audit_extra::audit_18_clearing_ocr_cache_does_not_invalidate_worker_recognition ... CONFIRMED: worker raw recognition survives Clear OCR Cache; recognizer calls=1
+ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 244 filtered out; finished in 72.16s
+
+
+===== cli.stderr.log =====
+Error: O controle de remoção não alterou nenhum pixel

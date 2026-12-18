@@ -1,45 +1,33 @@
-# HMI Migration Tool 4.1.2
+# HMI Migration Tool 4.1.3
 
 [![CI Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml/badge.svg)](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml)
 
-Aplicativo desktop Rust para preparar fundos raster de displays Honeywell Experion PKS e AVEVA PI Vision. A versão **4.1.2** corrige a limpeza de leituras numéricas, indicadores MOS, triângulos de alarme e selos acionados, preserva os contornos das válvulas e centraliza o título do sinótico sem reamostrar suas letras. Veja [correções de qualidade](docs/QUALIDADE_4.1.2.md). A aceitação e a publicação desta branch são registradas em [Estado atual](docs/ESTADO_ATUAL.md).
+Aplicativo desktop Rust para preparar fundos raster de displays industriais para PI Vision. Processamento local, sessões de revisão e inventário de tags. Veja [estado e validação](docs/ESTADO_ATUAL.md) e [correções dos 21 achados](docs/CORRECOES_AUDITORIA_4.1.3.md).
 
-Entradas mantidas: PDF, PNG/JPG/JPEG/BMP/TIF/TIFF e imagens raster incorporadas em DOCX. WebP, GIF, EMF e WMF não integram o escopo. Os documentos e inventários do usuário permanecem locais.
+## Fluxo
 
-## Fluxo 4.1.2
+**Selecionar telas → Delimitar → Revisar e exportar.** Adicionar arquivos abre inicialmente todos os formatos aceitos: PDF, DOCX com mídia raster e PNG/JPG/JPEG/BMP/TIF/TIFF. Um documento ou um lote de imagens por sessão. TIFF multipágina é recusado com orientação para separar os quadros; nenhum quadro é descartado silenciosamente. WebP/GIF/EMF/WMF permanecem fora do escopo.
 
-O fluxo é **Selecionar telas → Delimitar → Revisar → Exportar**. Uma ação principal avança cada etapa; etapas futuras aguardam seus pré-requisitos. Os menus Arquivo, Ajuda e Preferências guardam as ações de sessão, demonstração, idioma e tema. A comparação mantém zoom sincronizado, arraste, divisória e tela ampliada junto às imagens.
+Confirmar recortes inicia automaticamente a preparação do lote com foco primeiro. Comparações prontas ficam disponíveis enquanto o restante é processado. O progresso distingue **Reconhecendo texto (OCR)**, **Reutilizando OCR** e **Preparando comparação**. Voltar, retomar e editar decisões reaproveitam análises compatíveis; mudar a origem, o reconhecimento ou o recorte invalida as dependências correspondentes. Cancelar preserva resultados concluídos.
 
-A revisão analisa automaticamente o que estiver pendente e verifica o lote antes da exportação. Voltar preserva decisões e recortes válidos. Desfazer/refazer e a retomada de sessões revalidam o avanço. Veja a [matriz de implementação e evidências](docs/FLUXO_E_FIDELIDADE_4.1.2.md).
+Em Revisar, a lista de pendências destaca a região e oferece decisões explícitas. Proteger e Manter têm prioridade. O comando **Exportar ZIP** acompanha a fila, valida a revisão e abre o destino. Origem ou política modificada, remoção solicitada não confirmada e falha de QA impedem publicar a revisão GUI. Não existe quarta tela de exportação.
 
-![Revisão com tema claro](assets/help/step3_review.png)
+## Saída e fidelidade
 
-## Processamento e saída
+Um ZIP contém **PNG sem perdas + JPG de qualidade 100 por tela**, na pasta `displays/`, e **Tags.xlsx** consolidado na raiz. Os dois formatos são codificados diretamente da mesma imagem RGB final. PNG preserva exatamente os pixels; JPG continua sendo compressão com perdas. Não há limite artificial de 2 MB.
 
-O ZIP exportado contém somente imagens **PNG sem perdas (padrão)** ou **JPG**. O perfil de saída do aplicativo é fixo em **3072 × 1806 px**. JPG é a única alternativa, com qualidade fixa de **95**. A proporção da origem é preservada por letterbox; não há limite artificial de 2 MB para JPG.
+O perfil fixo é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham geometria. O título permanece centralizado; faixas superiores comprovadamente vazias são aproveitadas sem esticar símbolos. Leituras confirmadas são retiradas preservando unidade, limites, contornos e regiões protegidas. PSD vermelho acionado e células de estado de bombas são neutralizados sem apagar letras. Indicadores de nível ficam vazios, preservando paredes e graduações. ESD/HIPPS mantêm sua identificação; escolhas manuais prevalecem.
 
-Prévia, exportação, inventários e QA compartilham a geometria de recorte, remoção de barras, rotação e enquadramento final. O título é preservado e centralizado na faixa do sinótico. Os identificadores PSD/HIPPS/ESD e os limites L/LL/H/HH são preservados por padrão. Novas sessões preservam a aparência original e as cores dos selos. Efeitos legados de neutralização, paleta, placeholders e acabamento continuam identificados nas sessões antigas; Restaurar ajustes os substitui explicitamente pelos padrões atuais, com desfazer. A limpeza numérica exige confirmação e respeita as áreas preservadas manualmente.
+`Tags.xlsx` contém ocorrências de tags, valor original e unidade quando a associação é inequívoca, coordenadas normalizadas e em pixels e os nomes das duas imagens. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 
-O OCR usa **PaddleOCR PP-OCRv6 Tiny + Small multilíngue**, em tiles nativos sobrepostos, confirmação rec-only em lote e aproveitamento de texto vetorial PDF. O cache usa SHA-256 e pode ser limpo ou limitado à RAM. DirectML é opcional, com runtime separado e fallback CPU; a medição de desempenho disponível foi feita em CPU. Veja [Refatoração 4.0](docs/REFATORACAO_4.0.md).
-
-**Confirmar recortes** inicia a preparação automática do lote com prioridade para a tela em foco. Comparações prontas ficam disponíveis durante o processamento das demais. OCR e mapas ONNX compatíveis são reaproveitados na revisão e exportação; cancelamento preserva resultados válidos. Veja [preparação automática](docs/PREPARACAO_AUTOMATICA_4.1.2.md).
-
-No benchmark histórico da **4.0**, em três rodadas locais, a mediana de OCR caiu de 41,7 s para 8,2 s (**80,3%**), mantendo 43 tags e os 21 valores confirmados da referência. O fixture PT-BR teve 13/13 itens reconhecidos. O [relatório de validação](docs/VALIDACAO_4.0.md) descreve método, testes e limites.
-
-Na etapa 3, os inventários CSV UTF-8, XLSX e JSON são exportados/importados separadamente do ZIP. Sessões guardam referências às origens e decisões de revisão; não incorporam os documentos. Os [templates](templates/README.md) descrevem os formatos.
-
-## Modelo opcional de segmentação
-
-Nenhum modelo treinado em documentos de cliente é distribuído. O fluxo OCR/heurístico funciona sem segmentação. Um modelo local autorizado usa `hmi_canvas_seg.onnx` e `hmi_canvas_seg.json`, com SHA-256, licença e mapa de classes declarativo. A ação das classes estáticas é `preserve_static`; a redistribuição é desligada por padrão.
-
-O fixture ONNX em `tests/fixtures/` é sintético, não treinado, e serve apenas para validar o contrato de inferência. Não é um modelo de segmentação para uso em produção.
+O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e confirmação local. ONNX Runtime e seus modelos públicos são dependências do **OCR**. A integração opcional de segmentação foi retirada integralmente: não há preferência, instalador, contrato ou aviso de modelo de segmentação ausente. DirectML continua opcional para OCR, com fallback CPU.
 
 ## Portátil no Windows — uso interno
 
 Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
 
 ```powershell
-Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.2_Windows_x64_Portatil.zip'
+Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.3_Windows_x64_Portatil.zip'
 ```
 
 Extraia todo o pacote, execute **`Desbloquear.cmd`** por duplo clique e depois abra `HMI_Migration_Tool.exe`. O script remove a marca de download dos arquivos da própria pasta e subpastas, informa falhas e retorna código diferente de zero se algum arquivo não puder ser processado. Se o Actions entregar um ZIP externo contendo o `Portatil.zip`, desbloqueie cada ZIP antes da respectiva extração.
@@ -50,25 +38,15 @@ Também é possível obter o artefato por [`gh run download`](https://cli.github
 
 O CI também gera MSI e Setup EXE por usuário, com verificação do payload e testes de instalação/desinstalação. Consulte [Instaladores Windows](docs/INSTALADORES_WINDOWS.md) e [Correções da auditoria](docs/CORRECOES_AUDITORIA_4.1.1.md).
 
-## Desenvolvimento
 
-Use Windows 10/11 x64, Rust 1.99.1 e Python 3.11+. Provisione assets com `python tools/fetch_assets.py`, valide com `tools/build.ps1` e gere a distribuição com `python tools/package.py`. Regenerar imagens sintéticas exige Pillow. O pacote portátil inclui runtimes, modelos públicos, licenças e relatório de autoteste, funcionando sem download durante o uso.
+## Desenvolvimento e documentação
 
-Os checks incluem fmt, Clippy sem avisos, testes Rust/Python, contrato ONNX sintético, cargo-audit, cargo-deny, integridade dos assets e aceitação do executável portátil. O autoteste `HMI_Migration_Tool.exe --self-test <nova-pasta>` valida OCR real, exportação, pixels, selos, ausência de halos e coordenadas finais sem abrir a interface.
-
-O CI verifica neutralidade da árvore versionada e do pacote. A neutralidade da árvore atual não remove arquivos de commits, tags ou artefatos históricos.
-
-## Documentação
+Windows 10/11 x64, Rust 1.99.1 e Python 3.11+. `python tools/fetch_assets.py` provisiona os assets; `tools/build.ps1` valida; `python tools/package.py` compila e empacota. O CI mantém fmt, Clippy, testes Rust/Python, aceitação OCR real, audit, deny, neutralidade, portátil e instalação/desinstalação MSI/Setup. Não foram adicionadas dependências Rust/Python.
 
 - [Guia de uso](docs/GUIA_DE_USO.md)
-- [Manual rápido](LEIA-ME.md)
-- [Estado atual](docs/ESTADO_ATUAL.md)
-- [Qualidade 4.1.2](docs/QUALIDADE_4.1.2.md)
-- [Validação 4.1](docs/VALIDACAO_4.1.md)
-- [Validação histórica 4.0](docs/VALIDACAO_4.0.md)
-- [Segmentação opcional](docs/SEGMENTACAO_ONNX.md)
+- [Manual do portátil](LEIA-ME.md)
+- [Estado atual e limites](docs/ESTADO_ATUAL.md)
+- [Correções A01–A21](docs/CORRECOES_AUDITORIA_4.1.3.md)
 - [Histórico](CHANGELOG.md)
 
-## Licenças
-
-Código do app: MIT. Pesos e runtimes públicos mantêm suas licenças e atribuições. Os textos de terceiros são preservados no pacote.
+Código MIT. Pesos e runtimes públicos mantêm suas próprias licenças e atribuições. Documentos, capturas e pesos de cliente não integram o repositório.

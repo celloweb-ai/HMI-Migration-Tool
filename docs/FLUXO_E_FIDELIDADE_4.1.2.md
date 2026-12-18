@@ -1,3 +1,5 @@
+> Registro histórico da 4.1.2. O fluxo atual de três etapas, a saída conjunta e a retirada da segmentação estão no [estado 4.1.3](ESTADO_ATUAL.md). Critérios substituídos não descrevem a versão atual.
+
 # Fluxo e fidelidade — HMI Migration Tool 4.1.2
 
 Esta rodada implementa os 19 itens do prompt consolidado e incorpora a avaliação funcional posterior. A decisão de produto posterior prevalece sobre as instruções antigas de controles/presets em G02, G04, G05, G07, G08 e U03. As proteções e correções de fidelidade continuam necessárias.
