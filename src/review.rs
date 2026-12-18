@@ -8,6 +8,15 @@ use std::collections::HashMap;
 #[path = "review/regression.rs"]
 mod regression;
 
+pub fn optional_indicator(region: &Region) -> bool {
+    (region.kind == Kind::Alarm && crate::safety::semantic_kind(&region.text) == Some(Kind::Alarm))
+        || (region.kind == Kind::Status
+            && matches!(
+                region.text.trim().to_ascii_uppercase().as_str(),
+                "M" | "M*" | "MOS" | "ASUO" | "MSUO"
+            ))
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ReadoutLink {
     pub value: BoxN,
@@ -213,7 +222,10 @@ impl<'a> Policy<'a> {
     }
     pub fn prospective_conflict(&self, index: usize) -> Option<&'static str> {
         let r = self.page.regions.get(index)?;
-        if !matches!(r.kind, Kind::Value | Kind::Unit | Kind::Status) {
+        if !matches!(
+            r.kind,
+            Kind::Value | Kind::Unit | Kind::Status | Kind::Alarm
+        ) {
             return None;
         }
         let target = if r.kind == Kind::Value {
@@ -258,7 +270,9 @@ impl<'a> Policy<'a> {
         let r = self.page.regions.get(index)?;
         let explicit = r.removal_requested || r.review_choice == Some(ReviewChoice::Remove);
         if (r.kind == Kind::Value && !settings.remove_values && !explicit)
-            || (r.kind == Kind::Status && !settings.remove_dynamic_status && !explicit)
+            || (matches!(r.kind, Kind::Status | Kind::Alarm)
+                && !settings.remove_dynamic_status
+                && !explicit)
         {
             return None;
         }

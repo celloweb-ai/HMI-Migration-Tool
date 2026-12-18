@@ -12,6 +12,7 @@ pub(super) struct Audit {
     pending_positions: usize,
     labels: usize,
     limited: bool,
+    alarm_icons: Vec<valve_alarms::Icon>,
 }
 #[derive(Default)]
 pub(super) struct Report {
@@ -25,6 +26,9 @@ pub(super) struct Report {
 }
 
 impl Audit {
+    pub(super) fn track_alarm_icons(&mut self, icons: &[valve_alarms::Icon]) {
+        self.alarm_icons = icons.to_vec();
+    }
     pub fn capture(img: &RgbImage, page: &Page, s: &Settings, title_height: u32) -> Self {
         let (w, h) = img.dimensions();
         let tone = crate::cv::Tone::new(img);
@@ -69,7 +73,8 @@ impl Audit {
             }
             let numeric =
                 r.kind == Kind::Value && r.authorized_for_removal() && value_removal_enabled(r, s);
-            let status = r.kind == Kind::Status && region_is_removable(r, page, s);
+            let status =
+                matches!(r.kind, Kind::Status | Kind::Alarm) && region_is_removable(r, page, s);
             if !numeric && !status {
                 continue;
             }
@@ -247,6 +252,11 @@ impl Audit {
             limited: self.limited,
             ..Report::default()
         };
+        result.remaining_status += self
+            .alarm_icons
+            .iter()
+            .filter(|icon| icon.remains(img))
+            .count();
         result.damaged_edges = self
             .edges
             .iter()

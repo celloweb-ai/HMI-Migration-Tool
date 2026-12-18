@@ -2,6 +2,7 @@ use crate::model::{BoxN, Kind, Page, Settings};
 mod appearance;
 mod area;
 mod filters;
+mod fringes;
 pub(crate) use area::apply_area_filter;
 mod faceplate;
 use faceplate::clean_status_badge_box;
@@ -9,12 +10,15 @@ mod geometry;
 mod placeholders;
 mod positions;
 mod pump_states;
+pub(crate) use pump_states::normalize_mode_labels;
 mod pumps;
 #[cfg(test)]
 mod regression;
 mod selectors;
 mod title;
 mod validation;
+mod valve_alarms;
+mod valve_fills;
 #[cfg(test)]
 use filters::{apply_background_snap, apply_dark_boost, apply_grayscale_guard};
 #[cfg(test)]
@@ -959,6 +963,12 @@ pub(crate) fn clean_with_geometry(
 
     let safety_snapshots = crate::safety::capture(&img, page);
     let mut cleanup_audit = validation::Audit::capture(&img, page, settings, title_height);
+    let valve_alarms = if settings.remove_dynamic_status {
+        valve_alarms::detect(&img, page)
+    } else {
+        Vec::new()
+    };
+    cleanup_audit.track_alarm_icons(&valve_alarms);
     if settings.trim_system_chrome {
         crate::experion_theme::clean_popup_chrome(&mut img, page);
     }
@@ -966,6 +976,9 @@ pub(crate) fn clean_with_geometry(
     // Inspect complete alarm icons before number/pill cleanup can erase their
     // colored seeds and leave the black outline without a detectable center.
     if settings.remove_dynamic_status {
+        for alarm in &valve_alarms {
+            alarm.erase(&mut img);
+        }
         crate::experion_theme::remove_warning_triangles(&mut img, page);
     }
 
@@ -1077,6 +1090,9 @@ pub(crate) fn clean_with_geometry(
             );
             continue;
         }
+        let fringes = ((region.kind == Kind::Value && region.authorized_for_removal())
+            || crate::review::optional_indicator(region))
+        .then(|| fringes::capture(&img, target, &hard_protected_boxes, &soft_unit_boxes));
         if region.kind == Kind::Status {
             clean_status_badge_box(
                 &mut img,
@@ -1093,6 +1109,9 @@ pub(crate) fn clean_with_geometry(
             &soft_unit_boxes,
             &line_text_boxes,
         );
+        if let Some(fringes) = fringes {
+            fringes.finish(&mut img);
+        }
         if value_removal_enabled(region, settings)
             && settings.remove_dynamic_status
             && region.kind == Kind::Value
@@ -1118,6 +1137,7 @@ pub(crate) fn clean_with_geometry(
         pump_states::neutralize(&mut img, page);
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
         pumps::neutralize(&mut img, page, &hard_protected_boxes, position_canvas);
+        valve_fills::neutralize(&mut img, page);
     }
 
     emit_trace(&mut trace, "dynamic-status", &img);

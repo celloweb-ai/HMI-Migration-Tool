@@ -993,6 +993,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
             }
             let mut p_vis = vec![false; sw_p * sh_p];
             let mut pq: VecDeque<(usize, usize)> = VecDeque::new();
+            let mut bottom_pointer_span = None;
             for py in 0..sh_p {
                 for px in 0..sw_p {
                     let pi = py * sw_p + px;
@@ -1052,14 +1053,33 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                     }
                     let pw_c = pmaxx - pminx + 1;
                     let ph_c = pmaxy - pminy + 1;
-                    if (scale.pixels(5.)..=scale.pixels(26.)).contains(&ph_c)
+                    // At zero level the pointer is flattened against the bottom
+                    // cap. It is wider and shorter than a mid-scale triangle.
+                    let bottom_pointer = (pointer_y0 + pmaxy).abs_diff(gy1) <= scale.pixels(6.)
+                        && pw_c * 2 >= ph_c * 3;
+                    // Some zero pointers have a detached, short underline below
+                    // the cap. Its shape alone is not proof: require a pointer
+                    // already removed immediately above it in the same column.
+                    let bottom_fringe = bottom_pointer_span.is_some_and(|(left, right)| {
+                        pointer_y0 + pminy > gy1
+                            && pointer_y0 + pmaxy <= gy1 + scale.pixels(3.)
+                            && ph_c <= scale.pixels(2.)
+                            && pminx + scale.pixels(1.) >= left
+                            && pmaxx <= right + scale.pixels(1.)
+                    });
+                    let min_height = scale.pixels(if bottom_pointer { 2. } else { 5. });
+                    let min_area = scale.area(if bottom_pointer { 6. } else { 20. });
+                    if ((min_height..=scale.pixels(26.)).contains(&ph_c) || bottom_fringe)
                         && (scale.pixels(4.)..=scale.pixels(20.)).contains(&pw_c)
-                        && cpts.len() >= scale.area(20.)
+                        && (cpts.len() >= min_area || bottom_fringe)
                         && pminx > 0
                         && pmaxx + scale.pixels(2.) >= sw_p
                         && cpts.len() * 100 >= pw_c * ph_c * 30
                         && pw_c * 100 >= ph_c * 60
                     {
+                        if bottom_pointer && !bottom_fringe {
+                            bottom_pointer_span = Some((pminx, pmaxx));
+                        }
                         for &(cx, cy) in &cpts {
                             for dy in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
                                 for dx in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
@@ -1685,6 +1705,142 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_level_pointer_and_detached_underline_at_native_scale_leave_no_ghost() {
+        let mut image = RgbImage::from_pixel(900, 720, Rgb([210; 3]));
+        for y in 210..=540 {
+            image.put_pixel(360, y, Rgb([0; 3]));
+            image.put_pixel(390, y, Rgb([0; 3]));
+        }
+        for x in 345..=390 {
+            image.put_pixel(x, 210, Rgb([0; 3]));
+        }
+        for x in 360..=390 {
+            image.put_pixel(x, 540, Rgb([0; 3]));
+        }
+        for y in [270, 330, 390, 450, 510] {
+            for x in 345..360 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        // A nearby detached static signal does not belong to the pointer.
+        for x in 300..321 {
+            image.put_pixel(x, 545, Rgb([0; 3]));
+        }
+        let original = image.clone();
+        for y in 527..=540 {
+            let width = (6 + (y - 527) / 4 * 7).min(26);
+            for x in 334..334 + width {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for y in 544..547 {
+            for x in 344..360 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        image.put_pixel(333, 530, Rgb([160; 3]));
+        let mut page = Page::new(0, "gauge".into(), Source::Image("unused.png".into()));
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "MBD-1001".into(),
+            rect: BoxN {
+                x: 0.6,
+                y: 0.1,
+                w: 0.2,
+                h: 42. / 720.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        clean_vessel_level_gauges(&mut image, &page);
+        assert!(
+            image == original,
+            "Pointer cleanup changed the static gauge or left dynamic ink"
+        );
+    }
+    #[test]
+    fn flattened_zero_level_pointer_is_removed_without_erasing_rails_ticks_or_vessel_wall() {
+        let mut image = RgbImage::from_pixel(300, 240, Rgb([210; 3]));
+        for x in 10..290 {
+            for y in [50, 200] {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for y in 70..181 {
+            for x in 121..130 {
+                image.put_pixel(x, y, Rgb([220; 3]));
+            }
+            image.put_pixel(120, y, Rgb([20; 3]));
+            image.put_pixel(130, y, Rgb([20; 3]));
+        }
+        for x in 115..=130 {
+            image.put_pixel(x, 70, Rgb([20; 3]));
+        }
+        for x in 120..=130 {
+            image.put_pixel(x, 180, Rgb([20; 3]));
+        }
+        for y in [90, 110, 130, 150, 170] {
+            for x in 115..120 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        let static_image = image.clone();
+        for y in 175..179 {
+            for x in 110..120 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        image.put_pixel(109, 176, Rgb([160; 3]));
+        let mut page = Page::new(
+            0,
+            "gauge".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "MBD-1001".into(),
+            rect: BoxN {
+                x: 0.6,
+                y: 0.1,
+                w: 0.2,
+                h: 14. / 240.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        clean_vessel_level_gauges(&mut image, &page);
+        for y in 175..179 {
+            for x in 109..120 {
+                assert_eq!(image.get_pixel(x, y).0, [210; 3]);
+            }
+        }
+        for y in 0..240 {
+            for x in 0..300 {
+                if static_image.get_pixel(x, y).0 == [20; 3] {
+                    assert_eq!(
+                        image.get_pixel(x, y),
+                        static_image.get_pixel(x, y),
+                        "static ink {x},{y}"
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn wide_show_and_ctrl_frames_follow_only_the_selected_rules_and_keep_neighbors() {
         let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));
