@@ -14,7 +14,7 @@ Cancelar mantém telas prontas e resultados válidos já produzidos. Retomar ou 
 
 - A geração da sessão, a tela e o ticket descartam respostas atrasadas. Origem/versionamento forte, recorte, inclinação manual e versão do reconhecimento delimitam o OCR reutilizável.
 - A preparação também identifica tratamento de barras, preferência ONNX e versão do modelo/contrato. O cache do mapa verifica os pixels reais preparados e o modelo. Editar uma decisão ou filtro posterior reutiliza análises ainda válidas.
-- Decisões manuais são reaplicadas ao reconhecimento aceito; uma resposta antiga não substitui a revisão atual. Confirmar um recorte alterado agenda apenas as dependências daquela tela.
+- O cache mantém o reconhecimento bruto, antes de escolhas manuais e inclinação manual. Cada tela reaplica suas próprias decisões, incluindo edições feitas enquanto o worker trabalhava e regiões genéricas resolvidas para um número. Preservar uma leitura numa tela não elimina essa leitura do OCR reutilizado por outra. Uma resposta antiga não substitui a revisão atual. Confirmar um recorte alterado agenda apenas as dependências daquela tela.
 - O snapshot de validação/exportação inclui versão da origem, decisões, ajustes e identidade do modelo/contrato. Uma mudança exige nova revisão antes da exportação.
 - O cache existente mantém até seis mapas e 256 MiB. O worker mantém uma origem decodificada e devolve as imagens da preparação somente para a tela em foco; as demais devolvem metadados e QA.
 - Cancelamento é cooperativo: uma chamada nativa em curso pode precisar terminar. A prévia de uma tela pausada não reinicia OCR por um caminho paralelo.
@@ -49,7 +49,7 @@ python -m unittest discover -s tools
 python tools/accept_preparation.py
 ```
 
-As regressões usam contadores e verificam foco primeiro, ausência de duplicações, retorno entre etapas, alteração isolada de recorte, cancelamento, repetição de falhas, retomada de sessão e rejeição de mensagens antigas. O ensaio nativo isolado usa OCR real e o modelo ONNX sintético existente, confirma reaproveitamento e compara o PNG do ZIP com a prévia pixel a pixel. Também verifica OCR com ONNX desligado ou contrato inválido e invalidação da revisão quando muda o contrato.
+As regressões usam contadores e verificam foco primeiro, ausência de duplicações, retorno entre etapas, alteração isolada de recorte, cancelamento, repetição de falhas, retomada de sessão e rejeição de mensagens antigas. Casos adicionais verificam isolamento de decisões/inclinação no cache e a aplicação da decisão mais recente sobre uma região reconhecida durante o processamento. O ensaio nativo isolado usa OCR real e o modelo ONNX sintético existente, confirma reaproveitamento e compara o PNG do ZIP com a prévia pixel a pixel. Também verifica OCR com ONNX desligado ou contrato inválido e invalidação da revisão quando muda o contrato.
 
 O runner copia o binário de testes e o fixture neutro para uma pasta isolada em `evidence/`. Não instala nem substitui um modelo de cliente. O CI executa esse ensaio depois da aceitação do contrato sintético existente, mantendo os demais gates, permissões, SHAs das actions e Rust 1.99.1.
 

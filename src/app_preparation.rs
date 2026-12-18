@@ -186,14 +186,9 @@ impl App {
             Ok(prepared) => {
                 let current = &mut self.pages[id];
                 if current.needs_ocr() && prepared.page.analyzed {
-                    let automatic = prepared
-                        .page
-                        .regions
-                        .iter()
-                        .filter(|r| !r.manual)
-                        .cloned()
-                        .collect();
-                    if let Some(version) = prepared.page.analysis_source_version {
+                    if let (Some(automatic), Some(version)) =
+                        (prepared.ocr_regions, prepared.page.analysis_source_version)
+                    {
                         current.apply_ocr_result(automatic, prepared.page.angle, version);
                         current.warnings = prepared.page.warnings.clone();
                     }
@@ -208,7 +203,7 @@ impl App {
                 if prepared.cancelled && prepared.qa.is_none() {
                     entry.stage = Stage::Waiting;
                     entry.message = prepared.effective;
-                } else if prepared.configuration == configuration {
+                } else if prepared.configuration == configuration && !self.pages[id].needs_ocr() {
                     entry.stage = Stage::Ready;
                     entry.configuration = configuration;
                     entry.qa = prepared.qa.clone();
@@ -400,8 +395,16 @@ mod tests {
             .collect()
     }
     fn complete(app: &mut App, ctx: &egui::Context, mut job: worker::PreparationJob) {
+        complete_with_ocr(app, ctx, &mut job, Vec::new());
+    }
+    fn complete_with_ocr(
+        app: &mut App,
+        ctx: &egui::Context,
+        job: &mut worker::PreparationJob,
+        regions: Vec<Region>,
+    ) {
         let version = job.page.source.version().unwrap();
-        job.page.apply_ocr_result(Vec::new(), 0., version);
+        job.page.apply_ocr_result(regions.clone(), 0., version);
         let qa = crate::experion_theme::run_qa_gate(
             &image::RgbImage::from_pixel(1, 1, image::Rgb([192; 3])),
             (1, 1),
@@ -412,7 +415,8 @@ mod tests {
                 std::slice::from_ref(job.page.as_ref()),
                 &job.settings,
             ),
-            page: job.page,
+            page: job.page.clone(),
+            ocr_regions: Some(regions),
             qa: Some(qa),
             effective: "OCR concluído · modelo indisponível · heurísticas ativas".into(),
             images: None,
@@ -422,7 +426,7 @@ mod tests {
             ctx,
             job.ticket,
             result.page.id,
-            job.input,
+            job.input.clone(),
             Ok(Box::new(result)),
         );
     }
@@ -618,6 +622,52 @@ mod tests {
         complete(&mut app, &ctx, resumed.into_iter().next().unwrap());
         assert!(app.preparation_ready(0));
         std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(source.path()).unwrap();
+    }
+    #[test]
+    fn a_generic_region_receives_the_recognized_number_and_the_latest_manual_choice() {
+        let ctx = egui::Context::default();
+        let (mut app, _out, work) = app(&ctx);
+        let source = source("automatic-manual-choice");
+        let mut page = Page::new(0, "manual".into(), source.clone());
+        page.selected = true;
+        let region = Region {
+            kind: Kind::Value,
+            text: String::new(),
+            rect: BoxN::default(),
+            manual: true,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: None,
+            independently_confirmed: false,
+            review_choice: None,
+        };
+        page.regions.push(region.clone());
+        app.pages = vec![page];
+        app.set_focus(0);
+        app.advance_workflow();
+        app.advance_workflow();
+        let mut pending = jobs(&work);
+        assert_eq!(pending.len(), 1);
+        app.pages[0].regions[0].choose(crate::model::ReviewChoice::Keep);
+        let mut recognized = region;
+        recognized.text = "12.5".into();
+        recognized.manual = false;
+        recognized.numeric_only = true;
+        recognized.number_bbox = Some(recognized.rect);
+        recognized.independently_confirmed = true;
+        recognized.confidence = Some(1.);
+        complete_with_ocr(&mut app, &ctx, &mut pending[0], vec![recognized]);
+        assert!(app.pages[0].analyzed);
+        assert_eq!(app.pages[0].regions.len(), 1);
+        assert_eq!(app.pages[0].regions[0].text, "12.5");
+        assert_eq!(
+            app.pages[0].regions[0].review_choice,
+            Some(crate::model::ReviewChoice::Keep)
+        );
+        assert!(!app.pages[0].regions[0].remove);
+        assert!(app.preparation.dirty);
         std::fs::remove_file(source.path()).unwrap();
     }
 }

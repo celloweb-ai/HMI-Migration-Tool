@@ -18,7 +18,7 @@ Versão dos fontes: **4.1.2**, pipeline interno **14**. A rodada reúne as [corr
 
 ## Verificação e publicação
 
-A suíte local passou com **231 testes unitários e um teste de CLI**, fmt, Clippy sem avisos, neutralidade e **18 testes Python**. A aceitação adicional de preparação automática usou OCR real e ONNX sintético: uma análise e uma inferência reaproveitadas em preparação, mudança de decisão e exportação, com PNG idêntico à prévia. Também passaram ONNX desligado, contrato inválido e invalidação da revisão por mudança do contrato. Audit e deny locais passaram com avisos de manutenção/licenças, usando a base de advisories já disponível; o CI consulta sua base no runner.
+A suíte local passou com **233 testes unitários e um teste de CLI**, fmt, Clippy sem avisos, neutralidade e **18 testes Python**. A aceitação adicional de preparação automática usou OCR real e ONNX sintético: uma análise e uma inferência reaproveitadas em preparação, mudança de decisão e exportação, com PNG idêntico à prévia. Também passaram ONNX desligado, contrato inválido e invalidação da revisão por mudança do contrato. Audit e deny locais passaram com avisos de manutenção/licenças, usando a base de advisories já disponível; o CI consulta sua base no runner.
 
 Os diagnósticos opcionais da rodada inicial usaram duas páginas de um documento local, sem incorporar PDFs, capturas ou pesos de cliente no Git. Veja [Qualidade 4.1.2](QUALIDADE_4.1.2.md) para método e limites. Os testes comuns foram compilados com `cargo test --workspace --locked --no-run` e executados em cópias dos binários para evitar bloqueios do linker no Windows; o CI executa o comando completo.
 

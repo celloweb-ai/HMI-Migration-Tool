@@ -10,6 +10,7 @@ pub struct PreparationJob {
 }
 pub struct PreparedPage {
     pub page: Box<Page>,
+    pub ocr_regions: Option<Vec<crate::model::Region>>,
     pub configuration: String,
     pub qa: Option<crate::experion_theme::QaGateReport>,
     pub effective: String,
@@ -47,23 +48,26 @@ fn ensure_ocr_with(
     }
     ocr::check_cancel(cancel)?;
     let key = analysis_key(page)?;
-    if let Some((_, cached)) = cache.as_ref().filter(|(old, _)| *old == key) {
-        let automatic = cached
-            .regions
-            .iter()
-            .filter(|r| !r.manual)
-            .cloned()
-            .collect();
-        page.apply_ocr_result(
-            automatic,
-            cached.angle,
-            cached
-                .analysis_source_version
-                .ok_or_else(|| anyhow::anyhow!("OCR sem versão da origem"))?,
-        );
-    } else {
-        recognize(page, cancel)?;
-        *cache = Some((key, page.clone()));
+    if cache.as_ref().is_none_or(|(old, _)| *old != key) {
+        // Cache recognition before applying any screen's keep/remove decisions or
+        // manual angle. Otherwise one screen can hide a reading in another.
+        let mut recognized = Page::new(page.id, page.label.clone(), page.source.clone());
+        recognized.crop = page.crop;
+        recognize(&mut recognized, cancel)?;
+        *cache = Some((key, recognized));
+    }
+    let recognized = &cache.as_ref().unwrap().1;
+    page.apply_ocr_result(
+        recognized.regions.clone(),
+        recognized.angle,
+        recognized
+            .analysis_source_version
+            .ok_or_else(|| anyhow::anyhow!("OCR sem versão da origem"))?,
+    );
+    for warning in &recognized.warnings {
+        if !page.warnings.contains(warning) {
+            page.warnings.push(warning.clone());
+        }
     }
     Ok(())
 }
@@ -77,10 +81,15 @@ pub(crate) fn prepare(
         preparation_key(&job.page, &job.settings)? == job.input,
         "A entrada de preparação mudou"
     );
+    let needs_ocr = job.page.needs_ocr();
     ensure_ocr(&mut job.page, analysis, &job.cancel)?;
+    // Return the raw recognition too: decisions may have changed in the UI while
+    // the worker was running, including a generic region resolved to a number.
+    let ocr_regions = needs_ocr.then(|| analysis.as_ref().unwrap().1.regions.clone());
     if job.cancel.load(Ordering::Relaxed) {
         return Ok(PreparedPage {
             page: job.page,
+            ocr_regions,
             configuration: String::new(),
             qa: None,
             effective: "Preparação cancelada".into(),
@@ -114,6 +123,7 @@ pub(crate) fn prepare(
         ),
         qa: images.qa_gate.clone(),
         page: job.page,
+        ocr_regions,
         effective,
         images: job.focused.then(|| Box::new(images)),
         cancelled: false,
@@ -123,6 +133,63 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_recognition_keeps_every_reading_and_reapplies_only_the_current_screens_decisions() {
+        use crate::model::{Kind, Region, ReviewChoice};
+        let path =
+            std::env::temp_dir().join(format!("prep-manual-cache-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(32, 32, image::Rgb([192; 3]))
+            .save(&path)
+            .unwrap();
+        let source = Source::Image(path.clone());
+        let version = source.version().unwrap();
+        let region = Region {
+            kind: Kind::Value,
+            text: "12.5".into(),
+            rect: BoxN::default(),
+            manual: false,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(BoxN::default()),
+            confidence: Some(1.),
+            independently_confirmed: true,
+            review_choice: None,
+        };
+        let mut first = Page::new(0, "first".into(), source.clone());
+        let mut keep = region.clone();
+        keep.choose(ReviewChoice::Keep);
+        first.regions.push(keep);
+        first.manual_angle = true;
+        first.angle = 2.;
+        let mut calls = 0;
+        let mut recognize = |page: &mut Page, _: &AtomicBool| {
+            calls += 1;
+            assert!(page.regions.is_empty());
+            assert!(!page.manual_angle);
+            page.apply_ocr_result(vec![region.clone()], -0.8, version);
+            page.warnings.push("Recognition diagnostic".into());
+            Ok(())
+        };
+        let mut cache = None;
+        let cancel = AtomicBool::new(false);
+        ensure_ocr_with(&mut first, &mut cache, &cancel, &mut recognize).unwrap();
+        assert_eq!(first.regions.len(), 1);
+        assert_eq!(first.regions[0].review_choice, Some(ReviewChoice::Keep));
+        assert_eq!(first.angle, 2.);
+        let mut second = Page::new(1, "second".into(), source);
+        ensure_ocr_with(&mut second, &mut cache, &cancel, &mut recognize).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(second.regions.len(), 1);
+        assert!(second.regions[0].remove);
+        assert!(!second.regions[0].manual);
+        assert_eq!(second.regions[0].review_choice, None);
+        assert_eq!(second.angle, -0.8);
+        assert!(second
+            .warnings
+            .iter()
+            .any(|w| w == "Recognition diagnostic"));
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn recognition_is_reused_after_policy_edits_and_repeated_requests_but_not_after_crop_change() {
         let path =
