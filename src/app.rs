@@ -3271,7 +3271,9 @@ impl eframe::App for App {
             self.thumb_zoom_modal(ctx);
             self.expanded_image(ctx);
         }
-        self.capture_ui_smoke(ctx);
+        if self.diagnostics.smoke.is_some() {
+            self.capture_ui_smoke(ctx);
+        }
         if ctx.input(|i| i.pointer.any_released()) {
             self.undo_coalescing.reset();
         }
