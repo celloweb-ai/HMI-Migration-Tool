@@ -7,6 +7,59 @@ struct Surface {
     color: [u8; 3],
 }
 
+fn triangle_surface(surface: &Surface, glyph: usize, points_right: bool) -> bool {
+    let (a, b, c, d) = surface.bounds;
+    let (width, height) = (c - a + 1, d - b + 1);
+    if width * 3 < glyph
+        || height * 3 < glyph
+        || width > glyph * 2
+        || height > glyph * 2
+        || surface.points.len() * 100 < width * height * 25
+        || surface.points.len() * 100 > width * height * 80
+    {
+        return false;
+    }
+    let mut rows = vec![(usize::MAX, 0usize); height];
+    for &(x, y) in &surface.points {
+        rows[y - b].0 = rows[y - b].0.min(x);
+        rows[y - b].1 = rows[y - b].1.max(x);
+    }
+    let occupied: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (left, _))| *left != usize::MAX)
+        .collect();
+    // Bow-tie triangles have a straight vertical base facing away from their
+    // common tip. A disc has similar area and symmetry, but no such base.
+    let base_rows = occupied
+        .iter()
+        .filter(|(_, (left, right))| {
+            if points_right {
+                *left <= a + 1
+            } else {
+                *right + 1 >= c
+            }
+        })
+        .count();
+    if base_rows * 100 < occupied.len() * 70 {
+        return false;
+    }
+    let edge = (height / 5).max(1);
+    let mut middle = (0usize, 0usize);
+    let mut ends = (0usize, 0usize);
+    for &(row, &(left, right)) in &occupied {
+        let count = right - left + 1;
+        if row >= height / 3 && row < height - height / 3 {
+            middle.0 += count;
+            middle.1 += 1;
+        } else if row < edge || row + edge >= height {
+            ends.0 += count;
+            ends.1 += 1;
+        }
+    }
+    middle.1 > 0 && ends.1 > 0 && middle.0 * ends.1 * 10 >= ends.0 * middle.1 * 14
+}
+
 pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
     let (w, h) = img.dimensions();
     let source = img.clone();
@@ -79,18 +132,8 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
             }
         }
         let g = glyph as usize;
-        let triangle = |s: &Surface| {
-            let (a, b, c, d) = s.bounds;
-            let (bw, bh) = (c - a + 1, d - b + 1);
-            bw * 3 >= g
-                && bh * 3 >= g
-                && bw <= g * 2
-                && bh <= g * 2
-                && s.points.len() * 100 >= bw * bh * 25
-                && s.points.len() * 100 <= bw * bh * 80
-        };
         let pair = surfaces.iter().enumerate().find_map(|(i, left)| {
-            if !triangle(left) {
+            if !triangle_surface(left, g, true) {
                 return None;
             }
             let (a, b, c, d) = left.bounds;
@@ -100,7 +143,7 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
                 .find(|(j, right)| {
                     let (l, t, rr, bb) = right.bounds;
                     *j != i
-                        && triangle(right)
+                        && triangle_surface(right, g, false)
                         && l > c
                         && (l - c) <= g
                         && ((b + d) / 2).abs_diff((t + bb) / 2) <= g / 3 + 1
@@ -241,5 +284,42 @@ mod tests {
         let mut protected = original.clone();
         neutralize(&mut protected, &page);
         assert_eq!(protected, original);
+    }
+
+    #[test]
+    fn neighboring_discs_do_not_prove_a_valve_triangle_pair() {
+        use imageproc::drawing::draw_filled_circle_mut;
+        let mut image = RgbImage::from_pixel(480, 240, Rgb([192; 3]));
+        for center in [225, 255] {
+            draw_filled_circle_mut(&mut image, (center, 120), 10, Rgb([0; 3]));
+            draw_filled_circle_mut(&mut image, (center, 120), 9, Rgb([128; 3]));
+        }
+        let original = image.clone();
+        let mut page = Page::new(
+            0,
+            "discs".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "TV-1001".into(),
+            rect: BoxN {
+                x: 210. / 480.,
+                y: 50. / 240.,
+                w: 60. / 480.,
+                h: 20. / 240.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        neutralize(&mut image, &page);
+        assert_eq!(image, original);
     }
 }

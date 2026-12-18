@@ -180,14 +180,22 @@ pub(super) fn detect(img: &RgbImage, page: &Page) -> Vec<Icon> {
                     for xx in a..=c {
                         // Keep an existing pipe that runs through the warning's rim.
                         let line = dark(xx, yy)
-                            && ((xx.saturating_sub(bw * 2)..xx)
+                            && (((xx.saturating_sub(bw * 2)..xx)
                                 .rev()
                                 .take_while(|&x| dark(x, yy))
                                 .count()
                                 + (xx..(xx + bw * 2).min(w))
                                     .take_while(|&x| dark(x, yy))
                                     .count()
-                                >= bw as usize * 2);
+                                >= bw as usize * 2)
+                                || ((yy.saturating_sub(bh * 2)..yy)
+                                    .rev()
+                                    .take_while(|&y| dark(xx, y))
+                                    .count()
+                                    + (yy..(yy + bh * 2).min(h))
+                                        .take_while(|&y| dark(xx, y))
+                                        .count()
+                                    >= bh as usize * 2));
                         if !line && color_dist(img.get_pixel(xx, yy).0, background) > 3. {
                             pixels.push((xx, yy));
                         }
@@ -300,5 +308,21 @@ mod tests {
             }
         }
         assert!(detect(&image, &page).is_empty());
+    }
+
+    #[test]
+    fn vertical_pipe_touching_warning_rim_survives_the_complete_erasure() {
+        let (mut image, page) = fixture();
+        for y in 60..220 {
+            image.put_pixel(160, y, Rgb([20; 3]));
+        }
+        let original = image.clone();
+        let icons = detect(&image, &page);
+        assert_eq!(icons.len(), 1);
+        icons[0].erase(&mut image);
+        for y in 60..220 {
+            assert_eq!(image.get_pixel(160, y), original.get_pixel(160, y));
+        }
+        assert_eq!(image.get_pixel(172, 135).0, [192; 3]);
     }
 }
