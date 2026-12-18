@@ -253,6 +253,7 @@ mod tests {
     #[test]
     fn cached_recognition_invalidates_changed_pixels_tokens_models_and_preserves_manual_decisions()
     {
+        let _cache = crate::privacy::cache_test_lock();
         let root = std::env::temp_dir().join(format!(
             "hmi-ocr-cache-{}-{}",
             std::process::id(),

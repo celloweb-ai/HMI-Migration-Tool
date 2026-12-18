@@ -146,6 +146,7 @@ mod tests {
     use super::*;
     #[test]
     fn progress_distinguishes_actual_recognition_from_both_forms_of_reuse() {
+        let _cache = crate::privacy::cache_test_lock();
         let path = std::env::temp_dir().join(format!("hmi-phase-{}.png", std::process::id()));
         image::RgbImage::from_pixel(32, 32, image::Rgb([192; 3]))
             .save(&path)
@@ -188,6 +189,7 @@ mod tests {
     }
     #[test]
     fn a10_clearing_ocr_invalidates_worker_recognition_but_preserves_project_decisions() {
+        let _cache = crate::privacy::cache_test_lock();
         let path =
             std::env::temp_dir().join(format!("hmi-clear-worker-{}.png", std::process::id()));
         image::RgbImage::from_pixel(32, 32, image::Rgb([192; 3]))
@@ -219,6 +221,7 @@ mod tests {
     }
     #[test]
     fn shared_recognition_keeps_every_reading_and_reapplies_only_the_current_screens_decisions() {
+        let _cache = crate::privacy::cache_test_lock();
         use crate::model::{Kind, Region, ReviewChoice};
         let path =
             std::env::temp_dir().join(format!("prep-manual-cache-{}.png", std::process::id()));
@@ -278,6 +281,7 @@ mod tests {
     }
     #[test]
     fn recognition_is_reused_after_policy_edits_and_repeated_requests_but_not_after_crop_change() {
+        let _cache = crate::privacy::cache_test_lock();
         let path =
             std::env::temp_dir().join(format!("prep-ocr-counter-{}.png", std::process::id()));
         image::RgbImage::from_pixel(20, 20, image::Rgb([192; 3]))
@@ -338,6 +342,7 @@ mod tests {
 #[test]
 #[ignore = "Requires verified OCR/ORT assets; run tools/accept_preparation.py"]
 fn preparation_reuses_ocr_for_preview_and_png_export() {
+    let _cache = crate::privacy::cache_test_lock();
     use ab_glyph::FontRef;
     use image::{Rgb, RgbImage};
     let root = PathBuf::from(

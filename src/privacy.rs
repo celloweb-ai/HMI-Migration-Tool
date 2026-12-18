@@ -7,6 +7,15 @@ use std::{
 static RAM_ONLY: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static DISK_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Cache invalidation is process-wide. Tests that clear it or assert reuse must
+// not change the generation underneath another test's recognition fixture.
+#[cfg(test)]
+pub(crate) fn cache_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 pub fn disk_io() -> std::sync::MutexGuard<'static, ()> {
     DISK_IO
         .lock()
