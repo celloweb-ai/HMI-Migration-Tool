@@ -80,7 +80,11 @@ foreach ($route in @('msi','setup')) {
 catch {
     foreach ($log in Get-ChildItem -LiteralPath $testRoot -File -Filter '*.log') {
         Write-Host "Diagnóstico: $($log.Name)"
-        Select-String -LiteralPath $log.FullName -Pattern 'Return value 3', 'Error [0-9]{4}[.:]' -Context 12,4 | Write-Host
+        foreach ($match in Select-String -LiteralPath $log.FullName -Pattern 'Return value 3', 'Error [0-9]{4}[.:]', 'Note: 1: (1308|1311|1316|1706|2203)' -Context 12,4) {
+            $match.Context.PreContext | Write-Host
+            $match.Line | Write-Host
+            $match.Context.PostContext | Write-Host
+        }
         Get-Content -LiteralPath $log.FullName -Tail 100 | Write-Host
     }
     throw

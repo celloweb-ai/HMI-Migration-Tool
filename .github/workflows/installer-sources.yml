@@ -1,0 +1,33 @@
+name: Installer source and shortcut regression
+on:
+  push:
+    paths:
+      - 'tools/installers.py'
+      - 'tools/test_installers.ps1'
+      - 'tools/accept_installer_sources.py'
+      - '.github/workflows/installer-sources.yml'
+  pull_request:
+    paths:
+      - 'tools/installers.py'
+      - 'tools/test_installers.ps1'
+      - 'tools/accept_installer_sources.py'
+      - '.github/workflows/installer-sources.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  installer-sources:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Provision pinned installer compilers
+        run: python tools/provision_installers.py
+      - name: Exercise source names and shortcuts with an isolated fixture
+        run: python tools/accept_installer_sources.py
+      - name: Preserve installer diagnostic logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installer-source-diagnostics
+          path: ${{ runner.temp }}/hmi-install-*/*.log
+          if-no-files-found: warn

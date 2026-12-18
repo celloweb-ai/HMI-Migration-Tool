@@ -4,6 +4,8 @@ O app é de uso interno e requer Windows 10/11 x64. O portátil, o MSI e o Setup
 
 Na 4.1.3, MSI e Setup criam **HMI Migration Tool** na Área de Trabalho e no Menu Iniciar por padrão. O destino usa a pasta de Área de Trabalho definida pelo Windows para o usuário, inclusive quando redirecionada. O MSI é responsável pelos dois atalhos, pela reparação e pela remoção na desinstalação; a pasta de Área de Trabalho é preservada. O portátil apenas é extraído e não cria atalhos de instalação.
 
+O Setup preserva o nome versionado do MSI incorporado. Assim, o nome de mídia registrado pelo Windows Installer corresponde ao MSI fornecido para manutenção; não há renomeação interna para um MSI genérico.
+
 ## Usar um pacote
 
 - Portátil: desbloqueie o ZIP antes de extrair, execute `Desbloquear.cmd` e abra `HMI_Migration_Tool.exe`, conforme o [manual](../LEIA-ME.md).
@@ -48,5 +50,7 @@ MSI e Setup leem `CurrentBuildNumber` da mesma chave de sistema e exigem build m
 O [workflow](../.github/workflows/ci.yml) mantém fmt, Clippy, testes, auditorias de dependências e aceitação do portátil. Depois gera e valida MSI/Setup. No runner Windows descartável, `tools/test_installers.ps1` instala cada formato em um caminho com espaços, verifica os hashes, confere os dois atalhos e seu destino/pasta de trabalho, remove e repara o atalho da Área de Trabalho, executa o autoteste e desinstala. A desinstalação deve remover os atalhos sem remover a pasta de Área de Trabalho. Essa etapa gera o relatório `_InstallationTests.json`.
 
 O teste de instalação deve rodar em runner/VM descartável com `RUNNER_TEMP` definido, pois faz instalação e desinstalação reais para o usuário do ambiente. Os testes Python de geração de receita e integridade não instalam o app.
+
+O workflow adicional `installer-sources.yml` executa uma regressão rápida de nomes de mídia e manutenção dos atalhos usando um executável sintético, exclusivamente em VM descartável. Esse fixture não valida o app e não é publicado como pacote; a aceitação completa com OCR continua no workflow principal. Logs de diagnóstico do instalador são conservados como artefato separado.
 
 O artefato `HMI-Migration-Tool-Windows-x64` reúne o portátil, MSI, Setup, checksums e relatórios. A geração de artefatos do CI é separada da publicação de uma release/tag no GitHub.

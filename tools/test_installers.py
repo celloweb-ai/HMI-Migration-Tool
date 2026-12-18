@@ -78,6 +78,10 @@ class InstallerTest(unittest.TestCase):
             self.assertNotIn('@@', setup)
             self.assertGreater(setup.count('\n'), 50)
             self.assertIn('RequestExecutionLevel user', setup)
+            self.assertIn('File "/oname=App.msi"', setup)
+            self.assertIn('$PLUGINSDIR\\App.msi', setup)
+            self.assertNotIn('$PLUGINSDIR\\HMI_Migration_Tool.msi', setup,
+                             'The registered MSI source name must match the supplied repair package')
             # All generated registry writes stay within the current user.
             self.assertTrue(all(e.attrib['Root'] == 'HKCU' for e in tree.findall('.//w:RegistryValue', ns)))
             self.assertFalse(tree.findall('.//w:CustomAction', ns))
