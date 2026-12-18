@@ -57,7 +57,10 @@ foreach ($route in @('msi','setup')) {
         }
         Verify-Installed $route
         Remove-Item -LiteralPath $desktopShortcut -Force
-        Run-Hidden 'msiexec.exe' ('/fas "' + $msi + '" /qn /norestart /L*v "' + (Join-Path $testRoot ($route + '-repair.log')) + '"')
+        # Setup extracts its MSI into a temporary plugin directory. Repair from
+        # the supplied, verified MSI must recache that source before forcing
+        # payload/shortcut restoration; /fas alone reuses the expired source.
+        Run-Hidden 'msiexec.exe' ('/fvas "' + $msi + '" /qn /norestart /L*v "' + (Join-Path $testRoot ($route + '-repair.log')) + '"')
         Verify-Shortcuts
         $remembered = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\celloweb-ai\HMI Migration Tool' -Name InstallFolder
         if ($remembered.TrimEnd('\') -ne $installed.TrimEnd('\')) { throw 'Diretório de instalação não foi persistido.' }
@@ -77,6 +80,7 @@ foreach ($route in @('msi','setup')) {
 catch {
     foreach ($log in Get-ChildItem -LiteralPath $testRoot -File -Filter '*.log') {
         Write-Host "Diagnóstico: $($log.Name)"
+        Select-String -LiteralPath $log.FullName -Pattern 'Return value 3', 'Error [0-9]{4}[.:]' -Context 12,4 | Write-Host
         Get-Content -LiteralPath $log.FullName -Tail 100 | Write-Host
     }
     throw

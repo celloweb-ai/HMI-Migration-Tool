@@ -11,6 +11,8 @@ Na 4.1.3, MSI e Setup criam **HMI Migration Tool** na Área de Trabalho e no Men
 - Setup: execute `<pacote>_Setup.exe`. Para instalar silenciosamente em uma pasta específica, use `/S /D=C:\caminho com espaços\HMI Migration Tool`; `/D` precisa ser o último argumento.
 - Desinstale por Aplicativos do Windows ou `msiexec /x "<pacote>.msi" /qn /norestart`.
 
+Para reparar usando o MSI original, inclusive após instalar pelo Setup, use `msiexec /fvas "<pacote>.msi" /qn /norestart`. A opção `v` usa o pacote indicado como origem e atualiza o cache local do Windows Installer; `a` repõe os arquivos e `s` os atalhos. Isso permite usar a cópia preservada do MSI após o Setup encerrar sua extração temporária. Veja as [opções oficiais do Windows Installer](https://learn.microsoft.com/en-us/windows/win32/msi/command-line-options).
+
 Mantenha o pacote completo. Os arquivos `.sha256` conferem os instaladores; `SHA256SUMS.txt` confere os arquivos do portátil. Os formatos não adicionam assinatura digital ao aplicativo; políticas corporativas continuam sendo aplicadas. Use os canais internos autorizados, compartilhamento corporativo ou Intune conforme o procedimento de TI.
 
 ## Gerar a partir do checkout
