@@ -24,6 +24,7 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TagRow {
+    pub region_id: usize,
     pub screen: String,
     pub tag: String,
     pub unit: String,
@@ -43,7 +44,8 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
     let tags_list: Vec<_> = page
         .regions
         .iter()
-        .filter(|r| r.kind == Kind::Tag)
+        .enumerate()
+        .filter(|(_, r)| r.kind == Kind::Tag)
         .collect();
     let units_list: Vec<_> = page
         .regions
@@ -58,14 +60,14 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
 
     tags_list
         .iter()
-        .filter_map(|r| {
+        .filter_map(|(region_id, r)| {
             let tag = ocr::normalize_tag(&r.text)?;
             let next_tag = tags_list
                 .iter()
-                .filter(|other| {
+                .filter(|(_, other)| {
                     other.rect.x > r.rect.x && (other.rect.y - r.rect.y).abs() < r.rect.h
                 })
-                .map(|other| other.rect.x)
+                .map(|(_, other)| other.rect.x)
                 .min_by(f32::total_cmp);
             let find = |candidates: &[&crate::model::Region]| {
                 candidates
@@ -82,6 +84,7 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
                     .unwrap_or_default()
             };
             Some(TagRow {
+                region_id: *region_id,
                 screen: page.label.clone(),
                 tag,
                 unit: find(&units_list),
@@ -97,6 +100,9 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportReport {
     pub path: PathBuf,
+    pub format: crate::model::OutputFormat,
+    pub dimensions: (u32, u32),
+    pub configuration: String,
     pub requested: usize,
     pub exported: usize,
     pub failed: usize,
@@ -105,6 +111,34 @@ pub struct ExportReport {
     pub filters_applied: Vec<String>,
     pub bytes: u64,
 }
+/// Encoding format does not change the validated image or its removal decisions.
+pub fn review_configuration(pages: &[Page], settings: &Settings) -> String {
+    let mut visual = settings.clone();
+    visual.output_format = crate::model::OutputFormat::Png;
+    visual.quality = 95;
+    configuration(pages, &visual)
+}
+
+/// Identity of the exact source revisions, edits and settings submitted to a task.
+pub fn configuration(pages: &[Page], settings: &Settings) -> String {
+    use sha2::{Digest, Sha256};
+    let sources: Vec<_> = pages
+        .iter()
+        .filter(|p| p.selected)
+        .map(|p| {
+            (
+                &p.source,
+                p.source.version().ok(),
+                p.crop,
+                p.angle,
+                &p.regions,
+            )
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&(sources, settings)).expect("validated export snapshot");
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 struct Partial(PathBuf);
 impl Drop for Partial {
     fn drop(&mut self) {
@@ -113,7 +147,10 @@ impl Drop for Partial {
 }
 
 pub fn blocking_regions(page: &Page) -> usize {
-    page.regions.iter().filter(|r| r.blocks_export()).count()
+    page.regions
+        .iter()
+        .filter(|r| r.blocks_export() && r.rect.clipped_local(page.crop).is_some())
+        .count()
 }
 
 pub fn validate_for_export(pages: &[Page], settings: &Settings) -> Vec<String> {
@@ -205,9 +242,9 @@ fn estimated_render_bytes(page: &Page, settings: &Settings) -> u64 {
     }
     .min(ingest::MAX_PIXELS);
     let input_buffers = if settings.onnx_seg_mode == crate::model::OnnxSegMode::Off {
-        12
+        16
     } else {
-        24
+        28
     };
     let (w, h) = settings.size();
     source_pixels * input_buffers + u64::from(w) * u64::from(h) * 12 + 32 * 1024 * 1024
@@ -234,6 +271,7 @@ pub fn export(
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(usize, usize, String),
 ) -> Result<ExportReport> {
+    let submitted_configuration = configuration(&pages, &settings);
     if path.exists() {
         bail!("O destino já existe. Escolha outro nome para preservar o ZIP anterior.");
     }
@@ -355,7 +393,7 @@ pub fn export(
                 check_cancel()?;
                 let mut encoded_jpg = vec![];
                 if settings_ref.output_format.jpeg() {
-                    let mut encoder = JpegEncoder::new_with_quality(&mut encoded_jpg, settings_ref.quality.clamp(1, 100));
+                    let mut encoder = JpegEncoder::new_with_quality(&mut encoded_jpg, 95);
                     encoder.set_icc_profile(icc.to_vec())?;
                     encoder.encode(output.as_raw(), output.width(), output.height(), image::ExtendedColorType::Rgb8)?;
                 }
@@ -442,6 +480,9 @@ pub fn export(
     progress(total, total, "Pacote pronto".into());
     Ok(ExportReport {
         path: path.to_path_buf(),
+        format: settings.output_format,
+        dimensions: settings.size(),
+        configuration: submitted_configuration,
         requested: total,
         exported,
         failed: total - exported,
@@ -486,6 +527,41 @@ mod tests {
     use crate::model::PIPELINE_VERSION;
     use crate::model::{BoxN, Region, Source};
     #[test]
+    fn adjacent_label_is_not_joined_to_tag_and_keeps_its_value_unit_association() {
+        for (raw, expected) in [
+            ("CANAL RX-901", "RX-901"),
+            ("CANAL 100-PT-101 A", "100-PT-101A"),
+        ] {
+            let mut page = Page::new(0, "screen".into(), Source::Image("unused".into()));
+            let region = |text: &str, kind, x: f32, width: f32| crate::model::Region {
+                text: text.into(),
+                kind,
+                rect: crate::model::BoxN {
+                    x,
+                    y: 0.3,
+                    w: width,
+                    h: 0.03,
+                },
+                manual: false,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: Some(1.),
+                independently_confirmed: false,
+            };
+            page.regions = vec![
+                region(raw, ocr::classify(raw), 0.1, 0.2),
+                region("12.5", Kind::Value, 0.32, 0.05),
+                region("bar", Kind::Unit, 0.38, 0.05),
+            ];
+            let rows = tags(&page);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].tag, expected);
+            assert_eq!(rows[0].value, "12.5");
+            assert_eq!(rows[0].unit, "bar");
+        }
+    }
+    #[test]
     fn jpeg_larger_than_two_megabytes_keeps_requested_dimensions_and_quality() {
         let directory = std::env::temp_dir().join(format!("hmi-large-jpeg-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
@@ -528,7 +604,7 @@ mod tests {
             "JPEG was silently compressed to an artificial size cap"
         );
         let decoded = image::load_from_memory(&bytes).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (1920, 1080));
+        assert_eq!((decoded.width(), decoded.height()), (3072, 1806));
         drop(member);
         drop(archive);
         fs::remove_dir_all(directory).unwrap();

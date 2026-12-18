@@ -10,10 +10,18 @@ use std::{
 };
 
 #[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Workflow {
+    pub step: usize,
+    pub reached: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Session {
     pub version: u32,
     pub pages: Vec<Page>,
     pub settings: Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<Workflow>,
     /// Undo restores this path, but the path is never persisted inside a project.
     #[serde(skip)]
     pub session_path: Option<PathBuf>,
@@ -58,10 +66,8 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
     let mut session: Session = serde_json::from_slice(&bytes)?;
     ensure!(session_is_valid(&session), "Sessão inválida/incompatível");
     let mut versions: HashMap<PathBuf, Option<SourceVersion>> = HashMap::new();
-    let mut legacy = false;
     for (id, page) in session.pages.iter_mut().enumerate() {
         page.id = id;
-        legacy |= page.pipeline_version < PIPELINE_VERSION;
         page.normalize_loaded_session();
         let current = versions
             .entry(page.source.path().clone())
@@ -72,13 +78,18 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
                 .push("Arquivo de origem alterado: execute o OCR e confira a revisão.".into());
         }
     }
-    if legacy {
-        session.settings.remove_units = false;
-    }
     Ok(session)
 }
 
 pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Settings) -> Result<()> {
+    write_session_with_workflow(path, pages, settings, None)
+}
+pub(crate) fn write_session_with_workflow(
+    path: &Path,
+    pages: &[Page],
+    settings: &Settings,
+    workflow: Option<Workflow>,
+) -> Result<()> {
     ensure!(
         data_is_valid(PIPELINE_VERSION, pages, settings),
         "Sessão inválida ou excede os limites de páginas/regiões"
@@ -88,6 +99,8 @@ pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Setting
         version: u32,
         pages: &'a [Page],
         settings: &'a Settings,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        workflow: Option<Workflow>,
     }
     let temporary = crate::preferences::unique_temp_path(path);
     let result = (|| -> Result<()> {
@@ -102,6 +115,7 @@ pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Setting
                 version: PIPELINE_VERSION,
                 pages,
                 settings,
+                workflow,
             },
         )?;
         output.flush()?;
@@ -191,6 +205,7 @@ mod tests {
             version: PIPELINE_VERSION,
             pages: vec![page],
             settings: Settings::default(),
+            workflow: None,
             session_path: None,
         };
         assert!(session_is_valid(&session));

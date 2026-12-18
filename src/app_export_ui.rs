@@ -1,25 +1,21 @@
 use super::*;
 
-fn export_button(
-    ui: &mut egui::Ui,
-    busy: bool,
-    selected: usize,
-    unconfirmed: usize,
-) -> egui::Response {
-    ui.soft_add_enabled(
-        !busy && selected > 0 && unconfirmed == 0,
-        egui::Button::new(
-            RichText::new(tr(format!("Exportar {} telas em um ZIP  →", selected)))
-                .color(ui_kit::contrast_text(palette().accent))
-                .strong()
-                .size(18.),
-        )
-        .fill(palette().accent)
-        .min_size(Vec2::new(270., 50.)),
-    )
-}
-
 impl App {
+    fn report_matches_current(&mut self) -> bool {
+        if let Some((rev, current)) = self
+            .cached_export_current
+            .filter(|(rev, _)| *rev == self.content_rev)
+        {
+            let _ = rev;
+            return current;
+        }
+        let current = self.report.as_ref().is_some_and(|r| {
+            r.configuration == export::configuration(&self.selected(), &self.settings)
+        });
+        self.cached_export_current = Some((self.content_rev, current));
+        current
+    }
+
     pub(super) fn export_screen(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Pronto para o PI Vision"));
         ui.label(
@@ -29,6 +25,7 @@ impl App {
             .color(palette().muted),
         );
         ui.add_space(16.);
+        let report_current = self.report_matches_current();
         if let Some(report) = self.report.clone() {
             egui::Frame::new()
                 .fill(if report.failed > 0 {
@@ -72,18 +69,32 @@ impl App {
                             palette().accent
                         }),
                     );
+                    ui.label(format!(
+                        "{} · {} × {} px",
+                        report.format.name(),
+                        report.dimensions.0,
+                        report.dimensions.1
+                    ));
                     ui.label(report.path.display().to_string());
+                    if !report_current {
+                        ui.colored_label(
+                            palette().warning,
+                            tr("Resultado anterior · configuração atual ainda não exportada"),
+                        );
+                    }
                     if !report.filters_applied.is_empty() {
                         let translated: Vec<_> = report.filters_applied.iter().map(tr).collect();
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {}",
-                                tr("Filtros aplicados"),
-                                translated.join(" · ")
-                            ))
-                            .small()
-                            .color(palette().muted),
-                        );
+                        ui.collapsing(tr("Detalhes do processamento"), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}",
+                                    tr("Filtros aplicados"),
+                                    translated.join(" · ")
+                                ))
+                                .small()
+                                .color(palette().muted),
+                            );
+                        });
                     }
                     if ui.soft_button(tr("Abrir pasta de destino")).clicked() {
                         let dir = report
@@ -113,7 +124,7 @@ impl App {
         let pending_ocr = self
             .pages
             .iter()
-            .filter(|p| p.selected && !p.analyzed)
+            .filter(|p| p.selected && p.needs_ocr())
             .count();
         ui.horizontal_wrapped(|ui| {
             stat(ui, tr("TELAS SELECIONADAS"), &n.to_string());
@@ -126,14 +137,6 @@ impl App {
             stat(ui, tr("FORMATO"), &tr(self.settings.output_format.name()));
         });
         ui.add_space(12.);
-        ui.label(
-            RichText::new(tr("RESOLUÇÃO DE SAÍDA"))
-                .small()
-                .strong()
-                .color(palette().accent),
-        );
-        self.resolution_selector(ui, false);
-        ui.add_space(10.);
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(tr("FORMATO DE SAÍDA"))
@@ -143,10 +146,10 @@ impl App {
             );
             ui_kit::help_tip(
                 ui,
-                "Exporte em PNG sem perdas ou JPG com qualidade configurável.",
+                "Exporte em PNG sem perdas ou JPG com qualidade fixa de 95.",
             );
         });
-        self.output_format_selector(ui, false);
+        ui.add_enabled_ui(!self.busy, |ui| self.output_format_selector(ui));
         ui.add_space(12.);
         let blocked_pages = self.blocked_pages_cached().to_vec();
         if !blocked_pages.is_empty() {
@@ -177,14 +180,15 @@ impl App {
         if pending_ocr > 0 {
             ui.label(
                 RichText::new(tr(format!(
-                    "{pending_ocr} telas serão analisadas por OCR na exportação. Faça a revisão na etapa 3 para conferir as máscaras."
+                    "{} telas exigem nova análise. Volte a Revisar para conferir as máscaras.",
+                    pending_ocr
                 )))
                 .small()
                 .color(palette().warning),
             );
             ui.add_space(6.);
         }
-        egui::Frame::new()
+        ui.collapsing(tr("Detalhes do pacote"),|ui| { egui::Frame::new()
             .fill(palette().panel)
             .stroke(Stroke::new(1.0_f32, palette().border))
             .corner_radius(14.)
@@ -215,7 +219,7 @@ impl App {
                 ui.add_space(6.);
                 ui.label(
                     RichText::new(tr(
-                        "Perfil ICC sRGB · PNG sem perdas ou JPG com qualidade configurável",
+                        "Perfil ICC sRGB · PNG sem perdas ou JPG com qualidade fixa de 95",
                     ))
                     .small()
                     .color(palette().muted),
@@ -250,30 +254,42 @@ impl App {
                         .color(palette().accent),
                 );
             });
+        });
         ui.add_space(16.);
-        if export_button(ui, self.busy, n, blocked_pages.len()).clicked() {
-            self.choose_export();
-        }
     }
 
     pub(super) fn choose_export(&mut self) {
+        if self.busy || self.count() == 0 {
+            return;
+        }
+        if self.step != 3 || self.checked_workflow_limit() != 3 {
+            self.set_notice(self.transition_reason(3), NoticeKind::Warning);
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(tr("Pacote ZIP"), &["zip"])
             .set_file_name("PI_Vision_Displays.zip")
             .save_file()
         {
-            self.report = None;
-            self.dispatch(Task::Export(self.selected(), self.settings.clone(), path));
+            self.begin_export_to(path);
         }
     }
 
-    pub(super) fn output_format_selector(&mut self, ui: &mut egui::Ui, compact: bool) {
+    pub(super) fn begin_export_to(&mut self, path: PathBuf) -> bool {
+        if self.busy || self.step != 3 || self.checked_workflow_limit() != 3 {
+            return false;
+        }
+        self.dispatch(Task::Export(self.selected(), self.settings.clone(), path));
+        self.busy
+    }
+
+    pub(super) fn output_format_selector(&mut self, ui: &mut egui::Ui) {
         let before = self.settings.clone();
         let options = [
             (
                 OutputFormat::Jpeg,
                 "JPG",
-                "Compressão JPG com qualidade configurável e sem limite de tamanho artificial",
+                "Compressão JPG com qualidade fixa de 95",
             ),
             (
                 OutputFormat::Png,
@@ -281,170 +297,37 @@ impl App {
                 "Máxima nitidez sem artefatos de compressão",
             ),
         ];
-        if compact {
-            egui::ComboBox::from_id_salt("output_format")
-                .selected_text(tr(self.settings.output_format.name()))
-                .soft_show_ui(ui, |ui| {
-                    for (format, label, _) in options {
-                        ui.soft_selectable_value(
-                            &mut self.settings.output_format,
-                            format,
-                            tr(label),
-                        );
-                    }
-                });
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                for (format, label, tip) in options {
-                    ui.soft_selectable_value(&mut self.settings.output_format, format, tr(label))
-                        .on_hover_text(tr(tip));
-                }
-            });
-        }
+        ui.horizontal_wrapped(|ui| {
+            for (format, label, tip) in options {
+                ui.soft_selectable_value(&mut self.settings.output_format, format, tr(label))
+                    .on_hover_text(tr(tip));
+            }
+        });
         if self.settings.output_format != before.output_format {
             self.snapshot_settings_discrete(&before);
-            self.report = None;
         }
     }
 
     pub(super) fn export_controls(&mut self, ui: &mut egui::Ui) {
-        Self::section_card(ui, "Saída", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(tr("Resolução do canvas"));
-                ui_kit::help_tip(
-                    ui,
-                    "Tamanho em pixels das imagens exportadas (PI Vision, Experion 3702×1940, Full HD, QHD ou 4K)",
-                );
-            });
-            self.resolution_selector(ui, true);
-            ui.horizontal(|ui| {
-                ui.label(tr("Formato das imagens"));
-                ui_kit::help_tip(ui, "Escolha JPG compacto ou PNG sem perdas");
-            });
-            self.output_format_selector(ui, true);
-            ui.horizontal(|ui| {
-                ui.label(tr("Qualidade JPG"));
-                ui_kit::help_tip(ui, "Qualidade alvo entre 92 e 95 para saída JPG");
-            });
-            let before_settings = self.settings.clone();
-            let mut quality = f32::from(self.settings.quality);
-            ui.add_enabled_ui(self.settings.output_format.jpeg(), |ui| {
-                ui_kit::gradient_value_slider(ui, &mut quality, 92.0..=95.0, 1.0, "");
-            });
-            self.settings.quality = quality.round().clamp(92., 95.) as u8;
-            if self.settings.quality != before_settings.quality {
-                self.snapshot_settings_coalesced(&before_settings);
-                self.report = None;
-            }
-            ui.label(
-                RichText::new(tr(
-                    "Para maior fidelidade em textos pequenos e linhas coloridas, prefira PNG sem perdas. Os arquivos serão maiores.",
-                ))
-                .small()
-                .color(palette().muted),
-            );
-        });
-        Self::section_card(ui, "LOTE DE EXPORTAÇÃO", |ui| {
+        Self::section_card(ui, "Telas incluídas no lote", |ui| {
             ui.label(tr(format!(
                 "{} de {} telas selecionadas",
                 self.count(),
                 self.pages.len()
             )));
             ui.label(
-                RichText::new(tr(
-                    "Todas as telas marcadas serão convertidas no mesmo ZIP, independentemente da tela aberta na revisão.",
-                ))
-                .small()
-                .color(palette().muted),
+                RichText::new(tr("Para alterar o lote, volte a Selecionar telas."))
+                    .small()
+                    .color(palette().muted),
             );
-            let mut choose = None;
-            ui.horizontal(|ui| {
-                if ui.soft_button(tr("Selecionar todas")).clicked() {
-                    choose = Some(true);
-                }
-                if ui.soft_button(tr("Nenhuma")).clicked() {
-                    choose = Some(false);
-                }
-            });
-            let mut changed = false;
-            if let Some(selected) = choose {
-                if self.pages.iter().any(|p| p.selected != selected) {
-                    self.snapshot();
-                    for page in &mut self.pages {
-                        page.selected = selected;
-                    }
-                    changed = true;
-                }
-            }
-            let mut toggled_idx = None;
-            egui::CollapsingHeader::new(tr("Telas incluídas no lote"))
-                .default_open(self.pages.len() <= 6)
+            egui::ScrollArea::vertical()
+                .id_salt("export-pages")
+                .max_height(230.)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("export-pages")
-                        .max_height(145.)
-                        .show(ui, |ui| {
-                            for (idx, page) in self.pages.iter().enumerate() {
-                                let badge = if page.analyzed { "●" } else { "○" };
-                                let mut sel = page.selected;
-                                if ui
-                                    .soft_checkbox(
-                                        &mut sel,
-                                        format!("{badge}  {}", tr(&page.label)),
-                                    )
-                                    .changed()
-                                {
-                                    toggled_idx = Some((idx, sel));
-                                }
-                            }
-                        });
+                    for page in self.pages.iter().filter(|p| p.selected) {
+                        ui.label(tr(&page.label));
+                    }
                 });
-            if let Some((idx, sel)) = toggled_idx {
-                self.snapshot();
-                self.pages[idx].selected = sel;
-                changed = true;
-            }
-            if changed {
-                self.range = range_text(&self.pages);
-                self.bump_content();
-                self.dirty = true;
-                self.report = None;
-            }
         });
-        Self::section_card(ui, "PROCESSAMENTO EM STREAMING", |ui| {
-            ui.label(
-                RichText::new(tr(
-                    "Cada tela é carregada, processada e gravada no ZIP antes da próxima. Cancelar remove o arquivo temporário.",
-                ))
-                .small()
-                .color(palette().muted),
-            );
-            ui.add_space(4.);
-            if ui.soft_button(tr("Salvar sessão de revisão")).clicked() {
-                self.save();
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn export_control_stays_disabled_for_busy_empty_or_unconfirmed_selections() {
-        let context = egui::Context::default();
-        for (busy, selected, unconfirmed, enabled) in [
-            (true, 1, 0, false),
-            (false, 0, 0, false),
-            (false, 1, 1, false),
-            (false, 2, 0, true),
-        ] {
-            let _ = context.run(egui::RawInput::default(), |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    let button = export_button(ui, busy, selected, unconfirmed);
-                    assert_eq!(button.enabled(), enabled);
-                });
-            });
-        }
     }
 }

@@ -1,5 +1,7 @@
 # Qualidade da conversão — HMI Migration Tool 4.1.2
 
+> Registro da rodada anterior. O fluxo e as decisões de produto vigentes estão em [Fluxo e fidelidade 4.1.2](FLUXO_E_FIDELIDADE_4.1.2.md) e [Guia de uso](GUIA_DE_USO.md).
+
 Esta rodada trata sete grupos de falhas encontrados na revisão visual de documentos locais. As imagens, os PDFs e as sessões de cliente ficam fora do repositório. As regressões versionadas usam desenhos e identificadores sintéticos. O pipeline interno passa de 10 para 11 para invalidar análises antigas.
 
 ## Correções

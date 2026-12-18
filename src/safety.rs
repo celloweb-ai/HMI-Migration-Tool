@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SealPolicy {
-    Preserve,
     #[default]
+    Preserve,
     Neutralize,
 }
 
@@ -63,7 +63,6 @@ pub struct Snapshot {
 fn should_neutralize(region: &Region, settings: &Settings) -> bool {
     (region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock))
         && confirmed(region)
-        && settings.remove_dynamic_status
         && settings.safety_seals == SealPolicy::Neutralize
         && !(region.manual && !region.remove)
 }
@@ -252,6 +251,28 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
         .collect()
 }
 
+/// Surfaces behind safety lettering travel with the identifier so a dark
+/// canvas never leaves the original dark lettering against another dark tone.
+pub(crate) fn mark_final_protection(
+    mask: &mut image::GrayImage,
+    snapshots: &[Snapshot],
+    settings: &Settings,
+) {
+    for snapshot in snapshots {
+        if removable(&snapshot.region, settings) {
+            continue;
+        }
+        for (x, y, _) in snapshot.pixels.enumerate_pixels() {
+            let (x0, y0, x1, y1) = snapshot.core;
+            if snapshot.mask[(y * snapshot.pixels.width() + x) as usize]
+                || (x >= x0 && x < x1 && y >= y0 && y < y1)
+            {
+                mask.put_pixel(snapshot.x + x, snapshot.y + y, image::Luma([255]));
+            }
+        }
+    }
+}
+
 pub fn restore(
     image: &mut RgbImage,
     snapshots: &[Snapshot],
@@ -350,7 +371,7 @@ mod tests {
     use crate::model::Source;
 
     #[test]
-    fn explicit_preservation_restores_color_and_default_clears_the_active_fill() {
+    fn default_preserves_and_explicit_neutralization_is_independent_of_status_cleanup() {
         let original = RgbImage::from_fn(100, 80, |x, y| {
             if x == 35 && (20..35).contains(&y) {
                 Rgb([250; 3])
@@ -378,7 +399,7 @@ mod tests {
             independently_confirmed: false,
         });
         let mut settings = Settings::default();
-        assert_eq!(settings.safety_seals, SealPolicy::Neutralize);
+        assert_eq!(settings.safety_seals, SealPolicy::Preserve);
         settings.safety_seals = SealPolicy::Preserve;
         let snapshots = capture(&original, &page);
         let mut cleaned = RgbImage::from_pixel(100, 80, Rgb([30; 3]));
@@ -400,11 +421,10 @@ mod tests {
             describe(&original, &page, &settings)[0].action,
             records[0].action
         );
-        // A deliberate manual keep and disabling dynamic cleanup both retain
-        // the source appearance; neutralization never erases the identifier.
+        // The legacy explicit policy works without status cleanup; manual keep wins.
         settings.remove_dynamic_status = false;
         restore(&mut cleaned, &snapshots, &settings);
-        assert_eq!(cleaned.get_pixel(25, 25), original.get_pixel(25, 25));
+        assert_eq!(cleaned.get_pixel(25, 25).0, [192; 3]);
         settings.remove_dynamic_status = true;
         page.regions[0].manual = true;
         page.regions[0].remove = false;
@@ -468,7 +488,14 @@ mod tests {
             }
             let snapshots = capture(&original, &page);
             let mut cleaned = original.clone();
-            restore(&mut cleaned, &snapshots, &Settings::default());
+            restore(
+                &mut cleaned,
+                &snapshots,
+                &Settings {
+                    safety_seals: SealPolicy::Neutralize,
+                    ..Settings::default()
+                },
+            );
             for y in 20..36 {
                 for x in 20..50 {
                     let a = cleaned.get_pixel(x, y).0;
@@ -606,7 +633,7 @@ mod regression {
         assert_eq!(out.get_pixel(99, 55).0, [192; 3]);
     }
     #[test]
-    fn protected_limits_follow_dark_background_contrast() {
+    fn protected_limits_keep_their_original_ink_and_surface_on_dark_backgrounds() {
         let mut img = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
         for y in 40..54 {
             for x in [40, 45, 140, 145] {
@@ -622,7 +649,7 @@ mod regression {
         s.background = Some([30; 3]);
         s.contrast = true;
         let out = crate::processing::clean(&DynamicImage::ImageRgb8(img), &p, &s);
-        assert_eq!(out.get_pixel(40, 45).0, [235; 3]);
+        assert_eq!(out.get_pixel(40, 45).0, [0; 3]);
         assert_eq!(out.get_pixel(140, 45).0, [235; 3]);
     }
     #[test]

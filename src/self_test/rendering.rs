@@ -61,9 +61,10 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
     original.resolution = OutputResolution::FullHd1920x1080;
     let image = DynamicImage::ImageRgb8(source.clone());
     let untouched = processing::render_final(&image, &page, &original);
+    let expected = processing::fit_with_report(&source, original.size(), [192; 3], &original).0;
     ensure!(
-        untouched.image == source,
-        "O preset Original alterou pixels nativos"
+        untouched.image == expected,
+        "A aparência original alterou pixels além do enquadramento"
     );
     ensure!(
         untouched.qa.passed,
@@ -80,22 +81,24 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
         ..Settings::default()
     };
     let cleaned = processing::render_final(&image, &page, &settings);
-    for y in 100..140 {
-        for x in 100..200 {
-            ensure!(
-                cleaned.image.get_pixel(x, y) == source.get_pixel(x, y),
-                "A limpeza alterou o selo PSD"
-            );
-        }
-    }
-    for y in 0..1080 {
-        for x in 0..1920 {
-            if source.get_pixel(x, y).0 == [192; 3] {
+    let geometry = &cleaned.geometry;
+    for region in &page.regions {
+        let area = geometry
+            .map_rect(region.rect)
+            .context("Protected output geometry")?;
+        let (x0, y0, x1, y1) = area.to_pixel_rect(cleaned.image.width(), cleaned.image.height());
+        for y in y0..y1 {
+            for x in x0..x1 {
                 ensure!(
-                    cleaned.image.get_pixel(x, y).0 == [192; 3],
-                    "Halo ou ruído introduzido no fundo #C0C0C0"
+                    cleaned.image.get_pixel(x, y) == expected.get_pixel(x, y),
+                    "Protected pixels changed after fitting"
                 );
             }
+        }
+    }
+    for (pixel, reference) in cleaned.image.pixels().zip(expected.pixels()) {
+        if reference.0 == [192; 3] {
+            ensure!(pixel == reference, "Halo or noise on flat background");
         }
     }
     ensure!(cleaned.qa.passed, "QA ignorou a proteção de selo/símbolo");
@@ -120,8 +123,8 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
         .geometry
         .map_rect(page.regions[1].rect)
         .context("Box final ausente")?;
-    let center_x = ((final_box.x + final_box.w / 2.) * 1920.) as u32;
-    let center_y = ((final_box.y + final_box.h / 2.) * 1080.) as u32;
+    let center_x = ((final_box.x + final_box.w / 2.) * rotated.image.width() as f32) as u32;
+    let center_y = ((final_box.y + final_box.h / 2.) * rotated.image.height() as f32) as u32;
     ensure!(
         rotated.image.get_pixel(center_x, center_y).0 == [15, 180, 190],
         "Coordenadas finais divergiram dos pixels"

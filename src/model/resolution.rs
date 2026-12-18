@@ -27,20 +27,6 @@ impl OutputResolution {
             Self::Uhd3840x2160 => (3840, 2160),
         }
     }
-    pub fn name(self, compact: bool) -> &'static str {
-        match (self, compact) {
-            (Self::PiVision3072x1806, true) => "PI Vision",
-            (Self::Experion3702x1940, true) => "Experion",
-            (Self::FullHd1920x1080, true) => "Full HD",
-            (Self::Qhd2560x1440, true) => "QHD",
-            (Self::Uhd3840x2160, true) => "4K",
-            (Self::PiVision3072x1806, false) => "PI Vision · 3072×1806",
-            (Self::Experion3702x1940, false) => "Experion · 3702×1940",
-            (Self::FullHd1920x1080, false) => "Full HD · 1920×1080",
-            (Self::Qhd2560x1440, false) => "QHD · 2560×1440",
-            (Self::Uhd3840x2160, false) => "4K · 3840×2160",
-        }
-    }
 }
 
 impl<'de> Deserialize<'de> for OutputResolution {
@@ -75,6 +61,15 @@ impl<'de> Deserialize<'de> for OutputResolution {
         };
         Ok(resolution)
     }
+}
+
+/// Older sessions retain readable resolution names, but all product routes now
+/// migrate their settings to the single PI Vision output.
+pub(super) fn pi_vision_only<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<OutputResolution, D::Error> {
+    let _legacy = OutputResolution::deserialize(d)?;
+    Ok(OutputResolution::PiVision3072x1806)
 }
 
 #[cfg(test)]

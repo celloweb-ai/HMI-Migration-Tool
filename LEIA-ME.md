@@ -34,15 +34,17 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 
 ## Uso do aplicativo
 
-1. Selecione as telas de PDFs, imagens raster compatíveis ou mídia raster de DOCX.
-2. Revise o recorte, incluindo o título e os selos estáticos de segurança.
-3. Configure o fundo, a limpeza e as regiões numéricas; compare com o original usando zoom, arraste e divisória. O padrão preserva selos PSD/HIPPS/ESD e limites L/LL/H/HH. Ajuste preservações manuais antes de exportar.
-4. Exporte PNG sem perdas (padrão) ou JPG. O ZIP contém somente imagens. PI Vision 3072×1806 é a resolução padrão; Experion, Full HD, QHD e UHD também estão disponíveis.
+1. Em **Selecionar telas**, use Adicionar arquivos e marque as telas do lote.
+2. Em **Delimitar**, confira o recorte e o título. Use Confirmar recortes para aceitar o lote.
+3. Em **Revisar**, confira leituras e proteções na comparação sincronizada. O OCR é automático; Validar e continuar analisa as telas pendentes e direciona aos bloqueios. A aparência original e as cores de PSD/HIPPS/ESD são preservadas por padrão.
+4. Em **Exportar**, escolha PNG sem perdas (padrão) ou JPG com qualidade fixa de 95. O ZIP contém somente imagens em **3072 × 1806 px**, com proporções preservadas. Use Exportar ZIP e escolha o destino.
 
-Inventários CSV/XLSX/JSON são operações separadas na etapa 3, com coordenadas da imagem final. Para editar um inventário, exporte primeiro a revisão atual e preserve os campos de identidade e geometria. Existem exemplos em `templates/` no repositório.
+Inventários CSV/XLSX/JSON são operações separadas no menu Inventário da revisão. Preserve os campos de identidade e geometria ao editar. Existem exemplos em `templates/` no repositório.
 
-Idioma, temas claro/escuro, ajuda e Privacidade ficam no cabeçalho. As etapas têm uma barra própria. Sliders aceitam arraste e teclado; o campo ao lado permite editar o valor diretamente.
+Arquivo reúne abrir/salvar sessão, desfazer e refazer. Ajuda reúne demonstração e informações; Preferências reúne idioma e tema. Zoom, arraste, divisória e ampliação ficam junto às imagens. Ctrl+Enter executa a ação principal da etapa.
 
-Em Privacidade, use somente RAM ou limpe o cache OCR em disco. Isso não exclui sessões ou inventários salvos explicitamente. O OCR funciona localmente com modelos multilíngues incluídos. Nitidez fica desligada por padrão; experimente ajustes moderados somente quando a origem precisar.
+Em Ajustes Avançados, Tratar imagem degradada aplica redução de ruído conservadora somente quando solicitado. Sessões antigas mantêm seus efeitos explícitos, identificados como legados; Restaurar ajustes os substitui de forma reversível. O modelo ONNX é opcional, com confiança fixa de 95% e fallback heurístico sem bloquear OCR.
+
+Em Privacidade, use somente RAM ou limpe o cache OCR em disco. Isso não exclui sessões ou inventários salvos explicitamente. O OCR funciona localmente com modelos multilíngues incluídos.
 
 Mantenha os documentos originais junto ao projeto de revisão: sessões referenciam as origens e não as incorporam. Consulte [Guia](docs/GUIA_DE_USO.md) e [Estado atual](docs/ESTADO_ATUAL.md).

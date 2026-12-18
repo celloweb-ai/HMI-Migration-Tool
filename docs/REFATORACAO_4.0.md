@@ -1,5 +1,7 @@
 # Refatoração 4.0 — implementação e verificação
 
+> Registro da rodada anterior. O fluxo e as decisões de produto vigentes estão em [Fluxo e fidelidade 4.1.2](FLUXO_E_FIDELIDADE_4.1.2.md) e [Guia de uso](GUIA_DE_USO.md).
+
 O pedido reúne F01–F30 e N1–N37. As seis frentes foram implementadas em commits separados, com verificações dos caminhos de saída, segurança, geometria, OCR e empacotamento. [Validação 4.0](VALIDACAO_4.0.md) registra as evidências e os limites desta rodada.
 
 ## Escopo

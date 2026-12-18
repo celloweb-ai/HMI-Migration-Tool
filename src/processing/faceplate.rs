@@ -26,7 +26,7 @@ pub(super) fn clean_status_badge_box(
     let up = text.trim().to_ascii_uppercase();
     let is_flag = matches!(
         up.as_str(),
-        "M" | "M*" | "B" | "SI" | "MOS" | "ASUO" | "MSUO"
+        "M" | "M*" | "A" | "A*" | "B" | "SI" | "MOS" | "ASUO" | "MSUO"
     );
     if !is_flag || !local_rect.valid() {
         return;
@@ -45,6 +45,86 @@ pub(super) fn clean_status_badge_box(
     let cy1 = ((local_rect.y + local_rect.h) * h as f32)
         .ceil()
         .clamp((cy0 + 1) as f32, h as f32) as usize;
+
+    if matches!(up.as_str(), "M" | "M*" | "A" | "A*") {
+        if let Some(cell) = crate::cv::mode_cell::gray_cell(img, local_rect) {
+            let (a, b, c, d) = cell.to_pixel_rect(w as u32, h as u32);
+            let mut samples = Vec::new();
+            for y in b..d {
+                for x in [a.saturating_sub(4), (c + 3).min(w as u32 - 1)] {
+                    let p = img.get_pixel(x, y).0;
+                    if tone.luma(p) >= tone.surface_min(190) && px_sat(p) <= 18 {
+                        samples.push(p);
+                    }
+                }
+            }
+            if !samples.is_empty() {
+                let bg = median_rgb_of(&samples, tone.native([221; 3]));
+                let (left, top, right, bottom) = (
+                    a.saturating_sub(1),
+                    b.saturating_sub(1),
+                    (c + 1).min(w as u32),
+                    (d + 1).min(h as u32),
+                );
+                let edge = |x: u32, y: u32| {
+                    let p = img.get_pixel(x, y).0;
+                    px_sat(p) <= 18
+                        && tone.luma(p)
+                            <= tone
+                                .luma(bg)
+                                .saturating_sub(15)
+                                .min(tone.luma(tone.canvas()).saturating_sub(8))
+                };
+                let center_x = (a + c) / 2;
+                let center_y = (b + d) / 2;
+                let rows: Vec<_> = (top..bottom)
+                    .map(|y| {
+                        let reach = (c - a) * 4;
+                        let run = (center_x.saturating_sub(reach)..center_x)
+                            .rev()
+                            .take_while(|&x| edge(x, y))
+                            .count()
+                            + (center_x..(center_x + reach).min(w as u32))
+                                .take_while(|&x| edge(x, y))
+                                .count();
+                        run >= ((c - a) * 2) as usize
+                    })
+                    .collect();
+                let cols: Vec<_> = (left..right)
+                    .map(|x| {
+                        let reach = (d - b) * 3;
+                        let run = (center_y.saturating_sub(reach)..center_y)
+                            .rev()
+                            .take_while(|&y| edge(x, y))
+                            .count()
+                            + (center_y..(center_y + reach).min(h as u32))
+                                .take_while(|&y| edge(x, y))
+                                .count();
+                        run * 10 >= ((d - b) * 13) as usize
+                    })
+                    .collect();
+                for y in top..bottom {
+                    for x in left..right {
+                        if !rows[(y - top) as usize]
+                            && !cols[(x - left) as usize]
+                            && !px_cleanup_protected(
+                                x as usize,
+                                y as usize,
+                                w,
+                                h,
+                                hard_protected,
+                                soft_units,
+                                seg,
+                            )
+                        {
+                            img.put_pixel(x, y, Rgb(bg));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
 
     // 1. Dark-gray `[M]` / `[M*]` square sitting inside a bright faceplate pill (`luma >= 200` to left).
     if matches!(up.as_str(), "M" | "M*" | "B") {

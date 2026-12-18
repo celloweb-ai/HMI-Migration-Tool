@@ -215,7 +215,26 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
             && left_rows >= 0.85
             && right_rows >= 0.85;
 
-        if closed_rect || three_side_pill || top_tab {
+        let readout = page
+            .regions
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::Value | Kind::Unit))
+            .any(|r| {
+                let local = r.rect.local(page.crop);
+                let x = (local.x + local.w / 2.) * w as f32;
+                let y = (local.y + local.h / 2.) * h as f32;
+                x > c.minx as f32 && x < c.maxx as f32 && y > c.miny as f32 && y < c.maxy as f32
+            });
+        let partial_readout = readout
+            && bw <= max_w
+            && bh <= max_h
+            && fill <= 0.34
+            && interior <= 0.22
+            && top_cols.min(bot_cols) >= 0.55
+            && top_cols.max(bot_cols) >= 0.9
+            && left_rows >= 0.65
+            && right_rows >= 0.65;
+        if closed_rect || three_side_pill || top_tab || partial_readout {
             for &(px, py) in &c.pts {
                 if !is_protected_pixel(px, py, w, h, &protect_boxes) {
                     border_mask[py * w + px] = true;
@@ -410,6 +429,54 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
                 }
             };
             img.put_pixel(x as u32, y as u32, Rgb(final_rgb));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interrupted_readout_border_requires_field_context_and_keeps_a_crossing_pipe() {
+        let mut source = RgbImage::from_pixel(640, 320, Rgb([192; 3]));
+        for y in 100..=140 {
+            for x in 100..=280 {
+                if y == 100 || (y == 140 && x < 220) || x == 100 || x == 280 {
+                    source.put_pixel(x, y, Rgb([0, 180, 190]));
+                }
+            }
+        }
+        for x in 60..320 {
+            source.put_pixel(x, 120, Rgb([50; 3]));
+        }
+        let mut page = Page::new(
+            0,
+            "field".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut no_context = source.clone();
+        remove_colored_borders(&mut no_context, &page, &Settings::default());
+        assert_eq!(no_context, source);
+        page.regions.push(crate::model::Region {
+            text: "bar".into(),
+            kind: Kind::Unit,
+            rect: BoxN {
+                x: 160. / 640.,
+                y: 105. / 320.,
+                w: 40. / 640.,
+                h: 25. / 320.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+        });
+        remove_colored_borders(&mut source, &page, &Settings::default());
+        assert!(!source.pixels().any(|p| sat(p.0) > 22));
+        for x in 60..320 {
+            assert_eq!(source.get_pixel(x, 120).0, [50; 3]);
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Shared color predicates and geometry thresholds in display-relative units.
 pub(crate) mod components;
+pub(crate) mod mode_cell;
 pub(crate) mod readout;
 pub(crate) fn is_red([r, g, b]: [u8; 3]) -> bool {
     r > 135 && g < 95 && b < 95 && r > g.saturating_add(45)

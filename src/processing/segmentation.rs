@@ -53,11 +53,7 @@ impl Layer {
     }
     pub fn prepare(image: &RgbImage, page: &Page, settings: &Settings) -> Option<Self> {
         let map = hmi_seg::segment(image, settings.onnx_seg_mode)?;
-        let threshold = if settings.onnx_seg_threshold.is_finite() {
-            settings.onnx_seg_threshold.clamp(0.5, 1.)
-        } else {
-            0.65
-        };
+        let threshold = hmi_seg::MIN_CONFIDENCE;
         let mut layer = Self {
             map,
             source: image.clone(),
@@ -154,7 +150,7 @@ impl Layer {
                     && matches!(region.kind, Kind::Value | Kind::Status)
                     && !region.remove);
             let text_keep = matches!(region.kind, Kind::Tag | Kind::Label)
-                || (region.kind == Kind::Unit && !settings.remove_units)
+                || (region.kind == Kind::Unit && !super::region_is_removable(region,page,settings))
                 // An unchecked OCR candidate is not permission for NN to bypass the checkbox.
                 // This is soft protection: it must not restore a competing, confirmed removal.
                 || (region.kind == Kind::Value && !region.remove);

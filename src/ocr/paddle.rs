@@ -20,7 +20,7 @@ pub(super) const ASSETS: [&str; 3] = [
     "pp-ocrv6_small_rec.onnx",
     "ppocrv6_dict.txt",
 ];
-pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v3";
+pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v4";
 
 struct Backend {
     pages: Vec<OAROCR>,
@@ -172,6 +172,39 @@ fn native_tile(
     output
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tile {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// Revisit only text near an internal tile boundary, with native pixels and
+/// context on both sides. The second pass never resizes the complete page.
+fn seam_window(tile: Tile, rect: BoxN, dimensions: (u32, u32)) -> Option<Tile> {
+    let (w, h) = dimensions;
+    let (x0, y0, x1, y1) = rect.to_pixel_rect(w, h);
+    let margin = (y1 - y0).max(4);
+    let near = (tile.x > 0 && x0 <= tile.x + margin)
+        || (tile.y > 0 && y0 <= tile.y + margin)
+        || (tile.x + tile.w < w && x1 + margin >= tile.x + tile.w)
+        || (tile.y + tile.h < h && y1 + margin >= tile.y + tile.h);
+    if !near {
+        return None;
+    }
+    let width = ((x1 - x0) * 3 + margin * 4).clamp(512, 2048).min(w);
+    let height = ((y1 - y0) * 4 + 64).clamp(128, 512).min(h);
+    let x = ((x0 + x1) / 2).saturating_sub(width / 2).min(w - width);
+    let y = ((y0 + y1) / 2).saturating_sub(height / 2).min(h - height);
+    Some(Tile {
+        x,
+        y,
+        w: width,
+        h: height,
+    })
+}
+
 pub(super) fn page(
     models: &Path,
     rgb: &RgbImage,
@@ -206,89 +239,132 @@ pub(super) fn page(
     let (th, ys) = starts(rgb.height());
     let tiles: Vec<_> = ys
         .iter()
-        .flat_map(|y| xs.iter().map(move |x| (*x, *y)))
-        .collect();
-    let results: Vec<Result<Vec<Detection>>> = inference_pool().install(|| {
-        tiles
-            .par_iter()
-            .enumerate()
-            .map(|(index, &(x, y))| {
-                check_cancel(cancel)?;
-                let tile = native_tile(raster, x, y, tw, th, background);
-                let predictions = engine.pages[index % engine.pages.len()]
-                    .predict(vec![tile])
-                    .context("Falha na inferência PaddleOCR")?;
-                check_cancel(cancel)?;
-                let mut detections = Vec::new();
-                for region in predictions
-                    .into_iter()
-                    .flat_map(|prediction| prediction.text_regions)
-                {
-                    let Some(raw) = region
-                        .text
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        continue;
-                    };
-                    let text = numeric::normalize_ocr_text(raw);
-                    let rect = BoxN {
-                        x: (x as f32 + region.bounding_box.x_min()) / rgb.width() as f32,
-                        y: (y as f32 + region.bounding_box.y_min()) / rgb.height() as f32,
-                        w: (region.bounding_box.x_max() - region.bounding_box.x_min())
-                            / rgb.width() as f32,
-                        h: (region.bounding_box.y_max() - region.bounding_box.y_min())
-                            / rgb.height() as f32,
-                    };
-                    if !rect.valid() {
-                        continue;
-                    }
-                    // Overlap supplies the complete reading from its neighboring tile.
-                    if (x > 0 && region.bounding_box.x_min() <= 2.)
-                        || (y > 0 && region.bounding_box.y_min() <= 2.)
-                        || (x + tw < rgb.width() && region.bounding_box.x_max() >= tw as f32 - 2.)
-                        || (y + th < rgb.height() && region.bounding_box.y_max() >= th as f32 - 2.)
-                    {
-                        continue;
-                    }
-                    let char_boxes = if text != raw {
-                        vec![]
-                    } else {
-                        region
-                            .word_boxes
-                            .as_ref()
-                            .map(|boxes| {
-                                boxes
-                                    .iter()
-                                    .filter_map(|b| {
-                                        let r = BoxN {
-                                            x: (x as f32 + b.x_min()) / rgb.width() as f32,
-                                            y: (y as f32 + b.y_min()) / rgb.height() as f32,
-                                            w: (b.x_max() - b.x_min()) / rgb.width() as f32,
-                                            h: (b.y_max() - b.y_min()) / rgb.height() as f32,
-                                        };
-                                        r.valid().then_some(r)
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    detections.push(Detection {
-                        text,
-                        rect,
-                        char_boxes,
-                        confidence: region.confidence.unwrap_or(0.).clamp(0., 1.),
-                        engine: Engine::Paddle,
-                    });
-                }
-                Ok(detections)
+        .flat_map(|y| {
+            xs.iter().map(move |x| Tile {
+                x: *x,
+                y: *y,
+                w: tw,
+                h: th,
             })
-            .collect()
-    });
+        })
+        .collect();
+    let infer = |tiles: &[Tile], recover: bool| -> Vec<Result<(Vec<Detection>, Vec<Tile>)>> {
+        inference_pool().install(|| {
+            tiles
+                .par_iter()
+                .enumerate()
+                .map(|(index, &tile_area)| {
+                    let Tile { x, y, w: tw, h: th } = tile_area;
+                    check_cancel(cancel)?;
+                    let tile = native_tile(raster, x, y, tw, th, background);
+                    let predictions = engine.pages[index % engine.pages.len()]
+                        .predict(vec![tile])
+                        .context("Falha na inferência PaddleOCR")?;
+                    check_cancel(cancel)?;
+                    let mut detections = Vec::new();
+                    let mut seams = Vec::new();
+                    for region in predictions
+                        .into_iter()
+                        .flat_map(|prediction| prediction.text_regions)
+                    {
+                        let Some(raw) = region
+                            .text
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let text = numeric::normalize_ocr_text(raw);
+                        let rect = BoxN {
+                            x: (x as f32 + region.bounding_box.x_min()) / rgb.width() as f32,
+                            y: (y as f32 + region.bounding_box.y_min()) / rgb.height() as f32,
+                            w: (region.bounding_box.x_max() - region.bounding_box.x_min())
+                                / rgb.width() as f32,
+                            h: (region.bounding_box.y_max() - region.bounding_box.y_min())
+                                / rgb.height() as f32,
+                        };
+                        if !rect.valid() {
+                            continue;
+                        }
+                        if recover {
+                            if let Some(window) = seam_window(tile_area, rect, rgb.dimensions()) {
+                                if !seams.contains(&window) {
+                                    seams.push(window);
+                                }
+                            }
+                        }
+                        // Clipped fragments never enter the result; seam crops provide
+                        // complete readings even when the text exceeds the overlap.
+                        if (x > 0 && region.bounding_box.x_min() <= 2.)
+                            || (y > 0 && region.bounding_box.y_min() <= 2.)
+                            || (x + tw < rgb.width()
+                                && region.bounding_box.x_max() >= tw as f32 - 2.)
+                            || (y + th < rgb.height()
+                                && region.bounding_box.y_max() >= th as f32 - 2.)
+                        {
+                            continue;
+                        }
+                        let char_boxes = if text != raw {
+                            vec![]
+                        } else {
+                            region
+                                .word_boxes
+                                .as_ref()
+                                .map(|boxes| {
+                                    boxes
+                                        .iter()
+                                        .filter_map(|b| {
+                                            let r = BoxN {
+                                                x: (x as f32 + b.x_min()) / rgb.width() as f32,
+                                                y: (y as f32 + b.y_min()) / rgb.height() as f32,
+                                                w: (b.x_max() - b.x_min()) / rgb.width() as f32,
+                                                h: (b.y_max() - b.y_min()) / rgb.height() as f32,
+                                            };
+                                            r.valid().then_some(r)
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        detections.push(Detection {
+                            text,
+                            rect,
+                            char_boxes,
+                            confidence: region.confidence.unwrap_or(0.).clamp(0., 1.),
+                            engine: Engine::Paddle,
+                        });
+                    }
+                    Ok((detections, seams))
+                })
+                .collect()
+        })
+    };
     let mut output: Vec<Detection> = Vec::new();
-    for result in results {
-        for detection in result? {
+    let mut results = Vec::new();
+    let mut seams: Vec<Tile> = Vec::new();
+    for result in infer(&tiles, true) {
+        let (detections, candidates) = result?;
+        results.push(detections);
+        for candidate in candidates {
+            // Nearby hints on both sides of one seam share a single OCR crop.
+            if !seams.iter().any(|other| {
+                other.x <= candidate.x + 64
+                    && candidate.x <= other.x + 64
+                    && other.y <= candidate.y + 32
+                    && candidate.y <= other.y + 32
+                    && other.w >= candidate.w
+                    && other.h >= candidate.h
+            }) {
+                seams.push(candidate);
+            }
+        }
+    }
+    for result in infer(&seams, false) {
+        results.push(result?.0);
+    }
+    for detections in results {
+        for detection in detections {
             if let Some(previous) = output
                 .iter_mut()
                 .find(|r| r.rect.iou(detection.rect) > 0.45 && r.text == detection.text)
@@ -523,6 +599,147 @@ pub(super) fn confirmations(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "Requires verified local PDFium and Paddle CPU assets"]
+    fn hybrid_pdf_recovers_wide_and_small_tags_at_native_tile_seams() {
+        use super::*;
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        for (name, size, center) in [
+            ("wide-seam", 200., 1800u32),
+            ("wide-control", 200., 600),
+            ("small-seam", 36., 1952),
+        ] {
+            let mut raster = RgbImage::from_pixel(3600, 1000, image::Rgb([255; 3]));
+            let (width, _) = imageproc::drawing::text_size(size, &font, "FT-926");
+            let left = center - width / 2;
+            imageproc::drawing::draw_text_mut(
+                &mut raster,
+                image::Rgb([0; 3]),
+                left as i32,
+                500,
+                size,
+                &font,
+                "FT-926",
+            );
+            let content = b"q 432 0 0 120 0 0 cm /Im Do Q BT /F1 12 Tf 20 100 Td (PT-915) Tj ET";
+            let objects = [
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 432 120] /Resources << /Font << /F1 4 0 R >> /XObject << /Im 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                [format!("<< /Length {} >>\nstream\n",content.len()).into_bytes(),content.to_vec(),b"\nendstream".to_vec()].concat(),
+                [format!("<< /Type /XObject /Subtype /Image /Width 3600 /Height 1000 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length {} >>\nstream\n",raster.as_raw().len()).into_bytes(),raster.into_raw(),b"\nendstream".to_vec()].concat(),
+            ];
+            let mut pdf = b"%PDF-1.4\n".to_vec();
+            let mut offsets = vec![0];
+            for (i, obj) in objects.iter().enumerate() {
+                offsets.push(pdf.len());
+                pdf.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+                pdf.extend(obj);
+                pdf.extend(b"\nendobj\n");
+            }
+            let xref = pdf.len();
+            pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+            for offset in offsets.iter().skip(1) {
+                pdf.extend(format!("{offset:010} 00000 n \n").as_bytes());
+            }
+            pdf.extend(
+                format!(
+                    "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            let path = std::env::temp_dir()
+                .join(format!("hmi-hybrid-seam-{}-{name}.pdf", std::process::id()));
+            std::fs::write(&path, pdf).unwrap();
+            let source = crate::model::Source::Pdf {
+                path: path.clone(),
+                page: 0,
+            };
+            let image = ingest::load_native(&source).unwrap().to_rgb8();
+            assert_eq!(image.dimensions(), (3600, 1000));
+            let tokens = ingest::extract_pdf_text_tokens(&source, BoxN::default()).unwrap();
+            let mut detections = page(
+                &models_dir().unwrap(),
+                &image,
+                &tokens,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            detections.extend(tokens.into_iter().map(|token| Detection {
+                text: token.text,
+                rect: token.rect,
+                char_boxes: token.chars.into_iter().map(|(_, r)| r).collect(),
+                confidence: 1.,
+                engine: Engine::PdfNative,
+            }));
+            let regions = fuse_detections_with_verifier(detections, &image, &[]);
+            for tag in ["PT-915", "FT-926"] {
+                let found: Vec<_> = regions
+                    .iter()
+                    .filter(|r| {
+                        r.kind == Kind::Tag && normalize_tag(&r.text).as_deref() == Some(tag)
+                    })
+                    .collect();
+                assert_eq!(found.len(), 1, "{name}: {tag}; regions={regions:?}");
+                if tag == "FT-926" {
+                    assert!(
+                        (found[0].rect.x + found[0].rect.w / 2. - center as f32 / 3600.).abs()
+                            < 0.04
+                    );
+                }
+            }
+            ingest::release_thread_documents();
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    #[test]
+    fn seam_recovery_contains_a_tag_wider_than_the_base_overlap() {
+        let (tw, xs) = starts(3600);
+        assert!(xs.len() > 1);
+        let overlap = tw - xs[1];
+        let left = xs[1].saturating_sub(80);
+        let right = tw + 80;
+        assert!(right - left > overlap);
+        let clipped = BoxN {
+            x: left as f32 / 3600.,
+            y: 0.4,
+            w: (tw - left - 1) as f32 / 3600.,
+            h: 0.04,
+        };
+        let window = seam_window(
+            Tile {
+                x: 0,
+                y: 0,
+                w: tw,
+                h: 1000,
+            },
+            clipped,
+            (3600, 1000),
+        )
+        .unwrap();
+        assert!(window.x < left && window.x + window.w > right);
+        assert!(window.w <= 2048 && window.h < 1000);
+        assert!(seam_window(
+            Tile {
+                x: 0,
+                y: 0,
+                w: tw,
+                h: 1000
+            },
+            BoxN {
+                x: 0.1,
+                w: 0.04,
+                ..clipped
+            },
+            (3600, 1000)
+        )
+        .is_none());
+    }
     #[test]
     fn unrecognized_mode_square_schedules_ocr_but_a_thin_gray_line_does_not() {
         use super::*;

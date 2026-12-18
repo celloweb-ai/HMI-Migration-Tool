@@ -9,6 +9,14 @@ impl App {
         self.review_display_panel(ui);
         self.review_advanced_panel(ui);
         self.review_qa_panel(ui);
+        if self
+            .review_validation
+            .as_ref()
+            .is_some_and(|v| !v.issues.is_empty())
+            && ui.soft_button(tr("Revisar pendência")).clicked()
+        {
+            self.focus_review_issue();
+        }
         if self.settings != before {
             // Slider drags edit the settings every frame: coalesce them into ONE undo step, but
             // every discrete change (checkbox, preset, combo) gets its own entry.
@@ -18,17 +26,13 @@ impl App {
             discrete_probe.detail = before.detail;
             discrete_probe.unsharp_radius = before.unsharp_radius;
             discrete_probe.onnx_seg_threshold = before.onnx_seg_threshold;
-            if discrete_probe == before {
+            let color_drag = self.settings.background != before.background
+                && ui.input(|i| i.pointer.primary_down());
+            if discrete_probe == before || color_drag {
                 self.snapshot_settings_coalesced(&before);
             } else {
                 self.snapshot_settings_discrete(&before);
             }
-            if self.settings.background != before.background {
-                if let Some(rgb) = self.settings.background {
-                    self.hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-                }
-            }
-            self.report = None;
             self.invalidate();
         }
         self.review_regions_panel(ui);
@@ -37,17 +41,14 @@ impl App {
     fn review_analysis_panel(&mut self, ui: &mut egui::Ui) {
         let has_inventory = self.has_selected_inventory_cached();
         Self::section_card(ui, "Análise e tags", |ui| {
-            if ui
-                .soft_add_enabled(
-                    !self.busy,
-                    egui::Button::new(
-                        RichText::new(tr("Extrair tags do lote (OCR)"))
-                            .color(ui_kit::contrast_text(palette().accent)),
+            let pending = self.pages.iter().any(|p| p.selected && p.needs_ocr());
+            if pending
+                && ui
+                    .soft_add_enabled(
+                        !self.busy,
+                        egui::Button::new(tr("Reanalisar telas pendentes")),
                     )
-                    .fill(palette().accent)
-                    .min_size(Vec2::new(ui.available_width(), 32.)),
-                )
-                .clicked()
+                    .clicked()
             {
                 self.snapshot();
                 self.dispatch(Task::Analyze(self.selected()));
@@ -81,122 +82,14 @@ impl App {
     }
 
     fn review_display_panel(&mut self, ui: &mut egui::Ui) {
-        Self::section_card(ui, "Configurações do display", |ui| {
-            ui_kit::section_heading_tip(
-                ui,
-                "PRESETS RÁPIDOS",
-                "Aplica rapidamente combinações recomendadas para PI Vision #C0C0C0, PDFs escaneados/JPGs ou estilo original.",
+        Self::section_card(ui, "Revisão da limpeza", |ui| {
+            ui.label(tr(
+                "Aparência original · tags, unidades, títulos e limites protegidos",
+            ));
+            ui_kit::checkbox_tip(
+                ui, &mut self.settings.remove_values, "Remover valores confirmados",
+                "Apaga a tinta das leituras confirmadas. Preserve ou corrija cada região na imagem.",
             );
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .soft_button(tr("Padrão AVEVA PI Vision #C0C0C0"))
-                    .on_hover_text(tr(
-                        "Ativa limpeza completa Experion → PI Vision com resolução 3072×1806 e filtros automáticos",
-                    ))
-                    .clicked()
-                {
-                    self.settings.apply_preset_pi_vision();
-                    self.report = None;
-                }
-                if ui
-                    .soft_button(tr("PDF Escaneado / JPG"))
-                    .on_hover_text(tr(
-                        "Ativa redução de ruído leve, sem Dark-Boost ou nitidez automática",
-                    ))
-                    .clicked()
-                {
-                    self.settings.apply_preset_scanned_pdf();
-                    self.report = None;
-                }
-                if ui
-                    .soft_button(tr("Original"))
-                    .on_hover_text(tr(
-                        "Mantém o estilo original sem alteração de paleta, preservando controles e fundo",
-                    ))
-                    .clicked()
-                {
-                    self.settings.apply_preset_original();
-                    self.report = None;
-                }
-            });
-            ui.label(
-                RichText::new(
-                    self.settings
-                        .applied_filters_summary(self.settings.background, false)
-                        .into_iter()
-                        .map(tr)
-                        .collect::<Vec<_>>()
-                        .join(" · "),
-                )
-                .small()
-                .color(palette().accent),
-            );
-            ui.separator();
-            ui_kit::section_heading_tip(
-                ui,
-                "REMOÇÃO NA IMAGEM NORMALIZADA",
-                "Controle quais elementos dinâmicos e bordas de alarme são apagados preservando fundo, tubulações, tags e símbolos.",
-            );
-            let rm_val_resp = ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.remove_values,
-                "Remover valores numéricos",
-                "Apaga apenas a tinta dos números marcados (com confirmação de limites), mantendo fundo, bordas e símbolos.",
-            );
-            let rm_unit_resp = ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.remove_units,
-                "Remover unidades de engenharia (bar, %, kg, etc.)",
-                "Quando marcado, também apaga unidades de engenharia reconhecidas (bar, %, °C, kg, etc.). Desmarque para mantê-las.",
-            );
-            egui::ComboBox::from_id_salt("value-placeholder")
-                .selected_text(tr(match self.settings.value_placeholder {
-                    ValuePlaceholder::Off => "Sem placeholder",
-                    ValuePlaceholder::Outline => "Caixa neutra contornada",
-                    ValuePlaceholder::Filled => "Caixa neutra preenchida",
-                }))
-                .soft_show_ui(ui, |ui| {
-                    ui.soft_selectable_value(
-                        &mut self.settings.value_placeholder,
-                        ValuePlaceholder::Off,
-                        tr("Sem placeholder"),
-                    );
-                    ui.soft_selectable_value(
-                        &mut self.settings.value_placeholder,
-                        ValuePlaceholder::Outline,
-                        tr("Caixa neutra contornada"),
-                    );
-                    ui.soft_selectable_value(
-                        &mut self.settings.value_placeholder,
-                        ValuePlaceholder::Filled,
-                        tr("Caixa neutra preenchida"),
-                    );
-                });
-            if self.settings.value_placeholder != ValuePlaceholder::Off {
-                ui.horizontal(|ui| {
-                    ui.label(tr("Cor neutra do placeholder"));
-                    if ui
-                        .color_edit_button_srgb(&mut self.settings.placeholder_color)
-                        .changed()
-                    {
-                        self.settings.placeholder_color =
-                            [crate::processing::luma(self.settings.placeholder_color); 3];
-                    }
-                });
-            }
-            let _rm_status_resp = ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.remove_dynamic_status,
-                "Remover status digitais e alertas dinâmicos (OFF/ON, triângulos, SIM)",
-                "Remove status dinâmicos confirmados e indicadores de alerta. Os identificadores PSD/HIPPS/ESD e limites L/LL/H/HH seguem a política explícita de preservação abaixo.",
-            );
-            let _rm_borders_resp = ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.remove_colored_borders,
-                "Remover bordas coloridas de alarme (azul/ciano, amarelo, vermelho)",
-                "Apaga molduras coloridas de destaque/alarme ao redor de indicadores, válvulas, barras de nível e abas, preservando bordas cinzas, tubulações e selos estáticos.",
-            );
-            let _ = (rm_unit_resp, rm_val_resp);
             if let Some(page) = self
                 .focus
                 .and_then(|i| self.pages.get(i))
@@ -220,264 +113,91 @@ impl App {
                     .small()
                     .color(palette().muted),
                 );
+                let dynamic = page.regions.iter().any(|r| r.kind == Kind::Status);
+                if dynamic {
+                    ui.collapsing(tr("Elementos dinâmicos detectados"), |ui| {
+                        ui_kit::checkbox_tip(
+                            ui,
+                            &mut self.settings.remove_dynamic_status,
+                            "Limpar indicadores dinâmicos",
+                            "Revise as máscaras; regiões marcadas como Proteger são preservadas.",
+                        );
+                        ui_kit::checkbox_tip(
+                            ui,
+                            &mut self.settings.remove_colored_borders,
+                            "Limpar molduras de alarme",
+                            "Retira molduras dinâmicas reconhecidas, preservando símbolos e selos.",
+                        );
+                    });
+                }
             }
-            ui.add_space(4.);
-            ui_kit::section_heading_tip(
-                ui,
-                "PADRÃO EXPERION PKS / ISA-101",
-                "Opções adicionais para telas coloridas/azuis e janelas pop-up do Experion.",
-            );
-            ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.experion_monochrome,
-                "Converter paleta colorida → Experion monocromático (ISA-101)",
-                "Converte fundos coloridos para #C0C0C0, tubulações para #5F5F5F e caixas/vasos para cinza neutro #DDDDDD/#D2D2D2.",
-            );
-            ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.preserve_static_labels,
-                "Preservar rótulos estáticos e limites",
-                "Mantém identificadores e limites L/LL/H/HH; nunca apaga selos PSD/HIPPS/ESD.",
-            );
-            egui::ComboBox::from_id_salt("safety-seals")
-                .selected_text(tr(match self.settings.safety_seals {
-                    crate::safety::SealPolicy::Preserve => "Manter cores dos selos",
-                    crate::safety::SealPolicy::Neutralize => "Neutralizar selos PSD/HIPPS/ESD",
-                }))
-                .soft_show_ui(ui, |ui| {
-                    ui.soft_selectable_value(
-                        &mut self.settings.safety_seals,
-                        crate::safety::SealPolicy::Preserve,
-                        tr("Manter cores dos selos"),
-                    );
-                    ui.soft_selectable_value(
-                        &mut self.settings.safety_seals,
-                        crate::safety::SealPolicy::Neutralize,
-                        tr("Neutralizar selos PSD/HIPPS/ESD"),
-                    );
-                });
-            ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.trim_system_chrome,
-                "Remover barras do sistema / bordas de pop-up",
-                "Remove banner superior de alarmes/rodapé do HMI e ícones/botão X de janelas pop-up.",
-            );
-            ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.clean_experion_controls,
-                "Remover controles interativos do Experion (SHOW *, CTRL:* / LOCAL/REMOTE)",
-                "Remove botões e seletores exclusivos do Experion no canto superior direito (como SHOW * e CTRL: LOCAL | REMOTE), evitando estados ativos no fundo do PI Vision.",
-            );
-            ui.collapsing(tr("Padrões de controles interativos"), |ui| {
-                ui.label(tr("Uma regra por linha. * aceita qualquer sufixo."));
-                let mut patterns = self.settings.interactive_controls.join("\n");
-                if ui
-                    .soft_input_enabled(
-                        true,
-                        egui::TextEdit::multiline(&mut patterns)
-                            .margin(egui::Margin::symmetric(10, 6))
-                            .desired_rows(4)
-                            .char_limit(4096),
-                    )
-                    .changed()
-                {
-                    self.settings.interactive_controls = patterns
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .take(64)
-                        .map(str::to_owned)
-                        .collect();
-                }
-            });
-            ui.separator();
-            ui_kit::section_heading_tip(ui, "SEGMENTAÇÃO ONNX OPCIONAL", "Protege elementos estáticos e complementa a limpeza. O OCR e as heurísticas continuam ativos.");
-            ui.horizontal_wrapped(|ui| {
-                for mode in [
-                    crate::model::OnnxSegMode::Auto,
-                    crate::model::OnnxSegMode::ForceOn,
-                    crate::model::OnnxSegMode::Off,
-                ] {
-                    ui.soft_selectable_value(
-                        &mut self.settings.onnx_seg_mode,
-                        mode,
-                        tr(mode.name()),
-                    );
-                }
-            });
-            ui.label(
-                RichText::new(tr(crate::hmi_seg::status_label()))
-                    .small()
-                    .color(palette().muted),
-            );
-            ui.label(RichText::new(tr("Confiança mínima do modelo")).small());
-            ui.add_enabled_ui(
-                self.settings.onnx_seg_mode != crate::model::OnnxSegMode::Off,
-                |ui| {
-                    ui_kit::gradient_value_slider(
-                        ui,
-                        &mut self.settings.onnx_seg_threshold,
-                        0.5..=0.95,
-                        0.01,
-                        "",
-                    );
-                },
-            );
-            ui.separator();
-            ui_kit::section_heading_tip(
-                ui,
-                "FUNDO DO DISPLAY",
-                "Aplica cor de fundo global (Original, ISA-101, PI Vision Dark ou personalizada).",
-            );
-            let current = self.settings.background;
-            egui::ComboBox::from_id_salt("background")
-                .selected_text(tr(bg_name(current)))
-                .width(240.)
-                .soft_show_ui(ui, |ui| {
-                    for (label, color) in [
-                        (tr("Original"), None),
-                        (tr("ISA-101 · #D9D9D9"), Some([217, 217, 217])),
-                        (tr("PI Vision Dark · #1E1E1E"), Some([30, 30, 30])),
-                        (tr("Experion PKS Silver · #C0C0C0"), Some([192, 192, 192])),
-                    ] {
-                        ui.soft_selectable_value(&mut self.settings.background, color, label);
-                    }
-                });
-            if current != self.settings.background {
-                self.hex = self
-                    .settings
-                    .background
-                    .map(|c| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]))
-                    .unwrap_or_default();
-            }
-            ui.horizontal(|ui| {
-                if let Some(mut rgb) = self.settings.background {
-                    if ui.color_edit_button_srgb(&mut rgb).changed() {
-                        self.settings.background = Some(rgb);
-                        self.hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-                    }
-                }
-                let r = ui.soft_input_enabled(
-                    true,
-                    egui::TextEdit::singleline(&mut self.hex)
-                        .margin(egui::Margin::symmetric(10, 6))
-                        .desired_width(90.),
-                );
-                if r.changed() {
-                    if let Some(rgb) = parse_hex(&self.hex) {
-                        self.settings.background = Some(rgb);
-                    }
-                }
-                if ui
-                    .soft_selectable_label(self.eyedropper, tr("Conta-gotas"))
-                    .on_hover_text(tr(
-                        "Clique na imagem ORIGINAL para capturar uma cor de fundo",
-                    ))
-                    .clicked()
-                {
-                    self.eyedropper = !self.eyedropper;
-                    if self.eyedropper {
-                        self.draw = None;
-                        self.drag = None;
-                    }
-                }
-            });
-            ui_kit::checkbox_tip(
-                ui,
-                &mut self.settings.contrast,
-                "Inverter traços neutros no fundo escuro",
-                "Converte textos e traços pretos/escuros para claro quando o fundo escolhido é escuro.",
-            );
-            ui.separator();
-            ui_kit::section_heading_tip(
-                ui,
-                "RESOLUÇÃO DE EXPORTAÇÃO",
-                "Define a resolução alvo dos arquivos exportados (PI Vision, Experion, Full HD, QHD ou 4K).",
-            );
-            self.resolution_selector(ui, true);
         });
     }
 
     fn review_advanced_panel(&mut self, ui: &mut egui::Ui) {
-        Self::section_card(ui, "PÓS-PROCESSAMENTO · AJUSTES AVANÇADOS", |ui| {
+        Self::section_card(ui, "Ajustes da imagem", |ui| {
             let smoke_advanced = self
                 .diagnostics
                 .smoke
                 .as_ref()
                 .is_some_and(|smoke| smoke.stage == 9);
             let advanced = egui::CollapsingHeader::new(tr("Ajustes Avançados"))
-                .default_open(false)
-                .open(smoke_advanced.then_some(true))
-                .show(ui, |ui| {
-                    ui_kit::checkbox_tip(
-                        ui,
-                        &mut self.settings.denoise,
-                        "Denoise Bilateral (preserva linhas e tracejados)",
-                        "Recomendado apenas para PDFs escaneados ou JPGs com ruído de compressão; suaviza granulação mantendo tracejados (- - -) intactos.",
-                    );
-                    ui_kit::checkbox_tip(ui, &mut self.settings.background_snap, "Uniformizar fundo", "Uniformiza apenas pixels a até quatro níveis da cor de fundo selecionada, após os demais filtros.");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(tr("Intensidade Bilateral")).small());
-                        ui_kit::help_tip(
-                            ui,
-                            "Intensidade do filtro Bilateral após a limpeza OCR (0 a 100%)",
-                        );
-                    });
-                    ui.add_enabled_ui(self.settings.denoise, |ui| ui_kit::percent_slider(ui, &mut self.settings.denoise_strength));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(tr("Reforço de escuros (Dark-Boost)")).small());
-                        ui_kit::help_tip(
-                            ui,
-                            "Escurece suavemente apenas traços e textos escuros (luminância < 110) sem alterar o fundo #C0C0C0 nem o interior dos faceplates.",
-                        );
-                    });
-                    ui_kit::percent_slider(ui, &mut self.settings.dark_boost);
-                    ui_kit::checkbox_tip(
-                        ui,
-                        &mut self.settings.sharpness,
-                        "Ajuste fino de Nitidez (Unsharp Mask)",
-                        "Realça bordas e tags após o redimensionamento com teto seguro contra halos brancos.",
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(tr("Força")).small());
-                        ui_kit::help_tip(ui, "Força do Unsharp Mask (0 a 100%)");
-                    });
-                    ui.add_enabled_ui(self.settings.sharpness, |ui| ui_kit::percent_slider(ui, &mut self.settings.detail));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(tr("Raio (σ)")).small());
-                        ui_kit::help_tip(ui, "Raio sigma do Unsharp Mask (0.5 a 2.0 px)");
-                    });
-                    ui.add_enabled_ui(self.settings.sharpness, |ui| ui_kit::gradient_value_slider(ui, &mut self.settings.unsharp_radius, 0.5..=2.0, 0.1, " px"));
-                    ui_kit::checkbox_tip(
-                        ui,
-                        &mut self.settings.deskew,
-                        "Corrigir inclinação",
-                        "Compensa pequenas inclinações detectadas no alinhamento do documento digitalizado.",
-                    );
-                    ui.label(tr("PDF vetorial em alta qualidade (até 600 DPI)"));
-                    if let Some(i) = self.focus {
-                        let mut angle = self.pages[i].angle;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(tr("° inclinação")).small());
-                            ui_kit::help_tip(ui, "Ajuste manual fino de rotação em graus (-5° a +5°)");
-                        });
-                        let resp =
-                            ui.add_enabled_ui(!self.busy, |ui| ui_kit::gradient_value_slider(ui, &mut angle, -5.0..=5.0, 0.1, "°")).inner;
-                        if resp.changed() {
-                            self.snapshot_coalesced();
-                            self.pages[i].angle = angle;
-                            self.pages[i].manual_angle = true;
-                            self.invalidate();
-                        }
+                .default_open(false).open(smoke_advanced.then_some(true)).show(ui, |ui| {
+                    let response = ui_kit::checkbox_tip(ui, &mut self.settings.denoise,
+                        "Tratar imagem degradada", "Redução de ruído conservadora (15%). Use somente quando a origem apresentar granulação ou compressão.");
+                    if response.changed() && self.settings.denoise {
+                        self.settings.denoise_strength = 15;
                     }
-                    if ui
-                        .soft_button(tr("Restaurar Padrão"))
-                        .on_hover_text(tr(
-                            "Restaura os filtros de pós-processamento para o padrão recomendado",
-                        ))
-                        .clicked()
-                    {
-                        self.settings.reset_post_filters();
+                    ui.separator();
+                    let mut custom_background = self.settings.background.is_some();
+                    if ui.soft_checkbox(&mut custom_background, tr("Personalizar cor do fundo")).changed() {
+                        self.settings.background = custom_background.then_some([192; 3]);
+                        // Contrast correction belongs to the custom background profile.
+                        self.settings.contrast = custom_background;
+                    }
+                    if let Some(mut color) = self.settings.background {
+                        if ui.color_edit_button_srgb(&mut color).changed() {
+                            self.settings.background = Some(color);
+                        }
+                        ui.label(RichText::new(format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2])).small());
+                    } else {
+                        ui.label(RichText::new(tr("Cor do fundo: original")).small());
+                    }
+                    ui.separator();
+                    if crate::hmi_seg::model_available() {
+                        let mut enabled = self.settings.onnx_seg_mode != crate::model::OnnxSegMode::Off;
+                        if ui.soft_checkbox(&mut enabled, tr("Segmentação ONNX · Ligado/Desligado")).changed() {
+                            self.settings.onnx_seg_mode = if enabled { crate::model::OnnxSegMode::ForceOn } else { crate::model::OnnxSegMode::Off };
+                        }
+                        ui.label(RichText::new(tr("Confiança fixa: 95% · OCR independente")).small());
+                    }
+                    ui.collapsing(tr("Detalhes da análise"), |ui| {
+                        ui.label(tr(crate::hmi_seg::status_label()));
+                        ui.label(format!("RAM {:.0} MiB",crate::metrics::memory() as f64/1048576.));
+                        ui.label(tr(if self.settings.onnx_seg_mode == crate::model::OnnxSegMode::Off {
+                            "Segmentação desligada · heurísticas ativas"
+                        } else { "Preferência de segmentação: ligada" }));
+                        for filter in self.settings.applied_filters_summary(self.settings.background, false) {
+                            ui.label(RichText::new(tr(filter)).small());
+                        }
+                    });
+                    if self.settings.clean_experion_controls {
+                        ui.collapsing(tr("Padrões de controles interativos"), |ui| {
+                            ui.label(tr("Uma regra por linha. * aceita qualquer sufixo."));
+                            let mut patterns = self.settings.interactive_controls.join("\n");
+                            if ui.soft_input_enabled(true, egui::TextEdit::multiline(&mut patterns).desired_rows(4).char_limit(4096)).changed() {
+                                self.settings.interactive_controls = patterns.lines().map(str::trim).filter(|line| !line.is_empty()).take(64).map(str::to_owned).collect();
+                            }
+                        });
+                    }
+                    let legacy = self.settings.legacy_effects();
+                    if !legacy.is_empty() {
+                        ui.colored_label(palette().warning, tr("Ajustes legados preservados nesta sessão"));
+                        for effect in legacy { ui.label(RichText::new(tr(effect)).small()); }
+                        ui.label(RichText::new(tr("Esses ajustes continuam alterando a imagem. Restaurar ajustes os substitui pelos padrões atuais.")).small());
+                    }
+                    if ui.soft_button(tr("Restaurar ajustes")).clicked() {
+                        self.settings.reset_image_adjustments();
                     }
                 });
             if smoke_advanced {
@@ -485,23 +205,16 @@ impl App {
                     .header_response
                     .scroll_to_me(Some(egui::Align::TOP));
             }
-            ui.label(
-                RichText::new(tr(
-                    "Prévia em alta definição, sem reduzir a tela antes da limpeza. OCR automático na primeira revisão da página.",
-                ))
-                .small()
-                .color(palette().muted),
-            );
         });
     }
 
     fn review_qa_panel(&mut self, ui: &mut egui::Ui) {
         Self::section_card(ui, "QA REVIEW · QA GATE", |ui| {
             let p = palette();
-            if let Some(ref qa) = self.preview_qa {
+            if let Some(qa) = self.preview_qa.clone() {
                 if qa.passed {
                     ui.label(
-                        RichText::new(tr("✔ Aprovado no QA Gate · sem resíduos saturados"))
+                        RichText::new(tr("QA aprovado · proteções verificadas"))
                             .small()
                             .strong()
                             .color(p.accent),
@@ -518,6 +231,11 @@ impl App {
                         {
                             self.review_comparison = true;
                             self.comparison_split = 0.5;
+                            if let (Some(page), Some(region)) =
+                                (self.focus, qa.review_regions.first())
+                            {
+                                self.focus_region(page, *region);
+                            }
                         }
                     }
                 }
@@ -613,7 +331,7 @@ impl App {
                             Some(kind)
                         };
                         self.drag = None;
-                        self.eyedropper = false;
+
                     }
                 }
             });

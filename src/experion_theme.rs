@@ -1089,6 +1089,9 @@ pub struct QaGateReport {
     pub unreviewed_numeric_regions: usize,
     pub numeric_labels_for_review: usize,
     pub cleanup_audit_limited: bool,
+    pub protected_pixels_checked: usize,
+    pub damaged_protected_pixels: usize,
+    pub review_regions: Vec<usize>,
     pub reasons: Vec<String>,
 }
 
@@ -1115,6 +1118,7 @@ pub(crate) fn run_qa_gate_for_page(
     run_qa_gate_for_geometry(img, page, &geometry, title_height)
 }
 
+#[cfg(test)]
 pub(crate) fn run_qa_gate_for_geometry(
     img: &RgbImage,
     page: &Page,
@@ -1136,8 +1140,26 @@ pub(crate) fn run_qa_gate_for_settings(
     geometry: &crate::processing::ImageGeometry,
     title_height: u32,
     settings: &Settings,
+    semantic_mask: Option<&image::GrayImage>,
 ) -> QaGateReport {
-    let mut report = run_qa_gate_for_geometry(img, page, geometry, title_height);
+    let protect: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || crate::safety::is_safety(r))
+        .filter_map(|r| geometry.map_rect(r.rect))
+        .collect();
+    let mut report = run_qa_gate_with_mask(
+        img,
+        &protect,
+        geometry.output_size,
+        title_height,
+        semantic_mask,
+        Some(
+            settings
+                .background
+                .unwrap_or_else(|| crate::processing::dominant(img)),
+        ),
+    );
     // Kept colors and navigation are intentional in the Original preset.
     // Keep their counts visible without reporting a requested preservation as failure.
     if !settings.remove_dynamic_status && !settings.experion_monochrome {
@@ -1151,14 +1173,60 @@ pub(crate) fn run_qa_gate_for_settings(
             .retain(|reason| reason != "barra superior do Experion ainda detectada");
     }
     report.passed = report.reasons.is_empty();
+    if !report.passed && report.red_pixels + report.yellow_pixels + report.cyan_pixels > 0 {
+        let bg = settings
+            .background
+            .unwrap_or_else(|| crate::processing::dominant(img));
+        for (index, region) in page.regions.iter().enumerate().filter(|(_, r)| {
+            !crate::safety::is_safety(r) && r.kind != Kind::Protect && r.kind != Kind::Tag
+        }) {
+            let Some(rect) = geometry.map_rect(region.rect) else {
+                continue;
+            };
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
+            let mut hits = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if semantic_mask.is_some_and(|m| m.get_pixel(x, y)[0] > 8) {
+                        continue;
+                    }
+                    let p = img.get_pixel(x, y).0;
+                    let [r, g, b] = p;
+                    if matches_canvas(p, bg) {
+                        continue;
+                    }
+                    if crate::cv::is_red(p)
+                        || (r > 160 && g > 130 && b < 95)
+                        || (g > 100 && b > 100 && r < 90 && g > r.saturating_add(25))
+                    {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits >= 3 {
+                report.review_regions.push(index);
+            }
+        }
+    }
     report
 }
 
+#[cfg(test)]
 fn run_qa_gate_with_protect(
     img: &RgbImage,
     protect_boxes: &[BoxN],
     expected_size: (u32, u32),
     title_height: u32,
+) -> QaGateReport {
+    run_qa_gate_with_mask(img, protect_boxes, expected_size, title_height, None, None)
+}
+fn run_qa_gate_with_mask(
+    img: &RgbImage,
+    protect_boxes: &[BoxN],
+    expected_size: (u32, u32),
+    title_height: u32,
+    semantic_mask: Option<&image::GrayImage>,
+    intentional_background: Option<[u8; 3]>,
 ) -> QaGateReport {
     let dimensions = img.dimensions();
     let (w, h) = (dimensions.0 as usize, dimensions.1 as usize);
@@ -1167,12 +1235,23 @@ fn run_qa_gate_with_protect(
     let mut cyan_pixels = 0usize;
 
     for (idx, px) in img.pixels().enumerate() {
+        let (x, y) = (idx % w.max(1), idx / w.max(1));
+        if y < title_height as usize
+            || semantic_mask.is_some_and(|mask| {
+                mask.dimensions() == img.dimensions() && mask.get_pixel(x as u32, y as u32)[0] > 8
+            })
+        {
+            continue;
+        }
         if !protect_boxes.is_empty() && w > 0 && h > 0 {
             let x = idx % w;
             let y = idx / w;
             if is_protected_pixel(x, y, w, h, protect_boxes) {
                 continue;
             }
+        }
+        if intentional_background.is_some_and(|bg| matches_canvas(px.0, bg)) {
+            continue;
         }
         let [r, g, b] = px.0;
         if crate::cv::is_red(px.0) {
@@ -1234,13 +1313,80 @@ fn run_qa_gate_with_protect(
         unreviewed_numeric_regions: 0,
         numeric_labels_for_review: 0,
         cleanup_audit_limited: false,
+        protected_pixels_checked: 0,
+        damaged_protected_pixels: 0,
+        review_regions: Vec::new(),
         reasons,
     }
+}
+
+// Exact canvas tone, allowing quantization only; resampling fringes of protected
+// objects are handled separately by their support-aware provenance mask.
+fn matches_canvas(pixel: [u8; 3], canvas: [u8; 3]) -> bool {
+    pixel.iter().zip(canvas).all(|(a, b)| a.abs_diff(b) <= 2)
 }
 
 /// Remove Experion Station interactive top-right controls (`SHOW STATUS`, `CTRL : LOCAL | REMOTE`) and
 /// their active dark-gray selected state/bevel borders while strictly preserving nearby static
 /// labels (`MODULE 4P`, `MODULE 3P`), tags, and protected regions.
+fn enclosing_control_frame(
+    img: &RgbImage,
+    text: (usize, usize, usize, usize),
+    canvas: [u8; 3],
+) -> Option<(usize, usize, usize, usize)> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let (x0, y0, x1, y1) = text;
+    let glyph = (y1 - y0).max(4);
+    let (left, right) = (x0.saturating_sub(glyph * 6), (x1 + glyph * 6).min(w));
+    let ink = |x: usize, y: usize| {
+        img.get_pixel(x as u32, y as u32)
+            .0
+            .iter()
+            .zip(canvas)
+            .any(|(a, b)| a.abs_diff(b) >= 10)
+    };
+    let span = |y: usize| {
+        let center = (x0 + x1) / 2;
+        if !ink(center, y) {
+            return None;
+        }
+        let mut a = center;
+        while a > left && ink(a - 1, y) {
+            a -= 1;
+        }
+        let mut b = center + 1;
+        while b < right && ink(b, y) {
+            b += 1;
+        }
+        (a > left && b < right && a <= x0 && b >= x1 && b - a >= x1 - x0 + 2).then_some((a, b))
+    };
+    let tops: Vec<_> = (y0.saturating_sub(glyph * 2)..y0)
+        .filter_map(|y| span(y).map(|(a, b)| (y, a, b)))
+        .collect();
+    let bottoms: Vec<_> = (y1..(y1 + glyph * 2).min(h))
+        .filter_map(|y| span(y).map(|(a, b)| (y, a, b)))
+        .collect();
+    tops.iter()
+        .flat_map(|&(top, a, b)| {
+            bottoms.iter().filter_map(move |&(bottom, c, d)| {
+                if bottom - top > glyph * 3 || a.abs_diff(c) > 2 || b.abs_diff(d) > 2 {
+                    return None;
+                }
+                Some((a.min(c), top, b.max(d), bottom + 1))
+            })
+        })
+        .filter(|&(a, top, b, bottom)| {
+            [a, b - 1].into_iter().all(|x| {
+                (top..bottom)
+                    .filter(|&y| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|xx| ink(xx, y)))
+                    .count()
+                    * 100
+                    >= (bottom - top) * 80
+            })
+        })
+        .max_by_key(|&(a, top, b, bottom)| (b - a) * (bottom - top))
+}
+
 pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patterns: &[String]) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let tone = crate::cv::Tone::new(img);
@@ -1342,6 +1488,13 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
         let mut wy0 = sy0.saturating_sub(scale.pixels(10.));
         let mut wx1 = (sx1 + scale.pixels(28.)).min(w);
         let mut wy1 = (sy1 + scale.pixels(10.)).min(h);
+        // Follow a closed bevel/frame, rather than clipping a wide control to
+        // an arbitrary margin around its text. Neighbors remain outside it.
+        if let Some((a, b, c, d)) =
+            enclosing_control_frame(img, (sx0, sy0, sx1, sy1), tone.canvas())
+        {
+            (wx0, wy0, wx1, wy1) = (a, b, c, d);
+        }
         // Clip window against any non-matching nearby label/tag (`MODULE 4P`, pipes below, etc.).
         for &(px0, py0, px1, py1) in &protect_boxes {
             let x_overlap = px0 < wx1 && px1 > wx0;
@@ -1459,6 +1612,103 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
 mod tests {
     use super::*;
     #[test]
+    fn wide_show_and_ctrl_frames_follow_only_the_selected_rules_and_keep_neighbors() {
+        let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));
+        for top in [50, 120] {
+            for y in top..top + 36 {
+                for x in 800..970 {
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb(if x == 800 || x == 969 || y == top || y == top + 35 {
+                            [80; 3]
+                        } else {
+                            [221; 3]
+                        }),
+                    );
+                }
+            }
+        }
+        for x in 760..990 {
+            source.put_pixel(x, 160, Rgb([30; 3]));
+        }
+        let mut page = Page::new(0, "Controls".into(), Source::Image("unused.png".into()));
+        let region =
+            |text: &str, kind, x: f32, y: f32, width: f32, height: f32| crate::model::Region {
+                text: text.into(),
+                kind,
+                rect: BoxN {
+                    x: x / 1000.,
+                    y: y / 500.,
+                    w: width / 1000.,
+                    h: height / 500.,
+                },
+                manual: false,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: Some(1.),
+                independently_confirmed: false,
+            };
+        page.regions = vec![
+            region("SHOW STATUS", Kind::Label, 850., 59., 65., 18.),
+            region("CTRL:LOCAL", Kind::Label, 825., 129., 115., 18.),
+            region("PT-100", Kind::Tag, 720., 58., 65., 18.),
+            region("bar", Kind::Unit, 760., 99., 30., 15.),
+            region("HH", Kind::Alarm, 975., 129., 20., 16.),
+        ];
+        for both in [false, true] {
+            let mut img = source.clone();
+            let mut patterns = vec!["SHOW *".into()];
+            if both {
+                patterns.push("CTRL:*".into());
+            }
+            clean_experion_top_right_controls(&mut img, &page, &patterns);
+            for y in 50..86 {
+                for x in 800..970 {
+                    assert_eq!(
+                        img.get_pixel(x, y).0,
+                        [192; 3],
+                        "SHOW frame residue at{x},{y}"
+                    );
+                }
+            }
+            for y in 120..156 {
+                for x in 800..970 {
+                    assert_eq!(
+                        img.get_pixel(x, y).0,
+                        if both {
+                            [192; 3]
+                        } else {
+                            source.get_pixel(x, y).0
+                        },
+                        "CTRL frame at{x},{y}"
+                    );
+                }
+            }
+            for x in 760..990 {
+                assert_eq!(img.get_pixel(x, 160), source.get_pixel(x, 160));
+            }
+        }
+    }
+    #[test]
+    fn lower_strip_requires_station_evidence_and_preserves_display_content() {
+        let mut content = RgbImage::from_pixel(1000, 1000, Rgb([192; 3]));
+        for y in 950..1000 {
+            for x in 0..1000 {
+                content.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        assert_eq!(station_chrome_bounds(&content), (0, 0, 1000, 1000));
+        let mut station = content.clone();
+        for y in 950..1000 {
+            for x in 0..1000 {
+                station.put_pixel(x, y, Rgb([70; 3]));
+            }
+        }
+        assert_eq!(station_chrome_bounds(&station), (0, 0, 1000, 950));
+    }
+    #[test]
     fn uniform_dark_or_light_canvas_is_never_trimmed_as_a_system_banner() {
         for background in [[20; 3], [30; 3], [192; 3], [217; 3], [255; 3]] {
             let mut image = RgbImage::from_pixel(1200, 1000, Rgb(background));
@@ -1550,16 +1800,16 @@ mod tests {
     }
 
     #[test]
-    fn experion_resolution_preset_produces_exact_3702_by_1940() {
+    fn legacy_experion_setting_uses_the_fixed_pi_vision_output() {
         let settings = Settings {
             resolution: crate::model::OutputResolution::Experion3702x1940,
             sharpness: false,
             ..Settings::default()
         };
-        assert_eq!(settings.size(), (3702, 1940));
+        assert_eq!(settings.size(), (3072, 1806));
         let img = RgbImage::from_pixel(1280, 720, Rgb([192, 192, 192]));
         let out = crate::processing::fit(&img, settings.size(), [192, 192, 192], &settings);
-        assert_eq!(out.dimensions(), (3702, 1940));
+        assert_eq!(out.dimensions(), (3072, 1806));
     }
 
     #[test]

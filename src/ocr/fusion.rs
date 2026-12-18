@@ -132,8 +132,26 @@ pub(super) fn fuse_detections_with_verifier(
                                         && reg.rect.w * (rgb.width() as f32)
                                             < reg.rect.h * rgb.height() as f32 * 0.35
                                         && other.region.rect.w > reg.rect.w * 1.5;
+                                    let a = reg.rect;
+                                    let b = other.region.rect;
+                                    let glyph = a.h * rgb.height() as f32;
+                                    let bounded_matching_geometry = p_i.numeric_text
+                                        == p_j.numeric_text
+                                        && (a.y + a.h / 2. - b.y - b.h / 2.).abs()
+                                            * rgb.height() as f32
+                                            <= glyph * 0.3
+                                        && b.h >= a.h * 0.6
+                                        && b.h <= a.h * 1.5
+                                        && (a.x - b.x).max(0.) * rgb.width() as f32 <= glyph * 0.7
+                                        && (b.x + b.w - a.x - a.w).max(0.) * rgb.width() as f32
+                                            <= glyph * 0.7
+                                        && (a.y - b.y).max(0.) * rgb.height() as f32 <= glyph * 0.3
+                                        && (b.y + b.h - a.y - a.h).max(0.) * rgb.height() as f32
+                                            <= glyph * 0.3;
                                     if primary.engine != Engine::PdfNative
-                                        && (leading_zero || clipped_digit)
+                                        && (leading_zero
+                                            || clipped_digit
+                                            || bounded_matching_geometry)
                                         && other.region.confidence.unwrap_or(0.) >= 0.9
                                     {
                                         // Only independently read numeric ink can extend a
@@ -450,6 +468,10 @@ pub(super) fn fuse_detections_with_verifier(
                     || (other.kind == Kind::Tag
                         && !(up == "MOS"
                             && other.text.trim().to_ascii_uppercase().ends_with("MOS"))))
+                && !(is_override_flag
+                    && other.text.len() == 4
+                    && other.text.to_ascii_uppercase().ends_with("SUO")
+                    && other.rect.iou(reg.rect) > 0.5)
                 && overlaps(reg.rect, other.rect)
         });
         if adj_faceplate && !inside_multiword_label {
@@ -458,6 +480,23 @@ pub(super) fn fuse_detections_with_verifier(
             reg.independently_confirmed = true;
         }
     }
+
+    // A second OCR tile/crop can read the final O of ASUO as numeric zero,
+    // or produce a conflicting short spelling inside the same proven badge.
+    let flags: Vec<_> = regions
+        .iter()
+        .filter(|r| r.kind == Kind::Status && r.remove && numeric::is_scada_mode_badge(&r.text))
+        .map(|r| (r.rect, r.text.len()))
+        .collect();
+    regions.retain(|r| {
+        r.manual
+            || !flags.iter().any(|(rect, len)| {
+                rect.contains_center(r.rect)
+                    && r.rect.h <= rect.h * 1.25
+                    && (r.kind == Kind::Value
+                        || (r.kind == Kind::Label && r.text.len() <= *len + 1))
+            })
+    });
 
     let removable_mos: Vec<BoxN> = regions
         .iter()
@@ -489,12 +528,99 @@ pub(super) fn fuse_detections_with_verifier(
     }
 
     super::recovery::apply_positions(&mut regions, &detections, rgb);
+    super::modes::apply(&mut regions, &detections, rgb);
     regions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn agreeing_numeric_boxes_recover_a_leading_digit_without_crossing_the_unit() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
+        let primary = Detection {
+            text: "100.0".into(),
+            rect: BoxN {
+                x: 0.31,
+                y: 0.4,
+                w: 0.07,
+                h: 0.04,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let proof = Detection {
+            rect: BoxN {
+                x: 0.3,
+                w: 0.08,
+                ..primary.rect
+            },
+            engine: Engine::LineRecognition,
+            ..primary.clone()
+        };
+        let unit = Detection {
+            text: "bar".into(),
+            rect: BoxN {
+                x: 0.39,
+                w: 0.04,
+                ..primary.rect
+            },
+            ..primary.clone()
+        };
+        let regions = fuse_detections_with_verifier(vec![primary, proof, unit.clone()], &rgb, &[]);
+        let value = regions.iter().find(|r| r.kind == Kind::Value).unwrap();
+        assert!(value.remove && value.independently_confirmed);
+        assert!((value.rect.x - 0.3).abs() < 0.00001);
+        assert!(value.rect.x + value.rect.w <= unit.rect.x);
+    }
+    #[test]
+    fn overlapping_override_spelling_and_zero_do_not_shield_the_confirmed_status() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
+        let flag = Detection {
+            text: "MSUO".into(),
+            rect: BoxN {
+                x: 0.3,
+                y: 0.4,
+                w: 0.035,
+                h: 0.02,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let alias = Detection {
+            text: "ISUO".into(),
+            rect: BoxN {
+                x: 0.301,
+                ..flag.rect
+            },
+            ..flag.clone()
+        };
+        let zero = Detection {
+            text: "0".into(),
+            rect: BoxN {
+                x: 0.326,
+                w: 0.006,
+                ..flag.rect
+            },
+            ..flag.clone()
+        };
+        let unit = Detection {
+            text: "bar".into(),
+            rect: BoxN {
+                x: 0.27,
+                w: 0.025,
+                ..flag.rect
+            },
+            ..flag.clone()
+        };
+        let regions = fuse_detections_with_verifier(vec![flag, alias, zero, unit], &rgb, &[]);
+        assert!(regions
+            .iter()
+            .any(|r| r.kind == Kind::Status && r.text == "MSUO" && r.remove));
+        assert!(!regions.iter().any(|r| r.text == "ISUO" || r.text == "0"));
+    }
     #[test]
     fn independent_numeric_geometry_recovers_a_clipped_single_digit() {
         let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));

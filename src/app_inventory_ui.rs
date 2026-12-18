@@ -2,6 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn inventory_buttons(&mut self, ui: &mut egui::Ui, has_regions: bool) {
+        ui.menu_button(tr("Inventário"),|ui| {
         if ui
             .soft_add_enabled(
                 has_regions && !self.busy,
@@ -34,10 +35,10 @@ impl App {
                 .add_filter(tr("Inventário CSV / XLSX / JSON"), &["csv", "xlsx", "json"])
                 .pick_file()
             {
-                self.snapshot();
                 self.dispatch(Task::ImportInventory(self.selected(), path));
             }
         }
         ui.label(RichText::new(tr("Inventário separado: coordenadas normalizadas e em pixels da imagem final exportada.")).small().color(palette().muted));
+        });
     }
 }

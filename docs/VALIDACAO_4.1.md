@@ -1,5 +1,7 @@
 # Validação — HMI Migration Tool 4.1.0
 
+> Registro da rodada anterior. O fluxo e as decisões de produto vigentes estão em [Fluxo e fidelidade 4.1.2](FLUXO_E_FIDELIDADE_4.1.2.md) e [Guia de uso](GUIA_DE_USO.md).
+
 Atualização: 14 de dezembro de 2026. Esta versão modifica a apresentação e a organização dos controles. Os motores de OCR, processamento, ingestão e exportação não receberam alterações nesta rodada; os resultados de desempenho da [4.0](VALIDACAO_4.0.md) são históricos, sem novo benchmark comparativo na 4.1.
 
 ## Interface

@@ -1,4 +1,5 @@
 use crate::model::{BoxN, Kind, Page, Settings};
+mod appearance;
 mod area;
 mod filters;
 pub(crate) use area::apply_area_filter;
@@ -7,6 +8,7 @@ use faceplate::clean_status_badge_box;
 mod geometry;
 mod placeholders;
 mod positions;
+mod pumps;
 #[cfg(test)]
 mod regression;
 mod title;
@@ -551,8 +553,11 @@ fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Se
         return crate::safety::removable(region, settings);
     }
     (settings.remove_values && region.authorized_for_removal())
-        || (settings.remove_units
-            && region.kind == Kind::Unit
+        || ((if region.manual {
+            region.remove
+        } else {
+            settings.remove_units
+        }) && region.kind == Kind::Unit
             && !suspect_duplicate_unit(region, page))
         || (status_removal_enabled(region, settings)
             && region.kind == Kind::Status
@@ -759,6 +764,7 @@ pub(crate) struct Cleaned {
     pub onnx_seg_applied: bool,
     pub safety_records: Vec<crate::safety::SafetyRecord>,
     cleanup_validation: validation::Report,
+    protected_mask: Option<image::GrayImage>,
 }
 
 pub(crate) struct FinalFrame {
@@ -778,7 +784,13 @@ pub(crate) fn render_final(
     let bg = settings
         .background
         .unwrap_or_else(|| dominant(&cleaned.image));
-    let (image, mut report) = fit_with_report(&cleaned.image, settings.size(), bg, settings);
+    let (image, mut report) = filters::fit_with_protection(
+        &cleaned.image,
+        settings.size(),
+        bg,
+        settings,
+        cleaned.protected_mask.as_ref(),
+    );
     if cleaned.onnx_seg_applied {
         report
             .filters_applied
@@ -790,8 +802,16 @@ pub(crate) fn render_final(
         &cleaned.geometry,
         cleaned.geometry.title_end(cleaned.title_height),
         settings,
+        report.protected_final_mask.as_ref(),
     );
     validation::apply(&mut qa, &cleaned.cleanup_validation);
+    qa.protected_pixels_checked = report.protected_pixels_checked;
+    qa.damaged_protected_pixels = report.damaged_protected_pixels;
+    if report.damaged_protected_pixels > 0 {
+        qa.reasons
+            .push("pixels protegidos alterados no render final".into());
+        qa.passed = false;
+    }
     FinalFrame {
         image,
         geometry: cleaned.geometry,
@@ -876,7 +896,8 @@ pub(crate) fn prepare_canvas(
         if page.crop != geometry.source_crop() {
             adjusted.to_mut().crop = geometry.source_crop();
         }
-        crate::experion_theme::clean_title_toolbar(&mut img, &adjusted, title_height);
+        let heading = title::heading_box(&img, &adjusted, title_height);
+        crate::experion_theme::clean_title_toolbar(&mut img, &adjusted, title_height, heading);
         if let Some((source, dx)) = title::center_title(&mut img, &adjusted, title_height) {
             geometry.title_relocation = Some((
                 source.global(geometry.source_crop()),
@@ -907,6 +928,7 @@ pub(crate) fn clean_with_geometry(
             onnx_seg_applied: false,
             safety_records: vec![],
             cleanup_validation: validation::Report::default(),
+            protected_mask: None,
         };
     }
 
@@ -992,7 +1014,7 @@ pub(crate) fn clean_with_geometry(
         .enumerate()
         .filter(|(idx, r)| {
             r.kind == Kind::Unit
-                && (!settings.remove_units || suspect_duplicate_unit(r, page))
+                && !region_is_removable(r, page, settings)
                 && !canvas_valve_pct[*idx]
         })
         .map(|(_, r)| r.rect.local(page.crop))
@@ -1035,14 +1057,6 @@ pub(crate) fn clean_with_geometry(
             );
             continue;
         }
-        remove_ink_with_protection(
-            &mut img,
-            target,
-            &hard_protected_boxes,
-            &soft_unit_boxes,
-            &line_text_boxes,
-            seg_layer.as_ref(),
-        );
         if region.kind == Kind::Status {
             clean_status_badge_box(
                 &mut img,
@@ -1053,6 +1067,14 @@ pub(crate) fn clean_with_geometry(
                 seg_layer.as_ref(),
             );
         }
+        remove_ink_with_protection(
+            &mut img,
+            target,
+            &hard_protected_boxes,
+            &soft_unit_boxes,
+            &line_text_boxes,
+            seg_layer.as_ref(),
+        );
         if settings.remove_values
             && settings.remove_dynamic_status
             && region.kind == Kind::Value
@@ -1082,6 +1104,13 @@ pub(crate) fn clean_with_geometry(
     emit_trace(&mut trace, "colored-borders", &img);
     if settings.remove_dynamic_status {
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
+        pumps::neutralize(
+            &mut img,
+            page,
+            &hard_protected_boxes,
+            seg_layer.as_ref(),
+            position_canvas,
+        );
     }
 
     emit_trace(&mut trace, "dynamic-status", &img);
@@ -1124,6 +1153,67 @@ pub(crate) fn clean_with_geometry(
 
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     let cleanup_validation = cleanup_audit.finish(&img);
+    let mut protected_mask = image::GrayImage::new(img.width(), img.height());
+    crate::safety::mark_final_protection(&mut protected_mask, &safety_snapshots, settings);
+    for r in page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+    {
+        if let Some(rect) = r.rect.clipped_local(page.crop) {
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    protected_mask.put_pixel(x, y, image::Luma([255]));
+                }
+            }
+        }
+    }
+    // Preserve identified semantic colors; neutral strokes still adapt to a
+    // dark background. Short ambiguous mode labels require a review decision.
+    let canvas = dominant(&img);
+    for r in page
+        .regions
+        .iter()
+        .filter(|r| {
+            matches!(r.kind, Kind::Tag | Kind::Unit)
+                || (r.kind == Kind::Label
+                    && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 4)
+        })
+        .filter(|r| !region_is_removable(r, page, settings))
+    {
+        if let Some(rect) = r.rect.clipped_local(page.crop) {
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = img.get_pixel(x, y).0;
+                    if px_sat(p) >= 28 && color_dist(p, canvas) > 16. {
+                        protected_mask.put_pixel(x, y, image::Luma([255]));
+                    }
+                }
+            }
+        }
+    }
+    // Preserve enough source context for the Lanczos support at the final
+    // scale; otherwise a new canvas can bleed into protected AA edge pixels.
+    let scale = (geometry.fitted.2 as f32 / geometry.rotated_size.0.max(1) as f32)
+        .min(geometry.fitted.3 as f32 / geometry.rotated_size.1.max(1) as f32)
+        .min(1.);
+    let support = (3. / scale.max(0.01)).ceil() as u8 + if geometry.rotation != 0. { 2 } else { 0 };
+    if protected_mask.pixels().any(|p| p[0] > 0) {
+        protected_mask = imageproc::morphology::dilate(
+            &protected_mask,
+            imageproc::distance_transform::Norm::LInf,
+            support,
+        );
+    }
+    let protected_reference = protected_mask
+        .pixels()
+        .any(|p| p[0] > 0)
+        .then(|| img.clone());
+    let native_canvas = dominant(&img);
+    let text_surfaces = (settings.background.is_some() || settings.experion_monochrome)
+        .then(|| appearance::TextSurfaces::capture(&img, page, settings));
     // Step 2: Experion ISA-101 monochrome palette conversion or optional global background transfer.
     if settings.experion_monochrome {
         crate::experion_theme::apply_experion_monochrome(&mut img, page, settings);
@@ -1134,65 +1224,51 @@ pub(crate) fn clean_with_geometry(
     } else {
         settings.background.unwrap_or(old)
     };
+    let transfer = appearance::Transfer::new(native_canvas, eff_bg, settings.contrast);
     if !settings.experion_monochrome && settings.background.is_some() {
-        let user_protect: Vec<BoxN> = page
-            .regions
-            .iter()
-            .filter(|r| r.kind == Kind::Protect)
-            .map(|r| r.rect.local(page.crop))
-            .collect();
-        let (pw, ph) = (img.width() as usize, img.height() as usize);
-        let old_lum = luma(old).max(1) as f32;
-        let bg_lum = luma(eff_bg);
-        let neutral =
-            |color: [u8; 3]| color.iter().max().unwrap() - color.iter().min().unwrap() <= 10;
-        for (idx, p) in img.pixels_mut().enumerate() {
-            if !user_protect.is_empty() && pw > 0 && ph > 0 {
-                let nx = (idx % pw) as f32 / pw as f32;
-                let ny = (idx / pw) as f32 / ph as f32;
-                if user_protect.iter().any(|b| b.contains(nx, ny)) {
-                    continue;
-                }
-            }
-            if neutral(old) && neutral(p.0) && old[0] > 100 {
-                let p_lum = luma(p.0);
-                if p_lum <= luma(old) {
-                    let ink = (1. - p_lum as f32 / old_lum).clamp(0., 1.);
-                    let foreground = if settings.contrast && bg_lum < 100 {
-                        235.
-                    } else {
-                        0.
-                    };
-                    for c in 0..3 {
-                        p[c] = (eff_bg[c] as f32 + (foreground - eff_bg[c] as f32) * ink)
-                            .round()
-                            .clamp(0., 255.) as u8;
-                    }
-                } else {
-                    // Preserve bright faceplates (#DDDDDD / #FFFFFF) above canvas without negative ink.
-                    let t = ((p_lum - luma(old)) as f32
-                        / 255u8.saturating_sub(luma(old)).max(1) as f32)
-                        .clamp(0., 1.);
-                    let bright_cap = if settings.contrast && bg_lum < 100 {
-                        (eff_bg[0].max(eff_bg[1]).max(eff_bg[2]) as f32 + 42.0).min(110.0)
-                    } else {
-                        255.0
-                    };
-                    for c in 0..3 {
-                        p[c] = (eff_bg[c] as f32 + (bright_cap - eff_bg[c] as f32) * t)
-                            .round()
-                            .clamp(0., 255.) as u8;
-                    }
-                }
-            } else if distance(p.0, old) <= 2 {
-                *p = Rgb(eff_bg);
+        transfer.apply(&mut img);
+    }
+    if let Some(text_surfaces) = text_surfaces {
+        text_surfaces.apply(&mut img, &transfer);
+    }
+
+    if let Some(reference) = protected_reference {
+        for ((dst, original), mask) in img
+            .pixels_mut()
+            .zip(reference.pixels())
+            .zip(protected_mask.pixels())
+        {
+            if mask[0] > 0 {
+                *dst = *original;
             }
         }
     }
-
+    // Static text may adapt to the background profile, but final filters must
+    // not retouch its resulting lettering or AA contours.
+    for r in page.regions.iter().filter(|r| {
+        matches!(r.kind, Kind::Tag | Kind::Unit | Kind::Label)
+            && !region_is_removable(r, page, settings)
+    }) {
+        if let Some(rect) = r.rect.clipped_local(page.crop) {
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if protected_mask.get_pixel(x, y)[0] == 0 {
+                        protected_mask.put_pixel(x, y, image::Luma([1]));
+                    }
+                }
+            }
+        }
+    }
     placeholders::draw(&mut img, page, settings, &hard_protected_boxes);
     if geometry.rotation != 0. {
         img = rotate(&img, geometry.rotation, eff_bg);
+        protected_mask = imageproc::geometric_transformations::rotate_about_center_no_crop(
+            &protected_mask,
+            geometry.rotation.to_radians(),
+            imageproc::geometric_transformations::Interpolation::Bicubic,
+            imageproc::geometric_transformations::Border::Constant(image::Luma([0])),
+        );
     }
     Cleaned {
         image: img,
@@ -1201,6 +1277,10 @@ pub(crate) fn clean_with_geometry(
         onnx_seg_applied: seg_layer.is_some(),
         safety_records,
         cleanup_validation,
+        protected_mask: protected_mask
+            .pixels()
+            .any(|p| p[0] > 0)
+            .then_some(protected_mask),
     }
 }
 
@@ -2839,7 +2919,10 @@ pub fn split_number_unit_by_ink_projection(
             let lead_gw = clusters[1].0.saturating_sub(clusters[0].1);
             let drop_sat_sliver =
                 clusters[0].0 <= 2 && lead_gw >= 12 && cluster_has_sat(clusters[0]);
-            if drop_sat_sliver || (lead_gw >= (chasm_min * 2 / 3).max(10) && lead_gw >= p25 * 4) {
+            let excess_prefix = clusters.len() > num_chars + unit_chars
+                && lead_gw >= (chasm_min * 2 / 3).max(10)
+                && lead_gw >= p25 * 4;
+            if drop_sat_sliver || excess_prefix {
                 clusters.remove(0);
             } else {
                 break;
@@ -2870,7 +2953,10 @@ pub fn split_number_unit_by_ink_projection(
                     .min()
                     .unwrap_or(255);
                 let is_faint_badge = gw >= 12 && tail_min_lum >= 95 && prev_min_lum <= 65;
-                if is_big_chasm || is_excess_badge || is_faint_badge {
+                if (is_big_chasm && clusters.len() > num_chars + unit_chars)
+                    || is_excess_badge
+                    || is_faint_badge
+                {
                     clusters.truncate(k + 1);
                     break;
                 }
@@ -3430,7 +3516,10 @@ mod tests {
         let mut edge = RgbImage::from_fn(32, 32, |x, _| Rgb([if x < 16 { 80 } else { 180 }; 3]));
         let before = edge.clone();
         filters::apply_unsharp_mask(&mut edge, &settings, false);
-        assert!(edge.get_pixel(15, 16)[0] < before.get_pixel(15, 16)[0]);
+        assert_eq!(
+            edge, before,
+            "Strong clean edges remain exact; soft-edge improvement is tested separately"
+        );
         for (a, b) in edge.pixels().zip(before.pixels()) {
             for c in 0..3 {
                 assert!((a[c] as i16 - b[c] as i16).abs() <= 18);
@@ -4760,7 +4849,7 @@ mod tests {
         let mut img = RgbImage::from_pixel(20, 20, Rgb([192, 192, 192]));
         img.put_pixel(5, 5, Rgb([180, 150, 150])); // sat = 30 -> neutralized
         img.put_pixel(10, 10, Rgb([220, 40, 40])); // sat = 180 -> kept
-        apply_grayscale_guard(&mut img);
+        apply_grayscale_guard(&mut img, [192; 3]);
         let g = img.get_pixel(5, 5).0;
         assert_eq!(g[0], g[1]);
         assert_eq!(g[1], g[2]);

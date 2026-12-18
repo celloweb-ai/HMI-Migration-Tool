@@ -184,15 +184,6 @@ pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &
     .inner
 }
 
-pub fn section_heading_tip(ui: &mut egui::Ui, label: &str, tooltip: &str) {
-    let p = palette();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new(tr(label)).small().strong().color(p.muted));
-        help_tip(ui, tooltip);
-    });
-}
-
 /// Native slider interaction/accessibility with a visible gradient rail and circular thumb.
 pub fn gradient_slider(
     ui: &mut egui::Ui,
@@ -318,15 +309,6 @@ pub fn gradient_value_slider(
         },
     )
     .inner
-}
-
-pub fn percent_slider(ui: &mut egui::Ui, value: &mut u8) -> Response {
-    let mut number = f32::from(*value);
-    let response = gradient_value_slider(ui, &mut number, 0.0..=100.0, 1.0, "%");
-    if response.changed() {
-        *value = number.round().clamp(0., 100.) as u8;
-    }
-    response
 }
 
 #[cfg(test)]

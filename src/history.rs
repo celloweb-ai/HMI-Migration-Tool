@@ -126,6 +126,7 @@ mod tests {
                 version: crate::model::PIPELINE_VERSION,
                 pages: vec![page],
                 settings: Settings::default(),
+                workflow: None,
                 session_path: Some(format!("project-{id}.pivision").into()),
             });
             assert!(history.retained_bytes <= history.budget || history.len() == 1);

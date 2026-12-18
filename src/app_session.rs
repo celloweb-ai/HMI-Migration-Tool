@@ -1,5 +1,5 @@
 use super::*;
-use crate::session::{load_validated_session, write_session_file};
+use crate::session::{load_validated_session, write_session_with_workflow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplaceDecision {
@@ -17,6 +17,7 @@ impl App {
             }
             match load_validated_session(&path) {
                 Ok(s) => {
+                    let workflow = s.workflow;
                     self.pages = s.pages;
                     self.settings = s.settings;
                     self.reset_project_state();
@@ -27,6 +28,7 @@ impl App {
                         self.set_focus(0);
                     }
                     self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
+                    self.restore_workflow(workflow);
                 }
                 Err(e) => {
                     self.error(tr(format!("Erro ao abrir: {e:#}")));
@@ -48,6 +50,10 @@ impl App {
     pub(super) fn reset_project_state(&mut self) {
         self.project_generation = self.project_generation.wrapping_add(1);
         self.pending_import = None;
+        self.validation_request = None;
+        self.review_validation = None;
+        self.workflow_reached = 0;
+        self.step = 0;
         self.preview_inflight = false;
         self.undo_coalescing.reset();
         self.thumbs.clear();
@@ -80,16 +86,13 @@ impl App {
         self.drag = None;
         self.crop_drag = None;
         self.draw = None;
-        self.eyedropper = false;
+
         self.report = None;
         self.range_error.clear();
         self.source_exists_cache.clear();
         self.rev += 1;
         self.preview_due = None;
         self.bump_content();
-        if let Some(rgb) = self.settings.background {
-            self.hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-        }
         self.range = range_text(&self.pages);
         if self.count() == 0 {
             self.step = 0;
@@ -107,12 +110,13 @@ impl App {
     }
 
     pub(super) fn push_snapshot(&mut self, settings: Settings) {
-        self.report = None;
+        self.redo_history = crate::history::History::default();
         self.text_edit_session = None;
         self.history.push_back(Session {
             version: PIPELINE_VERSION,
             pages: self.pages.clone(),
             settings,
+            workflow: Some(self.workflow()),
             session_path: self.session_path.clone(),
         });
         self.dirty = true;
@@ -130,83 +134,100 @@ impl App {
         }
     }
 
+    fn current_history_state(&self) -> Session {
+        Session {
+            version: PIPELINE_VERSION,
+            pages: self.pages.clone(),
+            settings: self.settings.clone(),
+            workflow: Some(self.workflow()),
+            session_path: self.session_path.clone(),
+        }
+    }
     pub(super) fn undo(&mut self) {
-        self.undo_coalescing.reset();
-        if let Some(s) = self.history.pop_back() {
-            let prev_focus = self
-                .focus
-                .and_then(|i| self.pages.get(i).map(|p| (i, p.source.clone())));
-            let same_sources = s.pages.len() == self.pages.len()
-                && s.pages
-                    .iter()
-                    .zip(&self.pages)
-                    .all(|(a, b)| a.source == b.source);
-            self.project_generation = self.project_generation.wrapping_add(1);
-            self.pending_import = None;
-            self.preview_inflight = false;
-            self.pages = s.pages;
-            self.settings = s.settings;
-            self.session_path = s.session_path;
-            self.text_edit_session = None;
-            if !same_sources {
-                self.thumbs.clear();
-                self.lru.clear();
-                self.visible_thumbs.clear();
-                let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
-                let _ = self.send_task(Task::ReleaseDocuments);
-                self.thumb_zoom = None;
-                self.thumb_zoom_tex = None;
-                self.thumb_zoom_loading = None;
-                self.pending_zoom = None;
-                self.search_rev = self.search_rev.wrapping_add(1);
-                self.search_matches.clear();
-                self.search_last_query.clear();
-                self.search_pos = 0;
-                self.search_busy = false;
-                self.scroll_to_page = None;
-            }
-            self.expanded = None;
-            self.original = None;
-            self.comparison_original = None;
-            self.cleaned = None;
-            self.preview_geometry = None;
-            self.pixels = None;
-            self.preview_qa = None;
-            self.preview_filters.clear();
-            self.preview_error.clear();
-            self.selected_region = None;
-            self.highlighted_bbox = None;
-            self.drag = None;
-            self.crop_drag = None;
-            self.draw = None;
-            self.eyedropper = false;
-            self.report = None;
-            self.range_error.clear();
-            self.range = range_text(&self.pages);
-            if let Some(rgb) = self.settings.background {
-                self.hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
-            }
-            self.focus = None;
-            if !self.pages.is_empty() {
-                let target_focus = prev_focus
-                    .and_then(|(old_idx, old_src)| {
-                        self.pages
-                            .get(old_idx)
-                            .filter(|p| p.source == old_src)
-                            .map(|_| old_idx)
-                            .or_else(|| self.pages.iter().position(|p| p.source == old_src))
-                            .or_else(|| Some(old_idx.min(self.pages.len() - 1)))
-                    })
-                    .unwrap_or(0);
-                self.set_focus(target_focus);
-            }
-            if self.count() == 0 {
-                self.step = 0;
-            }
-            self.bump_content();
-            self.invalidate();
+        if let Some(session) = self.history.pop_back() {
+            self.redo_history.push_back(self.current_history_state());
+            self.restore_history(session);
             self.set_notice(tr("Última alteração desfeita."), NoticeKind::Info);
         }
+    }
+    pub(super) fn redo(&mut self) {
+        if let Some(session) = self.redo_history.pop_back() {
+            self.history.push_back(self.current_history_state());
+            self.restore_history(session);
+            self.set_notice(tr("Última alteração refeita."), NoticeKind::Info);
+        }
+    }
+    fn restore_history(&mut self, s: Session) {
+        self.undo_coalescing.reset();
+        let prev_focus = self
+            .focus
+            .and_then(|i| self.pages.get(i).map(|p| (i, p.source.clone())));
+        let same_sources = s.pages.len() == self.pages.len()
+            && s.pages
+                .iter()
+                .zip(&self.pages)
+                .all(|(a, b)| a.source == b.source);
+        self.project_generation = self.project_generation.wrapping_add(1);
+        self.pending_import = None;
+        self.preview_inflight = false;
+        self.pages = s.pages;
+        self.settings = s.settings;
+        self.session_path = s.session_path;
+        self.restore_workflow(s.workflow);
+        self.text_edit_session = None;
+        if !same_sources {
+            self.thumbs.clear();
+            self.lru.clear();
+            self.visible_thumbs.clear();
+            let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
+            let _ = self.send_task(Task::ReleaseDocuments);
+            self.thumb_zoom = None;
+            self.thumb_zoom_tex = None;
+            self.thumb_zoom_loading = None;
+            self.pending_zoom = None;
+            self.search_rev = self.search_rev.wrapping_add(1);
+            self.search_matches.clear();
+            self.search_last_query.clear();
+            self.search_pos = 0;
+            self.search_busy = false;
+            self.scroll_to_page = None;
+        }
+        self.expanded = None;
+        self.original = None;
+        self.comparison_original = None;
+        self.cleaned = None;
+        self.preview_geometry = None;
+        self.pixels = None;
+        self.preview_qa = None;
+        self.preview_filters.clear();
+        self.preview_error.clear();
+        self.selected_region = None;
+        self.highlighted_bbox = None;
+        self.drag = None;
+        self.crop_drag = None;
+        self.draw = None;
+
+        self.range_error.clear();
+        self.range = range_text(&self.pages);
+        self.focus = None;
+        if !self.pages.is_empty() {
+            let target_focus = prev_focus
+                .and_then(|(old_idx, old_src)| {
+                    self.pages
+                        .get(old_idx)
+                        .filter(|p| p.source == old_src)
+                        .map(|_| old_idx)
+                        .or_else(|| self.pages.iter().position(|p| p.source == old_src))
+                        .or_else(|| Some(old_idx.min(self.pages.len() - 1)))
+                })
+                .unwrap_or(0);
+            self.set_focus(target_focus);
+        }
+        if self.count() == 0 {
+            self.step = 0;
+        }
+        self.bump_content();
+        self.invalidate();
     }
 
     pub(super) fn save(&mut self) {
@@ -217,7 +238,12 @@ impl App {
                 .save_file()
         });
         if let Some(path) = path {
-            match write_session_file(&path, &self.pages, &self.settings) {
+            match write_session_with_workflow(
+                &path,
+                &self.pages,
+                &self.settings,
+                Some(self.workflow()),
+            ) {
                 Ok(()) => {
                     self.session_path = Some(path);
                     self.dirty = false;
@@ -279,6 +305,7 @@ impl App {
             return Ok(false);
         }
         self.snapshot();
+        let workflow = session.workflow;
         self.pages = session.pages;
         self.settings = session.settings;
         self.reset_project_state();
@@ -286,9 +313,9 @@ impl App {
             self.set_focus(0);
         }
         self.session_path = Some(path);
-        self.step = 0;
         self.dirty = false;
         self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
+        self.restore_workflow(workflow);
         Ok(true)
     }
     pub(super) fn open(&mut self) {

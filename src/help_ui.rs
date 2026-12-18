@@ -170,10 +170,10 @@ impl App {
             "1",
             "Etapa 1 — Selecionar telas",
             &[
-                "Use + Abrir PDF / DOCX para carregar um documento completo por vez, ou + Adicionar imagens para carregar vários PNG, JPG, BMP ou TIFF simultaneamente.",
+                "Use Adicionar arquivos para abrir um PDF, um DOCX ou um lote de imagens. Arrastar e soltar também é aceito.",
                 "Ao abrir um PDF ou lote, o programa inicia com Nenhuma página selecionada para evitar processar páginas desnecessárias.",
                 "Use Buscar no documento para localizar texto em PDF ou DOCX e navegar com ← Anterior / Próximo → diretamente para a miniatura.",
-                "Clique uma vez em qualquer miniatura para ampliá-la em tela cheia com zoom; marque as desejadas ou dê duplo clique para abrir na Etapa 2.",
+                "Inspecione as miniaturas, marque as telas desejadas e avance por Delimitar telas. As etapas futuras indicam seus pré-requisitos.",
             ],
             shots[0].as_ref(),
         );
@@ -184,8 +184,8 @@ impl App {
             &[
                 "Clique em Detectar molduras do lote para localizar automaticamente apenas a área do display, ignorando cabeçalhos, carimbos, marcas d'água laterais e bordas brancas.",
                 "Refine qualquer lado arrastando as 8 alças quadradas nos cantos e bordas com auxílio da lupa 4× ao vivo.",
-                "Use os campos em px ou % na barra lateral para ajuste exato, ou clique em Remover bordas brancas.",
-                "Opcional: clique sobre uma área na imagem para proteger um texto ou marcar um valor manualmente.",
+                "Em Precisão e inclinação, use coordenadas em px ou %. Usar página inteira restaura o enquadramento da origem.",
+                "Confira cada recorte e use Confirmar recortes para aceitar o lote. O recorte é livre; o app enquadra a saída sem deformação.",
             ],
             shots[1].as_ref(),
         );
@@ -194,8 +194,8 @@ impl App {
             "3",
             "Etapa 3 — Configurar, filtros e revisão QA",
             &[
-                "Extraia as tags por OCR multilíngue ou revise uma tela para iniciar o reconhecimento automático. Confira os valores confirmados e as proteções antes de exportar.",
-                "Escolha um preset rápido e ajuste os filtros opcionais. A nitidez começa desligada e o preset Original preserva os pixels sem limpeza.",
+                "O OCR inicia automaticamente quando necessário. Reanalisar telas pendentes permite repetir uma análise desatualizada ou que falhou.",
+                "A aparência original é o padrão. Revise as leituras confirmadas e use Proteger, preservar ou corrigir na região selecionada.",
                 "Prévia e exportação usam a mesma geometria final. Arraste o divisor na imagem para comparar as camadas; arraste o fundo para navegar e use os controles de zoom.",
             ],
             shots[2].as_ref(),
@@ -205,9 +205,9 @@ impl App {
             "4",
             "Etapa 4 — Exportar ZIP (JPG e PNG)",
             &[
-                "Escolha PI Vision 3072×1806, Experion 3702×1940, Full HD, QHD ou 4K. Exporte em PNG sem perdas ou JPG.",
+                "O perfil fixo é 3072 × 1806 px. Escolha PNG sem perdas (padrão) ou JPG com qualidade fixa de 95.",
                 "O ZIP contém somente imagens. Exporte ou importe o inventário separado em CSV, XLSX ou JSON na etapa 3.",
-                "Clique em Exportar telas em um ZIP. O ZIP contém somente imagens; confira os avisos do QA e dos filtros na interface.",
+                "Use Validar e continuar na revisão para verificar o lote. Depois, Exportar ZIP permite escolher o destino. O resultado informa o formato efetivamente gravado.",
             ],
             shots[3].as_ref(),
         );
@@ -220,7 +220,7 @@ impl App {
             "Limpeza Experion PKS → AVEVA PI Vision",
             &[
                 "Recorte automático das barras superiores do Experion Station (abas, paginação << < 1 > >>) e remoção de bordas residuais de 1–3 px.",
-                "Os identificadores PSD/HIPPS/ESD e limites L/LL/H/HH são preservados. A limpeza dinâmica neutraliza a cor dos selos e registra a ação; Original e Manter cores dos selos conservam a origem.",
+                "PSD/HIPPS/ESD, limites, tags, unidades e regiões Proteger conservam sua identificação. Novas sessões preservam as cores dos selos.",
                 "A remoção de valores exige confirmação numérica. Status reconhecidos seguem suas opções de remoção; símbolos não reconhecidos não são apagados apenas pela forma.",
             ],
             None,
@@ -230,8 +230,8 @@ impl App {
             "2",
             "Ordem do pipeline e filtros opcionais",
             &[
-                "Sequência: recorte com título → limpeza OCR/CV → paleta e fundo → rotação sem corte → Lanczos3 → denoise opcional → Dark-Boost → nitidez opcional → cinza monocromático opcional → uniformização final do fundo.",
-                "A nitidez começa desligada. O Grayscale Guard só atua na conversão monocromática. O preset Original desliga os filtros e as limpezas.",
+                "A análise e a limpeza precedem o enquadramento proporcional. Prévia, QA, inventário e exportação usam a mesma geometria e as proteções do render final.",
+                "Tratar imagem degradada aplica redução de ruído conservadora somente quando solicitado. Novas sessões não aplicam nitidez, Dark-Boost ou uniformização de fundo.",
                 "Sem blur gaussiano global nem binarização P&B (Otsu): linhas tracejadas (- - -) de 1 px e tons de cinza de vasos e faceplates permanecem intactos.",
             ],
             None,
@@ -239,9 +239,9 @@ impl App {
         Self::help_section(
             ui,
             "3",
-            "Filtros manuais, Presets e QA Gate",
+            "Ajustes da imagem e QA",
             &[
-                "Ajustes Avançados reúne redução de ruído opcional, reforço de traços escuros, força/raio da nitidez e uniformização final do fundo.",
+                "Ajustes Avançados reúne tratamento de imagem degradada, cor personalizada e segmentação quando há modelo válido. Ajustes legados continuam ativos e são identificados; Restaurar ajustes é reversível.",
                 "O QA Gate valida dimensões, barras superiores e resíduos de cores. As proteções são transformadas para as coordenadas finais e o resultado aparece na revisão e na exportação.",
             ],
             None,
@@ -287,6 +287,8 @@ impl App {
                     ("Ctrl + O", "Adicionar arquivos (PDF, DOCX, imagens)"),
                     ("Ctrl + S", "Salvar sessão (.pivision)"),
                     ("Ctrl + Z", "Desfazer última alteração"),
+                    ("Ctrl + Y / Ctrl + Shift + Z", "Refazer"),
+                    ("Ctrl + Enter", "Executar ação principal da etapa"),
                     ("Ctrl + 0", "Ajustar imagem à janela (Fit)"),
                     ("Ctrl + Roda", "Aumentar / diminuir zoom no cursor"),
                     ("Space + Arrastar", "Mover imagem com zoom (pan)"),
@@ -320,7 +322,7 @@ impl App {
             "Escolha entre JPG compacto e PNG sem perdas",
             &[
                 "PNG sem perdas (padrão, sRGB) preserva os pixels da imagem normalizada sem artefatos de compressão.",
-                "JPG (sRGB) usa a qualidade configurada, sem redução automática para atingir um tamanho de arquivo artificial.",
+                "JPG (sRGB) usa qualidade fixa de 95, sem redução automática para atingir um tamanho de arquivo artificial.",
                 "Exporte ou importe o inventário separado na etapa 3 em CSV UTF-8, XLSX ou JSON. As coordenadas correspondem à imagem final exportada.",
             ],
             None,
@@ -330,8 +332,8 @@ impl App {
             "2",
             "Restauração em alta qualidade e pós-processamento",
             &[
-                "A saída padrão é PI Vision 3072×1806 px, com Experion 3702×1940, Full HD, QHD e 4K, enquadradas proporcionalmente com Lanczos3. A nitidez começa desligada.",
-                "Salve a revisão em .pivision (Ctrl+S). A sessão preserva os presets e filtros sem inserir metadados no ZIP de imagens.",
+                "A saída usa o perfil fixo 3072 × 1806 px com proporções preservadas e margens quando necessárias. Não há seletor de resolução.",
+                "Salve a revisão em .pivision (Ctrl+S). A sessão preserva recortes, decisões e ajustes. A retomada revalida as etapas necessárias.",
             ],
             None,
         );

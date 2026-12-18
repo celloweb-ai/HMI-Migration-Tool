@@ -96,3 +96,203 @@ fn native_pdf_tokens_match_pixels_for_page_rotations_and_crop_boxes() {
         }
     }
 }
+
+fn image_pdf_fixture(angle: i32, cropped: bool) -> Vec<u8> {
+    let crop = if cropped {
+        "/CropBox [50 50 550 350]"
+    } else {
+        ""
+    };
+    let content = b"q 240 0 0 160 170 110 cm /Im0 Do Q";
+    let objects=[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 400] {crop} /Rotate {angle} /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>").into_bytes(),
+        [b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n".as_slice(),&[0,0,0],b"\nendstream"].concat(),
+        [format!("<< /Length {} >>\nstream\n",content.len()).as_bytes(),content,b"\nendstream"].concat(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![];
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend(object);
+        out.extend(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend(
+        format!(
+            "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn image_object_crop_matches_rendered_bounds_for_rotations_and_offset_cropboxes() {
+    for angle in [0, 90, 180, 270] {
+        for cropped in [false, true] {
+            let path = std::env::temp_dir().join(format!(
+                "hmi-image-crop-{}-{angle}-{cropped}.pdf",
+                std::process::id()
+            ));
+            std::fs::write(&path, image_pdf_fixture(angle, cropped)).unwrap();
+            let source = Source::Pdf {
+                path: path.clone(),
+                page: 0,
+            };
+            let rgb = load(&source, 600).unwrap().to_rgb8();
+            let (mut left, mut top, mut right, mut bottom) = (rgb.width(), rgb.height(), 0, 0);
+            for (x, y, p) in rgb.enumerate_pixels() {
+                if p.0.iter().all(|v| *v < 80) {
+                    left = left.min(x);
+                    top = top.min(y);
+                    right = right.max(x + 1);
+                    bottom = bottom.max(y + 1);
+                }
+            }
+            let expected = BoxN {
+                x: left as f32 / rgb.width() as f32,
+                y: top as f32 / rgb.height() as f32,
+                w: (right - left) as f32 / rgb.width() as f32,
+                h: (bottom - top) as f32 / rgb.height() as f32,
+            };
+            let actual = largest_pdf_image_crop(&source).unwrap().unwrap();
+            assert!(
+                actual.iou(expected) > 0.97,
+                "angle={angle} crop={cropped}: {actual:?} vs {expected:?}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    let path = std::env::temp_dir().join(format!(
+        "hmi-image-crop-fallback-{}.pdf",
+        std::process::id()
+    ));
+    std::fs::write(&path, pdf_fixture(90, true)).unwrap();
+    assert!(largest_pdf_image_crop(&Source::Pdf {
+        path: path.clone(),
+        page: 0
+    })
+    .unwrap()
+    .is_none());
+    std::fs::remove_file(path).unwrap();
+}
+
+fn occurrence_docx(path: &Path, valid: bool, mixed: bool) {
+    use std::io::Write;
+    let mut png = Cursor::new(Vec::new());
+    image::RgbImage::from_fn(3, 2, |x, _| image::Rgb([x as u8 * 80, 10, 20]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let file = std::fs::File::create(path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("word/_rels/document.xml.rels", options)
+        .unwrap();
+    zip.write_all(br#"<Relationships><Relationship Id="a" Target="media/a.png"/><Relationship Id="b" Target="media/b.png"/></Relationships>"#).unwrap();
+    zip.start_file("word/document.xml", options).unwrap();
+    zip.write_all(br#"<document><body><p><r><t>UNIQUE_ALPHA</t></r><pic><blip embed="a"/></pic></p><p/><p><r><t>UNIQUE_BETA</t></r><pic><blip embed="a"/><xfrm flipH="1"/></pic></p><p><r><t>UNIQUE_GAMMA</t></r><pic><blip embed="b"/></pic></p></body></document>"#).unwrap();
+    zip.start_file("word/media/a.png", options).unwrap();
+    zip.write_all(if valid {
+        png.get_ref().as_slice()
+    } else {
+        b"not an image"
+    })
+    .unwrap();
+    zip.start_file("word/media/b.png", options).unwrap();
+    zip.write_all(if valid && !mixed {
+        png.get_ref().as_slice()
+    } else {
+        b"not an image"
+    })
+    .unwrap();
+    zip.finish().unwrap();
+}
+
+#[test]
+fn docx_search_keeps_occurrence_identity_transform_order_and_legacy_sources() {
+    use std::sync::{atomic::AtomicBool, Arc};
+    let path = std::env::temp_dir().join(format!("hmi-occurrence-{}.docx", std::process::id()));
+    occurrence_docx(&path, true, false);
+    let pages = import(&path, 0).unwrap();
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        pages.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        load_native(&pages[0].source)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0,
+        [0, 10, 20]
+    );
+    assert_eq!(
+        load_native(&pages[1].source)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0,
+        [160, 10, 20]
+    );
+    let texts = extract_docx_figure_texts(&path).unwrap();
+    assert_eq!(
+        texts.get(&("word/media/a.png".into(), 0)).unwrap(),
+        "UNIQUE_ALPHA"
+    );
+    assert_eq!(
+        texts.get(&("word/media/a.png".into(), 1)).unwrap(),
+        "UNIQUE_BETA"
+    );
+    let (sender, receiver) = crate::worker::start(
+        eframe::egui::Context::default(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    for (query, wanted) in [("UNIQUE_ALPHA", 0), ("UNIQUE_BETA", 1), ("UNIQUE_GAMMA", 2)] {
+        sender
+            .send((
+                1,
+                crate::worker::Task::SearchText(pages.clone(), query.into(), 1),
+            ))
+            .unwrap();
+        let (_, message) = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let crate::worker::Message::SearchResults(_, found, _) = message else {
+            panic!("Unexpected search result");
+        };
+        assert_eq!(found, vec![wanted]);
+    }
+    drop(sender);
+    let mut legacy = serde_json::to_value(&pages[1].source).unwrap();
+    legacy["Docx"].as_object_mut().unwrap().remove("occurrence");
+    let old: Source = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        load_native(&old).unwrap().to_rgb8().get_pixel(0, 0).0,
+        [160, 10, 20]
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn docx_import_rejects_all_undecodable_media_and_reports_partial_admission() {
+    let path = std::env::temp_dir().join(format!("hmi-docx-admission-{}.docx", std::process::id()));
+    occurrence_docx(&path, false, false);
+    assert!(import(&path, 0).is_err());
+    occurrence_docx(&path, true, true);
+    let pages = import(&path, 0).unwrap();
+    assert_eq!(pages.len(), 2);
+    assert!(pages
+        .iter()
+        .all(|p| p.warnings.iter().any(|w| w.contains("descartada"))));
+    assert!(pages.iter().all(|p| load_native(&p.source).is_ok()));
+    std::fs::remove_file(path).unwrap();
+}

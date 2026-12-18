@@ -467,7 +467,7 @@ impl App {
                 ui.ctx().set_cursor_icon(icon);
             } else if let Some((_, icon)) = hovered_handle {
                 ui.ctx().set_cursor_icon(icon);
-            } else if self.eyedropper || self.draw.is_some() || (!review && self.draw.is_none()) {
+            } else if self.draw.is_some() || (!review && self.draw.is_none()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             } else if hovered_region.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -563,12 +563,7 @@ impl App {
             if let Some(pos) = response.interact_pointer_pos() {
                 let nx = ((pos.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
                 let ny = ((pos.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
-                let img_aspect = self
-                    .original
-                    .as_ref()
-                    .map(|t| t.size_vec2().x / t.size_vec2().y.max(1.))
-                    .unwrap_or(16. / 9.);
-                let next = apply_crop_handle(init, handle, nx, ny, self.lock_aspect, img_aspect);
+                let next = apply_crop_handle(init, handle, nx, ny);
                 if next.valid() {
                     if response.dragged() && !self.busy {
                         self.pages[i].crop = next;
@@ -635,28 +630,13 @@ impl App {
                     let selected = Rect::from_two_pos(start, end)
                         .intersect(rect)
                         .intersect(image.clip);
-                    let mut b = BoxN {
+                    let b = BoxN {
                         x: (selected.left() - rect.left()) / rect.width().max(1.),
                         y: (selected.top() - rect.top()) / rect.height().max(1.),
                         w: selected.width() / rect.width().max(1.),
                         h: selected.height() / rect.height().max(1.),
                     };
                     let cropping = !review && self.draw.is_none();
-                    if cropping && self.lock_aspect {
-                        if let Some(original) = self.original.as_ref() {
-                            let size = original.size_vec2();
-                            let ratio = (size.x / size.y.max(1.)) * 9. / 16.;
-                            if ratio > 0.0 {
-                                b.w = b.w.min((1. - b.x).max(0.001));
-                                b.h = b.w * ratio;
-                                if b.y + b.h > 1. {
-                                    b.h = (1. - b.y).max(0.001);
-                                    b.w = (b.h / ratio).min((1. - b.x).max(0.001));
-                                    b.h = b.w * ratio;
-                                }
-                            }
-                        }
-                    }
                     if b.valid() {
                         if cropping {
                             self.snapshot();
@@ -763,29 +743,7 @@ impl App {
             {
                 let x = ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
                 let y = ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
-                if self.eyedropper {
-                    if let Some(pixels) = self
-                        .pixels
-                        .as_ref()
-                        .filter(|p| p.width() > 0 && p.height() > 0)
-                    {
-                        let color = pixels
-                            .get_pixel(
-                                (x * pixels.width() as f32)
-                                    .min(pixels.width().saturating_sub(1) as f32)
-                                    .max(0.) as u32,
-                                (y * pixels.height() as f32)
-                                    .min(pixels.height().saturating_sub(1) as f32)
-                                    .max(0.) as u32,
-                            )
-                            .0;
-                        self.snapshot();
-                        self.settings.background = Some(color);
-                        self.hex = format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
-                        self.eyedropper = false;
-                        self.invalidate();
-                    }
-                } else if self.show_boxes {
+                if self.show_boxes {
                     self.selected_region = self.pages[i]
                         .regions
                         .iter()
@@ -857,14 +815,7 @@ fn crop_handles(crop: Rect) -> [(CropHandle, Pos2, egui::CursorIcon); 8] {
     ]
 }
 
-fn apply_crop_handle(
-    init: BoxN,
-    handle: CropHandle,
-    nx: f32,
-    ny: f32,
-    lock_aspect: bool,
-    img_aspect: f32,
-) -> BoxN {
+fn apply_crop_handle(init: BoxN, handle: CropHandle, nx: f32, ny: f32) -> BoxN {
     let min_span = 0.02_f32;
     let mut x0 = init.x;
     let mut y0 = init.y;
@@ -887,60 +838,6 @@ fn apply_crop_handle(
             y1 = ny.clamp((y0 + min_span).min(1.), 1.);
         }
         _ => {}
-    }
-    if lock_aspect {
-        // h = w * ratio in normalised units; keep both axes inside the page at the same time.
-        let ratio = (img_aspect * 9. / 16.).max(0.0001);
-        match handle {
-            CropHandle::E | CropHandle::W => {
-                let w = (x1 - x0).clamp(min_span, (1. / ratio).min(1.));
-                if matches!(handle, CropHandle::E) {
-                    x1 = (x0 + w).min(1.);
-                    x0 = x1 - w;
-                } else {
-                    x0 = (x1 - w).max(0.);
-                    x1 = x0 + w;
-                }
-                let h = w * ratio;
-                let cy = (y0 + y1) * 0.5;
-                y0 = (cy - h * 0.5).clamp(0., (1. - h).max(0.));
-                y1 = y0 + h;
-            }
-            CropHandle::N | CropHandle::S => {
-                let h = (y1 - y0).clamp(min_span * ratio, 1.);
-                let w = (h / ratio).min(1.);
-                let h = w * ratio;
-                if matches!(handle, CropHandle::S) {
-                    y1 = (y0 + h).min(1.);
-                    y0 = y1 - h;
-                } else {
-                    y0 = (y1 - h).max(0.);
-                    y1 = y0 + h;
-                }
-                let cx = (x0 + x1) * 0.5;
-                x0 = (cx - w * 0.5).clamp(0., (1. - w).max(0.));
-                x1 = x0 + w;
-            }
-            CropHandle::Nw | CropHandle::Ne | CropHandle::Sw | CropHandle::Se => {
-                let west = matches!(handle, CropHandle::Nw | CropHandle::Sw);
-                let north = matches!(handle, CropHandle::Nw | CropHandle::Ne);
-                let avail_w = if west { x1 } else { 1. - x0 };
-                let avail_h = if north { y1 } else { 1. - y0 };
-                let max_w = avail_w.min(avail_h / ratio);
-                let w = (x1 - x0).max(min_span).min(max_w.max(0.001));
-                let h = w * ratio;
-                if west {
-                    x0 = x1 - w;
-                } else {
-                    x1 = x0 + w;
-                }
-                if north {
-                    y0 = y1 - h;
-                } else {
-                    y1 = y0 + h;
-                }
-            }
-        }
     }
     BoxN {
         x: x0,
@@ -1047,32 +944,6 @@ fn paint_crop_loupe(
 mod tests {
     use super::*;
 
-    fn ratio_ok(b: BoxN, img_aspect: f32) -> bool {
-        let want_h = b.w * img_aspect * 9. / 16.;
-        (b.h - want_h).abs() < 2e-3
-    }
-
-    #[test]
-    fn locked_aspect_holds_for_edges_and_for_corners_at_the_page_border() {
-        let aspect = 16. / 9.;
-        let init = BoxN {
-            x: 0.1,
-            y: 0.2,
-            w: 0.4,
-            h: 0.4 * aspect * 9. / 16.,
-        };
-        for (handle, nx, ny) in [
-            (CropHandle::E, 0.7, 0.4),
-            (CropHandle::W, 0.05, 0.4),
-            (CropHandle::Se, 1.0, 0.45),
-            (CropHandle::Ne, 0.95, 0.15),
-        ] {
-            let b = apply_crop_handle(init, handle, nx, ny, true, aspect);
-            assert!(b.valid(), "{handle:?} produced an invalid box {b:?}");
-            assert!(ratio_ok(b, aspect), "{handle:?} broke 16:9: {b:?}");
-        }
-    }
-
     #[test]
     fn unlocked_edge_handles_only_move_their_own_edge() {
         let init = BoxN {
@@ -1081,7 +952,7 @@ mod tests {
             w: 0.4,
             h: 0.3,
         };
-        let b = apply_crop_handle(init, CropHandle::E, 0.8, 0.9, false, 16. / 9.);
+        let b = apply_crop_handle(init, CropHandle::E, 0.8, 0.9);
         assert!((b.x - init.x).abs() < 1e-6 && (b.y - init.y).abs() < 1e-6);
         assert!((b.h - init.h).abs() < 1e-6);
         assert!((b.w - 0.7).abs() < 1e-5);

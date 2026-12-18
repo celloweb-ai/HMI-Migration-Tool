@@ -21,6 +21,7 @@ mod engine_cache;
 mod fusion;
 mod paddle;
 use fusion::fuse_detections_with_verifier;
+mod modes;
 mod recognition_cache;
 mod recovery;
 mod safety_badges;
@@ -55,34 +56,38 @@ fn tag_re() -> &'static Regex {
 }
 
 pub fn normalize_tag(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.contains(" - ") || trimmed.contains(" – ") || trimmed.contains(" — ") {
-        // Avoid joining separated prose phrases like "STAGE 1 - PUMP A" into "STAGE1-PUMPA".
-        let normalized_only = trimmed.replace(['–', '—', '−'], "-");
-        if numeric::parse_numeric_reading(&normalized_only).is_some() {
-            return None;
-        }
-        return tag_re().find_iter(&normalized_only).find_map(|m| {
-            let cand = m.as_str().to_uppercase().replace('_', "-");
-            (cand.chars().any(|c| c.is_ascii_alphabetic())
-                && cand.chars().any(|c| c.is_ascii_digit()))
-            .then_some(cand)
-        });
-    }
-    let t = trimmed.replace(['–', '—', '−'], "-").replace(' ', "");
-    if numeric::parse_numeric_reading(&t).is_some() {
+    let normalized = text.trim().replace(['–', '—', '−'], "-");
+    if numeric::parse_numeric_reading(&normalized).is_some() {
         return None;
     }
-    tag_re().find_iter(&t).find_map(|m| {
-        let cand = m.as_str().to_uppercase().replace('_', "-");
-        // Exclude pure numeric ranges like `1042-17` or dates: require at least 1 letter and 1 digit.
-        if cand.chars().any(|c| c.is_ascii_alphabetic()) && cand.chars().any(|c| c.is_ascii_digit())
+    static SPACED: OnceLock<Regex> = OnceLock::new();
+    let expression = if normalized.contains(" - ") {
+        tag_re()
+    } else {
+        SPACED.get_or_init(||Regex::new(r"(?i)\b[A-Z0-9]{1,7}\s*[-_]\s*[A-Z0-9]{1,7}(?:\s*[-_]\s*[A-Z0-9]+)?(?:[./][A-Z0-9]+)?\b").unwrap())
+    };
+    for found in expression.find_iter(&normalized) {
+        let mut tag = found
+            .as_str()
+            .to_ascii_uppercase()
+            .replace('_', "-")
+            .replace(' ', "");
+        if !tag.chars().any(|c| c.is_ascii_alphabetic()) || !tag.chars().any(|c| c.is_ascii_digit())
         {
-            Some(cand)
-        } else {
-            None
+            continue;
         }
-    })
+        let suffix = &normalized[found.end()..];
+        let part = suffix.split_whitespace().next().unwrap_or("");
+        if suffix.starts_with(char::is_whitespace)
+            && part.len() == 1
+            && part.chars().all(|c| c.is_ascii_uppercase())
+            && !normalized.contains(" - ")
+        {
+            tag.push_str(part);
+        }
+        return Some(tag);
+    }
+    None
 }
 
 pub(crate) fn classify(s: &str) -> Kind {
@@ -1121,6 +1126,14 @@ pub(crate) fn recognize_with_pdf(
                 check_cancel(cancel)?;
                 complete = false;
                 timing::warning(format!("Confirmação numérica incompleta: {error:#}"));
+            }
+        }
+        match modes::recover(models, &rgb, &detections, cancel) {
+            Ok(readings) => detections.extend(readings),
+            Err(error) => {
+                check_cancel(cancel)?;
+                complete = false;
+                timing::warning(format!("Revisão de modos incompleta: {error:#}"));
             }
         }
         match recovery::recover_percent_readings(models, &rgb, &detections, cancel) {
@@ -2215,6 +2228,11 @@ mod tests {
     #[test]
     fn stage_label_not_joined_as_tag_and_zero_never_agrees_with_off_or_open() {
         assert_eq!(normalize_tag("STAGE 1 - PUMP A"), None);
+        assert_eq!(normalize_tag("CANAL RX-901").as_deref(), Some("RX-901"));
+        assert_eq!(
+            normalize_tag("CANAL 100-PT-101 A").as_deref(),
+            Some("100-PT-101A")
+        );
         assert_eq!(
             normalize_tag("100-PT-101 A").as_deref(),
             Some("100-PT-101A")

@@ -1,59 +1,51 @@
-# Guia de uso — HMI Migration Tool 4.1
+# Guia de uso — HMI Migration Tool 4.1.2
 
-O fluxo da versão 4.1.2 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
+O app prepara fundos raster e um inventário separado para recriar sobreposições. O fluxo tem quatro etapas: **Selecionar telas → Delimitar → Revisar → Exportar**. O perfil fixo do app é **3072 × 1806 px**, com proporções preservadas e margens quando necessárias. A dimensão descreve o perfil escolhido para o aplicativo; não representa certificação de todo servidor PI Vision.
 
-## Navegação e controles
+## 1. Selecionar telas
 
-O cabeçalho reúne Privacidade, idioma, tema claro/escuro, Ajuda e Sobre. A barra abaixo contém as quatro etapas e indica a etapa atual. Os temas pérola e grafite usam cartões elevados, seleções rebaixadas e contornos de foco visíveis.
+Use **Adicionar arquivos** ou arraste e solte um PDF, um DOCX ou imagens PNG/JPG/JPEG/BMP/TIF/TIFF. Um documento ocupa sua sessão; um lote de imagens pode ser acrescentado. DOCX importa mídia raster decodificável, respeitando recorte, rotação e espelhamento de cada ocorrência. Uma importação rejeitada preserva o projeto aberto. WebP, GIF, EMF e WMF permanecem fora do escopo.
 
-Use Tab/Shift+Tab para mover o foco e Espaço/Enter nos controles nativos. Nos sliders, arraste o botão circular ou use as setas quando o trilho estiver em foco; o campo numérico ao lado aceita edição direta. Controles desabilitados permanecem inativos. Na comparação, arraste a divisória para revelar cada imagem; os botões de zoom e enquadramento ficam junto às imagens.
+Marque as telas desejadas na fila. Inspecione as miniaturas, use busca/filtro e seleção em massa quando precisar. Intervalos referem-se às posições exibidas. É possível excluir uma tela individual do lote. Use **Delimitar telas** para avançar.
 
-## Entradas
+## 2. Delimitar
 
-PDF, PNG, JPG/JPEG, BMP, TIF/TIFF e imagens raster de DOCX. Não há importação de WebP, GIF, EMF ou WMF.
+Confira a moldura de cada tela, incluindo o título e os selos. Use **Detectar molduras do lote**, as alças livres ou **Usar página inteira**. Em **Precisão e inclinação**, edite coordenadas em px/% e corrija uma inclinação excepcional. Não há trava 16:9 nem botão separado de remover bordas brancas. A análise de margens continua na sugestão automática.
 
-## Revisão
+**Copiar recorte para selecionadas** aplica coordenadas normalizadas às telas selecionadas; confira fontes com dimensões diferentes. **Retirar interface da estação** remove barras e bordas reconhecidas, preservando o título. O título é centralizado usando os pixels da origem. Uma área Proteger na faixa impede sua movimentação. Use **Confirmar recortes** para aceitar o lote.
 
-Inclua o título no recorte. A normalização centraliza as letras originais na faixa do título, sem mudar a fonte. Uma preservação manual nessa faixa impede a movimentação. O preset Original conserva a posição da origem. Confira regiões de valor e preserve selos estáticos. Use Dois painéis ou Comparação, zoom, divisória e arraste para avaliar os pixels. Os controles ficam na área das imagens. Uma região numérica sem confirmação não autoriza repintar um retângulo inteiro.
+## 3. Revisar
 
-Marque os valores a remover e desmarque os que devem permanecer. A preservação manual tem prioridade sobre uma remoção sobreposta. Os identificadores PSD/HIPPS/ESD e os limites L/LL/H/HH permanecem por padrão. Com a remoção de estados dinâmicos, o fundo colorido de acionamento dos selos é neutralizado e as letras passam a tinta escura sobre a superfície neutra. A ação é registrada no inventário; não representa uma inferência de estado operacional. O preset Original mantém as cores da origem. Em sessões antigas que guardam a política de preservação, escolha **Neutralizar selos PSD/HIPPS/ESD** ou reaplique o preset PI Vision.
+A tela em foco recebe OCR automaticamente quando necessário. **Reanalisar telas pendentes** aparece para análise ausente ou desatualizada. **Validar e continuar** completa a análise necessária de todas as telas selecionadas e verifica o render final. Uma pendência impede o avanço e direciona à tela/região correspondente. Corrija-a e repita a validação.
 
-O M de modo/MOS é removido junto com os estados dinâmicos quando reconhecido dentro do campo, preservando a unidade e a moldura. Leituras percentuais no fundo junto a válvulas exigem reconhecimento confirmado; sua remoção depende das opções de valores e estados dinâmicos.
+A comparação antes/depois compartilha enquadramento e zoom sincronizado por padrão. Botões junto às imagens oferecem zoom, ajuste à janela, ampliação e modo alternativo. Arraste a divisória para revelar as camadas; arraste o fundo ou use o botão do meio para navegar.
 
-O preset Original desliga limpeza e filtros. Os demais presets oferecem remoção numérica, estados dinâmicos e bordas. Os padrões de controles Station são configuráveis (`CTRL:*`, `SHOW *`, `LOCAL`, `REMOTE`); `*` ao final representa prefixo. A segmentação é complementar e opcional.
+A remoção de leituras exige confirmação numérica. Clique numa caixa para preservar, corrigir o texto/tipo, reexecutar OCR local ou separar unidade e valor. Desenhe regiões de remoção ou **Proteger** no original. Proteger tem prioridade e pode ser desfeito. Unidades, tags, título, selos e limites são protegidos normalmente. Remover uma unidade é uma decisão na própria região.
 
-## Qualidade e fundo
+Indicadores dinâmicos e molduras de alarme detectadas têm revisão contextual. Uma cor ou forma ambígua exige conferência; preservar a região é uma decisão válida. PSD/HIPPS/ESD conservam suas cores em novas sessões. O QA não interpreta estado operacional.
 
-PDFs são renderizados com PDFium em alta definição, respeitando o orçamento de pixels. Raster mantém os pixels nativos para OCR e limpeza. ICC RGB/cinza é convertido a sRGB; mídia DOCX respeita recorte, rotação e espelhamento da ocorrência.
+**Ajustes Avançados** oferece **Tratar imagem degradada**, com bilateral conservador de 15%, e uma cor personalizada. Deixe o tratamento desligado em fontes limpas. Não são oferecidos sliders técnicos de nitidez, Dark-Boost, uniformização ou uma paleta monocromática global em novos projetos. Um novo perfil de realce de texto desfocado permanece condicionado à validação em amostras típicas.
 
-Escolha Original, Silver #C0C0C0, ISA-101 #D9D9D9 ou PI Vision Dark #1E1E1E. Hex e conta-gotas acompanham a mesma cor. O denoise é opcional e ocorre após o reconhecimento; Dark-Boost protege o fundo; nitidez é opt-in; Grayscale Guard acompanha apenas o modo monocromático; a uniformização do fundo é a última passagem. Ampliação não recria detalhes ausentes na origem.
+A chave **Segmentação ONNX · Ligado/Desligado** aparece quando há modelo local válido. O limiar é fixo em 95%; OCR é independente. Sem modelo, o fluxo usa heurísticas e informa o estado nos detalhes. Consulte o [contrato ONNX](SEGMENTACAO_ONNX.md).
 
-## Inventário separado
+Sessões antigas preservam efeitos explícitos, incluindo placeholders, neutralização de selos e acabamentos. A lista **Ajustes legados preservados nesta sessão** informa o que continua alterando a imagem. **Restaurar ajustes** volta aos padrões atuais num único passo de desfazer; navegar entre etapas não cria edição.
 
-Na etapa 3, exporte CSV UTF-8, XLSX ou JSON. As caixas normalizadas e em pixels se referem exatamente à imagem final após crop, trim, deskew e letterbox. Preserve os IDs, origem e geometria ao editar. Altere as coordenadas normalizadas ou em pixels; se alterar ambas, devem concordar. A importação valida o arquivo inteiro antes de modificar a revisão e recusa origens alteradas ou coordenadas incompatíveis. Veja [templates](../templates/README.md).
+O menu **Inventário** exporta CSV UTF-8, XLSX ou JSON separadamente do ZIP. Cada ocorrência de tag mantém sua associação de valor/unidade e coordenadas finais. Preserve os IDs, `source_*` e `geometry` ao editar. A reimportação valida o arquivo inteiro; rejeição/cancelamento não alteram a revisão, o histórico ou o resultado de exportação anterior. Veja [templates](../templates/README.md).
 
-Placeholders Off/contorno/preenchimento neutro podem marcar áreas numéricas removidas. Eles respeitam a região confirmada e as proteções estáticas.
+## 4. Exportar
 
-## Exportação
+Confira quantidade, perfil, aparência e formato no resumo. **PNG sem perdas** é o padrão; **JPG com qualidade fixa de 95** é a única alternativa. O ZIP contém exclusivamente as imagens selecionadas. Altere a seleção retornando à primeira etapa.
 
-O ZIP da etapa 4 contém exclusivamente PNG ou JPG normalizados. PNG é o padrão. JPG aceita qualidade ajustável sem teto de 2 MB. Resoluções: PI Vision 3072×1806, Experion 3702×1940, Full HD 1920×1080, QHD 2560×1440 e UHD 3840×2160. O enquadramento preserva proporções. A revisão exibe as mesmas dimensões finais usadas na exportação.
+Use **Exportar ZIP**, escolha o destino e acompanhe o progresso. Cancelar o seletor ou uma falha de gravação permite tentar novamente. Durante a tarefa, os controles ficam bloqueados contra disparos duplicados. O resultado informa formato, dimensões, caminho e falhas efetivamente produzidos. **Abrir pasta de destino** mostra o pacote.
 
-## Privacidade e diagnóstico
+Depois de editar o projeto, o ZIP anterior continua identificado como histórico e a configuração atual aparece como ainda não exportada. A prévia e o PNG exportado usam o mesmo pipeline. JPG pode apresentar diferenças de compressão.
 
-O processamento é local. O cache OCR estável usa SHA-256 da origem, motor e modelos. A opção somente RAM impede persistência do cache de OCR e miniaturas; Limpar cache remove arquivos conhecidos do cache, preservando documentos, sessões e inventários. Sessões continuam referenciando os arquivos originais.
+## Sessão, navegação e privacidade
 
-CPU é o caminho padrão em máquinas sem GPU dedicada adequada. DirectML usa runtime próprio; falhas de sessão permitem fallback CPU. `HMI_MIGRATION_FORCE_CPU=1` força CPU; `HMI_MIGRATION_DIRECTML=1` permite ensaio explícito em GPU integrada. Não há medição concluída de aceleração GPU nesta rodada.
+**Arquivo** reúne abrir/salvar sessão, nova sessão, desfazer e refazer. Ctrl+S salva; Ctrl+Z desfaz; Ctrl+Y ou Ctrl+Shift+Z refaz; Ctrl+Enter executa a ação principal. Tab/Shift+Tab e Espaço/Enter operam os controles com foco visível. F1 abre Ajuda. Idioma/tema ficam em Preferências; demonstração e informações ficam em Ajuda.
 
-## Estado da implementação
+Uma sessão `.pivision` referencia os documentos originais e não os incorpora. Reabrir revalida fonte, recortes e etapa. Sessões antigas sem aprovação exigem conferência do enquadramento; análises antigas são refeitas sem apagar escolhas manuais. Resolução legada migra para o perfil fixo e coordenadas finais são recalculadas.
 
-Veja a [matriz da refatoração](REFATORACAO_4.0.md), o [contrato opcional](SEGMENTACAO_ONNX.md) e as verificações em [Estado atual](ESTADO_ATUAL.md) e [Validação 4.1](VALIDACAO_4.1.md).
+O processamento é local. Privacidade permite cache somente RAM ou limpeza dos caches conhecidos, preservando documentos, sessões e inventários. O cancelamento é cooperativo entre tiles/lotes; uma chamada nativa em andamento pode precisar terminar. DirectML e qualidade de modelo treinado exigem ensaios separados; não há aceitação de GPU nesta rodada.
 
-## Sessões e privacidade na 4.1.1
-
-Abrir outro projeto oferece salvar, descartar ou cancelar quando houver alterações. Uma importação malsucedida mantém o projeto atual. O OCR automático passa a sinalizar alterações pendentes de salvamento; editar regiões invalida o sucesso de uma exportação anterior.
-
-As miniaturas novas usam um subdiretório exclusivo. A limpeza também reconhece o antigo diretório padrão do app. PNGs legados na raiz de uma pasta de cache personalizada exigem revisão manual: o aplicativo não presume que esses arquivos pertençam a ele.
-
-O cancelamento é cooperativo entre tiles e lotes de reconhecimento. Uma chamada nativa já em andamento pode precisar terminar antes de o pedido ser concluído.
-
-Veja [Instaladores Windows](INSTALADORES_WINDOWS.md) para MSI/Setup, [Qualidade 4.1.2](QUALIDADE_4.1.2.md) para a limpeza visual e [Correções da auditoria](CORRECOES_AUDITORIA_4.1.1.md) para os 23 findings anteriores.
+Para desbloqueio do portátil, veja [Manual rápido](../LEIA-ME.md). Para testes, limites e publicação, veja [Estado atual](ESTADO_ATUAL.md) e a [matriz desta rodada](FLUXO_E_FIDELIDADE_4.1.2.md).

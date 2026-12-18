@@ -7,16 +7,31 @@ use image::{Rgba, RgbaImage};
 pub(super) struct Figure {
     pub member: String,
     pub transform: DocxTransform,
+    pub paragraph: Option<usize>,
 }
 
 pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<Vec<Figure>> {
     let mut reader = Reader::from_reader(xml);
     let mut pictures = Vec::new();
     let mut current: Option<Figure> = None;
+    let mut paragraphs = Vec::new();
+    let mut next_paragraph = 0;
     loop {
         match reader.read_event()? {
+            Event::Empty(e) if e.local_name().as_ref() == b"p" => {
+                next_paragraph += 1;
+            }
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
-                b"pic" => current = Some(Figure::default()),
+                b"p" => {
+                    paragraphs.push(next_paragraph);
+                    next_paragraph += 1;
+                }
+                b"pic" => {
+                    current = Some(Figure {
+                        paragraph: paragraphs.last().copied(),
+                        ..Figure::default()
+                    })
+                }
                 b"blip" => {
                     if let Some(figure) = &mut current {
                         if let Some(member) = blip_embed_target(&e, reader.decoder(), targets)? {
@@ -61,6 +76,9 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
                 }
                 _ => (),
             },
+            Event::End(e) if e.local_name().as_ref() == b"p" => {
+                paragraphs.pop();
+            }
             Event::End(e) if e.local_name().as_ref() == b"pic" => {
                 if let Some(figure) = current.take().filter(|f| !f.member.is_empty()) {
                     pictures.push(figure);

@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 11;
+pub const PIPELINE_VERSION: u32 = 13;
 
 /// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,6 +38,8 @@ pub enum Source {
         #[serde(serialize_with = "source_path::serialize")]
         path: PathBuf,
         member: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence: Option<usize>,
         #[serde(default)]
         transform: DocxTransform,
     },
@@ -191,7 +193,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Region {
     #[serde(default)]
     pub manual: bool,
@@ -267,12 +269,21 @@ fn matches_manual_value(region: &Region, area: BoxN) -> bool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CropApproval {
+    crop: BoxN,
+    source_version: SourceVersion,
+    manual_angle: Option<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page {
     pub id: usize,
     pub label: String,
     pub source: Source,
     pub selected: bool,
     pub crop: BoxN,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_approval: Option<CropApproval>,
     pub regions: Vec<Region>,
     pub analyzed: bool,
     #[serde(default)]
@@ -293,6 +304,7 @@ impl Page {
             source,
             selected: false,
             crop: BoxN::default(),
+            crop_approval: None,
             regions: vec![],
             analyzed: false,
             pipeline_version: PIPELINE_VERSION,
@@ -301,6 +313,27 @@ impl Page {
             manual_angle: false,
             warnings: vec![],
         }
+    }
+    pub fn crop_confirmed(&self) -> bool {
+        self.crop_approval.as_ref().is_some_and(|approval| {
+            self.crop == approval.crop
+                && self.source.version().ok() == Some(approval.source_version)
+                && self.manual_angle.then_some(self.angle) == approval.manual_angle
+        })
+    }
+    pub fn confirm_crop(&mut self) -> bool {
+        let Ok(source_version) = self.source.version() else {
+            return false;
+        };
+        if !self.crop.valid() {
+            return false;
+        }
+        self.crop_approval = Some(CropApproval {
+            crop: self.crop,
+            source_version,
+            manual_angle: self.manual_angle.then_some(self.angle),
+        });
+        true
     }
     pub fn normalize_loaded_session(&mut self) {
         if self.analysis_source_version.is_none() && self.angle.is_finite() && self.angle != 0. {
@@ -394,9 +427,7 @@ impl Page {
     pub fn set_crop(&mut self, crop: BoxN) {
         if crop.valid() && self.crop != crop {
             self.crop = crop;
-            self.regions.retain(|region| {
-                region.manual && (crop.contains_center(region.rect) || crop.iou(region.rect) > 0.)
-            });
+            self.regions.retain(|region| region.manual);
             self.analyzed = false;
             self.angle = 0.;
             self.manual_angle = false;
@@ -464,25 +495,47 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Persist only the preference. Legacy Auto and ForceOn both mean enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnnxSegMode {
     #[default]
-    Auto,
     ForceOn,
     Off,
 }
-impl OnnxSegMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Auto => "Automático (canvas Silver)",
-            Self::ForceOn => "Forçar Ativado",
-            Self::Off => "Desativado",
+impl Serialize for OnnxSegMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(*self != Self::Off)
+    }
+}
+impl<'de> Deserialize<'de> for OnnxSegMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Enabled(bool),
+            Legacy(String),
+        }
+        match Stored::deserialize(d)? {
+            Stored::Enabled(true) => Ok(Self::ForceOn),
+            Stored::Enabled(false) => Ok(Self::Off),
+            Stored::Legacy(name) if name == "Auto" || name == "ForceOn" => Ok(Self::ForceOn),
+            Stored::Legacy(name) if name == "Off" => Ok(Self::Off),
+            _ => Err(serde::de::Error::custom(
+                "Preferência de segmentação desconhecida",
+            )),
         }
     }
 }
-
 fn default_onnx_seg_threshold() -> f32 {
-    0.65
+    crate::hmi_seg::MIN_CONFIDENCE
+}
+fn fixed_seg_threshold<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let _legacy = f32::deserialize(d)?;
+    Ok(default_onnx_seg_threshold())
+}
+fn fixed_quality<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let _legacy = u8::deserialize(d)?;
+    Ok(95)
 }
 
 fn default_denoise_strength() -> u8 {
@@ -506,10 +559,13 @@ pub enum ValuePlaceholder {
 pub struct Settings {
     #[serde(default)]
     pub onnx_seg_mode: OnnxSegMode,
-    #[serde(default = "default_onnx_seg_threshold")]
+    #[serde(
+        default = "default_onnx_seg_threshold",
+        deserialize_with = "fixed_seg_threshold",
+        skip_serializing
+    )]
     pub onnx_seg_threshold: f32,
     pub background: Option<[u8; 3]>,
-    #[serde(default = "yes")]
     pub background_snap: bool,
     pub value_placeholder: ValuePlaceholder,
     pub placeholder_color: [u8; 3],
@@ -544,23 +600,25 @@ pub struct Settings {
     #[serde(default = "default_unsharp_radius")]
     pub unsharp_radius: f32,
     pub output_format: OutputFormat,
+    #[serde(deserialize_with = "resolution::pi_vision_only")]
     pub resolution: OutputResolution,
+    #[serde(deserialize_with = "fixed_quality")]
     pub quality: u8,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            onnx_seg_mode: OnnxSegMode::Auto,
+            onnx_seg_mode: OnnxSegMode::ForceOn,
             onnx_seg_threshold: default_onnx_seg_threshold(),
             background: None,
-            background_snap: true,
+            background_snap: false,
             value_placeholder: ValuePlaceholder::Off,
             placeholder_color: [150; 3],
             remove_values: true,
             remove_units: false,
             remove_dynamic_status: true,
             remove_colored_borders: true,
-            safety_seals: crate::safety::SealPolicy::Neutralize,
+            safety_seals: crate::safety::SealPolicy::Preserve,
             preserve_static_labels: true,
             experion_monochrome: false,
             trim_system_chrome: true,
@@ -587,7 +645,7 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn size(&self) -> (u32, u32) {
-        self.resolution.size()
+        OutputResolution::PiVision3072x1806.size()
     }
 
     pub fn reset_post_filters(&mut self) {
@@ -598,32 +656,7 @@ impl Settings {
         self.detail = 0;
         self.unsharp_radius = default_unsharp_radius();
         self.deskew = true;
-    }
-
-    pub fn apply_preset_pi_vision(&mut self) {
-        self.background = None;
-        self.background_snap = true;
-        self.value_placeholder = ValuePlaceholder::Off;
-        self.onnx_seg_mode = OnnxSegMode::Auto;
-        self.remove_values = true;
-        self.remove_units = false;
-        self.remove_dynamic_status = true;
-        self.remove_colored_borders = true;
-        self.safety_seals = crate::safety::SealPolicy::Neutralize;
-        self.preserve_static_labels = true;
-        self.experion_monochrome = false;
-        self.trim_system_chrome = true;
-        self.clean_experion_controls = true;
-        self.contrast = true;
-        self.resolution = OutputResolution::PiVision3072x1806;
-        self.reset_post_filters();
-    }
-
-    pub fn apply_preset_scanned_pdf(&mut self) {
-        self.apply_preset_pi_vision();
-        self.denoise = true;
-        self.denoise_strength = 15;
-        self.dark_boost = 0;
+        self.background_snap = false;
     }
 
     pub fn apply_preset_original(&mut self) {
@@ -643,6 +676,54 @@ impl Settings {
         self.contrast = false;
         self.reset_post_filters();
         self.deskew = false;
+    }
+
+    /// Legacy effects remain explicit and unchanged until the operator resets them.
+    pub fn legacy_effects(&self) -> Vec<&'static str> {
+        let mut effects = Vec::new();
+        if self.safety_seals != crate::safety::SealPolicy::Preserve {
+            effects.push("Neutralização de selos");
+        }
+        if !self.preserve_static_labels {
+            effects.push("Remoção de limites estáticos");
+        }
+        if self.remove_units {
+            effects.push("Remoção global de unidades");
+        }
+        if self.experion_monochrome {
+            effects.push("Paleta monocromática");
+        }
+        if self.background_snap {
+            effects.push("Uniformização de fundo");
+        }
+        if self.dark_boost > 0 {
+            effects.push("Reforço de escuros");
+        }
+        if self.value_placeholder != ValuePlaceholder::Off {
+            effects.push("Placeholders de leituras");
+        }
+        if self.sharpness {
+            effects.push(if self.detail == 0 {
+                "Nitidez legada sem efeito (força zero)"
+            } else {
+                "Nitidez legada ativa"
+            });
+        }
+        if self.denoise && self.denoise_strength != 15 {
+            effects.push("Intensidade bilateral legada");
+        }
+        effects
+    }
+    pub fn reset_image_adjustments(&mut self) {
+        self.reset_post_filters();
+        self.background = None;
+        self.contrast = true;
+        self.safety_seals = crate::safety::SealPolicy::Preserve;
+        self.preserve_static_labels = true;
+        self.remove_units = false;
+        self.experion_monochrome = false;
+        self.value_placeholder = ValuePlaceholder::Off;
+        self.onnx_seg_mode = OnnxSegMode::ForceOn;
     }
 
     pub fn applied_filters_summary(&self, bg: Option<[u8; 3]>, upscaled: bool) -> Vec<String> {
@@ -866,23 +947,42 @@ mod tests {
     }
 
     #[test]
-    fn old_sessions_receive_optional_segmentation_defaults() {
-        let settings: super::Settings = serde_json::from_str(r#"{"remove_values":false}"#).unwrap();
-        assert_eq!(settings.onnx_seg_mode, super::OnnxSegMode::Auto);
-        assert_eq!(settings.onnx_seg_threshold, 0.65);
-        assert!(!settings.remove_values);
-        for mode in [
-            super::OnnxSegMode::Auto,
-            super::OnnxSegMode::ForceOn,
-            super::OnnxSegMode::Off,
+    fn segmentation_saves_only_boolean_and_maps_all_legacy_modes_to_fixed_confidence() {
+        for (stored, expected) in [
+            (serde_json::json!("Auto"), true),
+            (serde_json::json!("ForceOn"), true),
+            (serde_json::json!("Off"), false),
+            (serde_json::json!(true), true),
+            (serde_json::json!(false), false),
         ] {
-            let settings = super::Settings {
-                onnx_seg_mode: mode,
-                ..super::Settings::default()
+            let loaded: Settings = serde_json::from_value(
+                serde_json::json!({"onnx_seg_mode":stored,"onnx_seg_threshold":0.51}),
+            )
+            .unwrap();
+            assert_eq!(loaded.onnx_seg_mode != OnnxSegMode::Off, expected);
+            assert_eq!(loaded.onnx_seg_threshold, 0.95);
+            let saved = serde_json::to_value(&loaded).unwrap();
+            assert_eq!(saved["onnx_seg_mode"], expected);
+            assert!(saved.get("onnx_seg_threshold").is_none());
+            let reopened: Settings = serde_json::from_value(saved).unwrap();
+            assert_eq!(reopened, loaded);
+        }
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.onnx_seg_mode, OnnxSegMode::ForceOn);
+        assert!(!settings.background_snap);
+        assert_eq!(settings.safety_seals, crate::safety::SealPolicy::Preserve);
+    }
+    #[test]
+    fn every_legacy_resolution_uses_fixed_pipeline_size_without_changing_crop() {
+        for resolution in OutputResolution::ALL {
+            let settings = Settings {
+                resolution,
+                ..Settings::default()
             };
-            let loaded: super::Settings =
-                serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
-            assert_eq!(loaded.onnx_seg_mode, mode);
+            assert_eq!(settings.size(), (3072, 1806));
+            let saved = serde_json::to_value(settings).unwrap();
+            let loaded: Settings = serde_json::from_value(saved).unwrap();
+            assert_eq!(loaded.resolution, OutputResolution::PiVision3072x1806);
         }
     }
     #[test]
@@ -956,10 +1056,10 @@ mod tests {
         assert!(!state.numeric_value());
     }
     #[test]
-    fn old_sessions_receive_quality_defaults_without_changing_existing_values() {
+    fn old_sessions_receive_current_quality_and_preserve_other_legacy_effects() {
         let old = serde_json::json!({"background":[217,217,217],"keep_units":true,"contrast":true,"denoise":false,"deskew":true,"sharpness":true,"resolution":0,"quality":94,"txt":true,"xlsx":true});
         let restored: Settings = serde_json::from_value(old).unwrap();
-        assert_eq!(restored.quality, 94);
+        assert_eq!(restored.quality, 95);
         assert_eq!(restored.detail, 0);
         assert_eq!(restored.output_format, OutputFormat::Png);
         let legacy: Settings = serde_json::from_str(
@@ -970,6 +1070,31 @@ mod tests {
         assert_eq!(legacy.output_format, OutputFormat::Png);
         let saved = serde_json::to_value(legacy).unwrap();
         assert!(saved.get("txt").is_none() && saved.get("xlsx").is_none());
+    }
+
+    #[test]
+    fn reframing_keeps_manual_regions_outside_the_current_crop_for_a_later_return() {
+        let mut page = Page::new(0, "source".into(), Source::Image("source.png".into()));
+        let mut reading = audit_reading();
+        reading.manual = true;
+        reading.rect = BoxN {
+            x: 0.8,
+            y: 0.8,
+            w: 0.1,
+            h: 0.1,
+        };
+        reading.number_bbox = Some(reading.rect);
+        page.regions = vec![reading.clone()];
+        page.set_crop(BoxN {
+            x: 0.,
+            y: 0.,
+            w: 0.4,
+            h: 0.4,
+        });
+        assert_eq!(page.regions, vec![reading.clone()]);
+        assert_eq!(crate::export::blocking_regions(&page), 0);
+        page.set_crop(BoxN::default());
+        assert_eq!(page.regions, vec![reading]);
     }
 
     #[test]

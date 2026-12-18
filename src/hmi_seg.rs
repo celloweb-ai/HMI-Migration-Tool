@@ -16,6 +16,7 @@ use std::{
     time::SystemTime,
 };
 
+pub(crate) const MIN_CONFIDENCE: f32 = 0.95;
 const TILE: u32 = 512;
 const OVERLAP: u32 = 32;
 const BORDER: u32 = OVERLAP / 2;
@@ -120,13 +121,19 @@ static STATUS: AtomicU8 = AtomicU8::new(0);
 static MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 static ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// Contract validity is checked without initializing OCR or performing inference.
+pub fn model_available() -> bool {
+    ocr::hmi_seg_model_path().is_some_and(|path| Contract::read(&path).is_ok())
+        && STATUS.load(Ordering::Relaxed) != 2
+}
+
 pub fn status_label() -> &'static str {
-    if ocr::hmi_seg_model_path().is_none() {
-        return "local indisponível · heurísticas ativas";
+    if !model_available() {
+        return "Modelo indisponível · heurísticas ativas";
     }
     match STATUS.load(Ordering::Relaxed) {
         1 => "local carregado · proteção colaborativa",
-        2 => "Falha no local · heurísticas ativas",
+        2 => "Modelo indisponível · heurísticas ativas",
         _ => "local disponível · carregamento na revisão",
     }
 }
@@ -272,25 +279,9 @@ fn reconstruct(
     Ok(map)
 }
 
-fn silver_canvas(img: &RgbImage) -> bool {
-    let step = (img.width().max(img.height()) / 200).max(1) as usize;
-    let mut silver = 0usize;
-    let mut total = 0usize;
-    for y in (0..img.height()).step_by(step) {
-        for x in (0..img.width()).step_by(step) {
-            total += 1;
-            silver += usize::from(img.get_pixel(x, y).0.iter().all(|v| v.abs_diff(192) <= 12));
-        }
-    }
-    total > 0 && silver * 10 >= total
-}
-
-/// Missing assets and Auto's unsupported canvases are normal optional fallbacks.
+/// Missing or invalid optional assets fall back independently of canvas color.
 pub fn segment(img: &RgbImage, mode: OnnxSegMode) -> Option<Arc<HmiSegMap>> {
     if mode == OnnxSegMode::Off || img.width() == 0 || img.height() == 0 {
-        return None;
-    }
-    if mode == OnnxSegMode::Auto && !silver_canvas(img) {
         return None;
     }
     let path = match ocr::hmi_seg_model_path() {
@@ -302,7 +293,14 @@ pub fn segment(img: &RgbImage, mode: OnnxSegMode) -> Option<Arc<HmiSegMap>> {
             return None;
         }
     };
-    segment_or_fallback(img, &path)
+    segment_selected(img, mode, &path)
+}
+
+fn segment_selected(img: &RgbImage, mode: OnnxSegMode, path: &Path) -> Option<Arc<HmiSegMap>> {
+    if mode == OnnxSegMode::Off {
+        return None;
+    }
+    segment_or_fallback(img, path)
 }
 
 fn segment_or_fallback(img: &RgbImage, path: &Path) -> Option<Arc<HmiSegMap>> {
@@ -429,11 +427,6 @@ mod tests {
         let image = RgbImage::from_pixel(32, 32, image::Rgb([192; 3]));
         assert!(segment_or_fallback(&image, Path::new("missing-model-for-test.onnx")).is_none());
         assert!(segment(&image, OnnxSegMode::Off).is_none());
-        assert!(segment(
-            &RgbImage::from_pixel(32, 32, image::Rgb([255; 3])),
-            OnnxSegMode::Auto
-        )
-        .is_none());
     }
     #[test]
     fn static_queries_coverage_and_overlay_are_bounded() {
@@ -451,6 +444,17 @@ mod tests {
             map.render_debug_overlay(&RgbImage::new(2, 1)).dimensions(),
             (2, 1)
         );
+    }
+    #[test]
+    fn fixed_threshold_rejects_94_percent_and_accepts_95_percent() {
+        let map = HmiSegMap {
+            width: 2,
+            height: 1,
+            class_ids: vec![6, 6],
+            confidences: vec![0.94, 0.95],
+        };
+        assert!(!map.is_protected_static(0, 0, MIN_CONFIDENCE));
+        assert!(map.is_protected_static(1, 0, MIN_CONFIDENCE));
     }
     #[test]
     fn invalid_probabilities_and_shapes_are_rejected_before_cleanup() {
@@ -484,7 +488,7 @@ mod tests {
             .join("tests/fixtures/hmi_canvas_seg_synthetic.onnx");
         let key = ModelKey::read(&path).unwrap();
         let mut engine = new_session(&key).unwrap();
-        let image = RgbImage::from_pixel(512, 512, image::Rgb([192; 3]));
+        let image = RgbImage::from_pixel(512, 512, image::Rgb([195, 204, 211]));
         let probs = tile_probabilities(
             &mut engine.session,
             &image,
@@ -498,6 +502,14 @@ mod tests {
             assert!((sum - 1.).abs() < 0.001);
         }
         let first = segment_at(&image, &path).unwrap();
+        let enabled = segment_selected(&image, OnnxSegMode::ForceOn, &path).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &enabled),
+            "Enabled also infers on non-Silver canvases"
+        );
+        assert!(
+            segment_selected(&image, OnnxSegMode::Off, Path::new("never-loaded.onnx")).is_none()
+        );
         let second = segment_at(&image, &path).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.confidences.len(), n);

@@ -237,7 +237,6 @@ impl App {
         self.notice = "Processamento concluído. Confira os resultados e eventuais avisos.".into();
         self.notice_kind = NoticeKind::Info;
         self.settings = Settings::default();
-        self.go(step);
         self.normalized_view.fit();
         self.comparison_view.fit();
         self.expanded_view.fit();
@@ -262,7 +261,7 @@ impl App {
             initial_crop
         };
         if self.pages[0].crop != desired_crop {
-            self.pages[0].crop = desired_crop;
+            self.pages[0].set_crop(desired_crop);
             self.invalidate();
         }
         self.comparison_split = if stage == 15 {
@@ -278,6 +277,9 @@ impl App {
         if stage == 18 {
             self.report = Some(ExportReport {
                 path: PathBuf::from("Fixture_Partial.zip"),
+                format: OutputFormat::Png,
+                dimensions: (3072, 1806),
+                configuration: "smoke-fixture".into(),
                 requested: 3,
                 exported: 1,
                 failed: 2,
@@ -295,13 +297,55 @@ impl App {
                 bytes: 100000,
             });
         }
+        if self.step > step {
+            self.go(step);
+        }
+        self.drive_smoke_workflow();
         self.dirty = false;
     }
 
+    fn drive_smoke_workflow(&mut self) {
+        let Some(smoke) = &self.diagnostics.smoke else {
+            return;
+        };
+        let Some(stage) = SMOKE_STAGES.get(smoke.stage) else {
+            return;
+        };
+        let target = stage.4;
+        if self.busy {
+            return;
+        }
+        if target >= 2
+            && self.pages.iter().any(|p| p.selected && !p.crop_confirmed())
+            && self.step > 1
+        {
+            self.go(1);
+        }
+        for _ in 0..3 {
+            if self.busy || self.step >= target {
+                break;
+            }
+            // Exercise the same confirmations and QA task as the visible primary action.
+            if self.step == 2
+                && self
+                    .review_validation
+                    .as_ref()
+                    .is_some_and(|v| !v.issues.is_empty())
+            {
+                break;
+            }
+            self.advance_workflow();
+        }
+    }
+
     pub(super) fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
+        self.drive_smoke_workflow();
         let Some(smoke) = self.diagnostics.smoke.as_mut() else {
             return;
         };
+        if smoke.stage >= SMOKE_STAGES.len() {
+            return;
+        }
         smoke.frames += 1;
         ctx.request_repaint_after(Duration::from_millis(30));
         if smoke.capture_sent {
@@ -334,6 +378,7 @@ impl App {
                 }
             }
         } else if smoke.frames >= (if smoke.stage == 9 { 12 } else { 5 })
+            && self.step == SMOKE_STAGES[smoke.stage].4
             && !self.busy
             && !self.preview_inflight
             && self.preview_due.is_none()

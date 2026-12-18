@@ -2,16 +2,22 @@
 
 A versão atual dos fontes é **4.1.2**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
 
-## 4.1.2 — Qualidade da conversão
+## 4.1.2 — Fluxo guiado e fidelidade da conversão
 
 - Reconhece mantissas iniciadas por ponto/vírgula e unidades mmWC; confirma o campo inteiro quando o detector perde o zero inicial.
 - Recupera indicadores M/MOS em células cinza junto à unidade e limpa o fundo sem apagar molduras, unidades ou limites.
 - Revisa percentuais junto a válvulas com contexto geométrico e confirmação de leitura; a limpeza usa componentes limitados e conserva símbolos/tubulações vizinhos.
 - Limpa triângulos, contornos antialias e ponteiros dinâmicos com fundo local, incluindo campos claros sobre canvas cinza.
-- Neutraliza a aparência acionada de PSD/ESD/HIPPS sem apagar identificadores; o preset Original e a preservação explícita mantêm a origem.
+- Preserva as cores de PSD/ESD/HIPPS em novas sessões. A neutralização explícita de sessões antigas continua independente da limpeza de status.
 - Remove controles da faixa superior mantendo o título, que é centralizado por translação de pixels e incluído na geometria de inventário/revisão.
 - Acrescenta QA por referência para bordas estáticas, resíduos e leituras pendentes; `--inspect` registra evidências e retorna erro se o QA falhar.
-- Atualiza o pipeline para 11 e revalida análises antigas. Não acrescenta dependências. Veja [validação e limites](docs/QUALIDADE_4.1.2.md).
+- Atualiza o pipeline para 13 e revalida análises antigas sem perder decisões manuais. Não acrescenta dependências.
+- Introduz quatro etapas com pré-requisitos, confirmação de recortes, validação do lote, retomada, desfazer/refazer e histórico do ZIP efetivamente gerado.
+- Fixa a saída em 3072 × 1806 px; mantém PNG padrão e JPG 95, com um único seletor de formato. Retira 16:9, bordas brancas e seletores de resolução.
+- Corrige identidade de figuras DOCX, admissão de mídia ilegível, crop PDF rotacionado, cobertura OCR entre tiles, limites de tag e associações de inventário por ocorrência.
+- Protege identificadores e contornos através do render final, uniformiza preenchimentos comprovados de bombas, recupera M/asteriscos e preserva a separação número/unidade.
+- Simplifica os ajustes novos e identifica efeitos legados sem os desativar silenciosamente. A chave ONNX usa 95% fixos, com fallback independente do OCR.
+- Veja a [matriz de implementação e validação](docs/FLUXO_E_FIDELIDADE_4.1.2.md) e as [correções visuais iniciais](docs/QUALIDADE_4.1.2.md).
 
 ## 4.1.1 — Correções da auditoria
 

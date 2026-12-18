@@ -1,15 +1,9 @@
 //! Preserve a heading even when a native OCR tile boundary splits a long text line.
 use super::*;
 
-/// Translate the existing heading pixels, without resampling or substituting a
-/// font. Return its source box and integer horizontal displacement for geometry.
-pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Option<(BoxN, i32)> {
-    let (w, h) = image.dimensions();
-    if end == 0 || end >= h || end > h / 3 {
-        return None;
-    }
-    let tone = crate::cv::Tone::new(image);
-    let heading = page
+pub(super) fn heading_box(image: &RgbImage, page: &Page, end: u32) -> Option<BoxN> {
+    let h = image.height();
+    let semantic = page
         .regions
         .iter()
         .filter(|r| {
@@ -19,8 +13,31 @@ pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Optio
         })
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .filter(|r| (r.y + r.h * 0.5) * (h as f32) < end as f32 && r.w >= 0.10)
-        .max_by(|a, b| a.w.total_cmp(&b.w))
-        .or_else(|| fallback_title(image, end))?;
+        .max_by(|a, b| a.w.total_cmp(&b.w));
+    let raster = fallback_title(image, end);
+    match (semantic, raster) {
+        (Some(a), Some(b))
+            if (a.y + a.h * 0.5 - b.y - b.h * 0.5).abs() <= a.h.max(b.h)
+                && b.w > a.w
+                && b.x <= a.x + a.h * 0.1
+                && b.x + b.w >= a.x + a.w - a.h * 0.1 =>
+        {
+            Some(b)
+        }
+        (Some(a), _) => Some(a),
+        (_, b) => b,
+    }
+}
+
+/// Translate the existing heading pixels, without resampling or substituting a
+/// font. Return its source box and integer horizontal displacement for geometry.
+pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Option<(BoxN, i32)> {
+    let (w, h) = image.dimensions();
+    if end == 0 || end >= h || end > h / 3 {
+        return None;
+    }
+    let tone = crate::cv::Tone::new(image);
+    let heading = heading_box(image, page, end)?;
     let (x0, y0, x1, y1) = heading.to_pixel_rect(w, h);
     let pad = ((y1 - y0) / 10).clamp(1, 6);
     let (x0, y0, x1, y1) = (
@@ -77,7 +94,11 @@ pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Optio
         .iter()
         .filter(|r| matches!(r.kind, Kind::Label | Kind::Tag) && r.confidence.unwrap_or(1.) >= 0.7)
         .filter_map(|r| r.rect.clipped_local(page.crop))
-        .any(|r| !heading.contains_center(r) && r.iou(destination) > 0.);
+        .any(|r| {
+            (r.y + r.h * 0.5) * h as f32 >= end as f32
+                && !heading.contains_center(r)
+                && r.iou(destination) > 0.
+        });
     if blocked || collision || !destination.valid() {
         return None;
     }

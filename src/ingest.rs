@@ -269,24 +269,50 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
                     })
                     .collect();
             }
-            for figure in figures {
+            let mut discarded = Vec::new();
+            for (occurrence, figure) in figures.into_iter().enumerate() {
                 let n = figure.member;
                 let ext = n.rsplit('.').next().unwrap_or("").to_lowercase();
                 if !["png", "jpg", "jpeg", "bmp", "tif", "tiff"].contains(&ext.as_str()) {
                     continue;
                 }
+                let usable = (|| -> Result<()> {
+                    let bytes = member_bytes(&mut ar, &n)?;
+                    let decoded =
+                        decode(ImageReader::new(Cursor::new(bytes)).with_guessed_format()?)?;
+                    docx::apply(decoded, figure.transform)?;
+                    Ok(())
+                })();
+                if let Err(error) = usable {
+                    discarded.push(format!("Figura {} ({n}): {error:#}", occurrence + 1));
+                    continue;
+                }
                 pages.push(Page::new(
                     start + pages.len(),
-                    format!("{file} · Fig. {}", pages.len() + 1),
+                    format!("{file} · Fig. {}", occurrence + 1),
                     Source::Docx {
                         path: path.to_path_buf(),
                         member: n,
+                        occurrence: Some(occurrence),
                         transform: figure.transform,
                     },
                 ));
             }
             if pages.is_empty() {
-                bail!("DOCX sem imagens raster suportadas (WMF/EMF não são raster)");
+                bail!(
+                    "DOCX sem imagens raster decodificáveis. {}",
+                    discarded.join("; ")
+                );
+            }
+            if !discarded.is_empty() {
+                let warning = format!(
+                    "DOCX: {} figura(s) ilegível(is) descartada(s). {}",
+                    discarded.len(),
+                    discarded.join("; ")
+                );
+                for page in &mut pages {
+                    page.warnings.push(warning.clone());
+                }
             }
         }
         "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" => {
@@ -376,6 +402,7 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
             path,
             member,
             transform,
+            ..
         } => {
             let mut ar = open_docx_archive(path)?;
             let b = member_bytes(&mut ar, member)?;
@@ -593,14 +620,18 @@ pub fn extract_pdf_page_texts(path: &Path) -> Result<Vec<String>> {
 fn parse_docx_paragraphs(
     xml: &[u8],
     targets: &HashMap<String, String>,
-) -> Result<Vec<(String, Vec<String>)>> {
-    let mut paragraphs: Vec<(String, Vec<String>)> = Vec::new();
+) -> Result<Vec<(usize, String, Vec<String>)>> {
+    let mut paragraphs: Vec<(usize, String, Vec<String>)> = Vec::new();
     let mut reader = Reader::from_reader(xml);
-    let mut p_stack: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let mut p_stack: Vec<(String, Vec<String>, bool, usize)> = Vec::new();
+    let mut next_paragraph = 0;
     loop {
         match reader.read_event()? {
             Event::Start(e) => match e.local_name().as_ref() {
-                b"p" => p_stack.push((String::new(), Vec::new(), false)),
+                b"p" => {
+                    p_stack.push((String::new(), Vec::new(), false, next_paragraph));
+                    next_paragraph += 1;
+                }
                 b"t" => {
                     if let Some(top) = p_stack.last_mut() {
                         top.2 = true;
@@ -615,6 +646,9 @@ fn parse_docx_paragraphs(
                 }
                 _ => (),
             },
+            Event::Empty(e) if e.local_name().as_ref() == b"p" => {
+                next_paragraph += 1;
+            }
             Event::Empty(e) if e.local_name().as_ref() == b"blip" => {
                 if let Some(top) = p_stack.last_mut() {
                     if let Some(m) = blip_embed_target(&e, reader.decoder(), targets)? {
@@ -623,7 +657,7 @@ fn parse_docx_paragraphs(
                 }
             }
             Event::Text(e) => {
-                if let Some((text, _, true)) = p_stack.last_mut() {
+                if let Some((text, _, true, _)) = p_stack.last_mut() {
                     text.push_str(&e.xml10_content()?);
                 }
             }
@@ -634,9 +668,9 @@ fn parse_docx_paragraphs(
                     }
                 }
                 b"p" => {
-                    if let Some((text, media, _)) = p_stack.pop() {
+                    if let Some((text, media, _, ordinal)) = p_stack.pop() {
                         if !text.trim().is_empty() || !media.is_empty() {
-                            paragraphs.push((text, media));
+                            paragraphs.push((ordinal, text, media));
                         }
                     }
                 }
@@ -650,41 +684,52 @@ fn parse_docx_paragraphs(
 }
 
 /// Extract contextual paragraph text for each embedded `word/media/*` figure in a DOCX file.
-pub fn extract_docx_figure_texts(path: &Path) -> Result<HashMap<String, String>> {
+pub fn extract_docx_figure_texts(path: &Path) -> Result<HashMap<(String, usize), String>> {
     let mut ar = open_docx_archive(path)?;
     let targets = read_docx_relationships(&mut ar)?;
-    let paragraphs = if let Ok(xml) = member_bytes(&mut ar, "word/document.xml") {
-        parse_docx_paragraphs(xml.as_slice(), &targets)?
-    } else {
-        Vec::new()
+    let xml = match member_bytes(&mut ar, "word/document.xml") {
+        Ok(xml) => xml,
+        Err(_) => return Ok(HashMap::new()),
     };
-
-    let mut by_member: HashMap<String, String> = HashMap::new();
-    for (idx, (_, media)) in paragraphs.iter().enumerate() {
-        if media.is_empty() {
-            continue;
-        }
-        let lo = idx.saturating_sub(2);
-        let hi = (idx + 3).min(paragraphs.len());
-        let context = paragraphs[lo..hi]
+    let mut paragraphs = parse_docx_paragraphs(&xml, &targets)?;
+    paragraphs.sort_by_key(|(id, _, _)| *id);
+    let parsed = docx::figures(&xml, &targets)?;
+    let figures: Vec<_> = if parsed.is_empty() {
+        paragraphs
             .iter()
-            .map(|(t, _)| t.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        for m in media {
-            by_member
-                .entry(m.clone())
-                .and_modify(|prev| {
-                    if !prev.is_empty() {
-                        prev.push('\n');
-                    }
-                    prev.push_str(&context);
-                })
-                .or_insert_with(|| context.clone());
+            .flat_map(|(id, _, media)| media.iter().map(move |m| (m.clone(), Some(*id))))
+            .collect()
+    } else {
+        parsed
+            .into_iter()
+            .map(|f| (f.member, f.paragraph))
+            .collect()
+    };
+    let mut output = HashMap::new();
+    for (occurrence, (member, own)) in figures.iter().enumerate() {
+        let Some(own) = own else {
+            continue;
+        };
+        let mut context = Vec::new();
+        for (id, text, media) in &paragraphs {
+            if text.trim().is_empty() {
+                continue;
+            }
+            let selected = *id == *own
+                || (media.is_empty()
+                    && id.abs_diff(*own) <= 2
+                    && figures
+                        .iter()
+                        .filter_map(|(_, p)| *p)
+                        .min_by_key(|p| (id.abs_diff(*p), *p))
+                        .is_some_and(|p| p == *own));
+            if selected {
+                context.push(text.trim());
+            }
         }
+        output.insert((member.clone(), occurrence), context.join("\n"));
     }
-    Ok(by_member)
+    Ok(output)
 }
 
 pub fn largest_pdf_image_crop(source: &Source) -> Result<Option<BoxN>> {
@@ -699,14 +744,7 @@ pub fn largest_pdf_image_crop(source: &Source) -> Result<Option<BoxN>> {
         }
         let mut best: Option<(f32, BoxN)> = None;
         for object in pdf.objects().iter() {
-            scan_image_objects(
-                &object,
-                width,
-                height,
-                0,
-                [1., 0., 0., 1., 0., 0.],
-                &mut best,
-            )?;
+            scan_image_objects(&object, &pdf, 0, [1., 0., 0., 1., 0., 0.], &mut best)?;
         }
         Ok(best.map(|(_, b)| b))
     })
@@ -725,8 +763,7 @@ fn multiply(a: [f32; 6], b: PdfMatrix) -> [f32; 6] {
 
 fn scan_image_objects(
     object: &PdfPageObject<'_>,
-    width: f32,
-    height: f32,
+    page: &PdfPage<'_>,
     depth: usize,
     parent: [f32; 6],
     best: &mut Option<(f32, BoxN)>,
@@ -744,6 +781,8 @@ fn scan_image_objects(
             let mut max_x = f32::NEG_INFINITY;
             let mut min_y = f32::INFINITY;
             let mut max_y = f32::NEG_INFINITY;
+            const DEVICE: i32 = 100_000;
+            let config = PdfRenderConfig::new().set_target_size(DEVICE, DEVICE);
             for (cx, cy) in corners {
                 let (px, py) = if depth == 0 {
                     (cx, cy)
@@ -753,15 +792,18 @@ fn scan_image_objects(
                         parent[1] * cx + parent[3] * cy + parent[5],
                     )
                 };
-                min_x = min_x.min(px);
-                max_x = max_x.max(px);
-                min_y = min_y.min(py);
-                max_y = max_y.max(py);
+                let (dx, dy) =
+                    page.points_to_pixels(PdfPoints::new(px), PdfPoints::new(py), &config)?;
+                let (x, y) = (dx as f32 / DEVICE as f32, dy as f32 / DEVICE as f32);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
             }
-            let x0 = (min_x / width).clamp(0., 1.);
-            let x1 = (max_x / width).clamp(0., 1.);
-            let y0 = ((height - max_y) / height).clamp(0., 1.);
-            let y1 = ((height - min_y) / height).clamp(0., 1.);
+            let x0 = min_x.clamp(0., 1.);
+            let x1 = max_x.clamp(0., 1.);
+            let y0 = min_y.clamp(0., 1.);
+            let y1 = max_y.clamp(0., 1.);
             let candidate = BoxN {
                 x: x0,
                 y: y0,
@@ -781,7 +823,7 @@ fn scan_image_objects(
     } else if let Some(form) = object.as_x_object_form_object() {
         let matrix = multiply(parent, form.matrix()?);
         for index in form.as_range() {
-            scan_image_objects(&form.get(index)?, width, height, depth + 1, matrix, best)?;
+            scan_image_objects(&form.get(index)?, page, depth + 1, matrix, best)?;
         }
     }
     Ok(())
@@ -866,7 +908,9 @@ mod tests {
         zip.finish().unwrap();
 
         let texts = extract_docx_figure_texts(&path).unwrap();
-        let combined = texts.get("word/media/fig1.png").expect("figure text");
+        let combined = texts
+            .get(&("word/media/fig1.png".into(), 0))
+            .expect("figure text");
         assert!(combined.contains("PT-101A"));
         assert!(combined.contains('\n'));
         assert!(combined.contains("FT-202B"));

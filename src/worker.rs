@@ -30,6 +30,7 @@ pub enum Task {
         rect: BoxN,
     },
     Analyze(Vec<Page>),
+    ValidateReview(Vec<Page>, Settings, u64),
     AutoCrop(Vec<Page>),
     Export(Vec<Page>, Settings, PathBuf),
     ExportInventory(Vec<Page>, Settings, PathBuf),
@@ -43,7 +44,7 @@ pub enum Message {
     Thumbnail(usize, Source, Result<DynamicImage, String>),
     ZoomLoaded(usize, Source, Result<DynamicImage, String>),
     SearchResults(String, Vec<usize>, u64),
-    Preview(u64, Result<PreviewImages, String>),
+    Preview(u64, Result<Box<PreviewImages>, String>),
     ManualPatchRecognized {
         page_id: usize,
         source: Source,
@@ -53,12 +54,88 @@ pub enum Message {
         result: Result<ManualPatchResult, String>,
     },
     Updated(Box<Page>),
+    ReviewValidated(u64, Result<ValidatedReview, String>),
     Progress(usize, usize, String),
     Finished,
     Exported(Result<ExportReport, String>),
     InventoryExported(Result<PathBuf, String>),
     InventoryImported(Result<Vec<Page>, String>),
     Error(String),
+}
+pub struct ReviewIssue {
+    pub page_id: usize,
+    pub region: Option<usize>,
+    pub message: String,
+}
+pub struct ValidatedReview {
+    pub pages: Vec<Page>,
+    pub issues: Vec<ReviewIssue>,
+    pub configuration: String,
+}
+
+fn validate_review(
+    mut pages: Vec<Page>,
+    settings: &Settings,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(usize, usize, String),
+) -> anyhow::Result<ValidatedReview> {
+    let mut issues = Vec::new();
+    let total = pages.len();
+    for (index, page) in pages.iter_mut().enumerate() {
+        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
+        progress(index, total, format!("Validando · {}", page.label));
+        let result = (|| -> anyhow::Result<_> {
+            if page.needs_ocr() {
+                ocr::analyze_with_cancel(page, cancel)?;
+            }
+            let original = ingest::load_native(&page.source)?;
+            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
+            let rendered = processing::render_final(&original, page, settings);
+            Ok(rendered.qa)
+        })();
+        let region = page.regions.iter().position(|r| {
+            r.rect.clipped_local(page.crop).is_some()
+                && (r.blocks_export()
+                    || (settings.remove_values && r.numeric_value() && !r.remove && !r.manual))
+        });
+        match result {
+            Ok(qa) if !qa.passed => issues.push(ReviewIssue {
+                page_id: page.id,
+                region: region.or_else(|| qa.review_regions.first().copied()),
+                message: qa.reasons.join("; "),
+            }),
+            Err(error) => issues.push(ReviewIssue {
+                page_id: page.id,
+                region,
+                message: format!("{error:#}"),
+            }),
+            _ => {}
+        }
+    }
+    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
+    for page in &pages {
+        if let Some(message) = export::validate_for_export(std::slice::from_ref(page), settings)
+            .into_iter()
+            .next()
+        {
+            if !issues.iter().any(|i| i.page_id == page.id) {
+                issues.push(ReviewIssue {
+                    page_id: page.id,
+                    region: page.regions.iter().position(|r| {
+                        r.blocks_export() && r.rect.clipped_local(page.crop).is_some()
+                    }),
+                    message,
+                });
+            }
+        }
+    }
+    let configuration = export::review_configuration(&pages, settings);
+    progress(total, total, "Revisão do lote concluída".into());
+    Ok(ValidatedReview {
+        pages,
+        issues,
+        configuration,
+    })
 }
 pub struct PreviewImages {
     pub geometry: Option<processing::ImageGeometry>,
@@ -217,7 +294,8 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
         const TEXT_CACHE_CAP: usize = 16;
         let mut pdf_text_cache: HashMap<TextKey, Vec<String>> = HashMap::new();
         let mut pdf_text_order: VecDeque<TextKey> = VecDeque::new();
-        let mut docx_text_cache: HashMap<TextKey, HashMap<String, String>> = HashMap::new();
+        let mut docx_text_cache: HashMap<TextKey, HashMap<(String, usize), String>> =
+            HashMap::new();
         let mut docx_text_order: VecDeque<TextKey> = VecDeque::new();
         let mut preview_analysis: AnalysisCache = None;
         let mut original_preview: OriginalCache = None;
@@ -267,7 +345,18 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                             break;
                         }
                         match ingest::import(&path, start + pages.len()) {
-                            Ok(p) => pages.extend(p),
+                            Ok(p) => {
+                                for warning in p
+                                    .iter()
+                                    .flat_map(|p| &p.warnings)
+                                    .filter(|w| w.starts_with("DOCX:"))
+                                {
+                                    if !errors.contains(warning) {
+                                        errors.push(warning.clone());
+                                    }
+                                }
+                                pages.extend(p);
+                            }
                             Err(e) => errors.push(format!("{}: {e:#}", path.display())),
                         }
                     }
@@ -324,7 +413,12 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                                             }
                                         }
                                     }
-                                    Source::Docx { path, member, .. } => {
+                                    Source::Docx {
+                                        path,
+                                        member,
+                                        occurrence,
+                                        ..
+                                    } => {
                                         if let Ok(version) = page.source.version() {
                                             let key = (path.clone(), version);
                                             if !docx_text_cache.contains_key(&key) {
@@ -338,17 +432,34 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                                                             docx_text_cache.remove(&evict);
                                                         }
                                                     }
-                                                    let lowered: HashMap<String, String> = map
-                                                        .into_iter()
-                                                        .map(|(k, v)| (k, v.to_lowercase()))
-                                                        .collect();
+                                                    let lowered: HashMap<(String, usize), String> =
+                                                        map.into_iter()
+                                                            .map(|(k, v)| (k, v.to_lowercase()))
+                                                            .collect();
                                                     docx_text_order.push_back(key.clone());
                                                     docx_text_cache.insert(key.clone(), lowered);
                                                 }
                                             }
-                                            if let Some(text) = docx_text_cache
-                                                .get(&key)
-                                                .and_then(|map| map.get(member))
+                                            if let Some(text) =
+                                                docx_text_cache.get(&key).and_then(|map| {
+                                                    let ordinal = occurrence.or_else(|| {
+                                                        page.label
+                                                            .rsplit("Fig. ")
+                                                            .next()
+                                                            .and_then(|s| {
+                                                                s.trim().parse::<usize>().ok()
+                                                            })
+                                                            .and_then(|n| n.checked_sub(1))
+                                                    });
+                                                    if let Some(ordinal) = ordinal {
+                                                        return map.get(&(member.clone(), ordinal));
+                                                    }
+                                                    let mut matches = map
+                                                        .iter()
+                                                        .filter(|((m, _), _)| m == member);
+                                                    let first = matches.next()?;
+                                                    matches.next().is_none().then_some(first.1)
+                                                })
                                             {
                                                 hit = text.contains(&needle);
                                             }
@@ -382,7 +493,10 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         result.source_version = Some(version);
                         Ok(result)
                     })();
-                    send(Message::Preview(rev, result.map_err(|e| format!("{e:#}"))));
+                    send(Message::Preview(
+                        rev,
+                        result.map(Box::new).map_err(|e| format!("{e:#}")),
+                    ));
                 }
                 Task::RecognizeManualPatch {
                     page_id,
@@ -453,6 +567,15 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         ))),
                     }
                     send(Message::Finished);
+                }
+                Task::ValidateReview(pages, settings, revision) => {
+                    let result = validate_review(pages, &settings, &cancel, |i, n, text| {
+                        send(Message::Progress(i, n, text))
+                    });
+                    send(Message::ReviewValidated(
+                        revision,
+                        result.map_err(|e| format!("{e:#}")),
+                    ));
                 }
                 Task::AutoCrop(pages) => {
                     let total = pages.len();
@@ -881,6 +1004,7 @@ mod tests {
             resolution: crate::model::OutputResolution::FullHd1920x1080,
             ..heuristic_settings()
         };
+        let dimensions = settings.size();
         let removed = render_preview(&page, original.clone(), &settings, false).unwrap();
         let preserved = render_preview(
             &page,
@@ -894,14 +1018,28 @@ mod tests {
         .unwrap();
         assert_eq!(
             removed.normalized.as_ref().unwrap().width(),
-            1920,
-            "Review and export share the selected resolution"
+            3072,
+            "Review and export share the fixed resolution"
         );
         let removed = removed.normalized.as_ref().unwrap().to_rgb8();
         let preserved = preserved.normalized.as_ref().unwrap().to_rgb8();
-        assert_eq!(removed.get_pixel(776, 509).0, [217, 217, 217]);
+        let geometry =
+            crate::processing::ImageGeometry::new((2500, 1000), (0, 0, 2500, 1000), 0., dimensions);
+        let point = geometry
+            .map_rect(BoxN {
+                x: 1011. / 2500.,
+                y: 459. / 1000.,
+                w: 1. / 2500.,
+                h: 1. / 1000.,
+            })
+            .unwrap();
+        let (x, y) = (
+            (point.x * removed.width() as f32) as u32,
+            (point.y * removed.height() as f32) as u32,
+        );
+        assert_eq!(removed.get_pixel(x, y).0, [217, 217, 217]);
         assert!(
-            preserved.get_pixel(776, 509).0.iter().all(|c| *c < 60),
+            preserved.get_pixel(x, y).0.iter().all(|c| *c < 60),
             "The original digit must remain visible after Lanczos sampling"
         );
         for x in 0..1920 {

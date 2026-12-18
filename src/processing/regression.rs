@@ -167,3 +167,342 @@ fn a_long_heading_is_kept_without_any_ocr_region() {
     );
     assert!(title_height >= 30);
 }
+
+#[test]
+fn raster_header_candidate_cannot_clip_a_complete_left_aligned_semantic_title() {
+    let mut source = RgbImage::from_pixel(1000, 400, Rgb([192; 3]));
+    for y in 0..40 {
+        for x in 0..1000 {
+            source.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    draw_text_mut(
+        &mut source,
+        Rgb([20; 3]),
+        15,
+        5,
+        24.,
+        &font(),
+        "UNIDADE DEMO / SEPARACAO",
+    );
+    draw_text_mut(&mut source, Rgb([20; 3]), 780, 5, 20., &font(), "TELA DEMO");
+    let mut page = Page::new(
+        0,
+        "title".into(),
+        crate::model::Source::Image("unused".into()),
+    );
+    let rect = BoxN {
+        x: 0.015,
+        y: 0.0125,
+        w: 0.36,
+        h: 0.07,
+    };
+    page.regions.push(crate::model::Region {
+        text: "UNIDADE DEMO / SEPARACAO".into(),
+        kind: Kind::Label,
+        rect,
+        manual: false,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: Some(1.),
+        independently_confirmed: true,
+    });
+    let heading = title::heading_box(&source, &page, 40).unwrap();
+    assert!(heading.x <= rect.x && heading.x + heading.w >= rect.x + rect.w);
+    crate::experion_theme::clean_title_toolbar(&mut source, &page, 40, Some(heading));
+    assert_eq!(source.get_pixel(800, 15).0, [221; 3]);
+}
+
+#[test]
+fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_background() {
+    let mut source = RgbImage::from_pixel(720, 300, Rgb([192; 3]));
+    let mut page = Page::new(
+        0,
+        "Protected final pixels".into(),
+        crate::model::Source::Image("unused.png".into()),
+    );
+    for (i, text) in ["PSD", "HIPPS", "ESD", "HH", "LL"].iter().enumerate() {
+        let x = 20 + i as u32 * 130;
+        let fill = if i < 3 { [210, 35, 35] } else { [221; 3] };
+        for y in 80..115 {
+            for xx in x..x + 100 {
+                source.put_pixel(xx, y, Rgb(fill));
+            }
+        }
+        draw_text_mut(
+            &mut source,
+            Rgb(if i < 3 { [255; 3] } else { [20; 3] }),
+            x as i32 + 8,
+            82,
+            24.,
+            &font(),
+            text,
+        );
+        page.regions.push(crate::model::Region {
+            text: text.to_string(),
+            kind: if i < 3 { Kind::Interlock } else { Kind::Alarm },
+            rect: BoxN {
+                x: x as f32 / 720.,
+                y: 80. / 300.,
+                w: 100. / 720.,
+                h: 35. / 300.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+        });
+    }
+    let keep = BoxN {
+        x: 0.1,
+        y: 0.55,
+        w: 0.15,
+        h: 0.2,
+    };
+    let (x0, y0, x1, y1) = keep.to_pixel_rect(720, 300);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            source.put_pixel(x, y, Rgb([30, 170, 50]));
+        }
+    }
+    page.regions.push(crate::model::Region {
+        text: "Protected green symbol".into(),
+        kind: Kind::Protect,
+        rect: keep,
+        manual: true,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: None,
+        independently_confirmed: false,
+    });
+    for x in 20..700 {
+        source.put_pixel(x, 250, Rgb([82; 3]));
+    }
+    let original = DynamicImage::ImageRgb8(source);
+    let control = Settings {
+        trim_system_chrome: false,
+        deskew: false,
+        onnx_seg_mode: crate::model::OnnxSegMode::Off,
+        remove_dynamic_status: false,
+        remove_values: false,
+        ..Settings::default()
+    };
+    let evidence = std::env::var_os("HMI_TEST_FIDELITY_DIR").map(std::path::PathBuf::from);
+    if let Some(dir) = &evidence {
+        std::fs::create_dir_all(dir).unwrap();
+        original.save(dir.join("source-identifiers.png")).unwrap();
+    }
+    let unchanged = render_final(&original, &page, &control);
+    for background in [[30; 3], [195, 204, 211]] {
+        for monochrome in [false, true] {
+            let combined = background == [195, 204, 211] && monochrome;
+            let settings = Settings {
+                background: Some(background),
+                experion_monochrome: monochrome,
+                contrast: true,
+                denoise: combined,
+                denoise_strength: 15,
+                dark_boost: if combined { 35 } else { 0 },
+                sharpness: combined,
+                detail: 40,
+                background_snap: combined,
+                ..control.clone()
+            };
+            let frame = render_final(&original, &page, &settings);
+            if let Some(dir) = &evidence {
+                frame
+                    .image
+                    .save(dir.join(format!(
+                        "identifiers-{}-mono-{monochrome}.png",
+                        background[0]
+                    )))
+                    .unwrap();
+            }
+            assert_eq!(
+                frame.qa.red_pixels, 0,
+                "Protected plate fringes must not be reported as residual alarms"
+            );
+            if background == [30; 3] && !monochrome {
+                let mapped = frame
+                    .geometry
+                    .map_rect(BoxN {
+                        x: 0.5,
+                        y: 250.5 / 300.,
+                        w: 0.001,
+                        h: 0.001,
+                    })
+                    .unwrap();
+                let x = (mapped.x * frame.image.width() as f32) as u32;
+                let y = (mapped.y * frame.image.height() as f32) as u32;
+                assert!(
+                    luma(frame.image.get_pixel(x, y).0) > 120,
+                    "An unprotected neutral stroke remains legible on the dark canvas"
+                );
+            }
+            for region in &page.regions {
+                let area = frame.geometry.map_rect(region.rect).unwrap();
+                let (x0, y0, x1, y1) =
+                    area.to_pixel_rect(frame.image.width(), frame.image.height());
+                // Interior avoids the resampler footprint outside the protected surface.
+                for y in y0 + 3..y1 - 3 {
+                    for x in x0 + 3..x1 - 3 {
+                        assert_eq!(
+                            frame.image.get_pixel(x, y),
+                            unchanged.image.get_pixel(x, y),
+                            "{} changed after final passes at {x},{y}; background={background:?}, mono={monochrome}",
+                            region.text
+                        );
+                    }
+                }
+            }
+            assert!(frame.qa.protected_pixels_checked > 0);
+            assert_eq!(frame.qa.damaged_protected_pixels, 0);
+            assert_eq!(frame.image.get_pixel(0, 0).0, background, "Letterbox tone");
+            let canvas = frame
+                .geometry
+                .map_rect(BoxN {
+                    x: 0.95,
+                    y: 0.7,
+                    w: 0.001,
+                    h: 0.001,
+                })
+                .unwrap();
+            let x = (canvas.x * frame.image.width() as f32) as u32;
+            let y = (canvas.y * frame.image.height() as f32) as u32;
+            assert_eq!(
+                frame.image.get_pixel(x, y).0,
+                background,
+                "Interior and margins disagree"
+            );
+        }
+    }
+}
+
+#[test]
+fn per_region_unit_removal_overrides_legacy_global_policy_and_manual_keep_wins() {
+    let mut page = Page::new(
+        0,
+        "Units".into(),
+        crate::model::Source::Image("unused".into()),
+    );
+    let unit = crate::model::Region {
+        text: "bar".into(),
+        rect: BoxN {
+            x: 0.2,
+            y: 0.2,
+            w: 0.2,
+            h: 0.1,
+        },
+        kind: Kind::Unit,
+        manual: true,
+        remove: true,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: None,
+        independently_confirmed: false,
+    };
+    page.regions.push(unit.clone());
+    let mut settings = Settings::default();
+    assert!(region_is_removable(&unit, &page, &settings));
+    page.regions[0].remove = false;
+    settings.remove_units = true;
+    assert!(!region_is_removable(&page.regions[0], &page, &settings));
+}
+
+#[test]
+fn a_wide_number_unit_space_never_discards_the_number_or_splits_the_unit() {
+    for (number, unit) in [("1", "m3/hr"), ("100.0", "bar"), ("-0.00", "MMSCFD")] {
+        let mut rgb = RgbImage::from_pixel(800, 120, Rgb([221; 3]));
+        let (nw, nh) = text_size(38., &font(), number);
+        let (uw, uh) = text_size(38., &font(), unit);
+        draw_text_mut(&mut rgb, Rgb([20; 3]), 50, 35, 38., &font(), number);
+        let ux = 50 + nw + 30;
+        draw_text_mut(&mut rgb, Rgb([20; 3]), ux as i32, 35, 38., &font(), unit);
+        let parent = BoxN {
+            x: 48. / 800.,
+            y: 33. / 120.,
+            w: (nw + uw + 34) as f32 / 800.,
+            h: (nh.max(uh) + 4) as f32 / 120.,
+        };
+        let (numeric, engineering) = split_number_unit_by_ink_projection(
+            &rgb,
+            parent,
+            number.chars().count(),
+            unit.chars().count(),
+        )
+        .unwrap();
+        let (x0, _, x1, _) = numeric.to_pixel_rect(800, 120);
+        let (ux0, _, _, _) = engineering.to_pixel_rect(800, 120);
+        assert!(
+            x0 < 50 + nw / 2 && x1 <= ux,
+            "numeric {number}: {numeric:?}"
+        );
+        assert!(
+            ux0 <= ux + 5,
+            "unit {unit} lost its leading glyph: {engineering:?}"
+        );
+    }
+}
+
+#[test]
+fn identified_static_color_and_an_intentional_saturated_canvas_do_not_fail_qa() {
+    let mut source = RgbImage::from_pixel(300, 120, Rgb([192; 3]));
+    for y in 40..65 {
+        for x in 60..120 {
+            source.put_pixel(x, y, Rgb([20, 175, 45]));
+        }
+    }
+    let mut page = Page::new(
+        0,
+        "Static color".into(),
+        crate::model::Source::Image("unused".into()),
+    );
+    page.regions.push(crate::model::Region {
+        text: "PT-100".into(),
+        kind: Kind::Tag,
+        rect: BoxN {
+            x: 0.2,
+            y: 40. / 120.,
+            w: 0.2,
+            h: 25. / 120.,
+        },
+        manual: false,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: Some(1.),
+        independently_confirmed: true,
+    });
+    let original = DynamicImage::ImageRgb8(source);
+    let settings = Settings {
+        background: Some([180, 30, 30]),
+        experion_monochrome: true,
+        trim_system_chrome: false,
+        deskew: false,
+        onnx_seg_mode: crate::model::OnnxSegMode::Off,
+        ..Settings::default()
+    };
+    let frame = render_final(&original, &page, &settings);
+    if let Some(dir) = std::env::var_os("HMI_TEST_FIDELITY_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        frame
+            .image
+            .save(dir.join("intentional-colored-canvas.png"))
+            .unwrap();
+    }
+    let rect = frame.geometry.map_rect(page.regions[0].rect).unwrap();
+    let x = ((rect.x + rect.w / 2.) * frame.image.width() as f32) as u32;
+    let y = ((rect.y + rect.h / 2.) * frame.image.height() as f32) as u32;
+    assert_eq!(frame.image.get_pixel(x, y).0, [20, 175, 45]);
+    assert_eq!(frame.image.get_pixel(0, 0).0, [180, 30, 30]);
+    assert!(
+        frame.qa.passed,
+        "Intentional protected colors/canvas: {:?}",
+        frame.qa.reasons
+    );
+}

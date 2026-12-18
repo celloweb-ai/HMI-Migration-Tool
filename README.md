@@ -6,17 +6,19 @@ Aplicativo desktop Rust para preparar fundos raster de displays Honeywell Experi
 
 Entradas mantidas: PDF, PNG/JPG/JPEG/BMP/TIF/TIFF e imagens raster incorporadas em DOCX. WebP, GIF, EMF e WMF não integram o escopo. Os documentos e inventários do usuário permanecem locais.
 
-## Interface 4.1
+## Fluxo 4.1.2
 
-Temas pérola e grafite, superfícies com sombras suaves, seleções rebaixadas e sliders com trilho em gradiente e valor editável. Privacidade, idioma, tema e ajuda ficam no cabeçalho; as quatro etapas têm uma barra própria. Zoom, arraste e divisória continuam na área das imagens. Os controles preservam teclado, foco visível e estados desabilitados. Veja [validação 4.1](docs/VALIDACAO_4.1.md).
+O fluxo é **Selecionar telas → Delimitar → Revisar → Exportar**. Uma ação principal avança cada etapa; etapas futuras aguardam seus pré-requisitos. Os menus Arquivo, Ajuda e Preferências guardam as ações de sessão, demonstração, idioma e tema. A comparação mantém zoom sincronizado, arraste, divisória e tela ampliada junto às imagens.
+
+A revisão analisa automaticamente o que estiver pendente e verifica o lote antes da exportação. Voltar preserva decisões e recortes válidos. Desfazer/refazer e a retomada de sessões revalidam o avanço. Veja a [matriz de implementação e evidências](docs/FLUXO_E_FIDELIDADE_4.1.2.md).
 
 ![Revisão com tema claro](assets/help/step3_review.png)
 
-## Base de processamento 4.0
+## Processamento e saída
 
-O ZIP exportado contém somente imagens **PNG sem perdas (padrão)** ou **JPG**. As resoluções disponíveis são PI Vision 3072×1806 (padrão), Experion 3702×1940, Full HD 1920×1080, QHD 2560×1440 e UHD 3840×2160. A proporção da origem é preservada por letterbox; não há limite artificial de 2 MB para JPG.
+O ZIP exportado contém somente imagens **PNG sem perdas (padrão)** ou **JPG**. O perfil de saída do aplicativo é fixo em **3072 × 1806 px**. JPG é a única alternativa, com qualidade fixa de **95**. A proporção da origem é preservada por letterbox; não há limite artificial de 2 MB para JPG.
 
-Prévia, exportação, inventários e QA compartilham a geometria de recorte, remoção de barras, rotação e enquadramento final. O título é preservado e centralizado na faixa do sinótico. Os identificadores PSD/HIPPS/ESD e os limites L/LL/H/HH são preservados por padrão. Ao remover estados dinâmicos, os selos perdem a aparência colorida de acionamento: o fundo fica neutro e as letras permanecem legíveis. O preset Original e a opção de manter cores originais conservam a aparência da origem. A limpeza numérica exige confirmação e respeita as áreas preservadas manualmente.
+Prévia, exportação, inventários e QA compartilham a geometria de recorte, remoção de barras, rotação e enquadramento final. O título é preservado e centralizado na faixa do sinótico. Os identificadores PSD/HIPPS/ESD e os limites L/LL/H/HH são preservados por padrão. Novas sessões preservam a aparência original e as cores dos selos. Efeitos legados de neutralização, paleta, placeholders e acabamento continuam identificados nas sessões antigas; Restaurar ajustes os substitui explicitamente pelos padrões atuais, com desfazer. A limpeza numérica exige confirmação e respeita as áreas preservadas manualmente.
 
 O OCR usa **PaddleOCR PP-OCRv6 Tiny + Small multilíngue**, em tiles nativos sobrepostos, confirmação rec-only em lote e aproveitamento de texto vetorial PDF. O cache usa SHA-256 e pode ser limpo ou limitado à RAM. DirectML é opcional, com runtime separado e fallback CPU; a medição de desempenho disponível foi feita em CPU. Veja [Refatoração 4.0](docs/REFATORACAO_4.0.md).
 

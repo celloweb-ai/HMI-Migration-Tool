@@ -94,9 +94,7 @@ pub fn collect(
                 continue;
             };
             let (x0, y0, x1, y1) = rect.to_pixel_rect(settings.size().0, settings.size().1);
-            let association = tags
-                .iter()
-                .find(|tag| crate::ocr::normalize_tag(&region.text).is_some_and(|s| s == tag.tag));
+            let association = tags.iter().find(|tag| tag.region_id == region_id);
             let record = safety_records
                 .iter()
                 .find(|r| r.rect == region.rect && r.text == region.text);
@@ -478,6 +476,77 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_tag_spellings_keep_each_occurrences_value_and_unit_in_all_formats() {
+        use crate::model::{Region, Source};
+        let path =
+            std::env::temp_dir().join(format!("hmi-repeat-inventory-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(400, 300, image::Rgb([192; 3]))
+            .save(&path)
+            .unwrap();
+        let make = |text: &str, kind: Kind, x: f32, y: f32| Region {
+            text: text.into(),
+            kind,
+            rect: BoxN {
+                x,
+                y,
+                w: 0.07,
+                h: 0.025,
+            },
+            manual: true,
+            remove: false,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+        };
+        let mut first = Page::new(0, "first".into(), Source::Image(path.clone()));
+        first.analyzed = true;
+        first.regions = vec![
+            make("PT-100", Kind::Tag, 0.1, 0.3),
+            make("12.5", Kind::Value, 0.2, 0.3),
+            make("bar", Kind::Unit, 0.3, 0.3),
+            make("PT_100", Kind::Tag, 0.55, 0.6),
+            make("23.0", Kind::Value, 0.65, 0.6),
+            make("psi", Kind::Unit, 0.75, 0.6),
+        ];
+        let mut second = Page::new(1, "second".into(), Source::Image(path.clone()));
+        second.analyzed = true;
+        second.regions = vec![
+            make("PT-100", Kind::Tag, 0.1, 0.3),
+            make("7.2", Kind::Value, 0.2, 0.3),
+            make("kg", Kind::Unit, 0.3, 0.3),
+        ];
+        let mut settings = Settings::default();
+        settings.apply_preset_original();
+        let rows = collect(
+            &[first, second],
+            &settings,
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        )
+        .unwrap();
+        for format in ["csv", "xlsx", "json"] {
+            let decoded = decode(&encode(&rows, format).unwrap(), format).unwrap();
+            for (page, region, value, unit) in [
+                (0, 0, "12.5", "bar"),
+                (0, 3, "23.0", "psi"),
+                (1, 0, "7.2", "kg"),
+            ] {
+                let row = decoded
+                    .iter()
+                    .find(|r| r.page_id == page && r.region_id == region)
+                    .unwrap();
+                assert_eq!(
+                    (&*row.value, &*row.unit),
+                    (value, unit),
+                    "{format}: {page}/{region}"
+                );
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn import_preserves_source_geometry_and_numeric_bounds_and_rejects_partial_updates() {
         use crate::model::{OutputResolution, Region, Source};

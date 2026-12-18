@@ -60,8 +60,31 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, settings: &Set
             let s = sat(p);
 
             // Dominant colored/bluish or off-gray canvas -> `#C0C0C0`
-            if dom_dist(p) <= 14 {
+            if dom_dist(p) <= 2 {
                 img.put_pixel(xx as u32, yy as u32, Rgb(profile.canvas));
+                continue;
+            }
+
+            if s <= 24 && (lum <= luma(dom_rgb) || luma(dom_rgb) < 96) {
+                let source = luma(dom_rgb) as f32;
+                let coverage = if source < 96. && lum as f32 >= source {
+                    (lum as f32 - source) / (255. - source).max(1.)
+                } else {
+                    1. - lum as f32 / source.max(1.)
+                }
+                .clamp(0., 1.);
+                let ink = if luma(profile.canvas) < 96 && settings.contrast {
+                    235.
+                } else {
+                    0.
+                };
+                img.put_pixel(
+                    xx as u32,
+                    yy as u32,
+                    Rgb(profile
+                        .canvas
+                        .map(|v| (v as f32 + (ink - v as f32) * coverage).round() as u8)),
+                );
                 continue;
             }
 

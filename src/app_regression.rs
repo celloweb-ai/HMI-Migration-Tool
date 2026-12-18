@@ -51,7 +51,7 @@ fn automatic_analysis_marks_the_loaded_project_as_unsaved() {
         app.project_generation,
         Message::Preview(
             7,
-            Ok(worker::PreviewImages {
+            Ok(Box::new(worker::PreviewImages {
                 geometry: None,
                 analyzed_page: Some(Box::new(analyzed)),
                 original: Arc::new(crate::ingest::load_native(&src).unwrap()),
@@ -61,7 +61,7 @@ fn automatic_analysis_marks_the_loaded_project_as_unsaved() {
                 warning: String::new(),
                 qa_gate: None,
                 filters_applied: vec![],
-            }),
+            })),
         ),
     ))
     .unwrap();
@@ -160,11 +160,14 @@ fn session_replacement_honors_cancel_save_and_discard() {
     }
 }
 #[test]
-fn export_status_survives_navigation_but_is_invalidated_by_an_edit() {
+fn completed_export_survives_navigation_and_edits_as_a_historical_result() {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
     app.report = Some(ExportReport {
         path: "previous.zip".into(),
+        format: OutputFormat::Png,
+        dimensions: (3072, 1806),
+        configuration: "previous".into(),
         requested: 1,
         exported: 1,
         failed: 0,
@@ -177,7 +180,7 @@ fn export_status_survives_navigation_but_is_invalidated_by_an_edit() {
     assert!(app.report.is_some());
     assert!(!app.dirty);
     app.invalidate();
-    assert!(app.report.is_none());
+    assert!(app.report.is_some());
     assert!(app.dirty);
 }
 
@@ -223,4 +226,331 @@ fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached()
     let changed = app.tag_rows(0);
     assert!(!Arc::ptr_eq(&first, &changed));
     assert_eq!(changed[0].tag, "PT-200");
+}
+
+#[test]
+fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_one_undo() {
+    let ctx = egui::Context::default();
+    let (mut app, out, _work) = app(&ctx);
+    let src = source("inventory-state");
+    let mut page = Page::new(0, "CURRENT".into(), src.clone());
+    page.analyzed = true;
+    page.regions.push(Region {
+        text: "10".into(),
+        rect: BoxN {
+            x: 0.2,
+            y: 0.3,
+            w: 0.1,
+            h: 0.05,
+        },
+        kind: Kind::Value,
+        manual: true,
+        remove: true,
+        numeric_only: true,
+        number_bbox: None,
+        confidence: Some(1.),
+        independently_confirmed: true,
+    });
+    app.pages = vec![page.clone()];
+    app.session_path = Some("saved.pivision".into());
+    app.dirty = false;
+    app.report = Some(ExportReport {
+        path: "previous.zip".into(),
+        format: OutputFormat::Png,
+        dimensions: (3072, 1806),
+        configuration: "previous".into(),
+        requested: 1,
+        exported: 1,
+        failed: 0,
+        tags: 0,
+        warnings: vec![],
+        filters_applied: vec![],
+        bytes: 123,
+    });
+    for result in [Err("Rejected inventory".into()), Ok(vec![page.clone()])] {
+        app.dispatch(Task::ImportInventory(
+            app.selected(),
+            "inventory.csv".into(),
+        ));
+        out.send((app.project_generation, Message::InventoryImported(result)))
+            .unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.pages[0].regions, page.regions);
+        assert_eq!(app.session_path, Some(PathBuf::from("saved.pivision")));
+        assert!(!app.dirty && app.history.is_empty() && !app.busy);
+        assert_eq!(app.report.as_ref().unwrap().bytes, 123);
+    }
+    let mut changed = page.clone();
+    changed.regions[0].text = "12.5".into();
+    out.send((
+        app.project_generation,
+        Message::InventoryImported(Ok(vec![changed])),
+    ))
+    .unwrap();
+    app.receive(&ctx);
+    assert!(app.dirty);
+    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.pages[0].regions[0].text, "12.5");
+    app.undo();
+    assert_eq!(app.pages[0].regions, page.regions);
+    std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
+fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_validation() {
+    let ctx = egui::Context::default();
+    let (mut app, out, work) = app(&ctx);
+    let source = source("workflow");
+    let mut page = Page::new(0, "P-102".into(), source.clone());
+    page.selected = true;
+    page.analyzed = true;
+    app.pages = vec![page];
+    app.go(3);
+    assert_eq!(app.step, 0);
+    app.advance_workflow();
+    assert_eq!(app.step, 1);
+    assert!(app.history.is_empty());
+    app.go(3);
+    assert_eq!(app.step, 1);
+    assert_eq!(
+        app.workflow_limit(),
+        1,
+        "The visible step bar primes eligibility before confirmation"
+    );
+    app.advance_workflow();
+    assert_eq!(app.step, 2);
+    assert!(app.pages[0].crop_confirmed());
+    let regions = app.pages[0].regions.clone();
+    let history = app.history.len();
+    app.go(1);
+    app.go(2);
+    assert_eq!(app.pages[0].regions, regions);
+    assert_eq!(app.history.len(), history);
+    app.advance_workflow();
+    let revision = app.validation_request.unwrap();
+    app.advance_workflow(); // duplicate dispatch is ignored
+    let tasks: Vec<_> = work
+        .try_iter()
+        .filter(|(_, t)| matches!(t, Task::ValidateReview(..)))
+        .collect();
+    assert_eq!(tasks.len(), 1);
+    out.send((
+        app.project_generation,
+        Message::ReviewValidated(revision, Err("fixture failure".into())),
+    ))
+    .unwrap();
+    app.receive(&ctx);
+    assert!(!app.busy);
+    assert_eq!(app.step, 2);
+    app.advance_workflow();
+    let revision = app.validation_request.unwrap();
+    let pages = app.selected();
+    let configuration = export::review_configuration(&pages, &app.settings);
+    out.send((
+        app.project_generation,
+        Message::ReviewValidated(
+            revision,
+            Ok(worker::ValidatedReview {
+                pages,
+                issues: vec![],
+                configuration,
+            }),
+        ),
+    ))
+    .unwrap();
+    app.receive(&ctx);
+    assert!(!app.busy);
+    assert_eq!(app.step, 3);
+    app.settings.output_format = OutputFormat::Jpeg;
+    assert_eq!(
+        app.workflow_limit(),
+        3,
+        "Encoding does not invalidate image review"
+    );
+    app.go(1);
+    app.snapshot();
+    app.pages[0].set_crop(BoxN {
+        x: 0.1,
+        y: 0.1,
+        w: 0.8,
+        h: 0.7,
+    });
+    assert_eq!(app.workflow_limit(), 1);
+    app.undo();
+    assert!(app.pages[0].crop_confirmed());
+    assert_eq!(app.workflow_limit(), 3);
+    app.go(2);
+    app.advance_workflow();
+    let revision = app.validation_request.unwrap();
+    app.invalidate(); // edits made after the task snapshot
+    out.send((
+        app.project_generation,
+        Message::ReviewValidated(revision, Err("stale failure".into())),
+    ))
+    .unwrap();
+    app.receive(&ctx);
+    assert!(!app.busy);
+    assert_eq!(app.step, 2);
+    std::fs::remove_file(source.path()).unwrap();
+}
+
+#[test]
+fn export_snapshot_reports_actual_png_then_jpg_and_rejects_duplicate_dispatches() {
+    let ctx = egui::Context::default();
+    let (mut app, out, work) = app(&ctx);
+    let source = source("export-snapshot");
+    let mut page = Page::new(0, "P-102".into(), source.clone());
+    page.selected = true;
+    page.analyzed = true;
+    page.confirm_crop();
+    app.pages = vec![page];
+    app.step = 3;
+    app.workflow_reached = 3;
+    app.review_validation = Some(worker::ValidatedReview {
+        pages: app.selected(),
+        issues: vec![],
+        configuration: export::review_configuration(&app.selected(), &app.settings),
+    });
+    for (index, format, extension) in [
+        (0, OutputFormat::Png, ".png"),
+        (1, OutputFormat::Jpeg, ".jpg"),
+    ] {
+        app.settings.output_format = format;
+        app.bump_content();
+        let destination = std::env::temp_dir().join(format!(
+            "hmi-export-snapshot-{}-{index}.zip",
+            std::process::id()
+        ));
+        assert!(app.begin_export_to(destination.clone()));
+        assert!(!app.begin_export_to(destination.clone()));
+        let tasks: Vec<_> = work
+            .try_iter()
+            .filter_map(|(_, task)| {
+                if let Task::Export(p, s, path) = task {
+                    Some((p, s, path))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(tasks.len(), 1);
+        let (pages, settings, path) = tasks.into_iter().next().unwrap();
+        assert_eq!(settings.output_format, format);
+        if index == 0 {
+            app.settings.output_format = OutputFormat::Jpeg;
+        } // perturb live UI state after dispatch
+        let report = export::export(
+            pages,
+            settings,
+            &path,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(report.format, format);
+        assert_eq!(report.dimensions, (3072, 1806));
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut entry = zip.by_index(0).unwrap();
+        assert!(entry.name().unwrap().ends_with(extension));
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
+        let image = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((image.width(), image.height()), report.dimensions);
+        drop(entry);
+        drop(zip);
+        out.send((app.project_generation, Message::Exported(Ok(report))))
+            .unwrap();
+        app.receive(&ctx);
+        assert!(!app.busy);
+        assert_eq!(app.report.as_ref().unwrap().format, format);
+        out.send((
+            app.project_generation,
+            Message::Exported(Err("fixture write failure".into())),
+        ))
+        .unwrap();
+        app.receive(&ctx);
+        assert_eq!(app.report.as_ref().unwrap().path, path);
+        std::fs::remove_file(destination).unwrap();
+    }
+    std::fs::remove_file(source.path()).unwrap();
+}
+
+#[test]
+fn segmentation_toggle_and_crop_approvals_survive_save_resume_undo_and_redo() {
+    let ctx = egui::Context::default();
+    let (mut app, _out, _work) = app(&ctx);
+    let source = source("resume-approvals");
+    let mut page = Page::new(0, "P-103".into(), source.clone());
+    page.selected = true;
+    page.confirm_crop();
+    app.pages = vec![page];
+    app.workflow_reached = 2;
+    app.step = 2;
+    let original = app.settings.clone();
+    app.snapshot_settings_discrete(&original);
+    app.settings.onnx_seg_mode = OnnxSegMode::Off;
+    app.invalidate();
+    assert_eq!(app.history.len(), 1);
+    app.undo();
+    assert_eq!(app.settings.onnx_seg_mode, OnnxSegMode::ForceOn);
+    assert!(app.pages[0].crop_confirmed());
+    app.redo();
+    assert_eq!(app.settings.onnx_seg_mode, OnnxSegMode::Off);
+    assert!(app.pages[0].crop_confirmed());
+    let path = session("resume-approvals");
+    crate::session::write_session_with_workflow(
+        &path,
+        &app.pages,
+        &app.settings,
+        Some(app.workflow()),
+    )
+    .unwrap();
+    let loaded = crate::session::load_validated_session(&path).unwrap();
+    assert_eq!(loaded.settings.onnx_seg_mode, OnnxSegMode::Off);
+    assert!(loaded.pages[0].crop_confirmed());
+    app.configure_start(None, Some(path.clone()));
+    assert_eq!(app.step, 2);
+    assert!(app.pages[0].crop_confirmed());
+    let legacy = session("legacy-needs-crop");
+    crate::session::write_session_file(&legacy, &app.pages, &app.settings).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&legacy).unwrap()).unwrap();
+    json["pages"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("crop_approval");
+    std::fs::write(&legacy, serde_json::to_vec(&json).unwrap()).unwrap();
+    app.configure_start(Some(3), Some(legacy.clone()));
+    assert_eq!(
+        app.step, 1,
+        "Legacy resume must require crop confirmation instead of jumping to export"
+    );
+    std::fs::remove_file(source.path()).unwrap();
+    app.workflow_cache.set(None);
+    assert_eq!(app.checked_workflow_limit(), 1);
+    for file in [path, legacy] {
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn restoring_image_adjustments_is_one_reversible_edit_and_keeps_region_decisions() {
+    let ctx = egui::Context::default();
+    let (mut app, _out, _work) = app(&ctx);
+    app.settings.background_snap = true;
+    app.settings.dark_boost = 35;
+    app.settings.sharpness = true;
+    app.settings.experion_monochrome = true;
+    app.settings.safety_seals = crate::safety::SealPolicy::Neutralize;
+    let before = app.settings.clone();
+    app.settings.reset_image_adjustments();
+    app.snapshot_settings_discrete(&before);
+    app.invalidate();
+    assert!(app.settings.legacy_effects().is_empty());
+    assert_eq!(app.settings.background, None);
+    assert_eq!(app.history.len(), 1);
+    app.undo();
+    assert_eq!(app.settings, before);
+    app.redo();
+    assert!(app.settings.legacy_effects().is_empty());
 }
