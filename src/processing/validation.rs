@@ -6,13 +6,21 @@ const MAX_POINTS: usize = 200_000;
 #[derive(Default)]
 pub(super) struct Audit {
     edges: Vec<(u32, u32, [u8; 3])>,
-    readouts: Vec<(bool, Vec<(u32, u32)>)>,
+    readouts: Vec<Readout>,
     pending: usize,
     position_ink: Vec<Vec<(u32, u32)>>,
     pending_positions: usize,
     labels: usize,
     limited: bool,
     alarm_icons: Vec<valve_alarms::Icon>,
+    explicit: Option<protection::Reference>,
+}
+struct Readout {
+    status: bool,
+    ink: Vec<(u32, u32)>,
+    expected: Option<fringes::Glyphs>,
+    min_span: usize,
+    tone: crate::cv::Tone,
 }
 #[derive(Default)]
 pub(super) struct Report {
@@ -23,16 +31,25 @@ pub(super) struct Report {
     pub pending: usize,
     pub labels: usize,
     pub limited: bool,
+    pub checked_protected: usize,
+    pub damaged_protected: usize,
 }
 
 impl Audit {
+    pub fn restore_explicit(&self, image: &mut RgbImage) {
+        if let Some(reference) = &self.explicit {
+            reference.restore(image);
+        }
+    }
     pub(super) fn track_alarm_icons(&mut self, icons: &[valve_alarms::Icon]) {
         self.alarm_icons = icons.to_vec();
     }
     pub fn capture(img: &RgbImage, page: &Page, s: &Settings, title_height: u32) -> Self {
         let (w, h) = img.dimensions();
-        let tone = crate::cv::Tone::new(img);
-        let mut audit = Self::default();
+        let mut audit = Self {
+            explicit: protection::Reference::capture(img, page),
+            ..Self::default()
+        };
         let mut seen = HashSet::new();
         let mut points = 0;
         for (index, r) in page.regions.iter().enumerate() {
@@ -87,6 +104,7 @@ impl Audit {
                 continue;
             };
             let (x0, y0, x1, y1) = target.to_pixel_rect(w, h);
+            let tone = crate::cv::Tone::for_region(img, target);
             if status
                 && crate::numeric::parse_numeric_reading(&r.text)
                     .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
@@ -156,6 +174,37 @@ impl Audit {
                 })
                 .filter_map(|(_, other)| other.rect.clipped_local(page.crop))
                 .collect();
+            let line_exclusions: Vec<_> = protect
+                .iter()
+                .copied()
+                .chain(
+                    page.regions
+                        .iter()
+                        .filter(|r| r.kind != Kind::Value)
+                        .filter_map(|r| r.rect.clipped_local(page.crop))
+                        .filter(|r| r.iou(target) < 0.5),
+                )
+                .chain(
+                    page.regions
+                        .iter()
+                        .filter(|r| r.kind == Kind::Value)
+                        .filter_map(|r| r.effective_numeric_rect().clipped_local(page.crop))
+                        .filter(|r| {
+                            r.iou(target) < 0.05
+                                && !r.contains_center(target)
+                                && !target.contains_center(*r)
+                        }),
+                )
+                .collect();
+            for (x, y) in signals::dashed_vertical(img, target, &line_exclusions) {
+                if seen.len() >= MAX_POINTS {
+                    audit.limited = true;
+                    break;
+                }
+                if seen.insert((x, y)) {
+                    audit.edges.push((x, y, img.get_pixel(x, y).0));
+                }
+            }
             let step = (((x1 - x0) as usize * (y1 - y0) as usize) / 4096).max(1);
             let mut ink = Vec::new();
             for (offset, (x, y)) in (y0..y1)
@@ -186,8 +235,30 @@ impl Audit {
                     points += 1;
                 }
             }
-            if !ink.is_empty() {
-                audit.readouts.push((status, ink));
+            let mut reference = if r.kind == Kind::Alarm {
+                fringes::capture_alarm(img, target, &protect, &[])
+            } else {
+                fringes::capture(img, target, &protect, &[])
+            };
+            reference.exclude_structural(&seen);
+            // Count both stored references, including their overlap, so the
+            // memory budget remains a hard bound rather than assuming a subset.
+            let extra = reference.point_count();
+            let expected = if points.saturating_add(extra) > MAX_POINTS {
+                audit.limited = true;
+                None
+            } else {
+                points += extra;
+                Some(reference)
+            };
+            if !ink.is_empty() || expected.as_ref().is_some_and(|r| r.point_count() > 0) {
+                audit.readouts.push(Readout {
+                    status,
+                    ink,
+                    expected,
+                    min_span: (glyph as usize / 8).max(3),
+                    tone,
+                });
             }
         }
         audit.refresh_positions(img, page, s, title_height);
@@ -246,6 +317,8 @@ impl Audit {
     pub fn finish(self, img: &RgbImage) -> Report {
         let tone = crate::cv::Tone::new(img);
         let mut result = Report {
+            checked_protected: self.explicit.as_ref().map_or(0, |r| r.checked()),
+            damaged_protected: self.explicit.as_ref().map_or(0, |r| r.damaged(img)),
             checked_edges: self.edges.len(),
             pending: self.pending + self.pending_positions,
             labels: self.labels,
@@ -280,16 +353,37 @@ impl Audit {
                 .collect();
             eprintln!("CHANGED EDGES {changed:?}");
         }
-        for (status, ink) in self
+        for Readout {
+            status,
+            ink,
+            expected,
+            min_span,
+            tone,
+        } in self
             .readouts
             .into_iter()
-            .chain(self.position_ink.into_iter().map(|ink| (true, ink)))
+            .chain(self.position_ink.into_iter().map(|ink| Readout {
+                status: true,
+                ink,
+                expected: None,
+                min_span: 3,
+                tone,
+            }))
         {
             let remaining = ink
                 .iter()
                 .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155)
                 .count();
-            if remaining >= 3 && remaining * 100 >= ink.len() * 12 {
+            let coherent = fringes::coherent(
+                ink.iter()
+                    .copied()
+                    .filter(|&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155),
+                min_span,
+            );
+            if expected.as_ref().is_some_and(|r| r.remaining(img))
+                || coherent
+                || (remaining >= 3 && remaining * 100 >= ink.len() * 12)
+            {
                 #[cfg(test)]
                 if std::env::var_os("HMI_DEBUG_CLEANUP").is_some() {
                     eprintln!(
@@ -315,6 +409,8 @@ impl Audit {
 }
 
 pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &Report) {
+    report.protected_pixels_checked += cleanup.checked_protected;
+    report.damaged_protected_pixels += cleanup.damaged_protected;
     report.static_edge_pixels_checked = cleanup.checked_edges;
     report.damaged_static_edge_pixels = cleanup.damaged_edges;
     report.remaining_numeric_regions = cleanup.remaining_values;
@@ -323,6 +419,10 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
     report.numeric_labels_for_review = cleanup.labels;
     report.cleanup_audit_limited = cleanup.limited;
     for (count, label) in [
+        (
+            cleanup.damaged_protected,
+            "pixels explicitamente protegidos alterados",
+        ),
         (
             cleanup.damaged_edges,
             "pixels de contorno estático alterados",

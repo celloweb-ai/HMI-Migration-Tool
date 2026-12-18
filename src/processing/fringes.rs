@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Glyphs {
     background: [u8; 3],
     components: Vec<Vec<(u32, u32, [u8; 3])>>,
+    height: u32,
 }
 impl Glyphs {
     pub fn erase_confirmed(&self, img: &mut RgbImage) {
@@ -16,9 +17,10 @@ impl Glyphs {
     }
     pub fn finish(&self, img: &mut RgbImage) {
         for component in &self.components {
-            let removed = component
-                .iter()
-                .any(|&(x, y, p)| color_dist(p, img.get_pixel(x, y).0) > 16.);
+            let removed = component.iter().any(|&(x, y, p)| {
+                color_dist(p, img.get_pixel(x, y).0) > 6.
+                    && color_dist(self.background, img.get_pixel(x, y).0) <= 8.
+            });
             if removed {
                 for &(x, y, _) in component {
                     img.put_pixel(x, y, Rgb(self.background));
@@ -26,6 +28,57 @@ impl Glyphs {
             }
         }
     }
+    pub fn exclude_structural(&mut self, edges: &std::collections::HashSet<(u32, u32)>) {
+        self.components
+            .retain(|c| !c.iter().any(|&(x, y, _)| edges.contains(&(x, y))));
+    }
+    pub fn point_count(&self) -> usize {
+        self.components.iter().map(Vec::len).sum()
+    }
+    pub fn remaining(&self, image: &RgbImage) -> bool {
+        self.components.iter().any(|c| {
+            coherent(
+                c.iter().filter_map(|&(x, y, _)| {
+                    (color_dist(image.get_pixel(x, y).0, self.background) >= 12.).then_some((x, y))
+                }),
+                (self.height as usize / 8).max(3),
+            )
+        })
+    }
+}
+pub(super) fn coherent(points: impl Iterator<Item = (u32, u32)>, min_span: usize) -> bool {
+    let mut points: std::collections::HashSet<_> = points.collect();
+    let mut queue = std::collections::VecDeque::new();
+    while let Some(&start) = points.iter().next() {
+        points.remove(&start);
+        queue.push_back(start);
+        let (mut a, mut b, mut c, mut d) = (start.0, start.1, start.0, start.1);
+        let mut count = 0;
+        while let Some((x, y)) = queue.pop_front() {
+            count += 1;
+            a = a.min(x);
+            b = b.min(y);
+            c = c.max(x);
+            d = d.max(y);
+            for dy in -1i64..=1 {
+                for dx in -1i64..=1 {
+                    let (xx, yy) = (i64::from(x) + dx, i64::from(y) + dy);
+                    if xx >= 0
+                        && yy >= 0
+                        && xx <= i64::from(u32::MAX)
+                        && yy <= i64::from(u32::MAX)
+                        && points.remove(&(xx as u32, yy as u32))
+                    {
+                        queue.push_back((xx as u32, yy as u32));
+                    }
+                }
+            }
+        }
+        if count >= 3 && (c - a + 1).max(d - b + 1) as usize >= min_span {
+            return true;
+        }
+    }
+    false
 }
 pub(super) fn capture(img: &RgbImage, target: BoxN, hard: &[BoxN], units: &[BoxN]) -> Glyphs {
     capture_inner(img, target, hard, units, false)
@@ -43,18 +96,20 @@ fn capture_inner(
     let empty = || Glyphs {
         background: [221; 3],
         components: vec![],
+        height: 0,
     };
     let (w, h) = img.dimensions();
     let (a, b, c, d) = target.to_pixel_rect(w, h);
     let height = d - b;
-    if !(3..=512).contains(&height) || c <= a {
+    if !(3..=512).contains(&height) || c <= a || u64::from(c - a) * u64::from(height) > 256_000 {
         return empty();
     }
+    let tone = crate::cv::Tone::for_region(img, target);
     let mut samples = Vec::new();
     for y in b + height / 4..d - height / 4 {
         for x in a..c {
             let p = img.get_pixel(x, y).0;
-            if px_sat(p) <= 14 && luma(p) >= 180 {
+            if px_sat(p) <= 14 && tone.luma(p) >= 180 {
                 samples.push(p);
             }
         }
@@ -62,18 +117,50 @@ fn capture_inner(
     if samples.len() < 16 {
         return empty();
     }
-    let background = median_rgb_of(&samples, [221; 3]);
+    let mut background = median_rgb_of(&samples, tone.native([221; 3]));
+    let core_flat = samples
+        .iter()
+        .filter(|&&p| color_dist(p, background) <= 4.)
+        .count()
+        * 100
+        >= samples.len() * 80;
+    if !core_flat {
+        let pad = (height / 4).clamp(2, 32);
+        let mut ring = Vec::new();
+        for y in b.saturating_sub(pad)..(d + pad).min(h) {
+            for x in a.saturating_sub(pad)..(c + pad).min(w) {
+                if x >= a && x < c && y >= b && y < d {
+                    continue;
+                }
+                let p = img.get_pixel(x, y).0;
+                if px_sat(p) <= 14
+                    && tone.luma(p) >= 160
+                    && !px_protected(x as usize, y as usize, w as usize, h as usize, hard, units)
+                {
+                    ring.push(p);
+                }
+            }
+        }
+        if ring.len() < 16 {
+            return empty();
+        }
+        let candidate = median_rgb_of(&ring, background);
+        if color_dist(candidate, background) > 35.
+            || ring
+                .iter()
+                .filter(|&&p| color_dist(p, candidate) <= 4.)
+                .count()
+                * 100
+                < ring.len() * 90
+        {
+            return empty();
+        }
+        background = candidate;
+    }
     // Bright antialias pixels are still glyph ink. Dense labels can contribute
     // up to one fifth of these samples; they must not disqualify a flat field.
     // Bounded components and positive erasure evidence below remain mandatory.
-    if luma(background) < if alarm { 180 } else { 200 }
-        || samples
-            .iter()
-            .filter(|&&p| color_dist(p, background) <= 4.)
-            .count()
-            * 100
-            < samples.len() * 80
-    {
+    if tone.luma(background) < 160 {
         return empty();
     }
     let pad = if alarm {
@@ -154,6 +241,7 @@ fn capture_inner(
     Glyphs {
         background,
         components,
+        height,
     }
 }
 

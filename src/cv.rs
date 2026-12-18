@@ -52,6 +52,56 @@ pub(crate) struct Tone {
     dark: bool,
 }
 impl Tone {
+    /// Faceplates can have the opposite polarity from their surrounding canvas.
+    /// Use the occurrence's surface for bounded text cleanup and its reference QA.
+    pub fn for_region(image: &image::RgbImage, rect: crate::model::BoxN) -> Self {
+        let (x0, y0, x1, y1) = rect.to_pixel_rect(image.width(), image.height());
+        if x1 <= x0 || y1 <= y0 || u64::from(x1 - x0) * u64::from(y1 - y0) > 256_000 {
+            return Self::new(image);
+        }
+        let pad = ((y1 - y0) / 4).clamp(2, 32);
+        let surface = |ring: bool| {
+            let mut bins = [[0u64; 4]; 32];
+            let (a, b, c, d) = if ring {
+                (
+                    x0.saturating_sub(pad),
+                    y0.saturating_sub(pad),
+                    (x1 + pad).min(image.width()),
+                    (y1 + pad).min(image.height()),
+                )
+            } else {
+                (x0, y0, x1, y1)
+            };
+            for y in b..d {
+                for x in a..c {
+                    if ring && x >= x0 && x < x1 && y >= y0 && y < y1 {
+                        continue;
+                    }
+                    let p = image.get_pixel(x, y).0;
+                    if crate::processing::px_sat(p) > 24 {
+                        continue;
+                    }
+                    let bin = &mut bins[(crate::processing::luma(p) / 8) as usize];
+                    for (sum, value) in bin.iter_mut().zip(p) {
+                        *sum += u64::from(value);
+                    }
+                    bin[3] += 1;
+                }
+            }
+            let bin = bins.iter().max_by_key(|bin| bin[3])?;
+            (bin[3] >= 16).then(|| [0, 1, 2].map(|i| ((bin[i] + bin[3] / 2) / bin[3]) as u8))
+        };
+        // Dense or saturated glyphs cannot choose the field's polarity. Prefer
+        // its neutral surrounding surface, then neutral core samples.
+        let canvas = surface(true).or_else(|| surface(false));
+        canvas.map_or_else(
+            || Self::new(image),
+            |canvas| Self {
+                canvas,
+                dark: crate::processing::luma(canvas) < 96,
+            },
+        )
+    }
     pub fn new(image: &image::RgbImage) -> Self {
         let canvas = crate::processing::dominant(image);
         Self {
@@ -83,5 +133,41 @@ impl Tone {
     }
     pub fn canvas(self) -> [u8; 3] {
         self.canvas
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_polarity_comes_from_the_field_instead_of_dense_or_colored_ink() {
+        for (canvas, field, ink) in [
+            (30, 221, [20, 40, 120]),
+            (30, 221, [20; 3]),
+            (217, 30, [235; 3]),
+        ] {
+            let mut image = image::RgbImage::from_pixel(240, 120, image::Rgb([canvas; 3]));
+            for y in 25..80 {
+                for x in 65..145 {
+                    image.put_pixel(x, y, image::Rgb([field; 3]));
+                }
+            }
+            for y in 40..60 {
+                for x in 90..115 {
+                    image.put_pixel(x, y, image::Rgb(ink));
+                }
+            }
+            let tone = Tone::for_region(
+                &image,
+                crate::model::BoxN {
+                    x: 84. / 240.,
+                    y: 38. / 120.,
+                    w: 39. / 240.,
+                    h: 25. / 120.,
+                },
+            );
+            assert_eq!(tone.canvas(), [field; 3]);
+            assert!(tone.luma([field; 3]) >= 180);
+        }
     }
 }

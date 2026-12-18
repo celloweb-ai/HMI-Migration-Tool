@@ -1,0 +1,393 @@
+//! Neutral fixtures for weak numeric ink, explicit preservation and cleanup QA.
+use super::*;
+use crate::model::{Region, ReviewChoice, Source};
+
+fn bounds(x: u32, y: u32, width: u32, height: u32, size: (u32, u32)) -> BoxN {
+    BoxN {
+        x: x as f32 / size.0 as f32,
+        y: y as f32 / size.1 as f32,
+        w: width as f32 / size.0 as f32,
+        h: height as f32 / size.1 as f32,
+    }
+}
+
+fn region(kind: Kind, text: &str, rect: BoxN) -> Region {
+    Region {
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
+        review_choice: None,
+        manual: false,
+        remove: kind == Kind::Value,
+        numeric_only: kind == Kind::Value,
+        number_bbox: (kind == Kind::Value).then_some(rect),
+        confidence: Some(0.99),
+        independently_confirmed: true,
+        text: text.into(),
+        rect,
+        kind,
+    }
+}
+
+fn settings() -> Settings {
+    let mut settings = Settings::default();
+    settings.apply_preset_original();
+    settings.remove_values = true;
+    settings.remove_units = false;
+    settings.remove_dynamic_status = false;
+    settings.remove_colored_borders = false;
+    settings.trim_system_chrome = false;
+    settings.clean_experion_controls = false;
+    settings.deskew = false;
+    settings
+}
+
+fn one(image: &mut RgbImage, x: u32, y: u32, level: u8) {
+    for yy in y..y + 26 {
+        for xx in x + 4..x + 7 {
+            image.put_pixel(xx, yy, Rgb([level; 3]));
+        }
+    }
+    for yy in y + 2..y + 5 {
+        for xx in x + 1..x + 4 {
+            image.put_pixel(xx, yy, Rgb([level; 3]));
+        }
+    }
+    for yy in y + 24..y + 27 {
+        for xx in x..x + 10 {
+            image.put_pixel(xx, yy, Rgb([level; 3]));
+        }
+    }
+}
+
+fn reading(size: (u32, u32), canvas: u8, tones: [u8; 2]) -> (RgbImage, Page) {
+    let mut image = RgbImage::from_pixel(size.0, size.1, Rgb([canvas; 3]));
+    for y in 40..105 {
+        for x in 45..245 {
+            image.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    one(&mut image, 94, 58, tones[0]);
+    one(&mut image, 116, 58, tones[1]);
+    // An automatic unit adjacent to the value, with a genuine L-shaped glyph.
+    for y in 58..85 {
+        for x in 157..160 {
+            image.put_pixel(x, y, Rgb([20; 3]));
+        }
+    }
+    for y in 82..85 {
+        for x in 157..170 {
+            image.put_pixel(x, y, Rgb([20; 3]));
+        }
+    }
+    // Weak text outside the target, inside the surrounding field. The cleanup
+    // may recover fringes of a selected glyph, but cannot claim this occurrence.
+    for y in 58..85 {
+        for x in 84..87 {
+            image.put_pixel(x, y, Rgb([175; 3]));
+        }
+    }
+    for x in 45..245 {
+        image.put_pixel(x, 96, Rgb([50; 3]));
+    }
+    let mut page = Page::new(
+        0,
+        "neutral numeric reading".into(),
+        Source::Image("unused.png".into()),
+    );
+    page.regions = vec![
+        region(Kind::Value, "11", bounds(90, 54, 60, 36, size)),
+        region(Kind::Unit, "L", bounds(154, 54, 22, 36, size)),
+    ];
+    (image, page)
+}
+
+fn assert_rect_equal(actual: &RgbImage, expected: &RgbImage, rect: BoxN) {
+    let (x0, y0, x1, y1) = rect.to_pixel_rect(actual.width(), actual.height());
+    for y in y0..y1 {
+        for x in x0..x1 {
+            assert_eq!(
+                actual.get_pixel(x, y),
+                expected.get_pixel(x, y),
+                "protected pixel {x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rn02_uniform_and_mixed_weak_components_are_removed_without_claiming_neighboring_ink() {
+    for canvas in [192, 221, 30] {
+        for tones in [[20, 20], [175, 175], [20, 175], [175, 20]] {
+            let (source, page) = reading((320, 160), canvas, tones);
+            let out = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings());
+            let (x0, y0, x1, y1) = page.regions[0].rect.to_pixel_rect(320, 160);
+            for y in 0..160 {
+                for x in 0..320 {
+                    if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                        assert!(
+                            color_dist(out.get_pixel(x, y).0, [221; 3]) <= 8.,
+                            "canvas={canvas}, tones={tones:?}, numeric residue at {x},{y}: {:?}",
+                            out.get_pixel(x, y)
+                        );
+                    } else {
+                        assert_eq!(
+                            out.get_pixel(x, y),
+                            source.get_pixel(x, y),
+                            "canvas={canvas}, tones={tones:?}, neighboring ink changed at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rn02_manual_keep_and_protect_preserve_both_strong_and_weak_components() {
+    for protect in [false, true] {
+        let (source, mut page) = reading((320, 160), 192, [20, 175]);
+        if protect {
+            page.regions
+                .push(region(Kind::Protect, "kept reading", page.regions[0].rect));
+        } else {
+            page.regions[0].choose(ReviewChoice::Keep);
+        }
+        let out = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings());
+        assert_eq!(out, source);
+    }
+}
+
+#[test]
+fn rn04_explicit_top_overlap_keeps_every_source_pixel_through_final_appearance() {
+    let size = Settings::default().size();
+    // Match the final canvas dimensions: every protected source pixel has an
+    // exact final counterpart, including the boundary, with no resampling gap.
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    let mut page = Page::new(
+        0,
+        "three independent protections".into(),
+        Source::Image("unused.png".into()),
+    );
+    let mut guards = Vec::new();
+    for (index, kind) in [Kind::Protect, Kind::Value, Kind::Unit]
+        .into_iter()
+        .enumerate()
+    {
+        let patch_size = (320, 160);
+        let (mut patch, mut local_page) = reading(patch_size, 192, [20, 175]);
+        let rect = bounds(90, 39, 60, 25, patch_size);
+        let text = match kind {
+            Kind::Value => "11",
+            Kind::Unit => "h",
+            _ => "kept top",
+        };
+        let mut keep = region(kind, text, rect);
+        if kind != Kind::Protect {
+            keep.choose(ReviewChoice::Keep);
+        }
+        local_page.regions.push(keep);
+        // Non-neutral pixels and the field surface are part of the explicit
+        // decision too; preserving only the dark core would miss RN-04.
+        patch.put_pixel(108, 55, Rgb([30, 170, 50]));
+        patch.put_pixel(109, 55, Rgb([180, 160, 160]));
+        let cleaned = clean(
+            &DynamicImage::ImageRgb8(patch.clone()),
+            &local_page,
+            &settings(),
+        );
+        assert_rect_equal(&cleaned, &patch, rect);
+        let offset = index as u32 * 180;
+        imageops::replace(&mut source, &patch, 0, i64::from(offset));
+        let map = |b: BoxN| BoxN {
+            x: b.x * patch_size.0 as f32 / size.0 as f32,
+            y: (b.y * patch_size.1 as f32 + offset as f32) / size.1 as f32,
+            w: b.w * patch_size.0 as f32 / size.0 as f32,
+            h: b.h * patch_size.1 as f32 / size.1 as f32,
+        };
+        guards.push(map(rect));
+        for mut r in local_page.regions {
+            r.rect = map(r.rect);
+            r.number_bbox = r.number_bbox.map(map);
+            page.regions.push(r);
+        }
+    }
+    let original = DynamicImage::ImageRgb8(source.clone());
+    // Exercise all three independent decisions in each expensive final render.
+    for background in [[30; 3], [195, 204, 211]] {
+        let final_settings = Settings {
+            background: Some(background),
+            experion_monochrome: background != [30; 3],
+            contrast: true,
+            denoise: true,
+            denoise_strength: 15,
+            dark_boost: 35,
+            sharpness: true,
+            detail: 40,
+            background_snap: true,
+            ..settings()
+        };
+        let final_frame = render_final(&original, &page, &final_settings);
+        assert_eq!(final_frame.image.dimensions(), size);
+        for &rect in &guards {
+            assert_rect_equal(&final_frame.image, &source, rect);
+        }
+        assert_eq!(final_frame.qa.damaged_protected_pixels, 0);
+        assert!(final_frame.qa.protected_pixels_checked > 0);
+    }
+}
+
+#[test]
+fn rn04_automatic_unit_overlapping_value_top_keeps_its_ink() {
+    let (source, mut page) = reading((320, 160), 192, [20, 175]);
+    let rect = bounds(90, 39, 60, 25, (320, 160));
+    let unit = region(Kind::Unit, "h", rect);
+    assert!(!unit.manual);
+    page.regions.push(unit);
+    let settings = settings();
+    assert!(!settings.remove_units);
+    let out = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings);
+    let (x0, y0, x1, y1) = rect.to_pixel_rect(320, 160);
+    let mut checked = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if source.get_pixel(x, y).0 != [221; 3] {
+                checked += 1;
+                assert_eq!(
+                    out.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "unit ink {x},{y}"
+                );
+            }
+        }
+    }
+    assert!(checked > 20);
+}
+
+#[test]
+fn rn04_reference_audit_reports_original_protection_damage_and_qa_retains_it() {
+    let (source, mut page) = reading((320, 160), 192, [20, 175]);
+    page.regions.push(region(
+        Kind::Protect,
+        "source reference",
+        bounds(90, 54, 60, 12, (320, 160)),
+    ));
+    let audit = validation::Audit::capture(&source, &page, &settings(), 0);
+    let mut damaged = source.clone();
+    for y in 58..62 {
+        for x in 98..101 {
+            damaged.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    let report = audit.finish(&damaged);
+    assert!(report.checked_protected > 0);
+    assert!(report.damaged_protected >= 12);
+    let mut qa = crate::experion_theme::run_qa_gate(&damaged, damaged.dimensions(), 0);
+    qa.damaged_protected_pixels = 7;
+    validation::apply(&mut qa, &report);
+    assert!(qa.damaged_protected_pixels >= report.damaged_protected + 7);
+    assert!(!qa.passed);
+}
+
+#[test]
+fn rn03_connected_stroke_below_twelve_percent_is_still_residual_ink() {
+    for canvas in [192, 30] {
+        for residual_tone in [20, 175] {
+            let (source, page) = reading((320, 160), canvas, [20, 20]);
+            let target = page.regions[0].rect;
+            let (x0, y0, x1, y1) = target.to_pixel_rect(320, 160);
+            let original_ink = (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|&(x, y)| source.get_pixel(x, y).0 == [20; 3])
+                .count();
+            let audit = validation::Audit::capture(&source, &page, &settings(), 0);
+            let mut after = source.clone();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    after.put_pixel(x, y, Rgb([221; 3]));
+                }
+            }
+            // A 3x6 connected remnant of the first digit's real stem. It is neither
+            // isolated one-pixel noise nor a separate static line.
+            for y in 74..80 {
+                for x in 98..101 {
+                    assert_eq!(source.get_pixel(x, y).0, [20; 3]);
+                    after.put_pixel(x, y, Rgb([residual_tone; 3]));
+                }
+            }
+            assert!(18 * 100 < original_ink * 12);
+            let report = audit.finish(&after);
+            assert!(
+                report.remaining_values > 0,
+                "canvas={canvas}, residual tone={residual_tone}, original ink={original_ink}"
+            );
+            let mut qa = crate::experion_theme::run_qa_gate(&after, after.dimensions(), 0);
+            validation::apply(&mut qa, &report);
+            assert!(!qa.passed);
+            assert!(qa.remaining_numeric_regions > 0);
+        }
+    }
+}
+
+#[test]
+fn source_dashed_signal_is_preserved_and_audited_separately_from_a_reading_or_timer() {
+    let size = (360, 320);
+    for kind in [Kind::Value, Kind::Status] {
+        let (mut source, mut page) = reading(size, 192, [20, 20]);
+        // OCR includes the first dash below a bright field. Repeated source
+        // segments continue beyond the text box; they are not digit fragments.
+        for y in 85..320 {
+            for x in 45..245 {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        for top in [85, 119, 153, 187] {
+            for y in top..top + 26 {
+                for x in 110..113 {
+                    source.put_pixel(x, y, Rgb([95; 3]));
+                }
+            }
+        }
+        let target = bounds(90, 54, 60, 40, size);
+        page.regions[0] = region(
+            kind,
+            if kind == Kind::Value {
+                "11"
+            } else {
+                "02:00:00"
+            },
+            target,
+        );
+        page.regions[0].remove = true;
+        let mut s = settings();
+        s.remove_dynamic_status = true;
+        let reference = validation::Audit::capture(&source, &page, &s, 0);
+        let after = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &s);
+        for top in [85, 119, 153, 187] {
+            for y in top..top + 26 {
+                for x in 110..113 {
+                    assert_eq!(
+                        after.get_pixel(x, y),
+                        source.get_pixel(x, y),
+                        "{kind:?} signal {x},{y}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            after.get_pixel(99, 70).0,
+            [221; 3],
+            "Confirmed text must still disappear"
+        );
+        let report = reference.finish(&after);
+        assert_eq!(report.remaining_values + report.remaining_status, 0);
+        assert_eq!(report.damaged_edges, 0);
+        assert!(report.checked_edges > 0);
+        let reference = validation::Audit::capture(&source, &page, &s, 0);
+        let mut damaged = after;
+        damaged.put_pixel(110, 90, Rgb([192; 3]));
+        assert!(
+            reference.finish(&damaged).damaged_edges > 0,
+            "Static signal damage must remain visible to QA"
+        );
+    }
+}
