@@ -95,6 +95,24 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
                 if bottom <= top + scale.pixels(4.) {
                     continue;
                 }
+                // Parallel columns inside one thick process pipe are not two
+                // gauge rails. Require actual chamber pixels lighter than its
+                // walls, including a dark but distinct dynamic fill.
+                let stride = ((bottom - top) / 32).max(1);
+                let rows: Vec<_> = (top + 1..bottom).step_by(stride).collect();
+                let distinct = rows
+                    .iter()
+                    .filter(|&&y| {
+                        let edge = tone
+                            .luma(img.get_pixel(lx as u32, y as u32).0)
+                            .max(tone.luma(img.get_pixel(rx as u32, y as u32).0));
+                        tone.luma(img.get_pixel(((lx + rx) / 2) as u32, y as u32).0)
+                            > edge.saturating_add(20)
+                    })
+                    .count();
+                if distinct * 100 < rows.len() * 15 {
+                    continue;
+                }
                 let seed = Seed {
                     minx: lx + 1,
                     miny: top + scale.pixels(2.),
@@ -127,6 +145,69 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+    fn vessel_page() -> Page {
+        let mut page = Page::new(0, "gauge".into(), Source::Image("neutral.png".into()));
+        page.regions.push(Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "VES-1001".into(),
+            rect: BoxN {
+                x: 155. / 360.,
+                y: 120. / 260.,
+                w: 65. / 360.,
+                h: 14. / 260.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        page
+    }
+    #[test]
+    fn thick_process_pipe_near_a_vessel_is_not_a_filled_level_chamber() {
+        let mut image = RgbImage::from_pixel(360, 260, Rgb([210; 3]));
+        for y in 55..215 {
+            for x in 90..98 {
+                image.put_pixel(x, y, Rgb([95; 3]));
+            }
+        }
+        let original = image.clone();
+        let page = vessel_page();
+        assert!(wall_seeds(&image, &page).is_empty());
+        clean_vessel_level_gauges(&mut image, &page);
+        assert!(image == original);
+    }
+    #[test]
+    fn emptying_a_pointer_at_the_vessel_end_preserves_the_short_left_wall() {
+        let mut image = RgbImage::from_pixel(360, 260, Rgb([210; 3]));
+        for y in 55..215 {
+            for x in [90, 103] {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for x in 90..104 {
+            image.put_pixel(x, 55, Rgb([20; 3]));
+        }
+        for x in 75..280 {
+            image.put_pixel(x, 214, Rgb([20; 3]));
+        }
+        for dy in 0i32..15 {
+            let half = (7 - (dy - 7).abs()) * 5 / 7;
+            for x in 80..=80 + half * 2 {
+                image.put_pixel(x as u32, (205 + dy) as u32, Rgb([20; 3]));
+            }
+        }
+        clean_vessel_level_gauges(&mut image, &vessel_page());
+        for x in 75..280 {
+            assert_eq!(image.get_pixel(x, 214).0, [20; 3], "wall {x}");
+        }
+        assert_eq!(image.get_pixel(84, 211).0, [210; 3]);
+    }
     #[test]
     fn completely_filled_gauge_empties_the_complete_chamber_without_softening_rails() {
         let mut image = RgbImage::from_pixel(360, 260, Rgb([192; 3]));

@@ -943,6 +943,22 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
             let line_x0 = wall_x0.saturating_sub(scale.pixels(42.));
             let line_span = wall_x0.saturating_sub(line_x0).max(1);
             let mut static_rows = vec![false; sh_p];
+            // Near a curved vessel end, a bottom wall may start just left of
+            // the pointer. Its continuation to the right is still static ink.
+            let right = (gx1 + scale.pixels(4.)).min(w)..(gx1 + scale.pixels(24.)).min(w);
+            for y in pointer_y0..=pointer_y1 {
+                let length = right.len();
+                let hits = right
+                    .clone()
+                    .filter(|&x| {
+                        tone.luma(src.get_pixel(x as u32, y as u32).0)
+                            < tone.luma(vessel_bg).saturating_sub(8)
+                    })
+                    .count();
+                if length > 0 && hits * 100 >= length * 85 {
+                    static_rows[y - pointer_y0] = true;
+                }
+            }
             for y in pointer_y0..=pointer_y1 {
                 let hits = (line_x0..wall_x0)
                     .filter(|&x| tone.luma(src.get_pixel(x as u32, y as u32).0) <= 145)

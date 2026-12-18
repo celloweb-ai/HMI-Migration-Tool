@@ -255,6 +255,21 @@ impl Audit {
                 before.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 16)
             })
             .count();
+        #[cfg(test)]
+        if std::env::var_os("HMI_DEBUG_CLEANUP").is_some() {
+            let changed: Vec<_> = self
+                .edges
+                .iter()
+                .filter(|&&(x, y, before)| {
+                    before
+                        .iter()
+                        .zip(img.get_pixel(x, y).0)
+                        .any(|(a, b)| a.abs_diff(b) > 16)
+                })
+                .take(60)
+                .collect();
+            eprintln!("CHANGED EDGES {changed:?}");
+        }
         for (status, ink) in self
             .readouts
             .into_iter()
@@ -265,6 +280,19 @@ impl Audit {
                 .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155)
                 .count();
             if remaining >= 3 && remaining * 100 >= ink.len() * 12 {
+                #[cfg(test)]
+                if std::env::var_os("HMI_DEBUG_CLEANUP").is_some() {
+                    eprintln!(
+                        "RESIDUAL status={status} count={remaining}/{} bounds={:?}",
+                        ink.len(),
+                        (
+                            ink.iter().map(|p| p.0).min(),
+                            ink.iter().map(|p| p.1).min(),
+                            ink.iter().map(|p| p.0).max(),
+                            ink.iter().map(|p| p.1).max()
+                        )
+                    );
+                }
                 if status {
                     result.remaining_status += 1;
                 } else {
@@ -352,6 +380,7 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(report.pending, expected);
+        assert_eq!(report.remaining_values, 0);
         assert_eq!(report.remaining_status, 0);
         assert_eq!(report.damaged_edges, 0);
     }

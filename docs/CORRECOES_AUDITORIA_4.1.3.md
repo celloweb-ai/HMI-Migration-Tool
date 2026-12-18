@@ -46,6 +46,8 @@ As regressões gráficas incluem PSD acionado neutro, estados de bombas, moldura
 
 A recuperação de posição contempla as famílias de válvulas de controle compartilhadas pelo render e pelo OCR, incluindo PDV, MOV e HCV. A confirmação local preserva a janela completa dos glifos e exige concordância de texto; não usa a geometria isolada para autorizar apagamentos. A neutralização de preenchimentos de bombas mede o tom do contorno original para conservar também traços cinza.
 
+Três regressões adicionais tratam as falhas encontradas nas referências completas: caixas duplicadas de unidade, número parcial e relógio não podem proteger uma leitura confirmada; tubulações espessas não são classificadas como câmaras de nível; o apagamento do ponteiro conserva a parede do vaso mesmo junto à extremidade curva. Decisões manuais e rótulos estáticos permanecem protegidos. A versão do reconhecimento foi incrementada para invalidar análises anteriores a essas correções.
+
 MSI e Setup criam o atalho de área de trabalho por padrão. Os atalhos pertencem ao mesmo componente MSI do executável; o teste de instalação verifica destino, reparo e desinstalação, incluindo caminhos com espaços e área de trabalho redirecionada.
 
 ## Validação e limites

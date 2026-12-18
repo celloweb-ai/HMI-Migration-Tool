@@ -1,5 +1,63 @@
 use super::*;
 
+/// Discard contradictory duplicate boxes, never independent static labels.
+/// A detector can read the last zero as ')' and attach it to a known unit, or
+/// include a neighboring border as '1' before a timer. The narrower semantic
+/// detection remains the protection/removal reference for the same pixels.
+pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
+    let semantic = regions.clone();
+    regions.retain(|r| {
+        if r.kind != Kind::Label || r.manual || r.review_choice.is_some() {
+            return true;
+        }
+        let text = r
+            .text
+            .trim_matches(|c: char| c.is_whitespace() || "()[]|:;".contains(c));
+        !semantic.iter().any(|other| {
+            let contained_number = other.kind == Kind::Value
+                && other.remove
+                && other.numeric_only
+                && other.independently_confirmed
+                && other.effective_numeric_rect().contains_center(r.rect)
+                && r.rect.w <= other.rect.w * 1.2
+                && r.rect.h <= other.rect.h * 1.2;
+            if other.confidence.unwrap_or(0.) < 0.9
+                || (!contained_number && r.rect.iou(other.rect) < 0.5)
+            {
+                return false;
+            }
+            let timer = other.kind == Kind::Status
+                && other.remove
+                && numeric::is_dynamic_timer_text(&other.text)
+                && r.text.trim().ends_with(other.text.trim());
+            let timer_prefix = timer.then(|| r.text.trim().trim_end_matches(other.text.trim()));
+            let numeric_prefix = timer_prefix.is_some_and(|prefix| {
+                prefix
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_whitespace())
+            });
+            let proven_badge_prefix = timer_prefix.is_some_and(|prefix| {
+                matches!(prefix, "MSUO" | "ASUO" | "MOS")
+                    && semantic.iter().any(|label| {
+                        label.uid != r.uid
+                            && label.text.trim() == prefix
+                            && label.confidence.unwrap_or(0.) >= 0.9
+                            && r.rect.contains_center(label.rect)
+                    })
+            });
+            (other.kind == Kind::Unit
+                && numeric::is_known_unit(text)
+                && other.text.trim().eq_ignore_ascii_case(text))
+                || (timer && (numeric_prefix || proven_badge_prefix))
+                || (contained_number
+                    && r.text.chars().any(|c| c.is_ascii_digit())
+                    && r.text
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ".,+-− ".contains(c)))
+        })
+    });
+}
+
 fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
     let (w_u32, h_u32) = rgb.dimensions();
     let (w, h) = (w_u32 as usize, h_u32 as usize);
@@ -575,12 +633,79 @@ pub(super) fn fuse_detections_with_verifier(
 
     super::recovery::apply_positions(&mut regions, &detections, rgb);
     super::modes::apply(&mut regions, &detections, rgb);
+    prune_shadow_labels(&mut regions);
     regions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unit_and_timer_shadow_boxes_cannot_override_semantic_geometry_or_manual_keep() {
+        let rect = BoxN {
+            x: 0.3,
+            y: 0.3,
+            w: 0.08,
+            h: 0.02,
+        };
+        let region = |kind, text: &str| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect,
+            manual: false,
+            remove: kind == Kind::Status,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut regions = vec![
+            region(Kind::Unit, "MMSCFD"),
+            region(Kind::Label, ")MMSCFD"),
+            region(Kind::Unit, "%"),
+            region(Kind::Label, ") %"),
+            region(Kind::Status, "02:00:00"),
+            region(Kind::Label, "102:00:00"),
+            region(Kind::Label, "DELAY 102:00:00"),
+        ];
+        let mut kept = region(Kind::Label, ")MMSCFD");
+        kept.choose(crate::model::ReviewChoice::Keep);
+        regions.push(kept.clone());
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions.len(), 5);
+        assert!(regions.iter().any(|r| r.uid == kept.uid));
+        assert!(regions.iter().any(|r| r.text == "DELAY 102:00:00"));
+        let mut unproven = region(Kind::Unit, "MMSCFD");
+        unproven.confidence = Some(0.5);
+        let mut unresolved = vec![unproven, region(Kind::Label, ")MMSCFD")];
+        prune_shadow_labels(&mut unresolved);
+        assert_eq!(unresolved.len(), 2);
+        let mut number = region(Kind::Value, "0.5");
+        number.remove = true;
+        number.numeric_only = true;
+        let mut partial = region(Kind::Label, "0.");
+        partial.rect.w *= 0.4;
+        partial.rect.h *= 0.5;
+        let mut candidates = vec![number, partial];
+        prune_shadow_labels(&mut candidates);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "partial OCR cannot protect an accepted number"
+        );
+        let mut timer = region(Kind::Status, "02:00:00");
+        timer.rect.x += 0.02;
+        timer.rect.w = 0.06;
+        let mut badge = region(Kind::Label, "MSUO");
+        badge.rect.w = 0.02;
+        let mut merged = vec![timer, badge.clone(), region(Kind::Label, "MSUO02:00:00")];
+        prune_shadow_labels(&mut merged);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|r| r.uid == badge.uid));
+    }
     #[test]
     fn totalizer_zero_confused_with_o_needs_chamber_context_and_an_independent_reading() {
         use ab_glyph::FontRef;

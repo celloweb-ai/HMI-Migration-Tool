@@ -12,7 +12,7 @@ Sessões antigas revalidam análises e conservam decisões manuais compatíveis.
 
 ## Validação local
 
-A suíte completa da implementação passou com **245 testes Rust**, **1 teste CLI** e **17 testes Python**, sem falhas. Os 12 testes Rust ignorados requerem execução explícita com assets, fixtures locais ou diagnóstico; não são contados como aprovados. `cargo fmt --all -- --check` e Clippy com `-D warnings` passaram. As auditorias locais de dependências e licenças passaram com a base de advisories disponível; o CI consulta sua própria base atualizada.
+A suíte completa da implementação passou com **248 testes Rust**, **1 teste CLI** e **17 testes Python**, sem falhas. Os 12 testes Rust ignorados requerem execução explícita com assets, fixtures locais ou diagnóstico; não são contados como aprovados. `cargo fmt --all -- --check` e Clippy com `-D warnings` passaram. As auditorias locais de dependências e licenças passaram com a base de advisories disponível; o CI consulta sua própria base atualizada.
 
 As regressões cobrem identidade, origem, decisões pendentes, geometria rotacionada, cache, fila, importação raster/TIFF, inspeção e CSV seguro. O pacote é testado com PNG idêntico à prévia, JPG de qualidade 100 e Excel com texto literal e coordenadas finais. Os ensaios gráficos incluem indicadores de nível vazios, contornos cinza de bombas, PSD, proteção manual e recuperação de percentuais junto a válvulas. Na referência local, os nove percentuais foram confirmados, incluindo os dois que escapavam da análise anterior. Isso não certifica telas não examinadas.
 
