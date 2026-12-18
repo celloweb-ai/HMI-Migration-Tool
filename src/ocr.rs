@@ -22,6 +22,7 @@ mod fusion;
 mod paddle;
 use fusion::fuse_detections_with_verifier;
 mod modes;
+mod readouts;
 mod recognition_cache;
 mod recovery;
 mod safety_badges;
@@ -1203,6 +1204,14 @@ pub(crate) fn recognize_with_pdf(
                 check_cancel(cancel)?;
                 complete = false;
                 timing::warning(format!("Revisão de percentuais incompleta: {error:#}"));
+            }
+        }
+        match readouts::recover(models, &rgb, &detections, &pills, cancel) {
+            Ok(readings) => readings.apply(&mut detections),
+            Err(error) => {
+                check_cancel(cancel)?;
+                complete = false;
+                timing::warning(format!("Revisão de campos numéricos incompleta: {error:#}"));
             }
         }
     } else {

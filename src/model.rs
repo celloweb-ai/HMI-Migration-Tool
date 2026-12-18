@@ -346,6 +346,204 @@ fn matches_manual_value(region: &Region, area: BoxN) -> bool {
             || region.rect.contains_center(area))
 }
 
+#[derive(Clone, Copy)]
+struct DecisionBinding {
+    target: usize,
+    unit: Option<usize>,
+}
+
+fn modal_family(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "M" | "M*" => Some("M"),
+        "A" | "A*" => Some("A"),
+        "MOS" => Some("MOS"),
+        "ASUO" => Some("ASUO"),
+        "MSUO" => Some("MSUO"),
+        _ => None,
+    }
+}
+
+fn covered_fraction(area: BoxN, covering: BoxN) -> f32 {
+    let width = ((area.x + area.w).min(covering.x + covering.w) - area.x.max(covering.x)).max(0.);
+    let height = ((area.y + area.h).min(covering.y + covering.h) - area.y.max(covering.y)).max(0.);
+    width * height / (area.w * area.h).max(f32::EPSILON)
+}
+
+fn same_readout_row(a: BoxN, b: BoxN) -> bool {
+    (a.y + a.h * 0.5 - b.y - b.h * 0.5).abs() <= a.h.max(b.h) * 0.35
+        && b.h >= a.h * 0.6
+        && b.h <= a.h * 1.7
+}
+
+fn unresolved_readout_unit(text: &str) -> Option<&str> {
+    if crate::numeric::parse_numeric_reading(text).is_some() {
+        return None;
+    }
+    let (prefix, unit) = text.trim().split_once(char::is_whitespace)?;
+    let unit = unit.trim();
+    (!prefix.is_empty()
+        && prefix.chars().count() <= 8
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_digit() || "Oo.,+-−()[]'`".contains(c))
+        && crate::numeric::is_known_unit(unit))
+    .then_some(unit)
+}
+
+fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBinding> {
+    if manual.kind == Kind::Status {
+        let Some(family) = modal_family(&manual.text) else {
+            return vec![];
+        };
+        return detected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, region)| {
+                (region.kind == Kind::Status
+                    && modal_family(&region.text) == Some(family)
+                    && same_readout_row(manual.rect, region.rect)
+                    && covered_fraction(manual.rect, region.rect) >= 0.8
+                    && region.rect.w <= manual.rect.w * 12.)
+                    .then_some(DecisionBinding {
+                        target: index,
+                        unit: None,
+                    })
+            })
+            .collect();
+    }
+    if manual.kind != Kind::Label || manual.review_choice.is_none() {
+        return vec![];
+    }
+    let Some(unit_text) = unresolved_readout_unit(&manual.text) else {
+        return vec![];
+    };
+    let mut matches = Vec::new();
+    for (value_index, value) in detected.iter().enumerate().filter(|(_, r)| {
+        r.kind == Kind::Value && r.numeric_only && crate::numeric::is_standalone_numeric(&r.text)
+    }) {
+        let number = value.effective_numeric_rect();
+        if !same_readout_row(manual.rect, number) || covered_fraction(number, manual.rect) < 0.1 {
+            continue;
+        }
+        for (unit_index, unit) in detected
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == Kind::Unit && r.text.trim().eq_ignore_ascii_case(unit_text))
+        {
+            let gap = unit.rect.x - number.x - number.w;
+            if gap < -number.w.min(unit.rect.w) * 0.2
+                || gap > manual.rect.w * 0.35
+                || !same_readout_row(number, unit.rect)
+                || covered_fraction(unit.rect, manual.rect) < 0.8
+            {
+                continue;
+            }
+            let left = number.x.min(unit.rect.x);
+            let top = number.y.min(unit.rect.y);
+            let full = BoxN {
+                x: left,
+                y: top,
+                w: (number.x + number.w).max(unit.rect.x + unit.rect.w) - left,
+                h: (number.y + number.h).max(unit.rect.y + unit.rect.h) - top,
+            };
+            if covered_fraction(manual.rect, full) >= 0.75
+                && full.w <= manual.rect.w * 1.6
+                && manual.rect.x - full.x <= manual.rect.w * 0.45
+            {
+                matches.push(DecisionBinding {
+                    target: value_index,
+                    unit: Some(unit_index),
+                });
+            }
+        }
+    }
+    matches
+}
+
+/// Recognition can recover the other half of a clipped occurrence. Rebind only
+/// unique, independently proved identities; generic protection/tag areas never
+/// acquire the geometry of nearby OCR text.
+fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]) {
+    let bindings: Vec<_> = manual
+        .iter()
+        .map(|r| decision_bindings(r, detected))
+        .collect();
+    let mut claims = std::collections::HashMap::<usize, usize>::new();
+    let mut owners = Vec::new();
+    for (old, candidates) in manual.iter().zip(&bindings) {
+        let mut claimed = std::collections::HashSet::new();
+        for binding in candidates {
+            claimed.insert(binding.target);
+            claimed.extend(binding.unit);
+        }
+        // Existing manual Value/Unit decisions already own these pixels. A
+        // recovered parent label must not manufacture another explicit owner.
+        if matches!(old.kind, Kind::Value | Kind::Unit) {
+            for (index, region) in detected.iter().enumerate() {
+                if region.kind == old.kind
+                    && same_readout_row(old.rect, region.rect)
+                    && (covered_fraction(old.rect, region.rect) >= 0.8
+                        || covered_fraction(region.rect, old.rect) >= 0.8)
+                {
+                    claimed.insert(index);
+                }
+            }
+        }
+        for &index in &claimed {
+            *claims.entry(index).or_default() += 1;
+        }
+        owners.push(claimed);
+    }
+    let mut units = Vec::new();
+    for ((old, candidates), owned) in manual.iter_mut().zip(bindings).zip(owners) {
+        let confirmed = |index: usize| {
+            detected[index].independently_confirmed
+                && detected[index].confidence.unwrap_or(0.) >= 0.9
+                && claims.get(&index) == Some(&1)
+        };
+        if let [binding] = candidates.as_slice() {
+            let separated = binding.unit.is_none_or(|index| {
+                let number = detected[binding.target].effective_numeric_rect();
+                number.x + number.w <= detected[index].rect.x + 0.000001
+            });
+            if confirmed(binding.target) && binding.unit.is_none_or(confirmed) && separated {
+                let mut recovered = detected[binding.target].clone();
+                recovered.uid = old.uid;
+                recovered.manual = true;
+                recovered.remove = old.remove;
+                recovered.removal_requested = old.removal_requested;
+                recovered.review_choice = old.review_choice;
+                *old = recovered;
+                if let Some(index) = binding.unit {
+                    let mut unit = detected[index].clone();
+                    unit.choose(ReviewChoice::Keep);
+                    units.push(unit);
+                }
+                continue;
+            }
+        }
+        let conflicting: Vec<_> = owned
+            .into_iter()
+            .filter(|index| claims[index] > 1)
+            .collect();
+        if !candidates.is_empty() || !conflicting.is_empty() {
+            // Ambiguity must not leave a newly widened automatic removal on
+            // top of an older narrow Keep/Pending occurrence.
+            if old.remove {
+                old.choose(ReviewChoice::Pending);
+            }
+            for index in conflicting.into_iter().chain(
+                candidates
+                    .into_iter()
+                    .flat_map(|binding| std::iter::once(binding.target).chain(binding.unit)),
+            ) {
+                detected[index].choose(ReviewChoice::Pending);
+            }
+        }
+    }
+    manual.extend(units);
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CropApproval {
     crop: BoxN,
@@ -558,7 +756,7 @@ impl Page {
     /// Keep explicit user decisions and resolve legacy/generic manual value masks into OCR numbers.
     pub fn replace_ocr_regions(&mut self, mut detected: Vec<Region>) {
         self.touch_review();
-        let manual: Vec<_> = self.regions.iter().filter(|r| r.manual).cloned().collect();
+        let mut manual: Vec<_> = self.regions.iter().filter(|r| r.manual).cloned().collect();
         // Preserve the worker's identities when delivering the same recognition to
         // the UI, but never collide with an unrelated manual/cache occurrence.
         let mut used: std::collections::HashSet<_> = manual.iter().map(|r| r.uid).collect();
@@ -568,6 +766,7 @@ impl Page {
                 used.insert(r.uid);
             }
         }
+        migrate_recovered_decisions(&mut manual, &mut detected);
         let mut unresolved_manual = Vec::new();
         let mut keep_manual = Vec::new();
         for m in manual {
@@ -957,6 +1156,282 @@ mod tests {
             uid: crate::model::new_region_id(),
             removal_requested: false,
             review_choice: None,
+        }
+    }
+
+    fn recovered_unit_fixture(choice: ReviewChoice) -> (Region, Region, Region) {
+        let mut old = audit_reading();
+        old.kind = Kind::Label;
+        old.text = ") m3/hr".into();
+        old.numeric_only = false;
+        old.number_bbox = None;
+        old.independently_confirmed = false;
+        old.rect = BoxN {
+            x: 1822. / 6152.,
+            y: 2565. / 3379.,
+            w: 129. / 6152.,
+            h: 47. / 3379.,
+        };
+        old.choose(ReviewChoice::Remove);
+        old.choose(choice);
+        let mut value = audit_reading();
+        value.manual = false;
+        value.remove = true;
+        value.confidence = Some(0.99);
+        value.text = "0".into();
+        value.rect = BoxN {
+            x: 1803. / 6152.,
+            y: 2567. / 3379.,
+            w: 27. / 6152.,
+            h: 40. / 3379.,
+        };
+        value.number_bbox = Some(value.rect);
+        let mut unit = value.clone();
+        unit.uid = new_region_id();
+        unit.kind = Kind::Unit;
+        unit.text = "m3/hr".into();
+        unit.remove = false;
+        unit.numeric_only = false;
+        unit.number_bbox = None;
+        unit.rect = BoxN {
+            x: 1838. / 6152.,
+            y: 2567. / 3379.,
+            w: 108. / 6152.,
+            h: 40. / 3379.,
+        };
+        (old, value, unit)
+    }
+
+    #[test]
+    fn recovered_readout_migrates_a_clipped_label_decision_to_the_value_and_keeps_its_unit() {
+        for choice in [
+            ReviewChoice::Keep,
+            ReviewChoice::Pending,
+            ReviewChoice::Remove,
+        ] {
+            let (old, value, unit) = recovered_unit_fixture(choice);
+            assert!(
+                !old.rect.contains_center(value.rect),
+                "The real zero expands left of the old label"
+            );
+            let mut page = Page::new(0, "readout".into(), Source::Image("unused.png".into()));
+            page.regions = vec![old.clone()];
+            for _ in 0..2 {
+                page.replace_ocr_regions(vec![value.clone(), unit.clone()]);
+                assert_eq!(page.regions.len(), 2);
+                let migrated = page.regions.iter().find(|r| r.kind == Kind::Value).unwrap();
+                assert_eq!(migrated.uid, old.uid);
+                assert_eq!(migrated.text, "0");
+                assert_eq!(migrated.rect, value.rect);
+                assert_eq!(migrated.review_choice, Some(choice));
+                assert_eq!(migrated.remove, choice == ReviewChoice::Remove);
+                assert_eq!(migrated.removal_requested, old.removal_requested);
+                assert!(migrated.manual && migrated.numeric_only);
+                let engineering = page.regions.iter().find(|r| r.kind == Kind::Unit).unwrap();
+                assert_eq!(engineering.review_choice, Some(ReviewChoice::Keep));
+                assert!(engineering.manual && !engineering.remove);
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_readout_does_not_apply_a_decision_to_the_neighboring_field() {
+        let (old, value, unit) = recovered_unit_fixture(ReviewChoice::Keep);
+        let mut neighbor = value.clone();
+        neighbor.uid = new_region_id();
+        neighbor.rect.x += 0.03;
+        neighbor.number_bbox = Some(neighbor.rect);
+        let mut neighbor_unit = unit.clone();
+        neighbor_unit.uid = new_region_id();
+        neighbor_unit.rect.x += 0.03;
+        let mut page = Page::new(0, "readout".into(), Source::Image("unused.png".into()));
+        page.regions = vec![old];
+        page.replace_ocr_regions(vec![value, unit, neighbor.clone(), neighbor_unit]);
+        let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
+        assert!(untouched.remove && !untouched.manual);
+        assert_eq!(untouched.review_choice, None);
+    }
+
+    #[test]
+    fn ambiguous_or_unconfirmed_readout_pairs_remain_conservative() {
+        for scenario in 0..3 {
+            let (old, value, mut unit) = recovered_unit_fixture(ReviewChoice::Remove);
+            let mut detected = vec![value, unit.clone()];
+            if scenario == 0 {
+                unit.uid = new_region_id();
+                detected.push(unit);
+            } else if scenario == 1 {
+                detected[1].independently_confirmed = false;
+            } else {
+                detected[1].rect.x = detected[0].rect.x + detected[0].rect.w - 1. / 6152.;
+            }
+            let mut page = Page::new(0, "readout".into(), Source::Image("unused.png".into()));
+            page.regions = vec![old.clone()];
+            page.replace_ocr_regions(detected);
+            assert_eq!(
+                page.regions
+                    .iter()
+                    .filter(|r| r.kind == Kind::Value)
+                    .count(),
+                1
+            );
+            assert!(page
+                .regions
+                .iter()
+                .filter(|r| r.kind == Kind::Value)
+                .all(|r| { r.review_choice == Some(ReviewChoice::Pending) && !r.remove }));
+            let conserved = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+            assert_eq!(conserved.kind, Kind::Label);
+            assert_eq!(conserved.rect, old.rect);
+            assert_eq!(conserved.review_choice, Some(ReviewChoice::Pending));
+        }
+    }
+
+    #[test]
+    fn recovered_parent_cannot_override_an_existing_value_or_unit_decision_by_vector_order() {
+        let (label, value, unit) = recovered_unit_fixture(ReviewChoice::Keep);
+        let mut selected_value = value.clone();
+        selected_value.uid = new_region_id();
+        selected_value.choose(ReviewChoice::Remove);
+        let mut kept_unit = unit.clone();
+        kept_unit.uid = new_region_id();
+        kept_unit.choose(ReviewChoice::Keep);
+        let originals = [label.clone(), selected_value.clone(), kept_unit.clone()];
+        let mut neighbor = value.clone();
+        neighbor.uid = new_region_id();
+        neighbor.rect.x += 0.03;
+        neighbor.number_bbox = Some(neighbor.rect);
+        let mut neighbor_unit = unit.clone();
+        neighbor_unit.uid = new_region_id();
+        neighbor_unit.rect.x += 0.03;
+        for order in [[0, 1, 2], [2, 1, 0], [1, 0, 2]] {
+            let mut page = Page::new(0, "conflict".into(), Source::Image("unused.png".into()));
+            page.regions = order
+                .into_iter()
+                .map(|index| originals[index].clone())
+                .collect();
+            page.replace_ocr_regions(vec![
+                value.clone(),
+                unit.clone(),
+                neighbor.clone(),
+                neighbor_unit.clone(),
+            ]);
+            assert_eq!(page.regions.len(), 5);
+            let conserved = page.regions.iter().find(|r| r.uid == label.uid).unwrap();
+            assert_eq!(conserved.kind, Kind::Label);
+            assert_eq!(conserved.rect, label.rect);
+            assert_eq!(conserved.review_choice, Some(ReviewChoice::Keep));
+            let pending = page
+                .regions
+                .iter()
+                .find(|r| r.uid == selected_value.uid)
+                .unwrap();
+            assert_eq!(pending.rect, selected_value.rect);
+            assert_eq!(pending.review_choice, Some(ReviewChoice::Pending));
+            assert!(!pending.remove);
+            let engineering = page
+                .regions
+                .iter()
+                .find(|r| r.uid == kept_unit.uid)
+                .unwrap();
+            assert_eq!(engineering.rect, kept_unit.rect);
+            assert_eq!(engineering.review_choice, Some(ReviewChoice::Keep));
+            let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
+            assert!(untouched.remove && !untouched.manual);
+        }
+    }
+
+    fn recovered_mode_fixture(choice: ReviewChoice) -> (Region, Region) {
+        let mut old = audit_reading();
+        old.kind = Kind::Status;
+        old.text = "M".into();
+        old.numeric_only = false;
+        old.number_bbox = None;
+        old.rect = BoxN {
+            x: 5713. / 6124.,
+            y: 1160. / 3398.,
+            w: 9. / 6124.,
+            h: 54. / 3398.,
+        };
+        old.choose(ReviewChoice::Remove);
+        old.choose(choice);
+        let mut mode = old.clone();
+        mode.uid = new_region_id();
+        mode.manual = false;
+        mode.review_choice = None;
+        mode.remove = true;
+        mode.confidence = Some(0.99);
+        mode.text = "M*".into();
+        mode.rect = BoxN {
+            x: 5697. / 6124.,
+            y: 1162. / 3398.,
+            w: 86. / 6124.,
+            h: 50. / 3398.,
+        };
+        (old, mode)
+    }
+
+    #[test]
+    fn recovered_mode_expands_the_same_manual_occurrence_without_selecting_its_neighbor() {
+        for choice in [
+            ReviewChoice::Keep,
+            ReviewChoice::Pending,
+            ReviewChoice::Remove,
+        ] {
+            let (old, mode) = recovered_mode_fixture(choice);
+            assert!(!old.rect.contains_center(mode.rect));
+            let mut neighbor = mode.clone();
+            neighbor.uid = new_region_id();
+            neighbor.rect.x += 100. / 6124.;
+            let mut page = Page::new(0, "modes".into(), Source::Image("unused.png".into()));
+            page.regions = vec![old.clone()];
+            for _ in 0..2 {
+                page.replace_ocr_regions(vec![mode.clone(), neighbor.clone()]);
+                assert_eq!(page.regions.len(), 2);
+                let migrated = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+                assert_eq!(migrated.text, "M*");
+                assert_eq!(migrated.rect, mode.rect);
+                assert_eq!(migrated.review_choice, Some(choice));
+                assert_eq!(migrated.remove, choice == ReviewChoice::Remove);
+                assert_eq!(migrated.removal_requested, old.removal_requested);
+                let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
+                assert!(untouched.remove && !untouched.manual);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_mode_identity_never_leaves_a_widened_automatic_removal() {
+        let (old, mode) = recovered_mode_fixture(ReviewChoice::Remove);
+        let mut duplicate = mode.clone();
+        duplicate.uid = new_region_id();
+        duplicate.rect.x += 1. / 6124.;
+        let mut page = Page::new(0, "modes".into(), Source::Image("unused.png".into()));
+        page.regions = vec![old.clone()];
+        page.replace_ocr_regions(vec![mode, duplicate]);
+        assert!(page.regions.iter().all(|r| !r.remove));
+        let conserved = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+        assert_eq!(conserved.rect, old.rect);
+        assert_eq!(conserved.review_choice, Some(ReviewChoice::Pending));
+    }
+
+    #[test]
+    fn recovery_does_not_expand_generic_protect_tags_or_prose_labels() {
+        for (kind, text) in [
+            (Kind::Protect, ") m3/hr"),
+            (Kind::Tag, ") m3/hr"),
+            (Kind::Label, "TOTAL m3/hr"),
+        ] {
+            let (mut old, value, unit) = recovered_unit_fixture(ReviewChoice::Keep);
+            old.kind = kind;
+            old.text = text.into();
+            let mut page = Page::new(0, "protected".into(), Source::Image("unused.png".into()));
+            page.regions = vec![old.clone()];
+            page.replace_ocr_regions(vec![value, unit]);
+            let conserved = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+            assert_eq!(conserved.kind, kind);
+            assert_eq!(conserved.text, text);
+            assert_eq!(conserved.rect, old.rect);
         }
     }
 

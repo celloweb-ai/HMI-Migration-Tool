@@ -7,6 +7,23 @@ fn mode(text: &str) -> Option<String> {
     matches!(s.as_str(), "M" | "M*" | "A" | "A*").then_some(s)
 }
 
+fn expected_mode(rgb: &RgbImage, d: &Detection) -> Option<String> {
+    if let Some(text) = mode(&d.text) {
+        return Some(text);
+    }
+    let mut chars = d.text.trim().chars();
+    let first = chars.next()?.to_ascii_uppercase();
+    // An OCR spelling such as M大 schedules verification only when a gray
+    // cell and a separate five-arm star establish this exact field geometry.
+    // It is never normalized in prose or promoted without two local readings.
+    if !matches!(first, 'M' | 'A') || chars.count() > 2 {
+        return None;
+    }
+    let cell = crate::cv::mode_cell::gray_cell(rgb, d.rect)?;
+    crate::cv::mode_cell::adjacent_star(rgb, cell)?;
+    Some(format!("{first}*"))
+}
+
 pub(super) fn field_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection]) -> bool {
     let (w, h) = rgb.dimensions();
     let glyph = d.rect.h * h as f32;
@@ -58,7 +75,7 @@ fn windows(rgb: &RgbImage, detections: &[Detection]) -> Vec<(BoxN, String)> {
     let (w, h) = rgb.dimensions();
     let mut boxes: Vec<(BoxN, String)> = Vec::new();
     for d in detections.iter().filter(|d| d.confidence >= 0.4) {
-        let Some(expected) = mode(&d.text) else {
+        let Some(expected) = expected_mode(rgb, d) else {
             continue;
         };
         if d.confidence < 0.85 && crate::cv::mode_cell::gray_cell(rgb, d.rect).is_none() {
@@ -170,17 +187,20 @@ pub(super) fn recover(
     // Normalize only this bounded recognition crop, then require agreement
     // between its local detector and line recognizer. Rendering uses the source.
     for (window, expected) in &boxes {
+        let cell = crate::cv::mode_cell::gray_cell(rgb, *window);
+        let star = cell.and_then(|cell| crate::cv::mode_cell::adjacent_star(rgb, cell));
         let already_confirmed = detections.iter().any(|d| {
             d.engine != Engine::LineRecognition
                 && d.confidence >= 0.85
                 && overlaps(d.rect, *window)
                 && mode(&d.text)
                     .is_some_and(|m| m.trim_end_matches('*') == expected.trim_end_matches('*'))
+                && star.is_none_or(|s| d.text.trim().ends_with('*') && d.rect.contains_center(s))
         }) && out.iter().any(|d| overlaps(d.rect, *window));
         if already_confirmed {
             continue;
         }
-        let Some(cell) = crate::cv::mode_cell::gray_cell(rgb, *window) else {
+        let Some(cell) = cell else {
             continue;
         };
         let (x0, y0, x1, y1) = cell.to_pixel_rect(rgb.width(), rgb.height());
@@ -202,6 +222,15 @@ pub(super) fn recover(
         if !normalize_gray_cell_for_recognition(&mut patch, local_cell) {
             continue;
         }
+        // The independent detector verifies the mode letter. A partially
+        // clipped neighboring asterisk must not turn that proof into M大;
+        // the complete star is proved separately on the untouched source.
+        for (x, y, pixel) in patch.enumerate_pixels_mut() {
+            let (gx, gy) = (a + x, b + y);
+            if gx < x0 || gx >= x1 || gy < y0 || gy >= y1 {
+                *pixel = image::Rgb([221; 3]);
+            }
+        }
         let lines = paddle::lines_cancellable(models, &patch, &[local_cell], cancel)?;
         let Some(mut line) = lines.into_iter().find(|d| {
             d.confidence >= 0.9
@@ -221,7 +250,6 @@ pub(super) fn recover(
         let Some(mut proof) = proof else {
             continue;
         };
-        let star = crate::cv::mode_cell::adjacent_star(rgb, cell);
         let rect = star.and_then(|s| union_boxes(&[cell, s])).unwrap_or(cell);
         let text = if star.is_some() {
             format!("{}*", expected.trim_end_matches('*'))
@@ -279,7 +307,7 @@ fn normalize_gray_cell_for_recognition(image: &mut RgbImage, rect: BoxN) -> bool
 }
 
 pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &RgbImage) {
-    let mut verified = Vec::new();
+    let mut candidates = Vec::new();
     for proof in detections
         .iter()
         .filter(|d| d.engine == Engine::LineRecognition && d.confidence >= 0.9)
@@ -290,17 +318,50 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
         if !field_anchor(rgb, proof, detections) {
             continue;
         }
-        let agrees = detections.iter().any(|d| {
-            d.engine != Engine::LineRecognition
-                && d.confidence >= 0.85
-                && overlaps(d.rect, proof.rect)
-                && mode(&d.text)
-                    .is_some_and(|m| m.trim_end_matches('*') == text.trim_end_matches('*'))
+        let primary: Vec<_> = detections
+            .iter()
+            .filter(|d| {
+                d.engine != Engine::LineRecognition
+                    && d.confidence >= 0.85
+                    && overlaps(d.rect, proof.rect)
+                    && mode(&d.text)
+                        .is_some_and(|m| m.trim_end_matches('*') == text.trim_end_matches('*'))
+            })
+            .collect();
+        if primary.is_empty() {
+            continue;
+        }
+        let cell = crate::cv::mode_cell::gray_cell(rgb, proof.rect);
+        let source_star = cell.and_then(|cell| {
+            crate::cv::mode_cell::adjacent_star(rgb, cell).filter(|star| {
+                proof.rect.contains_center(cell) && proof.rect.contains_center(*star)
+            })
         });
-        if !agrees
-            || verified
-                .iter()
-                .any(|r: &Region| overlaps(r.rect, proof.rect))
+        let complete_star = text.ends_with('*')
+            && (source_star.is_some()
+                || primary.iter().any(|d| {
+                    d.text.trim().ends_with('*')
+                        && d.rect.contains_center(proof.rect)
+                        && proof.rect.contains_center(d.rect)
+                }));
+        candidates.push((complete_star, proof, text));
+    }
+    // Recovery appends complete proofs after older clipped confirmations. Rank
+    // all independently proved candidates before deduplication, so vector order
+    // cannot let a narrow M suppress the same occurrence's complete M*.
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| (b.1.rect.w * b.1.rect.h).total_cmp(&(a.1.rect.w * a.1.rect.h)))
+            .then_with(|| b.1.confidence.total_cmp(&a.1.confidence))
+            .then_with(|| a.1.rect.x.total_cmp(&b.1.rect.x))
+            .then_with(|| a.1.rect.y.total_cmp(&b.1.rect.y))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut verified = Vec::new();
+    for (_, proof, text) in candidates {
+        if verified
+            .iter()
+            .any(|r: &Region| overlaps(r.rect, proof.rect))
         {
             continue;
         }
@@ -334,6 +395,141 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn complete_mode_proof_wins_over_an_old_clipped_confirmation_in_either_order() {
+        let mut rgb = RgbImage::from_pixel(600, 200, image::Rgb([192; 3]));
+        for y in 72..106 {
+            for x in 160..390 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let unit = Detection {
+            text: "Barg".into(),
+            rect: BoxN {
+                x: 0.35,
+                y: 0.4,
+                w: 0.08,
+                h: 0.1,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let narrow = Detection {
+            text: "M".into(),
+            rect: BoxN {
+                x: 0.58,
+                y: 0.4,
+                w: 0.004,
+                h: 0.1,
+            },
+            confidence: 0.999,
+            ..unit.clone()
+        };
+        let narrow_line = Detection {
+            engine: Engine::LineRecognition,
+            ..narrow.clone()
+        };
+        let complete = Detection {
+            text: "M*".into(),
+            rect: BoxN {
+                x: 0.55,
+                y: 0.39,
+                w: 0.07,
+                h: 0.12,
+            },
+            ..unit.clone()
+        };
+        let complete_line = Detection {
+            engine: Engine::LineRecognition,
+            ..complete.clone()
+        };
+        let ordered = vec![unit, narrow, narrow_line, complete.clone(), complete_line];
+        for reverse in [false, true] {
+            let mut detections = ordered.clone();
+            if reverse {
+                detections.reverse();
+            }
+            let mut regions = vec![];
+            apply(&mut regions, &detections, &rgb);
+            assert_eq!(regions.len(), 1);
+            assert_eq!(regions[0].text, "M*");
+            assert_eq!(regions[0].rect, complete.rect);
+            assert!(regions[0].independently_confirmed && regions[0].remove);
+        }
+    }
+
+    #[test]
+    fn ambiguous_mode_requires_a_cell_star_field_and_independent_readings() {
+        let mut rgb = RgbImage::from_pixel(600, 240, image::Rgb([192; 3]));
+        for y in 110..170 {
+            for x in 200..460 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        for y in 120..160 {
+            for x in 350..390 {
+                rgb.put_pixel(x, y, image::Rgb([128; 3]));
+            }
+        }
+        let without_star = rgb.clone();
+        for (dx, dy) in [(0., -14.), (-14., -3.), (14., -3.), (-8., 13.), (8., 13.)] {
+            for offset in -2..=2 {
+                imageproc::drawing::draw_line_segment_mut(
+                    &mut rgb,
+                    (415. + offset as f32, 138.),
+                    (415. + dx + offset as f32, 138. + dy),
+                    image::Rgb([20; 3]),
+                );
+            }
+        }
+        let unit = Detection {
+            text: "Barg".into(),
+            rect: BoxN {
+                x: 250. / 600.,
+                y: 125. / 240.,
+                w: 70. / 600.,
+                h: 30. / 240.,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let ambiguous = Detection {
+            text: "M大".into(),
+            rect: BoxN {
+                x: 350. / 600.,
+                y: 120. / 240.,
+                w: 80. / 600.,
+                h: 40. / 240.,
+            },
+            ..unit.clone()
+        };
+        assert_eq!(expected_mode(&rgb, &ambiguous).as_deref(), Some("M*"));
+        assert!(expected_mode(&without_star, &ambiguous).is_none());
+        assert_eq!(windows(&rgb, &[unit.clone(), ambiguous.clone()]).len(), 1);
+        assert!(windows(&rgb, std::slice::from_ref(&ambiguous)).is_empty());
+        let line = Detection {
+            text: "M*".into(),
+            engine: Engine::LineRecognition,
+            ..ambiguous.clone()
+        };
+        let mut regions = vec![];
+        apply(&mut regions, &[unit.clone(), ambiguous, line.clone()], &rgb);
+        assert!(
+            regions.is_empty(),
+            "An ambiguous page token is not independent proof"
+        );
+        let proof = Detection {
+            engine: Engine::Paddle,
+            ..line.clone()
+        };
+        apply(&mut regions, &[unit, proof, line], &rgb);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].text, "M*");
+        assert_eq!(regions[0].rect.w, 80. / 600.);
+    }
+
     #[test]
     fn local_gray_mode_recognition_normalizes_white_letters_without_changing_the_source() {
         let mut image = RgbImage::from_pixel(80, 60, image::Rgb([221; 3]));
