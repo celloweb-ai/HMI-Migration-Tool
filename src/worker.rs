@@ -104,7 +104,7 @@ pub(crate) fn render_preview(
     for record in &processed.safety_records {
         if record.action == "color_neutralized" {
             let notice = format!(
-                "Selo {}: cor neutralizada por opção explícita ({:.4}, {:.4}).",
+                "Selo {}: cor neutralizada conforme a política de selos ({:.4}, {:.4}).",
                 record.text, record.rect.x, record.rect.y
             );
             if !page.warnings.contains(&notice) {

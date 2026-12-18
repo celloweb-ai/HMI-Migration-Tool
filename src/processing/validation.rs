@@ -8,6 +8,8 @@ pub(super) struct Audit {
     edges: Vec<(u32, u32, [u8; 3])>,
     readouts: Vec<(bool, Vec<(u32, u32)>)>,
     pending: usize,
+    position_ink: Vec<Vec<(u32, u32)>>,
+    pending_positions: usize,
     labels: usize,
     limited: bool,
 }
@@ -81,25 +83,6 @@ impl Audit {
                 && crate::numeric::parse_numeric_reading(&r.text)
                     .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
             {
-                let mut ink =
-                    crate::cv::readout::Readout::new(img, target, tone.canvas(), None).points();
-                let detected = ink.len();
-                let kept: Vec<_> = page
-                    .regions
-                    .iter()
-                    .filter(|other| other.kind == Kind::Protect || (other.manual && !other.remove))
-                    .filter_map(|r| r.rect.clipped_local(page.crop))
-                    .collect();
-                ink.retain(|&(x, y)| {
-                    !kept.iter().any(|r| {
-                        r.contains((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32)
-                    })
-                });
-                if detected == 0 {
-                    audit.pending += 1;
-                } else if !ink.is_empty() {
-                    audit.readouts.push((true, ink));
-                }
                 continue;
             }
             let glyph = (y1 - y0).max(4);
@@ -199,14 +182,64 @@ impl Audit {
                 audit.readouts.push((status, ink));
             }
         }
+        audit.refresh_positions(img, page, s, title_height);
         audit
+    }
+
+    /// Alarm cleanup can disconnect a zero from the rim below it. Rebase only
+    /// these text components immediately before numeric cleanup; keep the edge
+    /// reference and ordinary field readings captured from the original image.
+    pub fn refresh_positions(
+        &mut self,
+        img: &RgbImage,
+        page: &Page,
+        s: &Settings,
+        title_height: u32,
+    ) {
+        self.position_ink.clear();
+        self.pending_positions = 0;
+        let (w, h) = img.dimensions();
+        let canvas = dominant(img);
+        let kept: Vec<_> = page
+            .regions
+            .iter()
+            .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+            .filter_map(|r| r.rect.clipped_local(page.crop))
+            .collect();
+        for r in &page.regions {
+            if r.kind != Kind::Status
+                || !region_is_removable(r, page, s)
+                || !crate::numeric::parse_numeric_reading(&r.text)
+                    .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
+            {
+                continue;
+            }
+            let Some(target) = r.rect.clipped_local(page.crop) else {
+                continue;
+            };
+            if target.y * h as f32 <= title_height as f32 {
+                continue;
+            }
+            let mut ink = crate::cv::readout::Readout::new(img, target, canvas, None).points();
+            let detected = ink.len();
+            ink.retain(|&(x, y)| {
+                !kept
+                    .iter()
+                    .any(|b| b.contains((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32))
+            });
+            if detected == 0 {
+                self.pending_positions += 1;
+            } else if !ink.is_empty() {
+                self.position_ink.push(ink);
+            }
+        }
     }
 
     pub fn finish(self, img: &RgbImage) -> Report {
         let tone = crate::cv::Tone::new(img);
         let mut result = Report {
             checked_edges: self.edges.len(),
-            pending: self.pending,
+            pending: self.pending + self.pending_positions,
             labels: self.labels,
             limited: self.limited,
             ..Report::default()
@@ -219,7 +252,11 @@ impl Audit {
                 before.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 16)
             })
             .count();
-        for (status, ink) in self.readouts {
+        for (status, ink) in self
+            .readouts
+            .into_iter()
+            .chain(self.position_ink.into_iter().map(|ink| (true, ink)))
+        {
             let remaining = ink
                 .iter()
                 .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155)
@@ -273,6 +310,49 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+    #[test]
+    #[ignore = "Requires an explicitly supplied local review fixture"]
+    fn local_cleanup_audit() {
+        let directory = std::path::PathBuf::from(std::env::var("HMI_TEST_REVIEW_DIR").unwrap());
+        let session: crate::session::Session = serde_json::from_slice(
+            &std::fs::read(directory.join("review-session.pivision")).unwrap(),
+        )
+        .unwrap();
+        let mut page = session.pages[0].clone();
+        let original = image::open(directory.join("original-crop.png"))
+            .unwrap()
+            .to_rgb8();
+        let final_image = image::open(directory.join("stage-area-filter.png"))
+            .unwrap()
+            .to_rgb8();
+        let trim = original.height() - final_image.height();
+        let fraction = trim as f32 / original.height() as f32;
+        page.crop.y += page.crop.h * fraction;
+        page.crop.h *= 1. - fraction;
+        let mut source = imageops::crop_imm(
+            &original,
+            0,
+            trim,
+            final_image.width(),
+            final_image.height(),
+        )
+        .to_image();
+        let mut audit = Audit::capture(&source, &page, &session.settings, 0);
+        crate::experion_theme::remove_warning_triangles(&mut source, &page);
+        audit.refresh_positions(&source, &page, &session.settings, 0);
+        let report = audit.finish(&final_image);
+        eprintln!(
+            "Local audit: pending={}, remaining_numeric={}, remaining_status={}, damaged_edges={}",
+            report.pending, report.remaining_values, report.remaining_status, report.damaged_edges
+        );
+        let expected: usize = std::env::var("HMI_TEST_EXPECT_PENDING")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(report.pending, expected);
+        assert_eq!(report.remaining_status, 0);
+        assert_eq!(report.damaged_edges, 0);
+    }
     #[test]
     fn cleanup_audit_reports_remaining_ink_and_erased_static_frames() {
         let mut img = RgbImage::from_pixel(300, 120, Rgb([192; 3]));

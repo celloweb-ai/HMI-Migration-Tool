@@ -125,13 +125,19 @@ pub(super) fn fuse_detections_with_verifier(
                                 used[j] = true;
                                 from_unit_split |= other.from_unit_split;
                                 if independent_evidence {
+                                    let leading_zero = p_i.numeric_text.starts_with(['.', ','])
+                                        && p_j.numeric_text == format!("0{}", p_i.numeric_text);
+                                    let clipped_digit = p_i.numeric_text.len() == 1
+                                        && p_i.numeric_text.chars().all(|c| c.is_ascii_digit())
+                                        && reg.rect.w * (rgb.width() as f32)
+                                            < reg.rect.h * rgb.height() as f32 * 0.35
+                                        && other.region.rect.w > reg.rect.w * 1.5;
                                     if primary.engine != Engine::PdfNative
-                                        && p_i.numeric_text.starts_with(['.', ','])
-                                        && p_j.numeric_text == format!("0{}", p_i.numeric_text)
+                                        && (leading_zero || clipped_digit)
                                         && other.region.confidence.unwrap_or(0.) >= 0.9
                                     {
-                                        // A full-field confirmation found a leading zero
-                                        // outside the detector's truncated decimal box.
+                                        // Only independently read numeric ink can extend a
+                                        // detector box that clipped its leading/digit edge.
                                         reg.rect = union_boxes(&[reg.rect, other.region.rect])
                                             .unwrap_or(reg.rect);
                                         reg.number_bbox = Some(reg.rect);
@@ -484,4 +490,68 @@ pub(super) fn fuse_detections_with_verifier(
 
     super::recovery::apply_positions(&mut regions, &detections, rgb);
     regions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn independent_numeric_geometry_recovers_a_clipped_single_digit() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
+        let narrow = Detection {
+            text: "0".into(),
+            rect: BoxN {
+                x: 0.3,
+                y: 0.35,
+                w: 0.004,
+                h: 0.04,
+            },
+            char_boxes: vec![],
+            confidence: 0.95,
+            engine: Engine::Paddle,
+        };
+        let full = Detection {
+            rect: BoxN {
+                x: 0.295,
+                w: 0.02,
+                ..narrow.rect
+            },
+            engine: Engine::LineRecognition,
+            ..narrow.clone()
+        };
+        let unit = Detection {
+            text: "%".into(),
+            rect: BoxN {
+                x: 0.32,
+                w: 0.02,
+                ..narrow.rect
+            },
+            ..narrow.clone()
+        };
+        for engine in [Engine::Paddle, Engine::PdfNative] {
+            let regions = fuse_detections_with_verifier(
+                vec![
+                    Detection {
+                        engine,
+                        ..narrow.clone()
+                    },
+                    full.clone(),
+                    unit.clone(),
+                ],
+                &rgb,
+                &[],
+            );
+            let value = regions.iter().find(|r| r.kind == Kind::Value).unwrap();
+            assert!(value.independently_confirmed && value.remove);
+            if engine == Engine::Paddle {
+                assert!(value.rect.w >= 0.019);
+            } else {
+                assert_eq!(
+                    value.rect, narrow.rect,
+                    "Native PDF geometry takes precedence"
+                );
+            }
+            assert!(value.rect.x + value.rect.w <= unit.rect.x);
+        }
+    }
 }

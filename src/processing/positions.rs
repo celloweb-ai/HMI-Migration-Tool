@@ -14,7 +14,7 @@ pub(super) fn clean_canvas_position(
     let (sx, sy) = selected.origin;
     let (sw, sh) = selected.source.dimensions();
     let glyph = (rect.h * h as f32).round() as u32;
-    let aa = (glyph / 14).clamp(1, 4) as u8;
+    let aa = (glyph / 8).clamp(1, 5) as u8;
     let mask = |values: &[bool]| {
         image::GrayImage::from_fn(sw, sh, |x, y| {
             image::Luma([if values[(y * sw + x) as usize] {
@@ -116,7 +116,7 @@ mod tests {
         }
         for y in 80..115 {
             for x in 100..156 {
-                if luma(text_source.get_pixel(x, y).0) < 150 {
+                if luma(text_source.get_pixel(x, y).0) < 188 {
                     assert_eq!(image.get_pixel(x, y).0, [192; 3], "digit at {x},{y}");
                 }
             }

@@ -482,7 +482,13 @@ pub(super) fn confirmations(
                 || super::recovery::position_reading(&detection.text).is_some())
             && detection.confidence >= 0.6
         {
-            let pad_x = detection.rect.h * 0.15 * rgb.height() as f32 / rgb.width() as f32;
+            let narrow_digit = detection.text.len() == 1
+                && detection.text.chars().all(|c| c.is_ascii_digit())
+                && detection.rect.w * (rgb.width() as f32)
+                    < detection.rect.h * rgb.height() as f32 * 0.35;
+            let pad_x =
+                detection.rect.h * if narrow_digit { 0.6 } else { 0.15 } * rgb.height() as f32
+                    / rgb.width() as f32;
             let pad_y = detection.rect.h * 0.15;
             let rect = BoxN {
                 x: (detection.rect.x - pad_x).max(0.),

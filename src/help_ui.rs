@@ -220,7 +220,7 @@ impl App {
             "Limpeza Experion PKS → AVEVA PI Vision",
             &[
                 "Recorte automático das barras superiores do Experion Station (abas, paginação << < 1 > >>) e remoção de bordas residuais de 1–3 px.",
-                "Selos PSD/HIPPS/ESD e limites L/LL/H/HH são preservados por padrão. A neutralização de cor exige uma opção explícita e fica registrada; o identificador permanece visível.",
+                "Os identificadores PSD/HIPPS/ESD e limites L/LL/H/HH são preservados. A limpeza dinâmica neutraliza a cor dos selos e registra a ação; Original e Manter cores dos selos conservam a origem.",
                 "A remoção de valores exige confirmação numérica. Status reconhecidos seguem suas opções de remoção; símbolos não reconhecidos não são apagados apenas pela forma.",
             ],
             None,

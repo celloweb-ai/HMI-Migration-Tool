@@ -917,7 +917,7 @@ pub(crate) fn clean_with_geometry(
     let page = adjusted_page.as_ref();
 
     let safety_snapshots = crate::safety::capture(&img, page);
-    let cleanup_audit = validation::Audit::capture(&img, page, settings, title_height);
+    let mut cleanup_audit = validation::Audit::capture(&img, page, settings, title_height);
     if settings.trim_system_chrome {
         crate::experion_theme::clean_popup_chrome(&mut img, page);
     }
@@ -927,6 +927,8 @@ pub(crate) fn clean_with_geometry(
     if settings.remove_dynamic_status {
         crate::experion_theme::remove_warning_triangles(&mut img, page);
     }
+
+    cleanup_audit.refresh_positions(&img, page, settings, title_height);
 
     // The model sees only the detected process canvas; the retained process title
     // stays outside its inference area and keeps its existing comparison geometry.
