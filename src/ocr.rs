@@ -31,6 +31,49 @@ pub(crate) fn clear_memory_cache() {
     recognition_cache::clear_memory();
 }
 
+pub(crate) fn recognition_identity() -> Vec<u8> {
+    let root = models_dir();
+    let mut files = paddle::ASSETS.to_vec();
+    files.extend([
+        "onnxruntime.dll",
+        "directml/onnxruntime.dll",
+        "directml/DirectML.dll",
+    ]);
+    let revisions: Vec<_> = files
+        .into_iter()
+        .map(|name| {
+            let stamp = root.as_ref().and_then(|root| {
+                crate::model::source_revision::fingerprint(&root.join(name))
+                    .ok()
+                    .flatten()
+            });
+            (name, stamp)
+        })
+        .collect();
+    serde_json::to_vec(&(
+        paddle::ENGINE_ID,
+        "oar-ocr-0.11.0/recognition-2",
+        root,
+        revisions,
+        std::env::var_os("HMI_MIGRATION_FORCE_CPU"),
+        std::env::var_os("HMI_MIGRATION_DIRECTML"),
+    ))
+    .expect("recognition identity")
+}
+
+/// Worker-side content proof. UI validity checks use metadata; reusable raw OCR
+/// additionally binds to the actual bytes of the detector, recognizer and dictionary.
+pub(crate) fn recognition_content_identity() -> Vec<u8> {
+    let Some(root) = models_dir() else {
+        return b"ocr-assets-unavailable".to_vec();
+    };
+    let files = device::fingerprint_files(&root);
+    engine_cache::ModelKey::read(&root, &files)
+        .ok()
+        .and_then(|key| serde_json::to_vec(&key).ok())
+        .unwrap_or_else(|| b"ocr-assets-unavailable".to_vec())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Engine {
     Paddle,
@@ -145,13 +188,6 @@ fn model_directories() -> Vec<PathBuf> {
     }
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/models"));
     candidates
-}
-
-pub fn hmi_seg_model_path() -> Option<PathBuf> {
-    model_directories()
-        .into_iter()
-        .map(|dir| dir.join("hmi_canvas_seg.onnx"))
-        .find(|path| path.is_file())
 }
 
 pub fn verify_runtime() -> Result<()> {
@@ -709,6 +745,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: Some(num_box),
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            uid: crate::model::new_region_id(),
+                            removal_requested: false,
                             review_choice: None,
                             text: parsed.numeric_text,
                             rect: num_box,
@@ -727,6 +765,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: None,
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            uid: crate::model::new_region_id(),
+                            removal_requested: false,
                             review_choice: None,
                             text: unit_str.clone(),
                             rect: unit_box,
@@ -752,6 +792,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                         number_bbox: None,
                         confidence: Some(det.confidence),
                         independently_confirmed: false,
+                        uid: crate::model::new_region_id(),
+                        removal_requested: false,
                         review_choice: None,
                         text: trimmed.to_owned(),
                         rect: det.rect,
@@ -772,6 +814,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                 number_bbox: Some(det.rect),
                 confidence: Some(det.confidence),
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: parsed.numeric_text.clone(),
                 rect: det.rect,
@@ -831,6 +875,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: Some(num_box),
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            uid: crate::model::new_region_id(),
+                            removal_requested: false,
                             review_choice: None,
                             text: p_head.numeric_text.clone(),
                             rect: num_box,
@@ -849,6 +895,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: None,
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            uid: crate::model::new_region_id(),
+                            removal_requested: false,
                             review_choice: None,
                             text: tail_trimmed.to_owned(),
                             rect: badge_box,
@@ -873,6 +921,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
             number_bbox: None,
             confidence: Some(det.confidence),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: trimmed.to_owned(),
             rect: det.rect,
@@ -977,6 +1027,8 @@ fn merge_split_tags(regions: &mut Vec<Region>) {
                                     numeric_only: false,
                                     number_bbox: None,
                                     confidence: regions[ids[0]].confidence,
+                                    uid: crate::model::new_region_id(),
+                                    removal_requested: false,
                                     review_choice: None,
                                     independently_confirmed: ids
                                         .iter()
@@ -1128,6 +1180,7 @@ pub(crate) fn recognize_with_pdf(
                 timing::warning(format!("Revisão de selos incompleta: {error:#}"));
             }
         }
+        fusion::normalize_volume_zeros(&mut detections, &rgb, &pills);
         match paddle::confirmations(models, &rgb, &detections, &pills, cancel) {
             Ok(lines) => detections.extend(lines),
             Err(error) => {
@@ -1191,6 +1244,7 @@ pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
     TEST_ANALYSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     check_cancel(cancel)?;
     let source_version = page.source.version()?;
+    let recognition = recognition_identity();
     let original = ingest::load_native(&page.source)?;
     check_cancel(cancel)?;
     let cropped = processing::crop(&original, page.crop);
@@ -1203,6 +1257,10 @@ pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
     anyhow::ensure!(
         page.source.version()? == source_version,
         "O arquivo de origem mudou durante o OCR. Tente novamente."
+    );
+    anyhow::ensure!(
+        recognition_identity() == recognition,
+        "O reconhecimento mudou durante o OCR. Tente novamente."
     );
     check_cancel(cancel)?;
     page.apply_ocr_result(regions, angle.unwrap_or(0.), source_version);

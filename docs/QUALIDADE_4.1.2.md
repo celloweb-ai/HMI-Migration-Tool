@@ -1,3 +1,5 @@
+> Registro histórico da 4.1.2. O fluxo atual de três etapas, a saída conjunta e a retirada da segmentação estão no [estado 4.1.3](ESTADO_ATUAL.md). Critérios substituídos não descrevem a versão atual.
+
 # Qualidade da conversão — HMI Migration Tool 4.1.2
 
 > Registro da rodada anterior. O fluxo e as decisões de produto vigentes estão em [Fluxo e fidelidade 4.1.2](FLUXO_E_FIDELIDADE_4.1.2.md) e [Guia de uso](GUIA_DE_USO.md).

@@ -20,7 +20,7 @@ pub(super) const ASSETS: [&str; 3] = [
     "pp-ocrv6_small_rec.onnx",
     "ppocrv6_dict.txt",
 ];
-pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v4";
+pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v6";
 
 struct Backend {
     pages: Vec<OAROCR>,
@@ -594,7 +594,64 @@ pub(super) fn confirmations(
         }
     }
     rectangles.extend(missing_mode_boxes(rgb, detections));
-    lines_cancellable(models, rgb, &rectangles, cancel)
+    let mut lines = lines_cancellable(models, rgb, &rectangles, cancel)?;
+    // A detected gray cell is a search hint. Require a second localized
+    // detector reading before a missed M/A can become an automatic removal.
+    let candidates: Vec<_> = lines
+        .iter()
+        .filter(|d| {
+            d.confidence >= 0.9
+                && matches!(
+                    d.text.trim().to_ascii_uppercase().as_str(),
+                    "M" | "A" | "M*" | "A*"
+                )
+                && super::modes::field_anchor(rgb, d, detections)
+                && !detections.iter().any(|p| {
+                    p.engine != Engine::LineRecognition
+                        && p.confidence >= 0.85
+                        && overlaps(p.rect, d.rect)
+                        && p.text.trim().eq_ignore_ascii_case(d.text.trim())
+                })
+        })
+        .take(16)
+        .cloned()
+        .collect();
+    for candidate in candidates {
+        check_cancel(cancel)?;
+        let cell = crate::cv::mode_cell::gray_cell(rgb, candidate.rect).unwrap_or(candidate.rect);
+        let (x0, y0, x1, y1) = cell.to_pixel_rect(rgb.width(), rgb.height());
+        let pad = (y1 - y0).max(8);
+        let (a, b, c, d) = (
+            x0.saturating_sub(pad),
+            y0.saturating_sub(pad),
+            (x1 + pad).min(rgb.width()),
+            (y1 + pad).min(rgb.height()),
+        );
+        let patch = image::imageops::crop_imm(rgb, a, b, c - a, d - b).to_image();
+        let context = BoxN {
+            x: a as f32 / rgb.width() as f32,
+            y: b as f32 / rgb.height() as f32,
+            w: (c - a) as f32 / rgb.width() as f32,
+            h: (d - b) as f32 / rgb.height() as f32,
+        };
+        for mut proof in page(models, &patch, &[], cancel)? {
+            if proof.confidence < 0.9
+                || !proof
+                    .text
+                    .trim()
+                    .eq_ignore_ascii_case(candidate.text.trim())
+            {
+                continue;
+            }
+            proof.rect = proof.rect.global(context);
+            proof.char_boxes.clear();
+            if overlaps(proof.rect, candidate.rect) {
+                lines.push(proof);
+                break;
+            }
+        }
+    }
+    Ok(lines)
 }
 
 #[cfg(test)]

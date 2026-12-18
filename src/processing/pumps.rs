@@ -8,13 +8,7 @@ struct Surface {
     points: Vec<(usize, usize)>,
 }
 
-pub(super) fn neutralize(
-    img: &mut RgbImage,
-    page: &Page,
-    hard: &[BoxN],
-    seg: Option<&segmentation::Layer>,
-    canvas: [u8; 3],
-) -> usize {
+pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas: [u8; 3]) -> usize {
     let (w, h) = img.dimensions();
     let source = img.clone();
     let mut changed = 0;
@@ -35,7 +29,8 @@ pub(super) fn neutralize(
             .next()
             .unwrap_or("")
             .to_ascii_uppercase();
-        if !prefix.starts_with('P')
+        if crate::model::is_valve_tag(&tag.text.to_ascii_uppercase())
+            || !prefix.starts_with('P')
             || [
                 "PV", "PI", "PIC", "PDI", "PDIC", "PDIT", "PS", "PSI", "PT", "PIT",
             ]
@@ -96,6 +91,7 @@ pub(super) fn neutralize(
                 || bw > glyph * 55 / 10
                 || bw * 100 < bh * 80
                 || bw * 100 > bh * 125
+                || outer.points.len() * 100 < bw as usize * bh as usize * 35
             {
                 return None;
             }
@@ -115,6 +111,7 @@ pub(super) fn neutralize(
                         && iw * 100 <= bw * 65
                         && iw * 100 >= ih * 80
                         && iw * 100 <= ih * 125
+                        && v.points.len() * 100 >= iw as usize * ih as usize * 35
                         && (((l + rr) as f32 * 0.5 - center.0).abs()
                             + ((t + bb) as f32 * 0.5 - center.1).abs())
                             < glyph as f32 * 0.45
@@ -124,7 +121,10 @@ pub(super) fn neutralize(
             // bubbles alone do not authorize modifying a symbol's fill.
             let foot = (d + 1..(d + glyph as usize).min(sh)).find(|&yy| {
                 let dark = (a.saturating_sub(4)..(c + 5).min(sw))
-                    .filter(|&xx| luma(source.get_pixel(x0 + xx as u32, y0 + yy as u32).0) < 64)
+                    .filter(|&xx| {
+                        luma(source.get_pixel(x0 + xx as u32, y0 + yy as u32).0)
+                            < luma(canvas).saturating_sub(40).min(145)
+                    })
                     .count();
                 dark * 100 >= bw as usize * 75
             })?;
@@ -153,6 +153,32 @@ pub(super) fn neutralize(
         let mut mask = vec![false; sw * sh];
         let mut seeds = std::collections::VecDeque::new();
         let colors = [surfaces[outer].color, surfaces[inner].color];
+        // Measure the casing's raster tone at the fill boundary. Gray contours
+        // are structural ink too; treating every tone above black as AA erases
+        // them when the source is a PDF raster or a scanned drawing.
+        let mut edge_tones = [0usize; 256];
+        let darkest_fill = colors.iter().map(|c| luma(*c)).min().unwrap();
+        for surface in [&surfaces[outer], &surfaces[inner]] {
+            for &(x, y) in &surface.points {
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (xx, yy) = (x as i32 + dx, y as i32 + dy);
+                    if xx < 0 || yy < 0 || xx >= sw as i32 || yy >= sh as i32 {
+                        continue;
+                    }
+                    let p = source.get_pixel(x0 + xx as u32, y0 + yy as u32).0;
+                    let tone = luma(p);
+                    if px_sat(p) <= 20 && tone.saturating_add(8) < darkest_fill {
+                        edge_tones[tone as usize] += 1;
+                    }
+                }
+            }
+        }
+        let edge = edge_tones
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, count)| **count)
+            .filter(|(_, count)| **count > 0)
+            .map_or(0, |(tone, _)| tone as u8);
         for surface in &surfaces {
             let (l, t, rr, bb) = surface.bounds;
             if l < bounds.0
@@ -192,7 +218,7 @@ pub(super) fn neutralize(
                     continue;
                 }
                 let p = source.get_pixel(x0 + xx as u32, y0 + yy as u32).0;
-                if luma(p) > 64
+                if luma(p) > edge.saturating_add(4)
                     && colors
                         .iter()
                         .any(|c| p.iter().zip(c).all(|(a, b)| *a <= b.saturating_add(4)))
@@ -208,9 +234,7 @@ pub(super) fn neutralize(
                     continue;
                 }
                 let (gx, gy) = (x0 + x as u32, y0 + y as u32);
-                if px_protected(gx as usize, gy as usize, w as usize, h as usize, hard, &[])
-                    || seg.is_some_and(|s| s.protects(gx as usize, gy as usize))
-                {
+                if px_protected(gx as usize, gy as usize, w as usize, h as usize, hard, &[]) {
                     continue;
                 }
                 let p = source.get_pixel(gx, gy).0;
@@ -227,8 +251,10 @@ pub(super) fn neutralize(
                     continue;
                 }
                 let next = std::array::from_fn(|i| {
-                    let coverage = (p[i] as f32 / color[i].max(1) as f32).clamp(0., 1.);
-                    (canvas[i] as f32 * coverage).round() as u8
+                    let coverage = (p[i].saturating_sub(edge) as f32
+                        / color[i].saturating_sub(edge).max(1) as f32)
+                        .clamp(0., 1.);
+                    (edge as f32 + canvas[i].saturating_sub(edge) as f32 * coverage).round() as u8
                 });
                 if next != p {
                     img.put_pixel(gx, gy, Rgb(next));
@@ -246,75 +272,79 @@ mod tests {
     use super::*;
     #[test]
     fn concentric_pump_fills_change_without_redrawing_black_contours() {
-        use imageproc::drawing::{draw_filled_circle_mut, draw_polygon_mut};
-        use imageproc::point::Point;
-        let mut img = RgbImage::from_pixel(400, 250, Rgb([192; 3]));
-        for (cx, color) in [(100, 128), (280, 192)] {
-            draw_polygon_mut(
-                &mut img,
-                &[
-                    Point::new(cx - 40, 148),
-                    Point::new(cx + 40, 148),
-                    Point::new(cx + 25, 124),
-                    Point::new(cx - 25, 124),
-                ],
-                Rgb([0; 3]),
-            );
-            draw_polygon_mut(
-                &mut img,
-                &[
-                    Point::new(cx - 35, 145),
-                    Point::new(cx + 35, 145),
-                    Point::new(cx + 22, 127),
-                    Point::new(cx - 22, 127),
-                ],
-                Rgb([color; 3]),
-            );
-            for (radius, v) in [(40, 0), (37, color), (18, 0), (15, color)] {
-                draw_filled_circle_mut(&mut img, (cx, 100), radius, Rgb([v; 3]));
+        for edge in [0, 100] {
+            use imageproc::drawing::{draw_filled_circle_mut, draw_polygon_mut};
+            use imageproc::point::Point;
+            let mut img = RgbImage::from_pixel(400, 250, Rgb([192; 3]));
+            for (cx, color) in [(100, 128), (280, 192)] {
+                draw_polygon_mut(
+                    &mut img,
+                    &[
+                        Point::new(cx - 40, 148),
+                        Point::new(cx + 40, 148),
+                        Point::new(cx + 25, 124),
+                        Point::new(cx - 25, 124),
+                    ],
+                    Rgb([edge; 3]),
+                );
+                draw_polygon_mut(
+                    &mut img,
+                    &[
+                        Point::new(cx - 35, 145),
+                        Point::new(cx + 35, 145),
+                        Point::new(cx + 22, 127),
+                        Point::new(cx - 22, 127),
+                    ],
+                    Rgb([color; 3]),
+                );
+                for (radius, v) in [(40, edge), (37, color), (18, edge), (15, color)] {
+                    draw_filled_circle_mut(&mut img, (cx, 100), radius, Rgb([v; 3]));
+                }
             }
-        }
-        let source = img.clone();
-        let mut page = Page::new(
-            0,
-            "pumps".into(),
-            crate::model::Source::Image("synthetic.png".into()),
-        );
-        for (cx, name) in [(100, "PBE-101A"), (280, "PBE-101B")] {
-            page.regions.push(crate::model::Region {
-                text: name.into(),
-                rect: BoxN {
-                    x: (cx - 30) as f32 / 400.,
-                    y: 20. / 250.,
-                    w: 60. / 400.,
-                    h: 20. / 250.,
-                },
-                kind: Kind::Tag,
-                manual: false,
-                remove: false,
-                numeric_only: false,
-                number_bbox: None,
-                confidence: Some(0.99),
-                independently_confirmed: true,
-                review_choice: None,
-            });
-        }
-        assert!(neutralize(&mut img, &page, &[], None, [192; 3]) > 100);
-        assert_eq!(img.get_pixel(100, 100).0, [192; 3]);
-        assert_eq!(img.get_pixel(125, 100).0, [192; 3]);
-        for (x, y, p) in source.enumerate_pixels() {
-            if p.0 == [0; 3] {
-                assert_eq!(img.get_pixel(x, y), p, "outline {x},{y}");
+            let source = img.clone();
+            let mut page = Page::new(
+                0,
+                "pumps".into(),
+                crate::model::Source::Image("synthetic.png".into()),
+            );
+            for (cx, name) in [(100, "PBE-101A"), (280, "PBE-101B")] {
+                page.regions.push(crate::model::Region {
+                    text: name.into(),
+                    rect: BoxN {
+                        x: (cx - 30) as f32 / 400.,
+                        y: 20. / 250.,
+                        w: 60. / 400.,
+                        h: 20. / 250.,
+                    },
+                    kind: Kind::Tag,
+                    manual: false,
+                    remove: false,
+                    numeric_only: false,
+                    number_bbox: None,
+                    confidence: Some(0.99),
+                    independently_confirmed: true,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
+                    review_choice: None,
+                });
             }
+            assert!(neutralize(&mut img, &page, &[], [192; 3]) > 100);
+            assert_eq!(img.get_pixel(100, 100).0, [192; 3]);
+            assert_eq!(img.get_pixel(125, 100).0, [192; 3]);
+            for (x, y, p) in source.enumerate_pixels() {
+                if p.0 == [edge; 3] {
+                    assert_eq!(img.get_pixel(x, y), p, "outline {x},{y}");
+                }
+            }
+            let protected = BoxN {
+                x: 0.15,
+                y: 0.2,
+                w: 0.25,
+                h: 0.45,
+            };
+            let mut kept = source.clone();
+            neutralize(&mut kept, &page, &[protected], [192; 3]);
+            assert_eq!(kept.get_pixel(100, 100), source.get_pixel(100, 100));
         }
-        let protected = BoxN {
-            x: 0.15,
-            y: 0.2,
-            w: 0.25,
-            h: 0.45,
-        };
-        let mut kept = source.clone();
-        neutralize(&mut kept, &page, &[protected], None, [192; 3]);
-        assert_eq!(kept.get_pixel(100, 100), source.get_pixel(100, 100));
     }
 }

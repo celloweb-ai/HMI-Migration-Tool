@@ -1,0 +1,166 @@
+{
+  "repository": "celloweb-ai/HMI-Migration-Tool",
+  "commit": "197ef82f3c31866935d47262e7e10fad556a6aac",
+  "branch": "fix/conversion-quality-p97",
+  "version": "4.1.2",
+  "pipeline": 14,
+  "passes": 3,
+  "findings": {
+    "P1": 5,
+    "P2": 14,
+    "P3": 2,
+    "total": 21
+  },
+  "source_changes_applied": false,
+  "ci": {
+    "run": 50279483374,
+    "conclusion": "success",
+    "url": "https://github.com/celloweb-ai/HMI-Migration-Tool/actions/runs/50279483374"
+  },
+  "baseline": {
+    "fmt": "passed",
+    "clippy": "passed",
+    "unit_tests": 233,
+    "unit_ignored": 12,
+    "cli_tests": 1,
+    "python_tests": 18
+  },
+  "probes": {
+    "round1": "initial investigation: 7 passes / 1 rejected initial PNG hypothesis; not a product test regression",
+    "round2": {
+      "selected_passed": 18,
+      "custom_probes": 17,
+      "existing_test": 1
+    },
+    "round3": {
+      "selected_passed": 23,
+      "custom_probes": 22,
+      "existing_test": 1
+    },
+    "assertion_meaning": "probe success confirms current defective behavior; do not adopt these assertions as acceptance criteria"
+  },
+  "measures": {
+    "model_validation": {
+      "checks": 3,
+      "bytes_per_model": 33554432,
+      "total_bytes_read_hashed": 100663296,
+      "timing_profile": "GNU debug, no release latency claim"
+    },
+    "source_digest_scan": {
+      "files_cached_case": 16,
+      "bytes_hashed_on_rescan": 0,
+      "files_churn_case": 17,
+      "bytes_hashed_on_churn_rescan": 17825792
+    },
+    "inventory_translation": {
+      "angle_degrees": 5,
+      "source_height_before": 0.04,
+      "source_height_after": 0.10945919,
+      "height_growth_percent": 173.647975
+    },
+    "failed_qa_export": {
+      "qa_passed": false,
+      "residual_red_pixels": 706568,
+      "exported": 1
+    },
+    "production_inspect": {
+      "exit": 1,
+      "qa_passed": true,
+      "selected_values": 1,
+      "difference_vs_values_preserved": 0,
+      "original_dark_pixels": 377,
+      "normalized_dark_pixels": 0
+    },
+    "tiff": {
+      "fixture_frames": 2,
+      "imported_screens": 1
+    },
+    "pe": {
+      "actual_imports": [],
+      "expected_import": "missing_hmi_runtime.dll",
+      "import_directory_rva": "0x3000",
+      "correct_file_offset": "0x6400",
+      "incorrect_offset": "0x7000"
+    }
+  },
+  "case_map": {
+    "A01": [
+      "audit_05"
+    ],
+    "A02": [
+      "audit_06"
+    ],
+    "A03": [
+      "audit_01",
+      "audit_07"
+    ],
+    "A04": [
+      "audit_08",
+      "audit_13"
+    ],
+    "A05": [
+      "audit_09"
+    ],
+    "A06": [
+      "audit_17"
+    ],
+    "A07": [
+      "audit_15"
+    ],
+    "A08": [
+      "audit_02"
+    ],
+    "A09": [
+      "audit_03",
+      "audit_12"
+    ],
+    "A10": [
+      "audit_18",
+      "static-analysis-key"
+    ],
+    "A11": [
+      "audit_16"
+    ],
+    "A12": [
+      "audit_14"
+    ],
+    "A13": [
+      "audit_04"
+    ],
+    "A14": [
+      "audit_11"
+    ],
+    "A15": [
+      "audit_10",
+      "production-cli-inspect"
+    ],
+    "A16": [
+      "package-pe-parser-layout"
+    ],
+    "A17": [
+      "audit_21"
+    ],
+    "A18": [
+      "audit_19"
+    ],
+    "A19": [
+      "audit_20"
+    ],
+    "A20": [
+      "markdown-links",
+      "template-schema",
+      "audit_22"
+    ],
+    "A21": [
+      "static-load-for-export-wrapper"
+    ]
+  },
+  "limitations": [
+    "No trained-model quality validation",
+    "No DirectML/GPU validation",
+    "No operator study",
+    "No spreadsheet formula execution",
+    "No missing DLL demonstrated in current official package",
+    "Benchmark timings are unoptimized probes; counts and state transitions are primary evidence"
+  ]
+}

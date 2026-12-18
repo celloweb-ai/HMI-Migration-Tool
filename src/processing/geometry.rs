@@ -160,6 +160,7 @@ impl ImageGeometry {
         self.transform_box(source, false)
     }
 
+    #[cfg(test)]
     pub fn unmap_rect(&self, rect: BoxN) -> Option<BoxN> {
         if !rect.valid() {
             return None;
@@ -185,6 +186,43 @@ impl ImageGeometry {
         source
             .clipped_local(self.source_crop())
             .map(|r| r.global(self.source_crop()))
+    }
+
+    /// Invert an edit of a projected AABB, rather than bounding that AABB again.
+    /// Delta inversion keeps translation dimensions exact, including clipped originals.
+    pub fn unmap_edit(&self, original: BoxN, edited: BoxN) -> Option<BoxN> {
+        if !edited.valid() {
+            return None;
+        }
+        let baseline = self.map_rect(original)?;
+        let center = |r: BoxN| {
+            self.point(
+                (r.x + r.w / 2.) * self.output_size.0 as f32,
+                (r.y + r.h / 2.) * self.output_size.1 as f32,
+                true,
+            )
+        };
+        let old = center(baseline);
+        let new = center(edited);
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let (sin, cos) = (sin.abs(), cos.abs());
+        let dw = (edited.w - baseline.w) * self.output_size.0 as f32 * self.rotated_size.0 as f32
+            / self.fitted.2 as f32;
+        let dh = (edited.h - baseline.h) * self.output_size.1 as f32 * self.rotated_size.1 as f32
+            / self.fitted.3 as f32;
+        let determinant = cos * cos - sin * sin;
+        if determinant.abs() < 0.001 {
+            return None;
+        }
+        let w = original.w + (cos * dw - sin * dh) / determinant / self.source_size.0 as f32;
+        let h = original.h + (cos * dh - sin * dw) / determinant / self.source_size.1 as f32;
+        let result = BoxN {
+            x: original.x + (new.0 - old.0) / self.source_size.0 as f32 + (original.w - w) / 2.,
+            y: original.y + (new.1 - old.1) / self.source_size.1 as f32 + (original.h - h) / 2.,
+            w,
+            h,
+        };
+        result.valid().then_some(result)
     }
 
     pub fn valid(&self) -> bool {

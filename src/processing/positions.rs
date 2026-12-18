@@ -6,7 +6,6 @@ pub(super) fn clean_canvas_position(
     img: &mut RgbImage,
     rect: BoxN,
     protected: &[BoxN],
-    seg: Option<&segmentation::Layer>,
     canvas: [u8; 3],
 ) {
     let (w, h) = img.dimensions();
@@ -46,7 +45,6 @@ pub(super) fn clean_canvas_position(
             if remove
                 && !selected.static_ink[i]
                 && !px_protected(gx, gy, w as usize, h as usize, protected, &[])
-                && !seg.is_some_and(|layer| layer.protects(gx, gy))
             {
                 img.put_pixel(gx as u32, gy as u32, Rgb(canvas));
             }
@@ -92,6 +90,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
         let audit = validation::Audit::capture(&image, &page, &Settings::default(), 0);
@@ -104,7 +104,6 @@ mod tests {
                 h: 48. / 180.,
             },
             &[],
-            None,
             [192; 3],
         );
         for y in 60..140 {
@@ -138,6 +137,8 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
         let kept =

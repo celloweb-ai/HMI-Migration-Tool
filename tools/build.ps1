@@ -19,7 +19,7 @@ if ($rustHost -like '*windows-gnu') {
     }
 }
 $env:CARGO_INCREMENTAL = '0'
-python (Join-Path $PSScriptRoot 'fetch_assets.py') --verify-optional --offline
+python (Join-Path $PSScriptRoot 'fetch_assets.py') --offline
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if (-not $ReleaseOnly) {
     cargo fmt --all -- --check

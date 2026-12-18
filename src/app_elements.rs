@@ -12,7 +12,8 @@ pub(super) struct ElementReview {
     proposal: Option<BatchProposal>,
     continue_batch: bool,
     pub keyboard: bool,
-    anchors: Vec<BoxN>,
+    anchors: Vec<u64>,
+    stamp: Option<(u64, u64, Settings)>,
     states: Arc<Vec<ReviewChoice>>,
     groups: Vec<String>,
     cache: Option<(u64, usize, Arc<Vec<crate::review::Occurrence>>)>,
@@ -42,34 +43,60 @@ impl App {
         let Some(page) = self.focus else {
             return Arc::new(Vec::new());
         };
-        if self
-            .elements
-            .cache
-            .as_ref()
-            .is_none_or(|(rev, id, _)| *rev != self.content_rev || *id != page)
-        {
+        if self.elements.cache.as_ref().is_none_or(|(rev, id, _)| {
+            *rev != self.content_rev
+                || *id != page
+                || self
+                    .elements
+                    .stamp
+                    .as_ref()
+                    .is_none_or(|(epoch, generation, _)| {
+                        *epoch != self.pages[page].review_epoch
+                            || *generation != self.project_generation
+                    })
+        }) {
+            if self
+                .elements
+                .cache
+                .as_ref()
+                .is_some_and(|(_, id, _)| *id == page)
+                && self
+                    .elements
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|(epoch, generation, settings)| {
+                        *epoch == self.pages[page].review_epoch
+                            && *generation == self.project_generation
+                            && *settings == self.settings
+                    })
+            {
+                self.elements.cache.as_mut().unwrap().0 = self.content_rev;
+                return self.elements.cache.as_ref().unwrap().2.clone();
+            }
+            self.elements.stamp = Some((
+                self.pages[page].review_epoch,
+                self.project_generation,
+                self.settings.clone(),
+            ));
             let regions = &self.pages[page].regions;
             if !self.elements.anchors.is_empty() {
                 self.elements.selected.retain(|&i| {
                     regions
                         .get(i)
-                        .is_some_and(|r| self.elements.anchors.get(i) == Some(&r.rect))
+                        .is_some_and(|r| self.elements.anchors.get(i) == Some(&r.uid))
                 });
                 if self.selected_region.is_some_and(|i| {
                     regions
                         .get(i)
-                        .is_none_or(|r| self.elements.anchors.get(i) != Some(&r.rect))
+                        .is_none_or(|r| self.elements.anchors.get(i) != Some(&r.uid))
                 }) {
                     self.selected_region = None;
                 }
             }
-            self.elements.anchors = regions.iter().map(|r| r.rect).collect();
+            self.elements.anchors = regions.iter().map(|r| r.uid).collect();
             let links = Arc::new(crate::review::occurrences(&self.pages[page]));
-            self.elements.states = Arc::new(
-                (0..regions.len())
-                    .map(|i| crate::review::choice(&self.pages[page], i, &self.settings))
-                    .collect(),
-            );
+            self.elements.states =
+                Arc::new(crate::review::choices(&self.pages[page], &self.settings));
             self.elements.groups = regions.iter().map(|r| r.text.clone()).collect();
             for o in links.iter() {
                 self.elements.groups[o.value] = format!(
@@ -114,9 +141,10 @@ impl App {
             .enumerate()
             .filter(|(i, p)| p.selected && (self.elements.continue_batch || *i == current))
         {
-            for index in 0..p.regions.len() {
+            let states = crate::review::choices(p, &self.settings);
+            for (index, state) in states.into_iter().enumerate() {
                 if p.regions[index].rect.clipped_local(p.crop).is_some()
-                    && crate::review::choice(p, index, &self.settings) == ReviewChoice::Pending
+                    && state == ReviewChoice::Pending
                 {
                     candidates.push((page, index));
                 }
@@ -204,25 +232,8 @@ impl App {
             return;
         };
         self.snapshot();
-        let mut number = region.clone();
-        number.kind = Kind::Value;
-        number.text = reading.numeric_text;
-        number.rect = number_box;
-        number.number_bbox = Some(number_box);
-        number.numeric_only = true;
-        // Separating geometry is not a request to erase either part.
-        number.choose(if region.remove {
-            ReviewChoice::Remove
-        } else {
-            ReviewChoice::Keep
-        });
-        let mut engineering = region;
-        engineering.kind = Kind::Unit;
-        engineering.text = unit;
-        engineering.rect = unit_box;
-        engineering.number_bbox = None;
-        engineering.numeric_only = false;
-        engineering.choose(ReviewChoice::Keep);
+        let mut number = region;
+        let engineering = number.split_reading(reading.numeric_text, unit, number_box, unit_box);
         self.pages[page].regions[index] = number;
         self.pages[page].regions.push(engineering);
         self.invalidate();
@@ -254,9 +265,7 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter(|(i, r)| {
-                    r.kind == Kind::Unit
-                        && crate::review::choice(&self.pages[page], *i, &self.settings)
-                            == ReviewChoice::Keep
+                    r.kind == Kind::Unit && self.elements.states[*i] == ReviewChoice::Keep
                 })
                 .count();
             ui.label(tr(format!(
@@ -264,21 +273,31 @@ impl App {
                 removed, units, pending
             )));
             ui.horizontal_wrapped(|ui| {
-                ui.soft_selectable_value(&mut self.elements.all, false, tr("Pendências e seleção"));
-                ui.soft_selectable_value(&mut self.elements.all, true, tr("Todas"));
-                if ui.soft_small_button(tr("Próxima pendência")).clicked() {
+                ui.soft_selectable_value(&mut self.elements.all, false, tr("Precisam de revisão"));
+                ui.soft_selectable_value(&mut self.elements.all, true, tr("Todos os elementos"));
+                if ui.soft_small_button(tr("Revisar próximo")).clicked() {
                     self.next_element_issue(true);
                 }
             });
-            ui.soft_checkbox(
-                &mut self.elements.continue_batch,
-                tr("Continuar nas telas selecionadas"),
-            );
-            ui.soft_checkbox(
-                &mut self.elements.rectangle,
-                tr("Selecionar caixas por retângulo"),
-            );
-            self.element_batch_controls(ui);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Navegar por pendências:"));
+                ui.soft_selectable_value(&mut self.elements.continue_batch, false, tr("Esta tela"));
+                ui.soft_selectable_value(
+                    &mut self.elements.continue_batch,
+                    true,
+                    tr("Telas selecionadas"),
+                );
+            });
+            if ui.soft_selectable_label(self.elements.rectangle, tr("Selecionar área na imagem"))
+                .on_hover_text(tr("Arraste sobre a imagem original para selecionar várias regiões. Ctrl ou Shift amplia a seleção; selecionar não altera a imagem."))
+                .clicked() {
+                self.elements.rectangle = !self.elements.rectangle;
+            }
+            if self.elements.rectangle {
+                ui.label(tr(
+                    "Arraste um retângulo na imagem original. Depois escolha manter ou retirar.",
+                ));
+            }
             let rows: Vec<_> = (0..total)
                 .filter(|&i| {
                     self.pages[page].regions[i]
@@ -297,10 +316,11 @@ impl App {
                     (
                         i,
                         format!(
-                            "{} · {} · {}",
+                            "{} · {} · {}  [#{}]",
                             tr(crate::review::label(self.elements.states[i])),
                             tr(r.kind.name()),
-                            group
+                            group.trim(),
+                            i + 1
                         ),
                     )
                 })
@@ -329,15 +349,15 @@ impl App {
                     ui.colored_label(palette().warning, tr(reason));
                 } else if self.elements.states[index] == ReviewChoice::Pending {
                     ui.label(tr(
-                        "Candidato conservado por dúvida; nenhuma remoção solicitada.",
+                        "Reconhecimento incerto. Confira a região destacada e escolha manter ou confirmar a retirada.",
                     ));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .soft_button(tr(if r.kind == Kind::Unit {
-                            "Manter unidade"
+                            "Manter unidade na imagem"
                         } else {
-                            "Manter"
+                            "Manter na imagem"
                         }))
                         .clicked()
                     {
@@ -346,11 +366,11 @@ impl App {
                     if matches!(r.kind, Kind::Value | Kind::Unit | Kind::Status)
                         && ui
                             .soft_button(tr(if r.kind == Kind::Unit {
-                                "Retirar unidade"
+                                "Confirmar retirada da unidade"
                             } else if r.kind == Kind::Value {
-                                "Retirar valor"
+                                "Confirmar retirada do valor"
                             } else {
-                                "Retirar status"
+                                "Confirmar retirada do estado"
                             }))
                             .clicked()
                     {
@@ -372,6 +392,8 @@ impl App {
                     self.element_association_controls(ui, index, &links);
                 }
             }
+            ui.separator();
+            self.element_batch_controls(ui);
         });
     }
     pub(super) fn element_shortcuts(&mut self, ctx: &egui::Context) {
@@ -504,6 +526,7 @@ impl App {
             .enumerate()
             .filter(|(i, p)| p.selected && (self.elements.batch || Some(*i) == self.focus))
         {
+            let policy = crate::review::Policy::new(p);
             for (index, r) in p
                 .regions
                 .iter()
@@ -518,7 +541,7 @@ impl App {
                 candidate.remove = true;
                 if decision == ReviewChoice::Remove
                     && ((kind == Kind::Value && !candidate.authorized_for_removal())
-                        || crate::review::prospective_conflict(p, index).is_some())
+                        || policy.prospective_conflict(index).is_some())
                 {
                     pending += 1;
                     continue;
@@ -540,7 +563,7 @@ impl App {
         });
     }
     fn element_batch_controls(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing(tr("Ações por categoria"), |ui| {
+        ui.collapsing(tr("Aplicar decisão por categoria"), |ui| {
             ui.soft_checkbox(
                 &mut self.elements.batch,
                 tr("Aplicar às telas selecionadas"),
@@ -625,7 +648,7 @@ impl App {
         let mut tag = current.and_then(|o| o.tag);
         let mut unit = current.and_then(|o| o.unit);
         let before = (tag, unit);
-        ui.collapsing(tr("Associação desta ocorrência"), |ui| {
+        ui.collapsing(tr("Tag e unidade desta leitura"), |ui| {
             for (kind, selected, label) in [
                 (Kind::Tag, &mut tag, "Tag"),
                 (Kind::Unit, &mut unit, "Unidade"),
@@ -665,10 +688,16 @@ impl App {
             let value = self.pages[page].regions[index].rect;
             let link = crate::review::ReadoutLink {
                 value,
+                value_uid: Some(self.pages[page].regions[index].uid),
+                tag_uid: tag.map(|i| self.pages[page].regions[i].uid),
+                unit_uid: unit.map(|i| self.pages[page].regions[i].uid),
                 tag: tag.map(|i| self.pages[page].regions[i].rect),
                 unit: unit.map(|i| self.pages[page].regions[i].rect),
             };
-            self.pages[page].readout_links.retain(|o| o.value != value);
+            self.pages[page].readout_links.retain(|o| {
+                o.value_uid
+                    .map_or(o.value != value, |id| Some(id) != link.value_uid)
+            });
             self.pages[page].readout_links.push(link);
             self.invalidate();
         }

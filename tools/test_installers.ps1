@@ -10,6 +10,13 @@ $testRoot = Join-Path $env:RUNNER_TEMP ('hmi-install-' + [guid]::NewGuid().ToStr
 $installed = Join-Path $testRoot 'App With Spaces'
 New-Item -ItemType Directory -Path $testRoot | Out-Null
 $results = @()
+$desktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory, [Environment+SpecialFolderOption]::Create)
+$programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs, [Environment+SpecialFolderOption]::Create)
+$desktopShortcut = Join-Path $desktop 'HMI Migration Tool.lnk'
+$menuShortcut = Join-Path $programs 'HMI Migration Tool\HMI Migration Tool.lnk'
+if ((Test-Path -LiteralPath $desktopShortcut) -or (Test-Path -LiteralPath $menuShortcut)) {
+    throw 'O ambiente já contém atalhos do aplicativo. Use um runner/VM limpo para não alterar atalhos anteriores.'
+}
 
 function Run-Hidden([string]$Program, [string]$Arguments) {
     $process = Start-Process -FilePath $Program -ArgumentList $Arguments -PassThru -Wait -WindowStyle Hidden
@@ -26,6 +33,17 @@ function Verify-Installed([string]$Route) {
     Run-Hidden (Join-Path $installed 'HMI_Migration_Tool.exe') ('--self-test "' + $acceptance + '"')
     $report = Get-Content -LiteralPath (Join-Path $acceptance 'self-test.json') -Raw | ConvertFrom-Json
     if (-not $report.passed) { throw 'Autoteste do aplicativo instalado falhou.' }
+    Verify-Shortcuts
+}
+function Verify-Shortcuts {
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($path in @($desktopShortcut, $menuShortcut)) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Atalho ausente: $path" }
+        $link = $shell.CreateShortcut($path)
+        $expected = Join-Path $installed 'HMI_Migration_Tool.exe'
+        if ([IO.Path]::GetFullPath($link.TargetPath) -ine [IO.Path]::GetFullPath($expected)) { throw "Destino incorreto no atalho: $path" }
+        if ($link.WorkingDirectory.TrimEnd('\') -ine $installed.TrimEnd('\')) { throw "Pasta de trabalho incorreta no atalho: $path" }
+    }
 }
 try {
 foreach ($route in @('msi','setup')) {
@@ -38,6 +56,12 @@ foreach ($route in @('msi','setup')) {
             Run-Hidden $setup ('/S /D=' + $installed)
         }
         Verify-Installed $route
+        Remove-Item -LiteralPath $desktopShortcut -Force
+        # Setup extracts its MSI into a temporary plugin directory. Repair from
+        # the supplied, verified MSI must recache that source before forcing
+        # payload/shortcut restoration; /fas alone reuses the expired source.
+        Run-Hidden 'msiexec.exe' ('/fvas "' + $msi + '" /qn /norestart /L*v "' + (Join-Path $testRoot ($route + '-repair.log')) + '"')
+        Verify-Shortcuts
         $remembered = Get-ItemPropertyValue -LiteralPath 'HKCU:\Software\celloweb-ai\HMI Migration Tool' -Name InstallFolder
         if ($remembered.TrimEnd('\') -ne $installed.TrimEnd('\')) { throw 'Diretório de instalação não foi persistido.' }
     }
@@ -48,13 +72,19 @@ foreach ($route in @('msi','setup')) {
         $digest, $relative = $line -split '  ', 2
         if (Test-Path -LiteralPath (Join-Path $installed $relative)) { throw "Desinstalação manteve arquivo do pacote: $relative" }
     }
+    if ((Test-Path -LiteralPath $desktopShortcut) -or (Test-Path -LiteralPath $menuShortcut)) { throw 'Desinstalação manteve atalho do aplicativo.' }
     Write-Host "Payload, autoteste e desinstalação aprovados: $route"
-    $results += @{route=$route;installed_payload_verified=$true;self_test_passed=$true;uninstall_passed=$true}
+    $results += @{route=$route;installed_payload_verified=$true;self_test_passed=$true;desktop_shortcut_verified=$true;start_menu_shortcut_verified=$true;shortcut_repair_verified=$true;shortcuts_removed_on_uninstall=$true;uninstall_passed=$true}
 }
 }
 catch {
     foreach ($log in Get-ChildItem -LiteralPath $testRoot -File -Filter '*.log') {
         Write-Host "Diagnóstico: $($log.Name)"
+        foreach ($match in Select-String -LiteralPath $log.FullName -Pattern 'Return value 3', 'Error [0-9]{4}[.:]', 'Note: 1: (1308|1311|1316|1706|2203)' -Context 12,4) {
+            $match.Context.PreContext | Write-Host
+            $match.Line | Write-Host
+            $match.Context.PostContext | Write-Host
+        }
         Get-Content -LiteralPath $log.FullName -Tail 100 | Write-Host
     }
     throw

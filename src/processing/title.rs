@@ -61,8 +61,8 @@ pub(super) fn heading_box(image: &RgbImage, page: &Page, end: u32) -> Option<Box
                 && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 5
         })
         .filter_map(|r| r.rect.clipped_local(page.crop))
-        .filter(|r| (r.y + r.h * 0.5) * (h as f32) < end as f32 && r.w >= 0.10)
-        .max_by(|a, b| a.w.total_cmp(&b.w));
+        .filter(|r| (r.y + r.h * 0.5) * (h as f32) < end as f32 && r.w >= 0.04)
+        .max_by(|a, b| a.h.total_cmp(&b.h).then(a.w.total_cmp(&b.w)));
     let raster = fallback_title(image, end);
     match (semantic, raster) {
         (Some(a), Some(b))
@@ -202,7 +202,7 @@ pub(super) fn fallback_title(image: &RgbImage, canvas_top: u32) -> Option<BoxN> 
     }
     bands
         .into_iter()
-        .filter(|&(top, bottom, x0, x1)| bottom - top >= minimum_height && x1 - x0 >= width / 10)
+        .filter(|&(top, bottom, x0, x1)| bottom - top >= minimum_height && x1 - x0 >= width / 25)
         .max_by_key(|&(top, bottom, _, _)| bottom - top)
         .map(|(top, bottom, x0, x1)| BoxN {
             x: x0 as f32 / width as f32,

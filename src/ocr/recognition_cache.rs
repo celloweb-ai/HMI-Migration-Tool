@@ -31,24 +31,7 @@ fn model_fingerprint(models: &Path) -> Option<Arc<Vec<u8>>> {
     let key = super::engine_cache::ModelKey::read(models, &files).ok()?;
     CACHE
         .get_or_init(Default::default)
-        .get(key, || {
-            let mut output = Vec::new();
-            for name in files {
-                let mut file = fs::File::open(models.join(name))?;
-                let mut hash = Sha256::new();
-                let mut buffer = [0u8; 131072];
-                loop {
-                    let count = file.read(&mut buffer)?;
-                    if count == 0 {
-                        break;
-                    }
-                    hash.update(&buffer[..count]);
-                }
-                output.extend_from_slice(name.as_bytes());
-                output.extend_from_slice(&hash.finalize());
-            }
-            Ok(output)
-        })
+        .get(key.clone(), || Ok(serde_json::to_vec(&key)?))
         .ok()
 }
 
@@ -270,6 +253,7 @@ mod tests {
     #[test]
     fn cached_recognition_invalidates_changed_pixels_tokens_models_and_preserves_manual_decisions()
     {
+        let _cache = crate::privacy::cache_test_lock();
         let root = std::env::temp_dir().join(format!(
             "hmi-ocr-cache-{}-{}",
             std::process::id(),
@@ -297,6 +281,8 @@ mod tests {
             number_bbox: Some(rect),
             confidence: Some(0.99),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: "28".into(),
             rect,

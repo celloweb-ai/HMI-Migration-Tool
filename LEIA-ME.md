@@ -1,6 +1,6 @@
 # HMI Migration Tool 4.1 — Manual rápido
 
-Versão 4.1.2. O aplicativo prepara imagens de fundo para Experion PKS e PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável.
+Versão 4.1.3. O aplicativo prepara imagens de fundo para Experion PKS e PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável.
 
 ## Desbloqueio do pacote no Windows
 
@@ -9,7 +9,7 @@ O pacote é destinado ao uso interno. Use a origem autorizada pela organização
 1. Depois de baixar o ZIP pelo navegador e **antes de extrair**, abra suas Propriedades, marque **Desbloquear** e clique em Aplicar. A opção aparece quando o arquivo possui a marca de download. Em PowerShell, a alternativa é:
 
    ```powershell
-   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.2_Windows_x64_Portatil.zip'
+   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.3_Windows_x64_Portatil.zip'
    ```
 
 2. Extraia todo o ZIP. Se o download do Actions vier em um ZIP externo contendo o `Portatil.zip`, desbloqueie também o ZIP interno antes de extraí-lo.
@@ -34,17 +34,18 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 
 ## Uso do aplicativo
 
-1. Em **Selecionar telas**, use Adicionar arquivos e marque as telas do lote.
-2. Em **Delimitar**, confira o recorte e o título. Use Confirmar recortes para aceitar o lote.
-3. **Confirmar recortes** abre **Revisar** e inicia automaticamente a preparação do lote, priorizando a tela em foco. Confira as comparações já prontas enquanto as demais são processadas. O progresso indica telas prontas e o uso de ONNX ou heurísticas. Validar e continuar acompanha essa fila e direciona aos bloqueios. A aparência original e as cores de PSD/HIPPS/ESD são preservadas por padrão.
-4. Em **Exportar**, escolha PNG sem perdas (padrão) ou JPG com qualidade fixa de 95. O ZIP contém somente imagens em **3072 × 1806 px**, com proporções preservadas. Use Exportar ZIP e escolha o destino.
+1. Em **Selecionar telas**, use Adicionar arquivos e marque o lote. A abertura mostra todos os formatos aceitos. TIFF multipágina precisa ser separado em arquivos individuais.
+2. Em **Delimitar**, confira o recorte, incluindo o título, e use Confirmar recortes. A preparação começa automaticamente, com a tela em foco primeiro.
+3. Em **Revisar e exportar**, acompanhe OCR/reaproveitamento e telas prontas, confira a comparação e resolva as pendências. **Exportar ZIP** valida o lote e pede o destino na mesma etapa.
 
-Inventários CSV/XLSX/JSON são operações separadas no menu Inventário da revisão. Preserve os campos de identidade e geometria ao editar. Existem exemplos em `templates/` no repositório.
+O ZIP contém um PNG sem perdas e um JPG de qualidade 100 por tela, além de Tags.xlsx consolidado. O perfil fixo é 3072 × 1806 px, com proporções preservadas. PNG é a referência de pixels; JPG ainda usa compressão com perdas.
 
-Arquivo reúne abrir/salvar sessão, desfazer e refazer. Ajuda reúne demonstração e informações; Preferências reúne idioma e tema. Zoom, arraste, divisória e ampliação ficam junto às imagens. Ctrl+Enter executa a ação principal da etapa.
+O inventário de edição CSV/XLSX/JSON é secundário. A planilha de tags acompanha automaticamente o ZIP. Preserve identidades e geometria ao reimportar inventários; arquivos schema 1 precisam ser reexportados como schema 2 antes da edição.
 
-Em Ajustes Avançados, Tratar imagem degradada aplica redução de ruído conservadora somente quando solicitado. Sessões antigas mantêm seus efeitos explícitos, identificados como legados; Restaurar ajustes os substitui de forma reversível. O modelo ONNX é opcional, com confiança fixa de 95% e fallback heurístico sem bloquear OCR.
+Arquivo reúne sessões e desfazer/refazer. Ajuda reúne orientações; Preferências reúne idioma e tema. Ctrl+Enter executa a ação principal. Os controles de comparação, zoom e navegação ficam junto às imagens.
 
-Em Privacidade, use somente RAM ou limpe o cache OCR em disco. Isso não exclui sessões ou inventários salvos explicitamente. O OCR funciona localmente com modelos multilíngues incluídos.
+Cancelar preparação conserva resultados válidos. Tentar novamente recupera falhas. Uma revisão alterada ou reprovada não é publicada silenciosamente. Mantenha os documentos originais: a sessão os referencia, sem incorporá-los.
 
-Mantenha os documentos originais junto ao projeto de revisão: sessões referenciam as origens e não as incorporam. Consulte [Guia](docs/GUIA_DE_USO.md) e [Estado atual](docs/ESTADO_ATUAL.md).
+A integração de segmentação foi removida. Os modelos ONNX incluídos pertencem ao OCR e são necessários ao reconhecimento. Não apague a pasta models nem as DLLs do pacote.
+
+Veja [Guia](docs/GUIA_DE_USO.md), [templates](templates/README.md) e [Estado atual](docs/ESTADO_ATUAL.md).

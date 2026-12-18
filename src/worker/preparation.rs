@@ -24,26 +24,36 @@ pub fn preparation_key(page: &Page, settings: &Settings) -> anyhow::Result<Vec<u
         page.crop,
         page.manual_angle.then_some(page.angle),
         crate::model::PIPELINE_VERSION,
+        ocr::recognition_identity(),
         settings.trim_system_chrome,
-        settings.onnx_seg_mode,
-        (settings.onnx_seg_mode != crate::model::OnnxSegMode::Off)
-            .then(crate::hmi_seg::model_identity),
     ))?)
 }
 pub(super) fn ensure_ocr(
     page: &mut Page,
     cache: &mut AnalysisCache,
     cancel: &AtomicBool,
+    report: impl FnMut(AnalysisPhase),
 ) -> anyhow::Result<()> {
-    ensure_ocr_with(page, cache, cancel, ocr::analyze_with_cancel)
+    ensure_ocr_report(page, cache, cancel, ocr::analyze_with_cancel, report)
 }
+#[cfg(test)]
 fn ensure_ocr_with(
     page: &mut Page,
     cache: &mut AnalysisCache,
     cancel: &AtomicBool,
+    recognize: impl FnMut(&mut Page, &AtomicBool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    ensure_ocr_report(page, cache, cancel, recognize, |_| {})
+}
+fn ensure_ocr_report(
+    page: &mut Page,
+    cache: &mut AnalysisCache,
+    cancel: &AtomicBool,
     mut recognize: impl FnMut(&mut Page, &AtomicBool) -> anyhow::Result<()>,
+    mut report: impl FnMut(AnalysisPhase),
 ) -> anyhow::Result<()> {
     if !page.needs_ocr() {
+        report(AnalysisPhase::Reusing);
         return Ok(());
     }
     ocr::check_cancel(cancel)?;
@@ -53,8 +63,11 @@ fn ensure_ocr_with(
         // manual angle. Otherwise one screen can hide a reading in another.
         let mut recognized = Page::new(page.id, page.label.clone(), page.source.clone());
         recognized.crop = page.crop;
+        report(AnalysisPhase::Recognizing);
         recognize(&mut recognized, cancel)?;
         *cache = Some((key, recognized));
+    } else {
+        report(AnalysisPhase::Reusing);
     }
     let recognized = &cache.as_ref().unwrap().1;
     page.apply_ocr_result(
@@ -71,10 +84,19 @@ fn ensure_ocr_with(
     }
     Ok(())
 }
+#[cfg(test)]
 pub(crate) fn prepare(
+    job: PreparationJob,
+    analysis: &mut AnalysisCache,
+    original: &mut OriginalCache,
+) -> anyhow::Result<PreparedPage> {
+    prepare_with_progress(job, analysis, original, |_| {})
+}
+pub(super) fn prepare_with_progress(
     mut job: PreparationJob,
     analysis: &mut AnalysisCache,
     original: &mut OriginalCache,
+    mut report: impl FnMut(AnalysisPhase),
 ) -> anyhow::Result<PreparedPage> {
     ocr::check_cancel(&job.cancel)?;
     anyhow::ensure!(
@@ -82,7 +104,7 @@ pub(crate) fn prepare(
         "A entrada de preparação mudou"
     );
     let needs_ocr = job.page.needs_ocr();
-    ensure_ocr(&mut job.page, analysis, &job.cancel)?;
+    ensure_ocr(&mut job.page, analysis, &job.cancel, &mut report)?;
     // Return the raw recognition too: decisions may have changed in the UI while
     // the worker was running, including a generic region resolved to a number.
     let ocr_regions = needs_ocr.then(|| analysis.as_ref().unwrap().1.regions.clone());
@@ -97,25 +119,14 @@ pub(crate) fn prepare(
             cancelled: true,
         });
     }
+    report(AnalysisPhase::Rendering);
     let (source, version) = load_cached_original(&job.page.source, original)?;
     let images = render_preview(&job.page, source, &job.settings, false)?;
     anyhow::ensure!(
         job.page.source.version()? == version
             && preparation_key(&job.page, &job.settings)? == job.input,
-        "A origem ou o modelo mudou durante a preparação"
+        "A origem ou o reconhecimento mudou durante a preparação"
     );
-    let effective = if job.settings.onnx_seg_mode == crate::model::OnnxSegMode::Off {
-        "OCR concluído · ONNX desligado · heurísticas ativas"
-    } else if images
-        .filters_applied
-        .iter()
-        .any(|f| f == crate::hmi_seg::FILTER_DESCRIPTION)
-    {
-        "OCR e segmentação ONNX concluídos · confiança 95%"
-    } else {
-        "OCR concluído · modelo indisponível · heurísticas ativas"
-    }
-    .into();
     Ok(PreparedPage {
         configuration: export::review_configuration(
             std::slice::from_ref(job.page.as_ref()),
@@ -124,7 +135,7 @@ pub(crate) fn prepare(
         qa: images.qa_gate.clone(),
         page: job.page,
         ocr_regions,
-        effective,
+        effective: "OCR concluído · comparação pronta".into(),
         images: job.focused.then(|| Box::new(images)),
         cancelled: false,
     })
@@ -134,7 +145,83 @@ pub(crate) fn prepare(
 mod tests {
     use super::*;
     #[test]
+    fn progress_distinguishes_actual_recognition_from_both_forms_of_reuse() {
+        let _cache = crate::privacy::cache_test_lock();
+        let path = std::env::temp_dir().join(format!("hmi-phase-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(32, 32, image::Rgb([192; 3]))
+            .save(&path)
+            .unwrap();
+        let source = Source::Image(path.clone());
+        let version = source.version().unwrap();
+        let mut page = Page::new(0, "first".into(), source.clone());
+        let mut cache = None;
+        let mut phases = Vec::new();
+        let mut calls = 0;
+        let mut recognize = |p: &mut Page, _: &AtomicBool| {
+            calls += 1;
+            p.apply_ocr_result(vec![], 0., version);
+            Ok(())
+        };
+        let cancel = AtomicBool::new(false);
+        ensure_ocr_report(&mut page, &mut cache, &cancel, &mut recognize, |p| {
+            phases.push(p)
+        })
+        .unwrap();
+        ensure_ocr_report(&mut page, &mut cache, &cancel, &mut recognize, |p| {
+            phases.push(p)
+        })
+        .unwrap();
+        let mut other = Page::new(1, "other".into(), source);
+        ensure_ocr_report(&mut other, &mut cache, &cancel, &mut recognize, |p| {
+            phases.push(p)
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            phases,
+            vec![
+                AnalysisPhase::Recognizing,
+                AnalysisPhase::Reusing,
+                AnalysisPhase::Reusing
+            ]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn a10_clearing_ocr_invalidates_worker_recognition_but_preserves_project_decisions() {
+        let _cache = crate::privacy::cache_test_lock();
+        let path =
+            std::env::temp_dir().join(format!("hmi-clear-worker-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(32, 32, image::Rgb([192; 3]))
+            .save(&path)
+            .unwrap();
+        let mut page = Page::new(0, "first".into(), Source::Image(path.clone()));
+        let version = page.source.version().unwrap();
+        let mut calls = 0;
+        let mut recognize = |p: &mut Page, _: &AtomicBool| {
+            calls += 1;
+            p.apply_ocr_result(vec![], 0., version);
+            Ok(())
+        };
+        let mut cache = None;
+        let cancel = AtomicBool::new(false);
+        ensure_ocr_with(&mut page, &mut cache, &cancel, &mut recognize).unwrap();
+        crate::privacy::clear_ocr().unwrap();
+        assert!(
+            !page.needs_ocr(),
+            "An explicit current project is not a disposable OCR cache"
+        );
+        let mut fresh = Page::new(1, "fresh".into(), Source::Image(path.clone()));
+        ensure_ocr_with(&mut fresh, &mut cache, &cancel, &mut recognize).unwrap();
+        assert_eq!(calls, 2);
+        let mut changed = fresh.clone();
+        changed.analysis_recognition = Some(b"old-engine-contract".to_vec());
+        assert!(changed.needs_ocr());
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn shared_recognition_keeps_every_reading_and_reapplies_only_the_current_screens_decisions() {
+        let _cache = crate::privacy::cache_test_lock();
         use crate::model::{Kind, Region, ReviewChoice};
         let path =
             std::env::temp_dir().join(format!("prep-manual-cache-{}.png", std::process::id()));
@@ -153,6 +240,8 @@ mod tests {
             number_bbox: Some(BoxN::default()),
             confidence: Some(1.),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         };
         let mut first = Page::new(0, "first".into(), source.clone());
@@ -192,6 +281,7 @@ mod tests {
     }
     #[test]
     fn recognition_is_reused_after_policy_edits_and_repeated_requests_but_not_after_crop_change() {
+        let _cache = crate::privacy::cache_test_lock();
         let path =
             std::env::temp_dir().join(format!("prep-ocr-counter-{}.png", std::process::id()));
         image::RgbImage::from_pixel(20, 20, image::Rgb([192; 3]))
@@ -236,7 +326,6 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 2);
         let off = Settings {
-            onnx_seg_mode: crate::model::OnnxSegMode::Off,
             ..Settings::default()
         };
         let key = preparation_key(&stale, &off).unwrap();
@@ -251,8 +340,9 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-#[ignore = "Requires the isolated synthetic-model runner and verified OCR/ORT assets"]
-fn preparation_reuses_ocr_and_segmentation_for_preview_and_png_export() {
+#[ignore = "Requires verified OCR/ORT assets; run tools/accept_preparation.py"]
+fn preparation_reuses_ocr_for_preview_and_png_export() {
+    let _cache = crate::privacy::cache_test_lock();
     use ab_glyph::FontRef;
     use image::{Rgb, RgbImage};
     let root = PathBuf::from(
@@ -278,7 +368,6 @@ fn preparation_reuses_ocr_and_segmentation_for_preview_and_png_export() {
     let mut analysis = None;
     let mut original = None;
     let before_ocr = ocr::TEST_ANALYSES.load(Ordering::Relaxed);
-    let before_seg = crate::hmi_seg::TEST_INFERENCES.load(Ordering::Relaxed);
     let prepared = prepare(
         PreparationJob {
             ticket: 1,
@@ -293,7 +382,7 @@ fn preparation_reuses_ocr_and_segmentation_for_preview_and_png_export() {
     )
     .unwrap();
     assert!(
-        prepared.effective.contains("ONNX concluídos"),
+        prepared.effective.contains("OCR concluído"),
         "{}",
         prepared.effective
     );
@@ -308,10 +397,6 @@ fn preparation_reuses_ocr_and_segmentation_for_preview_and_png_export() {
         prepared.page.regions
     );
     assert_eq!(ocr::TEST_ANALYSES.load(Ordering::Relaxed) - before_ocr, 1);
-    assert_eq!(
-        crate::hmi_seg::TEST_INFERENCES.load(Ordering::Relaxed) - before_seg,
-        1
-    );
     let images = prepared.images.unwrap();
     let expected = images.normalized.unwrap().to_rgb8();
     let keep = Settings {
@@ -325,11 +410,6 @@ fn preparation_reuses_ocr_and_segmentation_for_preview_and_png_export() {
         false,
     )
     .unwrap();
-    assert_eq!(
-        crate::hmi_seg::TEST_INFERENCES.load(Ordering::Relaxed) - before_seg,
-        1,
-        "Policy changes must reuse the same segmentation input"
-    );
     let zip_path = root.join("images.zip");
     let report = export::export(
         vec![*prepared.page.clone()],
@@ -342,7 +422,13 @@ fn preparation_reuses_ocr_and_segmentation_for_preview_and_png_export() {
     assert_eq!(report.exported, 1);
     assert_eq!(report.dimensions, (3072, 1806));
     let mut archive = zip::ZipArchive::new(std::fs::File::open(zip_path).unwrap()).unwrap();
-    let mut png = archive.by_index(0).unwrap();
+    let png_name = archive
+        .file_names()
+        .filter_map(Result::ok)
+        .find(|n| n.ends_with(".png"))
+        .unwrap()
+        .into_owned();
+    let mut png = archive.by_name(&png_name).unwrap();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut png, &mut bytes).unwrap();
     assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8(), expected);
@@ -351,59 +437,29 @@ fn preparation_reuses_ocr_and_segmentation_for_preview_and_png_export() {
         1,
         "Export must reuse reviewed OCR"
     );
-    assert_eq!(
-        crate::hmi_seg::TEST_INFERENCES.load(Ordering::Relaxed) - before_seg,
-        1,
-        "Export must reuse the map"
-    );
-    for (ticket, enabled) in [(2, false), (3, true)] {
-        let mut next = (*prepared.page).clone();
-        next.analyzed = false;
-        let mut configuration = settings.clone();
-        configuration.onnx_seg_mode = if enabled {
-            crate::model::OnnxSegMode::ForceOn
-        } else {
-            crate::model::OnnxSegMode::Off
-        };
-        if enabled {
-            let previous =
-                export::review_configuration(std::slice::from_ref(&next), &configuration);
-            let contract = root.join("models/hmi_canvas_seg.json");
-            let mut json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&contract).unwrap()).unwrap();
-            json["model_sha256"] = "invalid".into();
-            std::fs::write(contract, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
-            assert_ne!(
-                previous,
-                export::review_configuration(std::slice::from_ref(&next), &configuration,),
-                "Changing the model contract invalidates review before export"
-            );
-        }
-        let input = preparation_key(&next, &configuration).unwrap();
-        let mut cache = None;
-        let fallback = prepare(
-            PreparationJob {
-                ticket,
-                input,
-                page: Box::new(next),
-                settings: configuration,
-                focused: false,
-                cancel: Arc::new(AtomicBool::new(false)),
-            },
-            &mut cache,
-            &mut original,
-        )
-        .unwrap();
-        assert!(fallback.page.analyzed);
-        assert!(fallback.effective.contains(if enabled {
-            "modelo indisponível"
-        } else {
-            "ONNX desligado"
-        }));
-    }
-    assert_eq!(
-        ocr::TEST_ANALYSES.load(Ordering::Relaxed) - before_ocr,
-        3,
-        "Off and invalid ONNX must not suppress OCR"
-    );
+    // A new crop only invalidates this page's recognition dependencies.
+    let mut changed = (*prepared.page).clone();
+    changed.set_crop(BoxN {
+        x: 0.,
+        y: 0.,
+        w: 0.75,
+        h: 1.,
+    });
+    changed.confirm_crop();
+    let input = preparation_key(&changed, &settings).unwrap();
+    let cropped = prepare(
+        PreparationJob {
+            ticket: 2,
+            input,
+            page: Box::new(changed),
+            settings,
+            focused: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
+        &mut analysis,
+        &mut original,
+    )
+    .unwrap();
+    assert!(cropped.page.analyzed);
+    assert_eq!(ocr::TEST_ANALYSES.load(Ordering::Relaxed) - before_ocr, 2);
 }

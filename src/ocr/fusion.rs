@@ -1,5 +1,63 @@
 use super::*;
 
+/// Discard contradictory duplicate boxes, never independent static labels.
+/// A detector can read the last zero as ')' and attach it to a known unit, or
+/// include a neighboring border as '1' before a timer. The narrower semantic
+/// detection remains the protection/removal reference for the same pixels.
+pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
+    let semantic = regions.clone();
+    regions.retain(|r| {
+        if r.kind != Kind::Label || r.manual || r.review_choice.is_some() {
+            return true;
+        }
+        let text = r
+            .text
+            .trim_matches(|c: char| c.is_whitespace() || "()[]|:;".contains(c));
+        !semantic.iter().any(|other| {
+            let contained_number = other.kind == Kind::Value
+                && other.remove
+                && other.numeric_only
+                && other.independently_confirmed
+                && other.effective_numeric_rect().contains_center(r.rect)
+                && r.rect.w <= other.rect.w * 1.2
+                && r.rect.h <= other.rect.h * 1.2;
+            if other.confidence.unwrap_or(0.) < 0.9
+                || (!contained_number && r.rect.iou(other.rect) < 0.5)
+            {
+                return false;
+            }
+            let timer = other.kind == Kind::Status
+                && other.remove
+                && numeric::is_dynamic_timer_text(&other.text)
+                && r.text.trim().ends_with(other.text.trim());
+            let timer_prefix = timer.then(|| r.text.trim().trim_end_matches(other.text.trim()));
+            let numeric_prefix = timer_prefix.is_some_and(|prefix| {
+                prefix
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_whitespace())
+            });
+            let proven_badge_prefix = timer_prefix.is_some_and(|prefix| {
+                matches!(prefix, "MSUO" | "ASUO" | "MOS")
+                    && semantic.iter().any(|label| {
+                        label.uid != r.uid
+                            && label.text.trim() == prefix
+                            && label.confidence.unwrap_or(0.) >= 0.9
+                            && r.rect.contains_center(label.rect)
+                    })
+            });
+            (other.kind == Kind::Unit
+                && numeric::is_known_unit(text)
+                && other.text.trim().eq_ignore_ascii_case(text))
+                || (timer && (numeric_prefix || proven_badge_prefix))
+                || (contained_number
+                    && r.text.chars().any(|c| c.is_ascii_digit())
+                    && r.text
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || ".,+-− ".contains(c)))
+        })
+    });
+}
+
 fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
     let (w_u32, h_u32) = rgb.dimensions();
     let (w, h) = (w_u32 as usize, h_u32 as usize);
@@ -45,11 +103,57 @@ fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
     (has_top_border && has_bot_border) || dark_status_fill
 }
 
+pub(super) fn normalize_volume_zeros(
+    detections: &mut [Detection],
+    rgb: &RgbImage,
+    value_pills: &[(usize, usize, usize, usize)],
+) {
+    // Only a volume-totalizer chamber can disambiguate an initial O as zero.
+    // Keep the independent-reading requirement below; context alone never
+    // authorizes erasing an OCR guess.
+    let evidence = detections.to_vec();
+    for d in detections {
+        let text = d.text.trim();
+        let Some(unit) = text.strip_prefix(['O', 'o']) else {
+            continue;
+        };
+        if !matches!(
+            unit.trim().to_ascii_uppercase().as_str(),
+            "MMSCF" | "MMSCFD" | "SCF" | "SM3" | "M3"
+        ) || d.confidence < 0.9
+        {
+            continue;
+        }
+        let (cx, cy) = (
+            (d.rect.x + d.rect.w * 0.5) * rgb.width() as f32,
+            (d.rect.y + d.rect.h * 0.5) * rgb.height() as f32,
+        );
+        let chamber = value_pills
+            .iter()
+            .any(|&(a, b, c, e)| cx > a as f32 && cx < c as f32 && cy > b as f32 && cy < e as f32);
+        let totalizer = evidence.iter().any(|tag| {
+            normalize_tag(&tag.text).is_some_and(|t| t.starts_with("FQI-"))
+                && (tag.rect.x - d.rect.x).abs() < 0.06
+                && (tag.rect.y - d.rect.y).abs() < d.rect.h * 6.
+        });
+        let row = evidence.iter().any(|r| {
+            matches!(r.text.trim().to_ascii_uppercase().as_str(), "DAY" | "CUM")
+                && (r.rect.y - d.rect.y).abs() < d.rect.h * 4.
+                && d.rect.x >= r.rect.x
+                && d.rect.x - r.rect.x < 0.10
+        });
+        if chamber && totalizer && row {
+            d.text = format!("0 {}", unit.trim());
+        }
+    }
+}
+
 pub(super) fn fuse_detections_with_verifier(
-    detections: Vec<Detection>,
+    mut detections: Vec<Detection>,
     rgb: &RgbImage,
     value_pills: &[(usize, usize, usize, usize)],
 ) -> Vec<Region> {
+    normalize_volume_zeros(&mut detections, rgb, value_pills);
     let mut expanded = Vec::new();
     for det in &detections {
         expanded.extend(expand_detection(det, rgb));
@@ -529,12 +633,164 @@ pub(super) fn fuse_detections_with_verifier(
 
     super::recovery::apply_positions(&mut regions, &detections, rgb);
     super::modes::apply(&mut regions, &detections, rgb);
+    prune_shadow_labels(&mut regions);
     regions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unit_and_timer_shadow_boxes_cannot_override_semantic_geometry_or_manual_keep() {
+        let rect = BoxN {
+            x: 0.3,
+            y: 0.3,
+            w: 0.08,
+            h: 0.02,
+        };
+        let region = |kind, text: &str| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect,
+            manual: false,
+            remove: kind == Kind::Status,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut regions = vec![
+            region(Kind::Unit, "MMSCFD"),
+            region(Kind::Label, ")MMSCFD"),
+            region(Kind::Unit, "%"),
+            region(Kind::Label, ") %"),
+            region(Kind::Status, "02:00:00"),
+            region(Kind::Label, "102:00:00"),
+            region(Kind::Label, "DELAY 102:00:00"),
+        ];
+        let mut kept = region(Kind::Label, ")MMSCFD");
+        kept.choose(crate::model::ReviewChoice::Keep);
+        regions.push(kept.clone());
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions.len(), 5);
+        assert!(regions.iter().any(|r| r.uid == kept.uid));
+        assert!(regions.iter().any(|r| r.text == "DELAY 102:00:00"));
+        let mut unproven = region(Kind::Unit, "MMSCFD");
+        unproven.confidence = Some(0.5);
+        let mut unresolved = vec![unproven, region(Kind::Label, ")MMSCFD")];
+        prune_shadow_labels(&mut unresolved);
+        assert_eq!(unresolved.len(), 2);
+        let mut number = region(Kind::Value, "0.5");
+        number.remove = true;
+        number.numeric_only = true;
+        let mut partial = region(Kind::Label, "0.");
+        partial.rect.w *= 0.4;
+        partial.rect.h *= 0.5;
+        let mut candidates = vec![number, partial];
+        prune_shadow_labels(&mut candidates);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "partial OCR cannot protect an accepted number"
+        );
+        let mut timer = region(Kind::Status, "02:00:00");
+        timer.rect.x += 0.02;
+        timer.rect.w = 0.06;
+        let mut badge = region(Kind::Label, "MSUO");
+        badge.rect.w = 0.02;
+        let mut merged = vec![timer, badge.clone(), region(Kind::Label, "MSUO02:00:00")];
+        prune_shadow_labels(&mut merged);
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|r| r.uid == badge.uid));
+    }
+    #[test]
+    fn totalizer_zero_confused_with_o_needs_chamber_context_and_an_independent_reading() {
+        use ab_glyph::FontRef;
+        let mut rgb = RgbImage::from_pixel(1000, 500, image::Rgb([192; 3]));
+        for y in 200..235 {
+            for x in 300..520 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            385,
+            203,
+            26.,
+            &font,
+            "0 MMSCF",
+        );
+        let make = |text: &str, rect, engine| Detection {
+            text: text.into(),
+            rect,
+            engine,
+            confidence: 0.99,
+            char_boxes: vec![],
+        };
+        let value = make(
+            "OMMSCF",
+            BoxN {
+                x: 0.385,
+                y: 0.406,
+                w: 0.12,
+                h: 0.056,
+            },
+            Engine::Paddle,
+        );
+        let tag = make(
+            "FQI-1001",
+            BoxN {
+                x: 0.38,
+                y: 0.365,
+                w: 0.1,
+                h: 0.04,
+            },
+            Engine::Paddle,
+        );
+        let day = make(
+            "DAY",
+            BoxN {
+                x: 0.305,
+                y: 0.408,
+                w: 0.04,
+                h: 0.024,
+            },
+            Engine::Paddle,
+        );
+        let proof = Detection {
+            engine: Engine::LineRecognition,
+            ..value.clone()
+        };
+        let regions = fuse_detections_with_verifier(
+            vec![value.clone(), proof, tag.clone(), day.clone()],
+            &rgb,
+            &[(300, 200, 520, 235)],
+        );
+        assert!(
+            regions
+                .iter()
+                .any(|r| r.kind == Kind::Value && r.text == "0" && r.remove),
+            "{regions:#?}"
+        );
+        assert!(regions
+            .iter()
+            .any(|r| r.kind == Kind::Unit && r.text == "MMSCF" && !r.remove));
+        let ambiguous =
+            fuse_detections_with_verifier(vec![value.clone()], &rgb, &[(300, 200, 520, 235)]);
+        assert!(ambiguous
+            .iter()
+            .any(|r| r.kind == Kind::Label && r.text == "OMMSCF"));
+        let single =
+            fuse_detections_with_verifier(vec![value, tag, day], &rgb, &[(300, 200, 520, 235)]);
+        assert!(!single.iter().any(|r| r.kind == Kind::Value && r.remove));
+    }
     #[test]
     fn agreeing_numeric_boxes_recover_a_leading_digit_without_crossing_the_unit() {
         let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));

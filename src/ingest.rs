@@ -9,12 +9,14 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs::File,
-    io::{Cursor, Read},
+    io::{Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
 
 pub const MAX_PIXELS: u64 = 36_000_000;
+pub(crate) const SUPPORTED_EXTENSIONS: &[&str] =
+    &["pdf", "docx", "png", "jpg", "jpeg", "bmp", "tif", "tiff"];
 pub(crate) const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER: u64 = 80 * 1024 * 1024;
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
@@ -316,17 +318,107 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
             }
         }
         "jpg" | "jpeg" | "png" | "bmp" | "tif" | "tiff" => {
-            let (w, h) = image::image_dimensions(path)?;
-            validate_dimensions(w, h)?;
-            pages.push(Page::new(
-                start,
-                file.to_string(),
-                Source::Image(path.to_path_buf()),
-            ));
+            let source = Source::Image(path.to_path_buf());
+            let version = source.version()?;
+            let reader = ImageReader::open(path)?.with_guessed_format()?;
+            if reader.format() == Some(image::ImageFormat::Tiff) {
+                require_single_tiff_frame(path)?;
+            }
+            let image =
+                decode(reader).context("Imagem raster ilegível; nenhum item foi importado")?;
+            validate_dimensions(image.width(), image.height())?;
+            anyhow::ensure!(
+                source.version()? == version,
+                "A origem mudou durante a importação"
+            );
+            pages.push(Page::new(start, file.to_string(), source));
         }
         _ => bail!("Formato não suportado: {ext}"),
     }
     Ok(pages)
+}
+
+/// Detect multipage Classic TIFF and BigTIFF before silently admitting frame one.
+fn require_single_tiff_frame(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header)?;
+    let little = match &header[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => bail!("Cabeçalho TIFF inválido"),
+    };
+    let word = |b: [u8; 2]| {
+        if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let long = |b: [u8; 4]| {
+        if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let wide = |b: [u8; 8]| {
+        if little {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        }
+    };
+    let big = word([header[2], header[3]]) == 43;
+    let first = if big {
+        anyhow::ensure!(
+            word([header[4], header[5]]) == 8 && header[6..8] == [0, 0],
+            "BigTIFF inválido"
+        );
+        let mut bytes = [0; 8];
+        file.read_exact(&mut bytes)?;
+        wide(bytes)
+    } else {
+        anyhow::ensure!(word([header[2], header[3]]) == 42, "TIFF inválido");
+        u64::from(long(header[4..8].try_into()?))
+    };
+    anyhow::ensure!(
+        first > 0 && first < length,
+        "Diretório TIFF fora do arquivo"
+    );
+    file.seek(SeekFrom::Start(first))?;
+    let count = if big {
+        let mut b = [0; 8];
+        file.read_exact(&mut b)?;
+        wide(b)
+    } else {
+        let mut b = [0; 2];
+        file.read_exact(&mut b)?;
+        u64::from(word(b))
+    };
+    let next = count
+        .checked_mul(if big { 20 } else { 12 })
+        .and_then(|n| first.checked_add(if big { 8 } else { 2 })?.checked_add(n))
+        .context("Diretório TIFF excessivo")?;
+    anyhow::ensure!(
+        next.checked_add(if big { 8 } else { 4 })
+            .is_some_and(|end| end <= length),
+        "Diretório TIFF truncado"
+    );
+    file.seek(SeekFrom::Start(next))?;
+    let following = if big {
+        let mut b = [0; 8];
+        file.read_exact(&mut b)?;
+        wide(b)
+    } else {
+        let mut b = [0; 4];
+        file.read_exact(&mut b)?;
+        u64::from(long(b))
+    };
+    anyhow::ensure!(following == 0,
+        "TIFF multipágina não é importado parcialmente. Separe os quadros em PNG/TIFF individuais e adicione-os como lote.");
+    Ok(())
 }
 
 pub fn load(source: &Source, max_width: u32) -> Result<DynamicImage> {
@@ -361,12 +453,6 @@ fn validate_dimensions(w: u32, h: u32) -> Result<()> {
         "Imagem excede 36 milhões de pixels"
     );
     Ok(())
-}
-pub fn load_for_export(
-    source: &Source,
-    _settings: &crate::model::Settings,
-) -> Result<DynamicImage> {
-    load_native(source)
 }
 
 fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Result<DynamicImage> {
@@ -835,6 +921,62 @@ mod regression;
 mod tests {
     use super::*;
     #[test]
+    fn a13_raster_admission_rejects_decodable_header_with_truncated_pixels() {
+        let path = std::env::temp_dir().join(format!("hmi-truncated-{}.png", std::process::id()));
+        image::RgbImage::from_fn(100, 100, |x, y| image::Rgb([x as u8, y as u8, 120]))
+            .save(&path)
+            .unwrap();
+        assert_eq!(import(&path, 0).unwrap().len(), 1);
+        let mut data = std::fs::read(&path).unwrap();
+        data.truncate(45);
+        std::fs::write(&path, data).unwrap();
+        assert_eq!(
+            ImageReader::open(&path).unwrap().into_dimensions().unwrap(),
+            (100, 100)
+        );
+        assert!(import(&path, 0).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn a14_real_multipage_tiff_is_rejected_instead_of_silently_importing_frame_one() {
+        let path = std::env::temp_dir().join(format!("hmi-multipage-{}.tiff", std::process::id()));
+        image::RgbImage::from_pixel(8, 8, image::Rgb([192; 3]))
+            .save(&path)
+            .unwrap();
+        assert_eq!(import(&path, 0).unwrap().len(), 1);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let le = &bytes[..2] == b"II";
+        let u16at = |p: usize| {
+            if le {
+                u16::from_le_bytes(bytes[p..p + 2].try_into().unwrap())
+            } else {
+                u16::from_be_bytes(bytes[p..p + 2].try_into().unwrap())
+            }
+        };
+        let offset = if le {
+            u32::from_le_bytes(bytes[4..8].try_into().unwrap())
+        } else {
+            u32::from_be_bytes(bytes[4..8].try_into().unwrap())
+        } as usize;
+        let next = offset + 2 + u16at(offset) as usize * 12;
+        let ifd = bytes[offset..next + 4].to_vec();
+        let second = bytes.len() as u32;
+        bytes[next..next + 4].copy_from_slice(&if le {
+            second.to_le_bytes()
+        } else {
+            second.to_be_bytes()
+        });
+        bytes.extend(ifd);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            load_native(&Source::Image(path.clone())).unwrap().width(),
+            8
+        );
+        let error = import(&path, 0).unwrap_err();
+        assert!(format!("{error:#}").contains("multipágina"));
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn export_preserves_tall_raster_detail_beyond_preview_height_limit() {
         let path = std::env::temp_dir().join(format!(
             "hmi-tall-export-{}-{}.png",
@@ -847,11 +989,7 @@ mod tests {
         image::RgbImage::from_pixel(8, 7000, image::Rgb([40, 80, 120]))
             .save(&path)
             .unwrap();
-        let image = load_for_export(
-            &Source::Image(path.clone()),
-            &crate::model::Settings::default(),
-        )
-        .unwrap();
+        let image = load_native(&Source::Image(path.clone())).unwrap();
         assert_eq!((image.width(), image.height()), (8, 7000));
         assert_eq!(image.as_rgb8().unwrap().get_pixel(4, 6999).0, [40, 80, 120]);
         std::fs::remove_file(path).unwrap();

@@ -10,9 +10,8 @@ fn px_cleanup_protected(
     h: usize,
     hard: &[BoxN],
     soft: &[BoxN],
-    seg: Option<&segmentation::Layer>,
 ) -> bool {
-    px_protected(x, y, w, h, hard, soft) || seg.is_some_and(|layer| layer.protects(x, y))
+    px_protected(x, y, w, h, hard, soft)
 }
 
 pub(super) fn clean_status_badge_box(
@@ -21,7 +20,6 @@ pub(super) fn clean_status_badge_box(
     text: &str,
     hard_protected: &[BoxN],
     soft_units: &[BoxN],
-    seg: Option<&segmentation::Layer>,
 ) {
     let up = text.trim().to_ascii_uppercase();
     let is_flag = matches!(
@@ -114,7 +112,6 @@ pub(super) fn clean_status_badge_box(
                                 h,
                                 hard_protected,
                                 soft_units,
-                                seg,
                             )
                         {
                             img.put_pixel(x, y, Rgb(bg));
@@ -211,15 +208,7 @@ pub(super) fn clean_status_badge_box(
                         for gx in minx..=maxx {
                             if !rows[gy - miny]
                                 && !cols[gx - minx]
-                                && !px_cleanup_protected(
-                                    gx,
-                                    gy,
-                                    w,
-                                    h,
-                                    hard_protected,
-                                    soft_units,
-                                    seg,
-                                )
+                                && !px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units)
                             {
                                 img.put_pixel(gx as u32, gy as u32, Rgb(faceplate_bg));
                             }
@@ -273,7 +262,7 @@ pub(super) fn clean_status_badge_box(
     let mut to_clear = Vec::new();
     for gy in ry0..ry1 {
         for gx in rx0..rx1 {
-            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, seg)
+            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units)
                 || !is_outline_px(gx, gy)
             {
                 continue;
@@ -349,7 +338,6 @@ mod tests {
             "M",
             &[],
             &[],
-            None,
         );
         assert_eq!(image.get_pixel(139, 33).0, [221; 3]);
         for x in 10..=170 {

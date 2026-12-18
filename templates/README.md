@@ -1,14 +1,15 @@
-# Exemplos de configuração e inventário
+# Sessões e inventários — 4.1.3
 
-- `session.example.pivision`: sessão 4.1.2 (schema/pipeline 13), sem OCR persistido, com aparência original, PNG, segmentação ligada e perfil fixo 3072 × 1806. Ajuste o caminho da imagem antes de abrir em outro diretório.
-- `preferences.example.json`: idioma e tema da interface.
-- `hmi_canvas_seg.example.json`: contrato de um modelo opcional autorizado. Substitua o SHA-256 e a autoria/licença pelos dados reais; o hash zerado é apenas um exemplo e não instala pesos.
-- `tag_map.example.csv`: schema do inventário separado, em UTF-8 e RFC 4180, com coordenadas finais normalizadas e em pixels. O hash de exemplo não corresponde a uma imagem importável.
+- `session.example.pivision`: schema/pipeline **15**, sem OCR persistido; aparência original, pacote PNG+JPG+Excel e perfil 3072 × 1806. Ajuste o caminho da origem.
+- `preferences.example.json`: idioma e tema.
+- `tag_map.example.csv`: estrutura do inventário de revisão; o hash de exemplo não corresponde a uma origem real.
 
-Na etapa 3, exporte um inventário da revisão atual em CSV, XLSX ou JSON antes de editá-lo. Preserve os identificadores, os campos `source_*` e `geometry`; eles validam a origem e permitem converter as coordenadas finais de volta à revisão sem acumular rotação ou recorte. No XLSX, o hash e a geometria ficam em colunas ocultas.
+Exporte o inventário atual em CSV/XLSX/JSON antes de editá-lo. O schema **2** usa `region_uid` persistente e `region_revision` para rejeitar edições desatualizadas, mesmo com caixas iguais ou índices reordenados. Preserve identificadores, `source_*`, assinatura da origem e `geometry`. Nunca reaproveite uma linha de uma região excluída. Inventários schema 1 podem ser lidos, mas precisam ser reexportados antes de aplicar edições.
 
-É possível editar as coordenadas normalizadas ou as coordenadas em pixels. Se editar ambas, elas devem concordar. O texto de selos e limites é registrado como reconhecido, sem inferir valores. A importação valida todas as linhas antes de alterar a revisão e recusa outra imagem, uma revisão desatualizada ou geometria inválida.
+Coordenadas finais normalizadas ou em pixels podem ser editadas; se ambas mudarem, precisam concordar. A inversão de geometria preserva dimensões numa translação mesmo com rotação. Texto, tipo e decisão seguem as validações de revisão. `unit`, `value` e `policy_action` são **derivados e somente para consulta**; para corrigir associações, use Tag e unidade desta leitura na revisão. A aplicação é transacional: uma linha inválida rejeita o arquivo inteiro.
 
-O ZIP da etapa 4 contém somente PNG ou JPG normalizados. O inventário é salvo separadamente por escolha do usuário.
+CSV protege prefixos de fórmula com apóstrofo e marca `text_encoding=hmi-apostrophe-v1`. A reimportação retira somente o escape identificado por essa marca, preservando apóstrofos e texto original. XLSX usa células de texto; JSON conserva strings. Não remova a coluna de codificação antes de reimportar.
 
-A geometria dos inventários antigos continua sendo lida para converter coordenadas de volta à origem. As novas imagens usam o perfil fixo do app. Cada tag repetida é associada pelo ID da região, não pela primeira ocorrência do mesmo texto.
+O ZIP principal gera automaticamente `Tags.xlsx`, com as ocorrências das telas efetivamente exportadas, coordenadas finais e referências PNG/JPG. Essa planilha é uma entrega para montagem das sobreposições, não o inventário de edição de regiões.
+
+Sessões antigas revalidam o OCR e conservam decisões manuais compatíveis. Preferências antigas de segmentação são ignoradas porque essa integração foi retirada; isso não remove os modelos ONNX usados pelo OCR.

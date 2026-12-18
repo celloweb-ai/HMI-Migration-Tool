@@ -7,7 +7,7 @@ fn mode(text: &str) -> Option<String> {
     matches!(s.as_str(), "M" | "M*" | "A" | "A*").then_some(s)
 }
 
-fn field_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection]) -> bool {
+pub(super) fn field_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection]) -> bool {
     let (w, h) = rgb.dimensions();
     let glyph = d.rect.h * h as f32;
     let cell = crate::cv::mode_cell::gray_cell(rgb, d.rect).unwrap_or(d.rect);
@@ -57,10 +57,13 @@ fn field_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection]) -> bool
 fn windows(rgb: &RgbImage, detections: &[Detection]) -> Vec<(BoxN, String)> {
     let (w, h) = rgb.dimensions();
     let mut boxes: Vec<(BoxN, String)> = Vec::new();
-    for d in detections.iter().filter(|d| d.confidence >= 0.85) {
+    for d in detections.iter().filter(|d| d.confidence >= 0.4) {
         let Some(expected) = mode(&d.text) else {
             continue;
         };
+        if d.confidence < 0.85 && crate::cv::mode_cell::gray_cell(rgb, d.rect).is_none() {
+            continue;
+        }
         if !field_anchor(rgb, d, detections) {
             continue;
         }
@@ -163,7 +166,116 @@ pub(super) fn recover(
         line.char_boxes.clear();
         out.push(line);
     }
+    // White letters in a gray mode cell can be missed by the page detector.
+    // Normalize only this bounded recognition crop, then require agreement
+    // between its local detector and line recognizer. Rendering uses the source.
+    for (window, expected) in &boxes {
+        let already_confirmed = detections.iter().any(|d| {
+            d.engine != Engine::LineRecognition
+                && d.confidence >= 0.85
+                && overlaps(d.rect, *window)
+                && mode(&d.text)
+                    .is_some_and(|m| m.trim_end_matches('*') == expected.trim_end_matches('*'))
+        }) && out.iter().any(|d| overlaps(d.rect, *window));
+        if already_confirmed {
+            continue;
+        }
+        let Some(cell) = crate::cv::mode_cell::gray_cell(rgb, *window) else {
+            continue;
+        };
+        let (x0, y0, x1, y1) = cell.to_pixel_rect(rgb.width(), rgb.height());
+        let pad = ((y1 - y0) / 2).max(4);
+        let (a, b, c, d) = (
+            x0.saturating_sub(pad),
+            y0.saturating_sub(pad),
+            (x1 + pad).min(rgb.width()),
+            (y1 + pad).min(rgb.height()),
+        );
+        let mut patch = image::imageops::crop_imm(rgb, a, b, c - a, d - b).to_image();
+        let context = BoxN {
+            x: a as f32 / rgb.width() as f32,
+            y: b as f32 / rgb.height() as f32,
+            w: (c - a) as f32 / rgb.width() as f32,
+            h: (d - b) as f32 / rgb.height() as f32,
+        };
+        let local_cell = cell.local(context);
+        if !normalize_gray_cell_for_recognition(&mut patch, local_cell) {
+            continue;
+        }
+        let lines = paddle::lines_cancellable(models, &patch, &[local_cell], cancel)?;
+        let Some(mut line) = lines.into_iter().find(|d| {
+            d.confidence >= 0.9
+                && mode(&d.text)
+                    .is_some_and(|m| m.trim_end_matches('*') == expected.trim_end_matches('*'))
+        }) else {
+            continue;
+        };
+        let proof = paddle::page(models, &patch, &[], cancel)?
+            .into_iter()
+            .find(|d| {
+                d.confidence >= 0.9
+                    && mode(&d.text)
+                        .is_some_and(|m| m.trim_end_matches('*') == expected.trim_end_matches('*'))
+                    && overlaps(d.rect, line.rect)
+            });
+        let Some(mut proof) = proof else {
+            continue;
+        };
+        let star = crate::cv::mode_cell::adjacent_star(rgb, cell);
+        let rect = star.and_then(|s| union_boxes(&[cell, s])).unwrap_or(cell);
+        let text = if star.is_some() {
+            format!("{}*", expected.trim_end_matches('*'))
+        } else {
+            expected.clone()
+        };
+        line.text = text.clone();
+        line.rect = rect;
+        line.char_boxes.clear();
+        proof.text = text;
+        proof.rect = rect;
+        proof.char_boxes.clear();
+        out.push(proof);
+        out.push(line);
+    }
     Ok(out)
+}
+
+fn normalize_gray_cell_for_recognition(image: &mut RgbImage, rect: BoxN) -> bool {
+    let (a, b, c, d) = rect.to_pixel_rect(image.width(), image.height());
+    let mut gray = Vec::new();
+    let mut white = 0;
+    for y in b..d {
+        for x in a..c {
+            let p = image.get_pixel(x, y).0;
+            let l = processing::luma(p);
+            if processing::px_sat(p) <= 18 {
+                if (75..=145).contains(&l) {
+                    gray.push(l);
+                }
+                if l >= 200 {
+                    white += 1;
+                }
+            }
+        }
+    }
+    let area = ((c - a) * (d - b)) as usize;
+    if area == 0 || gray.len() * 100 < area * 35 || white < 2 {
+        return false;
+    }
+    gray.sort_unstable();
+    let fill = gray[gray.len() / 2];
+    for y in b..d {
+        for x in a..c {
+            let p = image.get_pixel(x, y).0;
+            let l = processing::luma(p);
+            if processing::px_sat(p) <= 18 && l >= fill.saturating_sub(8) {
+                let alpha =
+                    (l.saturating_sub(fill) as f32 / (255 - fill).max(1) as f32).clamp(0., 1.);
+                image.put_pixel(x, y, image::Rgb([(235. - 215. * alpha).round() as u8; 3]));
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &RgbImage) {
@@ -202,6 +314,8 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
             number_bbox: None,
             confidence: Some(proof.confidence),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
     }
@@ -220,6 +334,36 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_gray_mode_recognition_normalizes_white_letters_without_changing_the_source() {
+        let mut image = RgbImage::from_pixel(80, 60, image::Rgb([221; 3]));
+        for y in 15..45 {
+            for x in 25..55 {
+                image.put_pixel(x, y, image::Rgb([128; 3]));
+            }
+        }
+        for y in 20..40 {
+            image.put_pixel(35, y, image::Rgb([255; 3]));
+        }
+        let source = image.clone();
+        let cell = BoxN {
+            x: 25. / 80.,
+            y: 15. / 60.,
+            w: 30. / 80.,
+            h: 30. / 60.,
+        };
+        let mut recognition = image.clone();
+        assert!(normalize_gray_cell_for_recognition(&mut recognition, cell));
+        assert_eq!(recognition.get_pixel(35, 25).0, [20; 3]);
+        assert_eq!(recognition.get_pixel(27, 25).0, [235; 3]);
+        assert_eq!(recognition.get_pixel(10, 25), source.get_pixel(10, 25));
+        assert!(image == source);
+        image = image::RgbImage::from_pixel(80, 60, image::Rgb([128; 3]));
+        assert!(
+            !normalize_gray_cell_for_recognition(&mut image, cell),
+            "No lettering, no normalization"
+        );
+    }
     #[test]
     fn field_modes_require_a_unit_on_the_same_bright_surface() {
         let mut rgb = RgbImage::from_pixel(600, 200, image::Rgb([192; 3]));

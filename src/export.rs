@@ -11,7 +11,7 @@ use image::{
 use rayon::prelude::*;
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -41,46 +41,34 @@ pub fn tag_names(page: &Page) -> impl Iterator<Item = String> + '_ {
         .filter_map(|r| ocr::normalize_tag(&r.text))
 }
 pub fn tags(page: &Page) -> Vec<TagRow> {
-    let tags_list: Vec<_> = page
-        .regions
+    let occurrences = crate::review::occurrences(page);
+    let mut links: HashMap<usize, Option<&crate::review::Occurrence>> = HashMap::new();
+    for occurrence in &occurrences {
+        if let Some(tag) = occurrence.tag {
+            links
+                .entry(tag)
+                .and_modify(|link| *link = None)
+                .or_insert(Some(occurrence));
+        }
+    }
+    page.regions
         .iter()
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Tag)
-        .collect();
-    let occurrences = crate::review::occurrences(page);
-    tags_list
-        .iter()
         .filter_map(|(region_id, r)| {
             let tag = ocr::normalize_tag(&r.text)?;
+            let link = links.get(&region_id).copied().flatten();
             Some(TagRow {
-                region_id: *region_id,
+                region_id,
                 screen: page.label.clone(),
                 tag,
-                unit: {
-                    let links: Vec<_> = occurrences
-                        .iter()
-                        .filter(|o| o.tag == Some(*region_id))
-                        .collect();
-                    if links.len() == 1 {
-                        links[0]
-                            .unit
-                            .map(|i| page.regions[i].text.clone())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    }
-                },
-                value: {
-                    let links: Vec<_> = occurrences
-                        .iter()
-                        .filter(|o| o.tag == Some(*region_id))
-                        .collect();
-                    if links.len() == 1 {
-                        page.regions[links[0].value].text.clone()
-                    } else {
-                        String::new()
-                    }
-                },
+                unit: link
+                    .and_then(|o| o.unit)
+                    .map(|i| page.regions[i].text.clone())
+                    .unwrap_or_default(),
+                value: link
+                    .map(|o| page.regions[o.value].text.clone())
+                    .unwrap_or_default(),
                 x: r.rect.x,
                 y: r.rect.y,
                 w: r.rect.w,
@@ -89,6 +77,67 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         })
         .collect()
 }
+
+fn tag_workbook(rows: &[(TagRow, String)], dimensions: (u32, u32)) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        rows.len() <= 100_000,
+        "A planilha excede 100.000 ocorrências; exporte um lote menor"
+    );
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let sheet = workbook.add_worksheet();
+    sheet.set_name("Tags")?;
+    sheet.set_freeze_panes(1, 0)?;
+    let headers = [
+        "Tela",
+        "Tag",
+        "Valor original",
+        "Unidade",
+        "X normalizado",
+        "Y normalizado",
+        "Largura normalizada",
+        "Altura normalizada",
+        "X (px)",
+        "Y (px)",
+        "Largura (px)",
+        "Altura (px)",
+        "Arquivo PNG",
+        "Arquivo JPG",
+    ];
+    let header = rust_xlsxwriter::Format::new().set_bold();
+    for (i, text) in headers.iter().enumerate() {
+        sheet.write_string_with_format(0, i as u16, *text, &header)?;
+    }
+    for (i, (tag, stem)) in rows.iter().enumerate() {
+        let row = i as u32 + 1;
+        for (c, text) in [&tag.screen, &tag.tag, &tag.value, &tag.unit]
+            .into_iter()
+            .enumerate()
+        {
+            sheet.write_string(row, c as u16, text)?;
+        }
+        for (c, value) in [tag.x, tag.y, tag.w, tag.h].into_iter().enumerate() {
+            sheet.write_number(row, c as u16 + 4, f64::from(value))?;
+        }
+        let (x, y, right, bottom) = crate::model::BoxN {
+            x: tag.x,
+            y: tag.y,
+            w: tag.w,
+            h: tag.h,
+        }
+        .to_pixel_rect(dimensions.0, dimensions.1);
+        for (c, value) in [x, y, right - x, bottom - y].into_iter().enumerate() {
+            sheet.write_number(row, c as u16 + 8, value)?;
+        }
+        sheet.write_string(row, 12, format!("displays/{stem}.png"))?;
+        sheet.write_string(row, 13, format!("displays/{stem}.jpg"))?;
+    }
+    sheet.autofilter(0, 0, rows.len() as u32, headers.len() as u16 - 1)?;
+    sheet.set_column_range_width(0, headers.len() as u16 - 1, 19.)?;
+    sheet.set_column_width(0, 32.)?;
+    sheet.set_column_width(1, 24.)?;
+    workbook.save_to_buffer().map_err(Into::into)
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportReport {
     pub path: PathBuf,
@@ -106,8 +155,8 @@ pub struct ExportReport {
 /// Encoding format does not change the validated image or its removal decisions.
 pub fn review_configuration(pages: &[Page], settings: &Settings) -> String {
     let mut visual = settings.clone();
-    visual.output_format = crate::model::OutputFormat::Png;
-    visual.quality = 95;
+    visual.output_format = crate::model::OutputFormat::Both;
+    visual.quality = 100;
     configuration(pages, &visual)
 }
 
@@ -128,10 +177,7 @@ pub fn configuration(pages: &[Page], settings: &Settings) -> String {
             )
         })
         .collect();
-    let segmentation = (settings.onnx_seg_mode != crate::model::OnnxSegMode::Off)
-        .then(crate::hmi_seg::model_identity);
-    let bytes =
-        serde_json::to_vec(&(sources, settings, segmentation)).expect("validated export snapshot");
+    let bytes = serde_json::to_vec(&(sources, settings)).expect("validated export snapshot");
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -143,12 +189,11 @@ impl Drop for Partial {
 }
 
 pub fn blocking_regions(page: &Page) -> usize {
+    let policy = crate::review::Policy::new(page);
     page.regions
         .iter()
         .enumerate()
-        .filter(|(i, r)| {
-            crate::review::issue(page, *i).is_some() && r.rect.clipped_local(page.crop).is_some()
-        })
+        .filter(|(i, r)| policy.issue(*i).is_some() && r.rect.clipped_local(page.crop).is_some())
         .count()
 }
 
@@ -156,13 +201,14 @@ pub fn validate_for_export(pages: &[Page], settings: &Settings) -> Vec<String> {
     pages
         .iter()
         .filter_map(|p| {
+            let policy = crate::review::Policy::new(p);
             let blocked = p
                 .regions
                 .iter()
                 .enumerate()
                 .filter(|(i, r)| {
                     r.rect.clipped_local(p.crop).is_some()
-                        && crate::review::requested_issue(p, *i, settings).is_some()
+                        && policy.requested_issue(*i, settings).is_some()
                 })
                 .count();
             (blocked > 0).then(|| format!("{} ({blocked})", p.label))
@@ -245,13 +291,8 @@ fn estimated_render_bytes(page: &Page, settings: &Settings) -> u64 {
         _ => ingest::MAX_PIXELS,
     }
     .min(ingest::MAX_PIXELS);
-    let input_buffers = if settings.onnx_seg_mode == crate::model::OnnxSegMode::Off {
-        16
-    } else {
-        28
-    };
     let (w, h) = settings.size();
-    source_pixels * input_buffers + u64::from(w) * u64::from(h) * 12 + 32 * 1024 * 1024
+    source_pixels * 16 + u64::from(w) * u64::from(h) * 12 + 32 * 1024 * 1024
 }
 
 fn batch_end(pages: &[(usize, Page)], start: usize, settings: &Settings, workers: usize) -> usize {
@@ -275,6 +316,49 @@ pub fn export(
     cancel: Arc<AtomicBool>,
     mut progress: impl FnMut(usize, usize, String),
 ) -> Result<ExportReport> {
+    export_impl(pages, settings, path, cancel, &mut progress, None)
+}
+
+pub fn export_reviewed(
+    pages: Vec<Page>,
+    settings: Settings,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    mut progress: impl FnMut(usize, usize, String),
+    approved: &str,
+) -> Result<ExportReport> {
+    export_impl(pages, settings, path, cancel, &mut progress, Some(approved))
+}
+
+fn export_impl(
+    pages: Vec<Page>,
+    settings: Settings,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    mut progress: impl FnMut(usize, usize, String),
+    approved: Option<&str>,
+) -> Result<ExportReport> {
+    let mut settings = settings;
+    settings.output_format = crate::model::OutputFormat::Both;
+    settings.quality = 100;
+    let approved_pages = approved.map(|_| pages.clone());
+    let check_approval = || -> Result<()> {
+        if let (Some(expected), Some(snapshot)) = (approved, approved_pages.as_ref()) {
+            anyhow::ensure!(
+                snapshot
+                    .iter()
+                    .all(|p| !p.needs_ocr() && p.crop_confirmed()),
+                "A origem, o recorte ou o reconhecimento mudou. Refaça a revisão."
+            );
+
+            anyhow::ensure!(
+                review_configuration(snapshot, &settings) == expected,
+                "A origem, o modelo ou a política mudou. Refaça a revisão."
+            );
+        }
+        Ok(())
+    };
+    check_approval()?;
     let submitted_configuration = configuration(&pages, &settings);
     if path.exists() {
         bail!("O destino já existe. Escolha outro nome para preservar o ZIP anterior.");
@@ -298,7 +382,7 @@ pub fn export(
     let guard = Partial(partial.clone());
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut unique_tags = HashSet::new();
+    let mut tag_rows = Vec::new();
     let mut warnings = vec![];
     let mut exported = 0;
     let mut used_stems = HashSet::new();
@@ -308,9 +392,9 @@ pub fn export(
     struct RenderedPage {
         page: Page,
         stem: String,
-        jpeg: Option<Vec<u8>>,
-        png_bytes: Option<Vec<u8>>,
-        tags: Vec<String>,
+        jpeg: Vec<u8>,
+        png_bytes: Vec<u8>,
+        tags: Vec<TagRow>,
         extra_warnings: Vec<String>,
         post_report: processing::PostProcessReport,
     }
@@ -357,6 +441,7 @@ pub fn export(
                 check_cancel()?;
                 let mut p = page_ref.clone();
                 if p.needs_ocr() {
+                    anyhow::ensure!(approved.is_none(), "A análise mudou. Refaça a revisão.");
                     ocr::analyze_with_cancel(&mut p,&cancel).context(
                         "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
                     )?;
@@ -373,12 +458,16 @@ pub fn export(
                     "O arquivo de origem mudou durante a exportação. Refaça a revisão."
                 );
                 check_cancel()?;
-                let tag_rows = tag_names(&p).collect();
+                let mut final_tags = tags(&p);
                 let stem = display_stem(&p, *i);
-                let original = ingest::load_for_export(&p.source, settings_ref)?;
+                let original = ingest::load_native(&p.source)?;
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
                 let processed = processing::render_final(&original, &p, settings_ref);
+                final_tags.retain_mut(|tag| {
+                    let Some(rect)=processed.geometry.map_rect(crate::model::BoxN{x:tag.x,y:tag.y,w:tag.w,h:tag.h}) else{return false;};
+                    tag.x=rect.x;tag.y=rect.y;tag.w=rect.w;tag.h=rect.h;true
+                });
                 let output = processed.image;
                 let post_report = processed.report;
                 let qa_gate = processed.qa;
@@ -386,43 +475,24 @@ pub fn export(
                 check_cancel()?;
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
 
-                let mut extra_warnings = vec![];
-                if !qa_gate.passed {
-                    extra_warnings.push(format!(
-                        "{}: QA Gate — {}",
-                        p.label,
-                        qa_gate.reasons.join("; ")
-                    ));
-                }
+                anyhow::ensure!(qa_gate.passed, "{}: QA Gate — {}", p.label, qa_gate.reasons.join("; "));
+                let extra_warnings = vec![];
                 check_cancel()?;
-                let mut encoded_jpg = vec![];
-                if settings_ref.output_format.jpeg() {
-                    let mut encoder = JpegEncoder::new_with_quality(&mut encoded_jpg, 95);
-                    encoder.set_icc_profile(icc.to_vec())?;
-                    encoder.encode(output.as_raw(), output.width(), output.height(), image::ExtendedColorType::Rgb8)?;
-                }
+                let mut encoded_jpg=Vec::new();
+                let mut encoder=JpegEncoder::new_with_quality(&mut encoded_jpg,100);
+                encoder.set_icc_profile(icc.to_vec())?;
+                encoder.encode(output.as_raw(),output.width(),output.height(),image::ExtendedColorType::Rgb8)?;
                 check_cancel()?;
-                let png_bytes = if settings_ref.output_format.png() {
-                    let mut buf = Vec::new();
-                    let mut encoder = PngEncoder::new(&mut buf);
-                    encoder.set_icc_profile(icc.to_vec())?;
-                    encoder.write_image(
-                        output.as_raw(),
-                        output.width(),
-                        output.height(),
-                        image::ExtendedColorType::Rgb8,
-                    )?;
-                    Some(buf)
-                } else {
-                    None
-                };
+                let mut png_bytes=Vec::new();
+                let mut encoder=PngEncoder::new(&mut png_bytes);encoder.set_icc_profile(icc.to_vec())?;
+                encoder.write_image(output.as_raw(),output.width(),output.height(),image::ExtendedColorType::Rgb8)?;
 
                 Ok(RenderedPage {
                     page: p,
                     stem,
-                    jpeg: settings_ref.output_format.jpeg().then_some(encoded_jpg),
+                    jpeg: encoded_jpg,
                     png_bytes,
-                    tags: tag_rows,
+                    tags: final_tags,
                     extra_warnings,
                     post_report,
                 })
@@ -439,16 +509,12 @@ pub fn export(
                         unique_stem = format!("page_{:04}_{dup}", chunk[offset].0 + 1);
                         dup += 1;
                     }
-                    if let Some(jpeg) = rp.jpeg {
-                        zip.start_file(format!("displays/{unique_stem}.jpg"), options)?;
-                        zip.write_all(&jpeg)?;
-                    }
-                    if let Some(png) = rp.png_bytes {
-                        zip.start_file(format!("displays/{unique_stem}.png"), options)?;
-                        zip.write_all(&png)?;
-                    }
+                    zip.start_file(format!("displays/{unique_stem}.jpg"), options)?;
+                    zip.write_all(&rp.jpeg)?;
+                    zip.start_file(format!("displays/{unique_stem}.png"), options)?;
+                    zip.write_all(&rp.png_bytes)?;
                     filters_seen.extend(rp.post_report.filters_applied);
-                    unique_tags.extend(rp.tags);
+                    tag_rows.extend(rp.tags.into_iter().map(|tag| (tag, unique_stem.clone())));
                     warnings.extend(rp.extra_warnings);
                     warnings.extend(
                         rp.page
@@ -457,6 +523,9 @@ pub fn export(
                             .map(|w| format!("{}: {w}", rp.page.label)),
                     );
                     exported += 1;
+                }
+                Err(e) if approved.is_some() => {
+                    bail!("{label_fallback}: {e:#}. Nenhum ZIP final foi gravado.")
                 }
                 Err(e) => warnings.push(format!("{label_fallback}: {e:#}")),
             }
@@ -468,7 +537,14 @@ pub fn export(
     if exported == 0 {
         bail!("Nenhuma tela foi exportada. {}", warnings.join(" | "));
     }
-    let unique = unique_tags.len();
+    let unique = tag_rows
+        .iter()
+        .map(|(tag, _)| tag.tag.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let workbook = tag_workbook(&tag_rows, settings.size())?;
+    zip.start_file("Tags.xlsx", options)?;
+    zip.write_all(&workbook)?;
     let filters_summary: Vec<String> = filters_seen.into_iter().collect();
     let file = zip.finish()?;
     file.sync_all()?;
@@ -476,6 +552,7 @@ pub fn export(
     if cancel.load(Ordering::Relaxed) {
         bail!("Exportação cancelada");
     }
+    check_approval()?;
     // Atomic publication without overwriting a destination created concurrently.
     publish(&partial, path)
         .context("Não foi possível publicar o ZIP sem sobrescrever o destino")?;
@@ -552,6 +629,8 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(1.),
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
             };
             page.regions = vec![
@@ -599,7 +678,7 @@ mod tests {
         )
         .unwrap();
         let mut archive = zip::ZipArchive::new(fs::File::open(destination).unwrap()).unwrap();
-        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.len(), 3, "PNG, JPG and Tags.xlsx are mandatory");
         let mut member = archive.by_index(0).unwrap();
         assert!(member.name().unwrap().ends_with(".jpg"));
         let mut bytes = Vec::new();
@@ -676,6 +755,8 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: kind == Kind::Value,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: text.into(),
                 kind,
@@ -723,6 +804,8 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: true,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
                     review_choice: None,
                     text: "PT-101".into(),
                     rect: BoxN {
@@ -740,6 +823,8 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: confirmed,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
                     review_choice: None,
                     text: if confirmed {
                         "12.5".into()
@@ -761,6 +846,8 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: true,
+                    uid: crate::model::new_region_id(),
+                    removal_requested: false,
                     review_choice: None,
                     text: "Bar".into(),
                     rect: BoxN {
@@ -792,7 +879,6 @@ mod tests {
             vec![make_page(0, "Tela_Preservada", img1.clone(), false)],
             Settings {
                 remove_values: false,
-                onnx_seg_mode: crate::model::OnnxSegMode::Off,
                 ..Settings::default()
             },
             &preserved_generic,
@@ -838,14 +924,14 @@ mod tests {
         assert_eq!(za.len(), zb.len());
         assert_eq!(
             za.len(),
-            2,
-            "Image ZIP must contain exclusively the two normalized images"
+            5,
+            "Two screens produce PNG and JPG each, plus the consolidated tag workbook"
         );
         let names: Vec<String> = (0..za.len())
             .map(|i| za.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         for name in names {
-            assert!(name.ends_with(".png"));
+            assert!(name.ends_with(".png") || name.ends_with(".jpg") || name == "Tags.xlsx");
             let mut ba = Vec::new();
             let mut bb = Vec::new();
             std::io::Read::read_to_end(&mut za.by_name(&name).unwrap(), &mut ba).unwrap();

@@ -141,10 +141,5 @@
       "sha256": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
       "license": "Apache-2.0"
     }
-  ],
-  "local_optional_assets": [],
-  "optional_segmentation": {
-    "model": "hmi_canvas_seg.onnx",
-    "contract": "hmi_canvas_seg.json"
-  }
+  ]
 }

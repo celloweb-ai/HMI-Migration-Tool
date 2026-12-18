@@ -1,6 +1,16 @@
 # Histórico — HMI Migration Tool
 
-A versão atual dos fontes é **4.1.2**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+A versão atual dos fontes é **4.1.3**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+
+## 4.1.3 — correções da auditoria e revisão integrada
+
+- Revisão aprovada e QA final bloqueantes; UID persistente e inventário schema 2.
+- Cache de origem/OCR, fila, admissão raster/TIFF e CSV seguro.
+- Três etapas; ZIP com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx.
+- Retirada completa da segmentação opcional, mantendo o runtime do OCR.
+- Progresso OCR explícito, revisão contextual e limpeza gráfica localizada.
+- Atalho na área de trabalho por padrão nas rotas MSI e Setup, com teste de reparo e desinstalação no CI.
+- [Matriz A01–A21](docs/CORRECOES_AUDITORIA_4.1.3.md).
 
 ## 4.1.2 — Fluxo guiado e fidelidade da conversão
 

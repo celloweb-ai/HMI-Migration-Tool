@@ -17,6 +17,8 @@ fn recognition_surface(rgb: &RgbImage, detections: &[Detection]) -> RgbImage {
             number_bbox: None,
             confidence: Some(d.confidence),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         })
         .collect();
@@ -53,13 +55,7 @@ fn position_rect(
     let tag_height = detections
         .iter()
         .filter(|d| d.confidence >= 0.85)
-        .filter(|d| {
-            normalize_tag(&d.text).is_some_and(|t| {
-                ["PV-", "LV-", "TV-", "FV-", "XV-", "SDV-", "BDV-"]
-                    .iter()
-                    .any(|p| t.starts_with(p))
-            })
-        })
+        .filter(|d| normalize_tag(&d.text).is_some_and(|t| crate::model::is_valve_tag(&t)))
         .filter_map(|d| {
             let dx = (d.rect.x + d.rect.w * 0.5 - rect.x - rect.w * 0.5).abs();
             let dy = (d.rect.y + d.rect.h * 0.5 - rect.y - rect.h * 0.5).abs();
@@ -82,9 +78,7 @@ fn valve_context(rect: BoxN, detections: &[Detection], rgb: &RgbImage, canvas: [
         let Some(text) = normalize_tag(&tag.text) else {
             return false;
         };
-        ["PV-", "LV-", "TV-", "FV-", "XV-", "SDV-", "BDV-"]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
+        crate::model::is_valve_tag(&text)
             && tag.confidence >= 0.85
             && rect.h >= tag.rect.h * 0.35
             && rect.h <= tag.rect.h * 1.65
@@ -154,6 +148,8 @@ fn confirmed_positions(detections: &[Detection], rgb: &RgbImage) -> Vec<Region> 
             number_bbox: None,
             confidence: Some(d.confidence),
             independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         });
     }
@@ -191,9 +187,7 @@ fn percent_windows(detections: &[Detection], rgb: &RgbImage) -> Vec<(BoxN, BoxN,
             let Some(text) = normalize_tag(&tag.text) else {
                 return false;
             };
-            let valve = ["PV-", "LV-", "TV-", "FV-", "XV-", "SDV-", "BDV-"]
-                .iter()
-                .any(|prefix| text.starts_with(prefix));
+            let valve = crate::model::is_valve_tag(&text);
             valve
                 && tag.confidence >= 0.85
                 && u.h >= tag.rect.h * 0.35
@@ -239,10 +233,7 @@ fn percent_windows(detections: &[Detection], rgb: &RgbImage) -> Vec<(BoxN, BoxN,
         let Some(name) = normalize_tag(&tag.text) else {
             continue;
         };
-        if !["PV-", "LV-", "TV-", "FV-"]
-            .iter()
-            .any(|p| name.starts_with(p))
-        {
+        if !crate::model::is_control_valve_tag(&name) {
             continue;
         }
         let th = tag.rect.h;
@@ -276,12 +267,25 @@ fn percent_windows(detections: &[Detection], rgb: &RgbImage) -> Vec<(BoxN, BoxN,
 
 fn word_candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
     let canvas = processing::dominant(rgb);
+    // Known tags and safety lettering are not percent readings. Do not spend
+    // the bounded recovery budget recognizing them again near each valve.
+    let static_text: Vec<_> = detections
+        .iter()
+        .filter(|d| {
+            d.confidence >= 0.85
+                && matches!(classify(&d.text), Kind::Tag | Kind::Interlock | Kind::Alarm)
+        })
+        .map(|d| d.rect)
+        .collect();
     let mut words: Vec<BoxN> = Vec::new();
     for (window, anchor, unit) in percent_windows(detections, rgb) {
         let max_height =
             (anchor.h * rgb.height() as f32 * if unit { 1.8 } else { 1.3 }).round() as u32;
         let readout = crate::cv::readout::Readout::new(rgb, window, canvas, Some(max_height));
         for rect in readout.word_boxes(rgb.dimensions()) {
+            if static_text.iter().any(|r| r.contains_center(rect)) {
+                continue;
+            }
             if valve_context(rect, detections, rgb, canvas)
                 && !words.iter().any(|b| b.iou(rect) > 0.5)
             {
@@ -341,8 +345,25 @@ pub(super) fn recover_percent_readings(
         let patch = image::imageops::crop_imm(rgb, a, b, c - a, d - b).to_image();
         // Retry only an unresolved local word at 2x for detector stride/phase.
         // This temporary recognition crop never changes the rendered source.
-        for factor in [1, 2] {
-            let scaled = if factor == 1 {
+        for factor in [1, 2, 3] {
+            let scaled = if factor == 3 {
+                // The valve can touch a detector polygon around the tiny word.
+                // Retry on the independently localized glyph row with a quiet
+                // margin. This recognition-only crop never edits source pixels.
+                let mut isolated = patch.clone();
+                for (x, y, p) in isolated.enumerate_pixels_mut() {
+                    let (gx, gy) = (a + x, b + y);
+                    if gx < x0 || gy < y0 || gx >= x1 || gy >= y1 {
+                        *p = image::Rgb(canvas);
+                    }
+                }
+                image::imageops::resize(
+                    &isolated,
+                    isolated.width() * 2,
+                    isolated.height() * 2,
+                    image::imageops::FilterType::CatmullRom,
+                )
+            } else if factor == 1 {
                 patch.clone()
             } else {
                 image::imageops::resize(
@@ -364,7 +385,10 @@ pub(super) fn recover_percent_readings(
                 if !exact.contains_center(mapped) {
                     continue;
                 }
-                let Some(rect) = position_rect(mapped, detections, rgb, canvas) else {
+                // The detector confirms the reading; its CTC box can clip the
+                // first glyph. Reuse the complete, already bounded component
+                // window for pixels, rather than truncating it to that box.
+                let Some(rect) = position_rect(*window, detections, rgb, canvas) else {
                     continue;
                 };
                 if !valve_context(rect, detections, rgb, canvas) {
@@ -390,6 +414,53 @@ pub(super) fn recover_percent_readings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn percent_recovery_budget_excludes_known_safety_text_but_retains_an_unread_position() {
+        use ab_glyph::FontRef;
+        let mut rgb = RgbImage::from_pixel(800, 400, image::Rgb([192; 3]));
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        imageproc::drawing::draw_text_mut(&mut rgb, image::Rgb([20; 3]), 270, 90, 22., &font, "0%");
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            390,
+            90,
+            22.,
+            &font,
+            "PSD",
+        );
+        let detections = vec![
+            token(
+                "FV-1001",
+                BoxN {
+                    x: 0.38,
+                    y: 0.05,
+                    w: 0.2,
+                    h: 0.06,
+                },
+            ),
+            token(
+                "PSD",
+                BoxN {
+                    x: 390. / 800.,
+                    y: 90. / 400.,
+                    w: 45. / 800.,
+                    h: 25. / 400.,
+                },
+            ),
+        ];
+        let words = word_candidates(&rgb, &detections);
+        assert!(
+            words.iter().any(|r| r.contains(285. / 800., 103. / 400.)),
+            "{words:?}"
+        );
+        assert!(
+            !words.iter().any(|r| r.contains(410. / 800., 103. / 400.)),
+            "Safety text must not use a percent recovery slot"
+        );
+    }
 
     #[test]
     #[ignore = "Requires an explicitly supplied local review fixture and OCR runtime"]
@@ -422,6 +493,21 @@ mod tests {
         }
         let models = models_dir().unwrap();
         let cancel = AtomicBool::new(false);
+        for d in detections
+            .iter()
+            .filter(|d| matches!(d.text.trim(), "M" | "M*" | "A" | "A*"))
+        {
+            eprintln!(
+                "Local mode {} {:?}: anchor={} cell={:?}",
+                d.text,
+                d.rect,
+                super::super::modes::field_anchor(&rgb, d, &detections),
+                crate::cv::mode_cell::gray_cell(&rgb, d.rect)
+            );
+        }
+        let mode_proofs =
+            super::super::modes::recover(&models, &rgb, &detections, &cancel).unwrap();
+        eprintln!("Local mode proofs: {mode_proofs:?}");
         let seals =
             super::super::safety_badges::recover(&models, &rgb, &detections, &cancel).unwrap();
         eprintln!("Recovered local seals: {seals:?}");
@@ -472,6 +558,11 @@ mod tests {
             },
         );
         let rgb = RgbImage::from_pixel(1000, 1000, image::Rgb([192; 3]));
+        for name in ["PV-1001", "PDV-1001", "MOV-1001", "HCV-1001", "PCV-1001"] {
+            let mut family = tag.clone();
+            family.text = name.into();
+            assert_eq!(percent_windows(&[family], &rgb).len(), 1, "{name}");
+        }
         let tag_windows = percent_windows(std::slice::from_ref(&tag), &rgb);
         assert_eq!(tag_windows.len(), 1);
         assert!(tag_windows[0].0.contains(
@@ -553,6 +644,8 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
         }];
         apply_positions(&mut wrapped, &detections, &rgb);

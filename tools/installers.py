@@ -126,6 +126,12 @@ def generate_wix(payload,version,files):
     node(shortcut, 'RegistryValue', Root='HKCU', Key=r'Software\celloweb-ai\HMI Migration Tool',
          Name='InstallFolder', Value='[INSTALLFOLDER]', Type='string')
     components.append('StartMenuShortcut')
+    node(package, 'StandardDirectory', Id='DesktopFolder')
+    # Own both shortcuts with their target executable's component (ICE69).
+    node(file_components['HMI_Migration_Tool.exe'], 'Shortcut', Id='AppDesktopShortcut', Directory='DesktopFolder',
+         Name=NAME, Target='[#' + file_ids['HMI_Migration_Tool.exe'] + ']',
+         WorkingDirectory='INSTALLFOLDER', Icon='AppIcon')
+    # The link is owned by this component. Never remove the user's Desktop folder.
     feature = node(package, 'Feature', Id='Main', Title=NAME, Level='1')
     for component in components:
         node(feature, 'ComponentRef', Id=component)
@@ -179,10 +185,10 @@ FunctionEnd
 Section "Instalar"
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
-  File /oname=HMI_Migration_Tool.msi "@@MSI@@"
+  File "/oname=@@MSI_NAME@@" "@@MSI@@"
   DetailPrint "Instalando HMI Migration Tool para o usuario atual..."
   ClearErrors
-  ExecWait '"$SYSDIR\msiexec.exe" /i "$PLUGINSDIR\HMI_Migration_Tool.msi" /qn /norestart INSTALLFOLDER="$INSTDIR" /L*v "$TEMP\HMI_Migration_Tool_@@VERSION@@_install.log"' $0
+  ExecWait '"$SYSDIR\msiexec.exe" /i "$PLUGINSDIR\@@MSI_NAME@@" /qn /norestart INSTALLFOLDER="$INSTDIR" /L*v "$TEMP\HMI_Migration_Tool_@@VERSION@@_install.log"' $0
   IfErrors launch_failed
   StrCmp $0 0 success
   StrCmp $0 3010 reboot_needed
@@ -211,7 +217,7 @@ def nsis_escape(value):
 
 def generate_nsis(version,exe,msi,payload):
     text=NSIS_TEMPLATE
-    values={'VERSION':version,'MIN_BUILD':MIN_WINDOWS_BUILD,'EXE':exe,'MSI':msi,'ICON':payload/'HMI_Migration_Tool.ico','LICENSE':payload/'LICENSE'}
+    values={'VERSION':version,'MIN_BUILD':MIN_WINDOWS_BUILD,'EXE':exe,'MSI':msi,'MSI_NAME':Path(msi).name,'ICON':payload/'HMI_Migration_Tool.ico','LICENSE':payload/'LICENSE'}
     for key,value in values.items(): text=text.replace('@@'+key+'@@',nsis_escape(value))
     return text
 
@@ -245,7 +251,7 @@ def build(payload,version,destination,wix,nsis,seven_zip):
     script=work/'Setup.nsi';script.write_text(generate_nsis(version,exe,msi,payload),encoding='utf-8-sig')
     run([nsis,'/WX','/V3',script],work/'nsis-build.log',env)
     run([seven_zip,'x',exe,'-o'+str(work/'exe-extracted'),'-y'],work/'exe-extract.log',env)
-    embedded=list((work/'exe-extracted').rglob('HMI_Migration_Tool.msi'))
+    embedded=list((work/'exe-extracted').rglob(msi.name))
     if len(embedded)!=1 or sha(embedded[0])!=sha(msi): raise RuntimeError('Setup embedded MSI differs')
     published=[]
     for file in (msi,exe):

@@ -1,3 +1,5 @@
+> Registro histórico da 4.1.2. O fluxo atual de três etapas, a saída conjunta e a retirada da segmentação estão no [estado 4.1.3](ESTADO_ATUAL.md). Critérios substituídos não descrevem a versão atual.
+
 # Preparação automática da revisão — 4.1.2
 
 ## Comportamento

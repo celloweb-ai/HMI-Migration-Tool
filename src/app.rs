@@ -65,12 +65,11 @@ pub(super) enum CropHandle {
     Se,
 }
 
-const STEPS: [&str; 4] = ["Selecionar telas", "Delimitar", "Revisar", "Exportar"];
+const STEPS: [&str; 3] = ["Selecionar telas", "Delimitar", "Revisar e exportar"];
 
 pub struct App {
     show_help: bool,
     help_tab: help_ui::HelpTab,
-    help_textures: [Option<TextureHandle>; 4],
     highlighted_bbox: Option<BoxN>,
     preferences: Preferences,
     preferences_path: Option<PathBuf>,
@@ -152,7 +151,6 @@ pub struct App {
     dirty: bool,
     confirm_close: bool,
     content_rev: u64,
-    cached_blocked: Option<(u64, Vec<String>)>,
     cached_has_inventory: Option<(u64, bool)>,
     cached_tag_count: Option<(u64, usize, usize)>,
     cached_tag_rows: Option<(u64, usize, Arc<Vec<export::TagRow>>)>,
@@ -232,7 +230,6 @@ impl App {
             settings: Settings::default(),
             show_help: false,
             help_tab: help_ui::HelpTab::default(),
-            help_textures: [None, None, None, None],
             highlighted_bbox: None,
             step: 0,
             workflow_reached: 0,
@@ -307,7 +304,6 @@ impl App {
             dirty: false,
             confirm_close: false,
             content_rev: 0,
-            cached_blocked: None,
             cached_has_inventory: None,
             cached_tag_count: None,
             cached_tag_rows: None,
@@ -542,6 +538,9 @@ impl App {
         self.dirty = true;
     }
     fn invalidate_view(&mut self) {
+        if let Some(page) = self.focus.and_then(|id| self.pages.get_mut(id)) {
+            page.touch_review();
+        }
         self.preparation.dirty = true;
         self.rev += 1;
         self.preview_due = Some(Instant::now() + Duration::from_millis(120));
@@ -590,25 +589,13 @@ impl App {
         let key = u64::from(self.settings.denoise_strength != before.denoise_strength)
             | (u64::from(self.settings.dark_boost != before.dark_boost) << 1)
             | (u64::from(self.settings.detail != before.detail) << 2)
-            | (u64::from(self.settings.unsharp_radius != before.unsharp_radius) << 3)
-            | (u64::from(self.settings.onnx_seg_threshold != before.onnx_seg_threshold) << 4);
+            | (u64::from(self.settings.unsharp_radius != before.unsharp_radius) << 3);
         if !self.undo_coalescing.should_snapshot(key) {
             self.dirty = true;
             self.bump_content();
         } else {
             self.push_snapshot(before.clone());
         }
-    }
-    fn blocked_pages_cached(&mut self) -> &[String] {
-        let rev = self.content_rev;
-        if self.cached_blocked.as_ref().is_none_or(|(r, _)| *r != rev) {
-            let blocked = export::validate_for_export(&self.selected(), &self.settings);
-            self.cached_blocked = Some((rev, blocked));
-        }
-        self.cached_blocked
-            .as_ref()
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[])
     }
     fn has_selected_inventory_cached(&mut self) -> bool {
         let rev = self.content_rev;
@@ -656,8 +643,7 @@ impl App {
         region.rect = number_box;
         region.number_bbox = Some(number_box);
         region.numeric_only = true;
-        region.remove = true;
-        region.manual = true;
+        region.choose(ReviewChoice::Remove);
         if let Some((unit_text, unit_rect)) = unit {
             page.regions.push(Region {
                 manual: true,
@@ -666,6 +652,8 @@ impl App {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: unit_text,
                 rect: unit_rect,
@@ -708,8 +696,7 @@ impl App {
             reg.rect = nb;
             reg.number_bbox = Some(nb);
             reg.numeric_only = true;
-            reg.remove = true;
-            reg.manual = true;
+            reg.choose(ReviewChoice::Remove);
             page.regions.push(Region {
                 manual: true,
                 remove: false,
@@ -717,6 +704,8 @@ impl App {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
                 review_choice: None,
                 text: unit_str,
                 rect: ub,
@@ -729,8 +718,7 @@ impl App {
             reg.text = parsed.numeric_text;
             reg.number_bbox = Some(rect);
             reg.numeric_only = true;
-            reg.remove = true;
-            reg.manual = true;
+            reg.choose(ReviewChoice::Remove);
         }
         self.selected_region = Some(reg_idx);
         self.scroll_to_region_editor = true;
@@ -745,6 +733,8 @@ impl App {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
             review_choice: None,
             text: String::new(),
             rect,
@@ -758,6 +748,7 @@ impl App {
             page_id: self.pages[page_idx].id,
             source: self.pages[page_idx].source.clone(),
             region_idx: idx,
+            region_uid: self.pages[page_idx].regions[idx].uid,
             rect,
         }) {
             return idx;
@@ -875,6 +866,10 @@ impl App {
     }
     fn dialog_import(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
+            .add_filter(
+                tr("Arquivos aceitos (PDF, DOCX e imagens)"),
+                crate::ingest::SUPPORTED_EXTENSIONS,
+            )
             .add_filter(
                 tr("Imagens (múltipla seleção)"),
                 &["png", "jpg", "jpeg", "bmp", "tif", "tiff"],
@@ -1194,6 +1189,7 @@ impl App {
                     page_id,
                     source,
                     region_idx,
+                    region_uid,
                     rect,
                     source_version,
                     result,
@@ -1214,6 +1210,7 @@ impl App {
                         .and_then(|p| p.regions.get(region_idx))
                         .is_some_and(|r| {
                             r.kind == Kind::Value
+                                && r.uid == region_uid
                                 && r.rect == rect
                                 && r.text.trim().is_empty()
                                 && source_version.is_some_and(|v| source.version().ok() == Some(v))
@@ -1238,6 +1235,9 @@ impl App {
                     self.receive_prepared(ctx, ticket, id, input, result)
                 }
                 Message::PreparationStarted(ticket, id) => self.preparation_started(ticket, id),
+                Message::PreparationPhase(ticket, id, phase) => {
+                    self.preparation_phase(ticket, id, phase)
+                }
                 Message::Updated(page) => {
                     let id = page.id;
                     if let Some(p) = self.pages.get_mut(id) {
@@ -1508,8 +1508,7 @@ impl App {
                     let step_tips = [
                         "Etapa 1: abrir PDF, DOCX ou imagens e marcar páginas",
                         "Etapa 2: recortar somente a área do display e listar números",
-                        "Etapa 3: revisar remoção de valores, unidades, fonte e fundo",
-                        "Etapa 4: conferir o lote e exportar pacote JPG/PNG",
+                        "Etapa 3: revisar as regiões e salvar o ZIP com PNG, JPG e tags em Excel",
                     ];
                     for (i, label) in STEPS.iter().enumerate() {
                         let active = self.step == i;
@@ -1594,7 +1593,6 @@ impl App {
                         .color(palette().accent),
                     );
                     let actions_width = match self.step {
-                        3 => 380.0_f32,
                         2 => 395.0_f32,
                         _ => 260.0_f32,
                     };
@@ -1630,7 +1628,7 @@ impl App {
                                     RichText::new(tr(match self.step {
                                         0 => "Delimitar telas",
                                         1 => "Confirmar recortes",
-                                        2 => "Validar e continuar",
+                                        2 => "Exportar ZIP",
                                         _ => "Exportar ZIP",
                                     }))
                                     .color(ui_kit::contrast_text(palette().accent)),
@@ -2831,21 +2829,7 @@ impl App {
                                                         )
                                                     {
                                                         self.snapshot();
-                                                        let mut unit_reg = reg.clone();
-                                                        unit_reg.kind = Kind::Unit;
-                                                        unit_reg.text = unit_str;
-                                                        unit_reg.rect = ub;
-                                                        unit_reg.remove = false;
-                                                        unit_reg.numeric_only = false;
-                                                        unit_reg.number_bbox = None;
-                                                        unit_reg.manual = true;
-
-                                                        reg.text = parsed.numeric_text;
-                                                        reg.rect = nb;
-                                                        reg.number_bbox = Some(nb);
-                                                        reg.numeric_only = true;
-                                                        reg.remove = true;
-                                                        reg.manual = true;
+                                                        let unit_reg = reg.split_reading(parsed.numeric_text, unit_str, nb, ub);
                                                         self.pages[i].regions[r] = reg.clone();
                                                         self.pages[i].regions.push(unit_reg);
                                                         self.highlighted_bbox = Some(nb);
@@ -2878,6 +2862,7 @@ impl App {
                                         page_id: self.pages[i].id,
                                         source: self.pages[i].source.clone(),
                                         region_idx: r,
+                                        region_uid: reg.uid,
                                         rect: reg.rect,
                                     });
                                 }
@@ -3120,7 +3105,7 @@ impl eframe::App for App {
                             ui.add_enabled_ui(!self.busy, |ui| match self.step {
                                 1 => self.crop_controls(ui),
                                 2 => self.review_controls(ui),
-                                _ => self.export_controls(ui),
+                                _ => {}
                             });
                         });
                 });
@@ -3139,15 +3124,7 @@ impl eframe::App for App {
                 0 => self.selection(ui),
                 1 => self.canvas(ui, false),
                 2 => self.canvas(ui, true),
-                _ => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("export-summary")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_max_width(ui.available_width());
-                            self.export_screen(ui);
-                        });
-                }
+                _ => {}
             });
         if !self.busy && !modal_open && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let screen = ctx.content_rect();
@@ -3348,34 +3325,6 @@ fn kind_color(k: Kind) -> Color32 {
         Kind::Label => Color32::from_rgb(80, 160, 101),
     }
 }
-fn bg_name(c: Option<[u8; 3]>) -> String {
-    match c {
-        None => "Original".into(),
-        Some([217, 217, 217]) => "ISA-101 · #D9D9D9".into(),
-        Some([30, 30, 30]) => "PI Vision Dark · #1E1E1E".into(),
-        Some([192, 192, 192]) => "Experion PKS Silver · #C0C0C0".into(),
-        Some(c) => format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
-    }
-}
-
-fn stat(ui: &mut egui::Ui, label: impl AsRef<str>, value: &str) {
-    stat_colored(ui, label, value, palette().accent);
-}
-fn stat_colored(ui: &mut egui::Ui, label: impl AsRef<str>, value: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(palette().panel)
-        .corner_radius(14.)
-        .stroke(Stroke::new(1.0_f32, palette().border))
-        .inner_margin(16.)
-        .soft_show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.set_min_width(145.);
-                ui.label(RichText::new(label.as_ref()).small().color(palette().muted));
-                ui.label(RichText::new(value).strong().size(18.).color(color));
-            });
-        });
-}
-
 fn classify_import_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, bool, Option<&'static str>) {
     let is_doc_ext = |p: &std::path::Path| {
         p.extension()

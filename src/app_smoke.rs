@@ -85,11 +85,11 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 20] = [
         2,
     ),
     (
-        "09-export-en-dark",
+        "09-review-package-en-dark",
         Language::English,
         Theme::Dark,
         false,
-        3,
+        2,
     ),
     (
         "10-review-pt-dark",
@@ -148,18 +148,18 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 20] = [
         2,
     ),
     (
-        "18-export-batch-three",
+        "18-review-batch-three",
         Language::Portuguese,
         Theme::Light,
         false,
-        3,
+        2,
     ),
     (
         "19-partial-export-warning",
         Language::Portuguese,
         Theme::Dark,
         false,
-        3,
+        2,
     ),
     (
         "20-help-pt-light",

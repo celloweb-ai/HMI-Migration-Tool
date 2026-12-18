@@ -15,9 +15,9 @@ pub(crate) fn gray_cell(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     let (a, b, c, d) = rect.to_pixel_rect(w, h);
     let glyph = (d - b).max(4);
     let x0 = a.saturating_sub(glyph);
-    let y0 = b.saturating_sub(glyph / 2);
+    let y0 = b.saturating_sub(glyph);
     let x1 = (c + glyph).min(w);
-    let y1 = (d + glyph / 2).min(h);
+    let y1 = (d + glyph).min(h);
     let (sw, sh) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let gray = |x: usize, y: usize| {
         let p = rgb.get_pixel(x0 + x as u32, y0 + y as u32).0;

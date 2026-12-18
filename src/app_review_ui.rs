@@ -27,7 +27,6 @@ impl App {
             discrete_probe.dark_boost = before.dark_boost;
             discrete_probe.detail = before.detail;
             discrete_probe.unsharp_radius = before.unsharp_radius;
-            discrete_probe.onnx_seg_threshold = before.onnx_seg_threshold;
             let color_drag = self.settings.background != before.background
                 && ui.input(|i| i.pointer.primary_down());
             if discrete_probe == before || color_drag {
@@ -38,6 +37,7 @@ impl App {
             self.invalidate();
         }
         self.review_regions_panel(ui);
+        self.export_report_panel(ui);
     }
 
     fn review_analysis_panel(&mut self, ui: &mut egui::Ui) {
@@ -154,19 +154,10 @@ impl App {
                         ui.label(RichText::new(tr("Cor do fundo: original")).small());
                     }
                     ui.separator();
-                    if crate::hmi_seg::model_available() {
-                        let mut enabled = self.settings.onnx_seg_mode != crate::model::OnnxSegMode::Off;
-                        if ui.soft_checkbox(&mut enabled, tr("Segmentação ONNX · Ligado/Desligado")).changed() {
-                            self.settings.onnx_seg_mode = if enabled { crate::model::OnnxSegMode::ForceOn } else { crate::model::OnnxSegMode::Off };
-                        }
-                        ui.label(RichText::new(tr("Confiança fixa: 95% · OCR independente")).small());
-                    }
+
                     ui.collapsing(tr("Detalhes da análise"), |ui| {
-                        ui.label(tr(crate::hmi_seg::status_label()));
                         ui.label(format!("RAM {:.0} MiB",crate::metrics::memory() as f64/1048576.));
-                        ui.label(tr(if self.settings.onnx_seg_mode == crate::model::OnnxSegMode::Off {
-                            "Segmentação desligada · heurísticas ativas"
-                        } else { "Preferência de segmentação: ligada" }));
+
                         for filter in self.settings.applied_filters_summary(self.settings.background, false) {
                             ui.label(RichText::new(tr(filter)).small());
                         }
