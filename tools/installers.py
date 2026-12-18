@@ -126,6 +126,12 @@ def generate_wix(payload,version,files):
     node(shortcut, 'RegistryValue', Root='HKCU', Key=r'Software\celloweb-ai\HMI Migration Tool',
          Name='InstallFolder', Value='[INSTALLFOLDER]', Type='string')
     components.append('StartMenuShortcut')
+    node(package, 'StandardDirectory', Id='DesktopFolder')
+    # Own both shortcuts with their target executable's component (ICE69).
+    node(file_components['HMI_Migration_Tool.exe'], 'Shortcut', Id='AppDesktopShortcut', Directory='DesktopFolder',
+         Name=NAME, Target='[#' + file_ids['HMI_Migration_Tool.exe'] + ']',
+         WorkingDirectory='INSTALLFOLDER', Icon='AppIcon')
+    # The link is owned by this component. Never remove the user's Desktop folder.
     feature = node(package, 'Feature', Id='Main', Title=NAME, Level='1')
     for component in components:
         node(feature, 'ComponentRef', Id=component)

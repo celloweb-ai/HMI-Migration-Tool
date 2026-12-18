@@ -2,6 +2,8 @@
 
 O app é de uso interno e requer Windows 10/11 x64. O portátil, o MSI e o Setup EXE usam o mesmo payload aceito pelo autoteste. O MSI instala para o usuário atual; o Setup contém esse MSI e mantém o mesmo escopo. Não são necessárias mudanças de ExecutionPolicy global, GPO ou registro para desbloquear o portátil.
 
+Na 4.1.3, MSI e Setup criam **HMI Migration Tool** na Área de Trabalho e no Menu Iniciar por padrão. O destino usa a pasta de Área de Trabalho definida pelo Windows para o usuário, inclusive quando redirecionada. O MSI é responsável pelos dois atalhos, pela reparação e pela remoção na desinstalação; a pasta de Área de Trabalho é preservada. O portátil apenas é extraído e não cria atalhos de instalação.
+
 ## Usar um pacote
 
 - Portátil: desbloqueie o ZIP antes de extrair, execute `Desbloquear.cmd` e abra `HMI_Migration_Tool.exe`, conforme o [manual](../LEIA-ME.md).
@@ -41,7 +43,7 @@ Os logs e fontes intermediários ficam em `.dev/installer-build/`. A receita val
 
 MSI e Setup leem `CurrentBuildNumber` da mesma chave de sistema e exigem build mínimo 10240, além de x64 e escopo por usuário. Isso evita depender exclusivamente das propriedades de versão em modo de compatibilidade do Windows Installer. A condição permite desinstalar um produto já instalado.
 
-O [workflow](../.github/workflows/ci.yml) mantém fmt, Clippy, testes, auditorias de dependências e aceitação do portátil. Depois gera e valida MSI/Setup. No runner Windows descartável, `tools/test_installers.ps1` instala cada formato em um caminho com espaços, verifica os hashes dos arquivos instalados, executa o autoteste do app instalado e desinstala. Essa etapa gera o relatório `_InstallationTests.json`.
+O [workflow](../.github/workflows/ci.yml) mantém fmt, Clippy, testes, auditorias de dependências e aceitação do portátil. Depois gera e valida MSI/Setup. No runner Windows descartável, `tools/test_installers.ps1` instala cada formato em um caminho com espaços, verifica os hashes, confere os dois atalhos e seu destino/pasta de trabalho, remove e repara o atalho da Área de Trabalho, executa o autoteste e desinstala. A desinstalação deve remover os atalhos sem remover a pasta de Área de Trabalho. Essa etapa gera o relatório `_InstallationTests.json`.
 
 O teste de instalação deve rodar em runner/VM descartável com `RUNNER_TEMP` definido, pois faz instalação e desinstalação reais para o usuário do ambiente. Os testes Python de geração de receita e integridade não instalam o app.
 
