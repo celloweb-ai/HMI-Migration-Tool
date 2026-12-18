@@ -340,6 +340,7 @@ impl App {
 
     pub(super) fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
         self.drive_smoke_workflow();
+        let review_ready = self.step != 2 || self.focus.is_none_or(|id| self.preparation_ready(id));
         let Some(smoke) = self.diagnostics.smoke.as_mut() else {
             return;
         };
@@ -382,7 +383,7 @@ impl App {
             && !self.busy
             && !self.preview_inflight
             && self.preview_due.is_none()
-            && (self.step != 2 || self.focus.is_none_or(|id| self.preparation_ready(id)))
+            && review_ready
         {
             smoke.capture_sent = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
