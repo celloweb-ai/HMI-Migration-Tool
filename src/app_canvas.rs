@@ -145,17 +145,34 @@ impl App {
             return;
         };
         if review {
+            if self.focus.is_some_and(|id| self.preparation_pending(id)) {
+                ui.label(tr("Atualizando comparação da revisão atual…"));
+                if self.cleaned.is_none() {
+                    let view = crate::viewer::show(
+                        ui,
+                        "preparing-original",
+                        &tr("ORIGINAL"),
+                        &original,
+                        &mut self.original_view,
+                        true,
+                        true,
+                    );
+                    self.original_interaction(ui, &view, true);
+                    return;
+                }
+            }
             let normalized = self.cleaned.clone().unwrap_or(original.clone());
             if self.review_comparison {
                 let before = self.comparison_original.clone().unwrap_or(original);
                 ui.label(RichText::new(tr("Arraste a divisória para comparar · Arraste a imagem para mover · Ctrl+roda: zoom")).small().color(palette().muted));
-                crate::viewer::comparison(
+                let image = crate::viewer::comparison(
                     ui,
                     &before,
                     &normalized,
                     &mut self.comparison_view,
                     &mut self.comparison_split,
                 );
+                self.normalized_elements(ui, &image);
                 return;
             }
             ui.columns(2, |columns| {
@@ -182,6 +199,7 @@ impl App {
                     true,
                     false,
                 );
+                self.normalized_elements(&columns[1], &norm_view);
                 if norm_view.expand {
                     self.expanded = Some(true);
                     self.expanded_view.fit();
@@ -284,6 +302,7 @@ impl App {
             return;
         };
         let page_crop = self.pages[i].crop;
+        let states = review.then(|| self.element_states());
         let painter = ui.painter().with_clip_rect(image.clip.intersect(rect));
         let crop = box_rect(page_crop, rect);
         if page_crop != BoxN::default() {
@@ -385,26 +404,43 @@ impl App {
                 };
                 let bounds = box_rect(region.rect, rect);
                 if bounds.intersects(rect) {
-                    let is_selected = self.selected_region == Some(j);
+                    let is_selected =
+                        self.selected_region == Some(j) || self.elements.selected.contains(&j);
                     let is_hovered = hovered_region == Some(j);
                     if is_selected {
                         painter.rect_filled(bounds, 1., color.gamma_multiply(0.16));
                     }
-                    painter.rect_stroke(
-                        bounds,
-                        1.,
-                        Stroke::new(
-                            if is_selected {
-                                3.0_f32
-                            } else if is_hovered {
-                                2.0_f32
-                            } else {
-                                1.0_f32
-                            },
-                            color,
-                        ),
-                        StrokeKind::Inside,
-                    );
+                    if states.as_ref().and_then(|s| s.get(j)) == Some(&ReviewChoice::Pending) {
+                        let points = [
+                            bounds.left_top(),
+                            bounds.right_top(),
+                            bounds.right_bottom(),
+                            bounds.left_bottom(),
+                            bounds.left_top(),
+                        ];
+                        painter.extend(egui::Shape::dashed_line(
+                            &points,
+                            Stroke::new(1.5_f32, color),
+                            4.,
+                            3.,
+                        ));
+                    } else {
+                        painter.rect_stroke(
+                            bounds,
+                            1.,
+                            Stroke::new(
+                                if is_selected {
+                                    3.0_f32
+                                } else if is_hovered {
+                                    2.0_f32
+                                } else {
+                                    1.0_f32
+                                },
+                                color,
+                            ),
+                            StrokeKind::Inside,
+                        );
+                    }
                 }
             }
         }
@@ -539,7 +575,7 @@ impl App {
                     } else {
                         self.drag = Some(pos);
                     }
-                } else if self.draw.is_some() {
+                } else if self.draw.is_some() || (review && self.elements.rectangle) {
                     self.drag = Some(pos);
                 } else {
                     self.drag = None;
@@ -644,6 +680,8 @@ impl App {
                             self.selected_region = None;
                             self.highlighted_bbox = None;
                             self.invalidate();
+                        } else if review && self.elements.rectangle {
+                            self.select_element_rectangle(i, b, ui.input(|i| i.modifiers.ctrl));
                         } else if let Some(kind) = self.draw {
                             self.snapshot();
                             let global_rect = b;
@@ -717,6 +755,7 @@ impl App {
                                     number_bbox: None,
                                     confidence: None,
                                     independently_confirmed: false,
+                                    review_choice: None,
                                     text: if kind == Kind::Tag {
                                         "TAG-000".into()
                                     } else if kind == Kind::Status {
@@ -744,7 +783,7 @@ impl App {
                 let x = ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
                 let y = ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
                 if self.show_boxes {
-                    self.selected_region = self.pages[i]
+                    let candidates: Vec<_> = self.pages[i]
                         .regions
                         .iter()
                         .enumerate()
@@ -752,10 +791,17 @@ impl App {
                             (review || matches!(r.kind, Kind::Value | Kind::Protect))
                                 && r.rect.contains(x, y)
                         })
-                        .min_by(|(_, a), (_, b)| {
-                            (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h))
-                        })
-                        .map(|(j, _)| j);
+                        .map(|(j, _)| j)
+                        .collect();
+                    if candidates.len() > 1 && review {
+                        self.elements.candidates = Some((position, candidates));
+                    } else if let Some(&index) = candidates.first() {
+                        if review {
+                            self.select_element(i, index, ui.input(|i| i.modifiers.ctrl));
+                        } else {
+                            self.selected_region = Some(index);
+                        }
+                    }
                     self.highlighted_bbox = self
                         .selected_region
                         .and_then(|j| self.pages[i].regions.get(j).map(|r| r.rect));

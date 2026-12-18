@@ -472,6 +472,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: true,
+            review_choice: None,
         });
         remove_colored_borders(&mut source, &page, &Settings::default());
         assert!(!source.pixels().any(|p| sat(p.0) > 22));

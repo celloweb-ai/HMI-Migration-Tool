@@ -4,6 +4,8 @@ use super::*;
 impl App {
     pub(super) fn review_controls(&mut self, ui: &mut egui::Ui) {
         self.page_nav(ui);
+        self.preparation_panel(ui);
+        self.elements_panel(ui);
         self.review_analysis_panel(ui);
         let before = self.settings.clone();
         self.review_display_panel(ui);
@@ -41,18 +43,6 @@ impl App {
     fn review_analysis_panel(&mut self, ui: &mut egui::Ui) {
         let has_inventory = self.has_selected_inventory_cached();
         Self::section_card(ui, "Análise e tags", |ui| {
-            let pending = self.pages.iter().any(|p| p.selected && p.needs_ocr());
-            if pending
-                && ui
-                    .soft_add_enabled(
-                        !self.busy,
-                        egui::Button::new(tr("Reanalisar telas pendentes")),
-                    )
-                    .clicked()
-            {
-                self.snapshot();
-                self.dispatch(Task::Analyze(self.selected()));
-            }
             self.inventory_buttons(ui, has_inventory);
             if let Some(i) = self.focus {
                 let src_path = self.pages[i].source.path().to_path_buf();
@@ -103,7 +93,7 @@ impl App {
                 let pending = page
                     .regions
                     .iter()
-                    .filter(|r| r.numeric_value() && !r.remove)
+                    .filter(|r| r.numeric_value() && !r.remove && !r.manual)
                     .count();
                 ui.label(
                     RichText::new(tr(format!(
@@ -210,6 +200,10 @@ impl App {
 
     fn review_qa_panel(&mut self, ui: &mut egui::Ui) {
         Self::section_card(ui, "QA REVIEW · QA GATE", |ui| {
+            if self.focus.is_some_and(|id| self.preparation_pending(id)) {
+                ui.label(tr("O QA será atualizado com a preparação desta revisão."));
+                return;
+            }
             let p = palette();
             if let Some(qa) = self.preview_qa.clone() {
                 if qa.passed {
@@ -282,7 +276,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for (kind, label) in [
                     (Kind::Tag, "Tag"),
-                    (Kind::Value, "Remover"),
+                    (Kind::Value, "Valor"),
                     (Kind::Unit, "Unidade"),
                     (Kind::Status, "Status"),
                     (Kind::Alarm, "Limite / Alarme"),
@@ -374,7 +368,9 @@ impl App {
                     .count();
                 let review_n = in_crop
                     .iter()
-                    .filter(|(_, r)| r.kind == Kind::Value && !r.remove && r.numeric_only)
+                    .filter(|(_, r)| {
+                        r.kind == Kind::Value && !r.remove && r.numeric_only && !r.manual
+                    })
                     .count();
                 let blocking = in_crop
                     .iter()
@@ -410,7 +406,7 @@ impl App {
                 .small()
                 .color(p.muted),
             );
-            self.region_editor(ui);
+            ui.collapsing(tr("Editar caixa e OCR local"), |ui| self.region_editor(ui));
         });
     }
 }

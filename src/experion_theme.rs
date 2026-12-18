@@ -1649,6 +1649,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(1.),
                 independently_confirmed: false,
+                review_choice: None,
             };
         page.regions = vec![
             region("SHOW STATUS", Kind::Label, 850., 59., 65., 18.),
@@ -1740,6 +1741,7 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
             text: "KEEP".into(),
             kind: Kind::Protect,
             rect,
@@ -1947,6 +1949,7 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
             text: "PROTECT".into(),
             kind: Kind::Protect,
             rect: BoxN {
@@ -2034,6 +2037,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            review_choice: None,
         });
         remove_warning_triangles(&mut image, &page);
         for y in 60..108 {
@@ -2158,6 +2162,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: false,
+            review_choice: None,
             text: "LT-201".into(),
             kind: Kind::Tag,
             rect: BoxN {
@@ -2312,6 +2317,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "CTRL:LOCAL".into(),
                 kind: Kind::Label,
                 rect: BoxN {
@@ -2328,6 +2334,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "REMOTE".into(),
                 kind: Kind::Label,
                 rect: BoxN {
@@ -2344,6 +2351,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.98),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "MODULE 4P".into(),
                 kind: Kind::Label,
                 rect: BoxN {
@@ -2360,6 +2368,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "SHOW STATUS".into(),
                 kind: Kind::Label,
                 rect: BoxN {
@@ -2398,6 +2407,7 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
             text: "KEEP".into(),
             kind: Kind::Protect,
             rect: BoxN {

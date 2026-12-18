@@ -2,10 +2,14 @@ use crate::localization::tr;
 use crate::ui_kit::{ComboExt, FrameExt, NeumorphicUi};
 #[path = "app_canvas.rs"]
 mod app_canvas;
+#[path = "app_elements.rs"]
+mod app_elements;
 #[path = "app_export_ui.rs"]
 mod app_export_ui;
 #[path = "app_inventory_ui.rs"]
 mod app_inventory_ui;
+#[path = "app_preparation.rs"]
+mod app_preparation;
 #[path = "app_privacy_ui.rs"]
 mod app_privacy_ui;
 #[path = "app_review_ui.rs"]
@@ -80,6 +84,7 @@ pub struct App {
     workflow_cache: std::cell::Cell<Option<(u64, usize)>>,
     review_validation: Option<worker::ValidatedReview>,
     validation_request: Option<u64>,
+    preparation: app_preparation::Preparation,
     focus: Option<usize>,
     range: String,
     range_error: String,
@@ -132,6 +137,7 @@ pub struct App {
     crop_in_pixels: bool,
     draw: Option<Kind>,
     selected_region: Option<usize>,
+    elements: app_elements::ElementReview,
     scroll_to_region_editor: bool,
     history: crate::history::History,
     redo_history: crate::history::History,
@@ -233,6 +239,7 @@ impl App {
             workflow_cache: Default::default(),
             review_validation: None,
             validation_request: None,
+            preparation: Default::default(),
             focus: None,
             range: String::new(),
             range_error: String::new(),
@@ -285,6 +292,7 @@ impl App {
             crop_in_pixels: true,
             draw: None,
             selected_region: None,
+            elements: Default::default(),
             scroll_to_region_editor: false,
             history: crate::history::History::default(),
             redo_history: crate::history::History::default(),
@@ -512,6 +520,9 @@ impl App {
         {
             let rect = reg.rect;
             self.selected_region = Some(reg_idx);
+            self.elements.selected.clear();
+            self.elements.selected.insert(reg_idx);
+            self.elements.candidates = None;
             self.highlighted_bbox = Some(rect);
             self.scroll_to_region_editor = true;
             self.original_view
@@ -531,6 +542,7 @@ impl App {
         self.dirty = true;
     }
     fn invalidate_view(&mut self) {
+        self.preparation.dirty = true;
         self.rev += 1;
         self.preview_due = Some(Instant::now() + Duration::from_millis(120));
         self.bump_content();
@@ -654,6 +666,7 @@ impl App {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                review_choice: None,
                 text: unit_text,
                 rect: unit_rect,
                 kind: Kind::Unit,
@@ -704,6 +717,7 @@ impl App {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                review_choice: None,
                 text: unit_str,
                 rect: ub,
                 kind: Kind::Unit,
@@ -731,6 +745,7 @@ impl App {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
             text: String::new(),
             rect,
             kind: Kind::Value,
@@ -758,6 +773,8 @@ impl App {
             return;
         }
         if self.focus != Some(i) {
+            let _ = self.send_task(Task::PrioritizePreparation(i));
+            self.elements = Default::default();
             self.undo_coalescing.reset();
             self.focus = Some(i);
             self.original = None;
@@ -802,6 +819,9 @@ impl App {
             self.highlighted_bbox = None;
             self.pending_zoom = None;
             self.invalidate_view();
+        }
+        if step == 2 {
+            self.start_preparation(false);
         }
     }
     fn send_task(&mut self, task: Task) -> bool {
@@ -934,6 +954,7 @@ impl App {
     /// The worker thread died (panic) or its channel closed: unblock the UI and restart it so
     /// the window never stays stuck in `busy` and can still be closed normally.
     fn recover_worker(&mut self, ctx: &egui::Context) {
+        self.interrupt_preparation();
         self.busy = false;
         self.search_busy = false;
         self.preview_inflight = false;
@@ -1213,6 +1234,10 @@ impl App {
                         self.set_notice(tr("Nenhum número reconhecido nessa caixa. Digite o valor manualmente."), NoticeKind::Warning);
                     }
                 }
+                Message::Prepared(ticket, id, input, result) => {
+                    self.receive_prepared(ctx, ticket, id, input, result)
+                }
+                Message::PreparationStarted(ticket, id) => self.preparation_started(ticket, id),
                 Message::Updated(page) => {
                     let id = page.id;
                     if let Some(p) = self.pages.get_mut(id) {
@@ -1317,6 +1342,7 @@ impl App {
                 Message::Error(e) => self.error(e),
             }
         }
+        self.schedule_preparation();
         if self.preview_due.is_some_and(|t| t <= Instant::now())
             && !self.preview_inflight
             && !self.busy
@@ -1324,13 +1350,17 @@ impl App {
             self.preview_due = None;
             if matches!(self.step, 1 | 2) {
                 if let Some(i) = self.focus {
-                    if let Some(p) = self.pages.get(i) {
+                    if let Some(p) = self
+                        .pages
+                        .get(i)
+                        .filter(|_| self.step != 2 || !self.preparation_pending(i))
+                    {
                         self.preview_inflight = true;
                         let _ = self.send_task(Task::Preview(
                             Box::new(p.clone()),
                             self.settings.clone(),
                             self.rev,
-                            self.step < 2,
+                            self.step < 2 || !self.preparation_ready(i),
                         ));
                     }
                 }
@@ -2709,6 +2739,7 @@ impl App {
                         let mut changed = false;
                         let mut close_after = false;
                         let text_resp = ui.text_edit_singleline(&mut reg.text);
+                        if text_resp.has_focus() {self.elements.keyboard=false;}
                         let text_changed = text_resp.changed();
                         if text_resp.lost_focus() {
                             self.text_edit_session = None;
@@ -2876,6 +2907,9 @@ impl App {
                             );
                         }
                         if changed {
+                            if reg.remove != self.pages[i].regions[r].remove {
+                                reg.choose(if reg.remove {ReviewChoice::Remove}else{ReviewChoice::Keep});
+                            }
                             reg.manual = true;
                             reg.refresh_numeric_confirmation();
                             let text_only = text_changed && reg.kind == prev_kind;
@@ -2926,6 +2960,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         crate::localization::set_language(self.preferences.language);
         self.receive(ctx);
+        self.element_shortcuts(ctx);
+        self.element_candidates(ctx);
         if self.diagnostics.smoke.is_none()
             && ctx.input(|i| i.viewport().close_requested())
             && (self.dirty || self.busy)

@@ -42,6 +42,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
         number_bbox: None,
         confidence: Some(1.),
         independently_confirmed: true,
+        review_choice: None,
     };
     let mut page = Page::new(
         0,

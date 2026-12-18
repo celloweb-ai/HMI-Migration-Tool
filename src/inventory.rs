@@ -463,6 +463,11 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             region.rect = rect;
             region.manual = true;
             region.remove = row.remove;
+            region.choose(if row.remove {
+                crate::model::ReviewChoice::Remove
+            } else {
+                crate::model::ReviewChoice::Keep
+            });
             if changed {
                 region.independently_confirmed = false;
                 region.number_bbox = None;
@@ -499,6 +504,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: true,
+            review_choice: None,
         };
         let mut first = Page::new(0, "first".into(), Source::Image(path.clone()));
         first.analyzed = true;
@@ -586,6 +592,7 @@ mod tests {
             number_bbox: Some(number),
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "28.5".into(),
             rect,
             kind: Kind::Value,
@@ -716,6 +723,7 @@ mod regression {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
         });
         (path, page)
     }

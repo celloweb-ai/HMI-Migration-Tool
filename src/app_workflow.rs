@@ -93,16 +93,7 @@ impl App {
                     self.go(1);
                     return;
                 }
-                // Reject queued previews from before this validation snapshot.
-                self.rev = self.rev.wrapping_add(1);
-                self.preview_due = None;
-                self.preview_inflight = false;
-                self.validation_request = Some(self.content_rev);
-                self.dispatch(Task::ValidateReview(
-                    self.selected(),
-                    self.settings.clone(),
-                    self.content_rev,
-                ));
+                self.validate_preparation();
             }
             3 => self.choose_export(),
             _ => {}
@@ -194,6 +185,9 @@ impl App {
         let requested = saved.as_ref().map_or(allowed, |w| w.step.min(3));
         self.workflow_reached = saved.map_or(allowed, |w| w.reached.min(3));
         self.step = requested.min(allowed).min(self.workflow_reached);
+        if self.step == 2 {
+            self.start_preparation(false);
+        }
         if self.step < requested {
             self.set_notice(self.transition_reason(requested), NoticeKind::Info);
         }

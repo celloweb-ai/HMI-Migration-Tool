@@ -17,6 +17,7 @@ fn recognition_surface(rgb: &RgbImage, detections: &[Detection]) -> RgbImage {
             number_bbox: None,
             confidence: Some(d.confidence),
             independently_confirmed: false,
+            review_choice: None,
         })
         .collect();
     let mut surface = rgb.clone();
@@ -153,6 +154,7 @@ fn confirmed_positions(detections: &[Detection], rgb: &RgbImage) -> Vec<Region> 
             number_bbox: None,
             confidence: Some(d.confidence),
             independently_confirmed: true,
+            review_choice: None,
         });
     }
     positions
@@ -551,6 +553,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            review_choice: None,
         }];
         apply_positions(&mut wrapped, &detections, &rgb);
         assert_eq!(

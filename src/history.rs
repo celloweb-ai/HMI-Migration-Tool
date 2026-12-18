@@ -118,6 +118,7 @@ mod tests {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                review_choice: None,
                 text: "label".repeat(200),
                 rect: BoxN::default(),
                 kind: Kind::Label,

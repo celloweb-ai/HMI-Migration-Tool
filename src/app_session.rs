@@ -48,6 +48,7 @@ impl App {
     /// Clears every piece of per-project UI/worker state so nothing from a previous document
     /// (textures, search hits, selections, in-flight results) can leak into the next one.
     pub(super) fn reset_project_state(&mut self) {
+        self.preparation = Default::default();
         self.project_generation = self.project_generation.wrapping_add(1);
         self.pending_import = None;
         self.validation_request = None;
@@ -158,6 +159,7 @@ impl App {
         }
     }
     fn restore_history(&mut self, s: Session) {
+        self.interrupt_preparation();
         self.undo_coalescing.reset();
         let prev_focus = self
             .focus

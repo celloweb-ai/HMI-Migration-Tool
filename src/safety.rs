@@ -397,6 +397,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            review_choice: None,
         });
         let mut settings = Settings::default();
         assert_eq!(settings.safety_seals, SealPolicy::Preserve);
@@ -484,6 +485,7 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.99),
                     independently_confirmed: false,
+                    review_choice: None,
                 });
             }
             let snapshots = capture(&original, &page);
@@ -535,6 +537,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.95),
             independently_confirmed: false,
+            review_choice: None,
         };
         let mut settings = Settings::default();
         assert!(!removable(&region, &settings));
@@ -571,6 +574,7 @@ mod regression {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
         };
         r.rect = BoxN {
             x: x as f32 / 200.,

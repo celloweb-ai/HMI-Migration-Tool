@@ -296,6 +296,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: true,
+                review_choice: None,
             });
         }
         assert!(neutralize(&mut img, &page, &[], None, [192; 3]) > 100);

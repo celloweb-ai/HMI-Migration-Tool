@@ -44,6 +44,7 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
             text: "12.5".into(),
             rect: BoxN {
                 x: 0.2,

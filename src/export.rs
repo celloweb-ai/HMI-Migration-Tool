@@ -47,48 +47,40 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Tag)
         .collect();
-    let units_list: Vec<_> = page
-        .regions
-        .iter()
-        .filter(|r| r.kind == Kind::Unit && !r.text.trim().is_empty())
-        .collect();
-    let values_list: Vec<_> = page
-        .regions
-        .iter()
-        .filter(|r| r.kind == Kind::Value && !r.text.trim().is_empty())
-        .collect();
-
+    let occurrences = crate::review::occurrences(page);
     tags_list
         .iter()
         .filter_map(|(region_id, r)| {
             let tag = ocr::normalize_tag(&r.text)?;
-            let next_tag = tags_list
-                .iter()
-                .filter(|(_, other)| {
-                    other.rect.x > r.rect.x && (other.rect.y - r.rect.y).abs() < r.rect.h
-                })
-                .map(|(_, other)| other.rect.x)
-                .min_by(f32::total_cmp);
-            let find = |candidates: &[&crate::model::Region]| {
-                candidates
-                    .iter()
-                    .copied()
-                    .filter(|v| {
-                        v.rect.x >= r.rect.x + r.rect.w - 0.005
-                            && (v.rect.y - r.rect.y).abs() < r.rect.h.max(v.rect.h) * 0.7
-                            && v.rect.x - r.rect.x < 0.5
-                            && next_tag.is_none_or(|barrier| v.rect.x <= barrier)
-                    })
-                    .min_by(|a, b| a.rect.x.total_cmp(&b.rect.x))
-                    .map(|v| v.text.clone())
-                    .unwrap_or_default()
-            };
             Some(TagRow {
                 region_id: *region_id,
                 screen: page.label.clone(),
                 tag,
-                unit: find(&units_list),
-                value: find(&values_list),
+                unit: {
+                    let links: Vec<_> = occurrences
+                        .iter()
+                        .filter(|o| o.tag == Some(*region_id))
+                        .collect();
+                    if links.len() == 1 {
+                        links[0]
+                            .unit
+                            .map(|i| page.regions[i].text.clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                },
+                value: {
+                    let links: Vec<_> = occurrences
+                        .iter()
+                        .filter(|o| o.tag == Some(*region_id))
+                        .collect();
+                    if links.len() == 1 {
+                        page.regions[links[0].value].text.clone()
+                    } else {
+                        String::new()
+                    }
+                },
                 x: r.rect.x,
                 y: r.rect.y,
                 w: r.rect.w,
@@ -132,10 +124,14 @@ pub fn configuration(pages: &[Page], settings: &Settings) -> String {
                 p.crop,
                 p.angle,
                 &p.regions,
+                &p.readout_links,
             )
         })
         .collect();
-    let bytes = serde_json::to_vec(&(sources, settings)).expect("validated export snapshot");
+    let segmentation = (settings.onnx_seg_mode != crate::model::OnnxSegMode::Off)
+        .then(crate::hmi_seg::model_identity);
+    let bytes =
+        serde_json::to_vec(&(sources, settings, segmentation)).expect("validated export snapshot");
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -149,18 +145,26 @@ impl Drop for Partial {
 pub fn blocking_regions(page: &Page) -> usize {
     page.regions
         .iter()
-        .filter(|r| r.blocks_export() && r.rect.clipped_local(page.crop).is_some())
+        .enumerate()
+        .filter(|(i, r)| {
+            crate::review::issue(page, *i).is_some() && r.rect.clipped_local(page.crop).is_some()
+        })
         .count()
 }
 
 pub fn validate_for_export(pages: &[Page], settings: &Settings) -> Vec<String> {
-    if !settings.remove_values {
-        return Vec::new();
-    }
     pages
         .iter()
         .filter_map(|p| {
-            let blocked = blocking_regions(p);
+            let blocked = p
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| {
+                    r.rect.clipped_local(p.crop).is_some()
+                        && crate::review::requested_issue(p, *i, settings).is_some()
+                })
+                .count();
             (blocked > 0).then(|| format!("{} ({blocked})", p.label))
         })
         .collect()
@@ -548,6 +552,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(1.),
                 independently_confirmed: false,
+                review_choice: None,
             };
             page.regions = vec![
                 region(raw, ocr::classify(raw), 0.1, 0.2),
@@ -671,6 +676,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: kind == Kind::Value,
+                review_choice: None,
                 text: text.into(),
                 kind,
                 rect: BoxN {
@@ -717,6 +723,7 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: true,
+                    review_choice: None,
                     text: "PT-101".into(),
                     rect: BoxN {
                         x: 0.1,
@@ -733,6 +740,7 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: confirmed,
+                    review_choice: None,
                     text: if confirmed {
                         "12.5".into()
                     } else {
@@ -753,6 +761,7 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(0.95),
                     independently_confirmed: true,
+                    review_choice: None,
                     text: "Bar".into(),
                     rect: BoxN {
                         x: 0.55,

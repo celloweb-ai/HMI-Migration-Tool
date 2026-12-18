@@ -382,6 +382,7 @@ impl App {
             && !self.busy
             && !self.preview_inflight
             && self.preview_due.is_none()
+            && (self.step != 2 || self.focus.is_none_or(|id| self.preparation_ready(id)))
         {
             smoke.capture_sent = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));

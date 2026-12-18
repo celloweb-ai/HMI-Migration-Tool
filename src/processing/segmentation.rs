@@ -661,6 +661,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.6),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "28".into(),
                 rect: if partial_protection {
                     BoxN::default()
@@ -731,6 +732,7 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
             text: "28".into(),
             rect: BoxN {
                 x: 0.1,
@@ -764,6 +766,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "28".into(),
             rect: BoxN {
                 x: 0.18,
@@ -803,6 +806,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "28".into(),
             rect: BoxN {
                 x: 0.18,
@@ -851,6 +855,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "28".into(),
             rect: BoxN {
                 x: 0.16,
@@ -897,6 +902,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "28".into(),
             rect: BoxN {
                 x: 0.12,
@@ -933,6 +939,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.9),
             independently_confirmed: false,
+            review_choice: None,
             text: "4".into(),
             rect: BoxN {
                 x: 0.18,
@@ -985,6 +992,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: false,
+            review_choice: None,
             text: "ALM".into(),
             rect: BoxN {
                 x: 0.2,

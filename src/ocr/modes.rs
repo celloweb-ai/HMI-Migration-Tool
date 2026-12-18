@@ -202,6 +202,7 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
             number_bbox: None,
             confidence: Some(proof.confidence),
             independently_confirmed: true,
+            review_choice: None,
         });
     }
     regions.retain(|r| {

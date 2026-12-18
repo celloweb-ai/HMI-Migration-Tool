@@ -38,7 +38,8 @@ impl Audit {
             if local.y * h as f32 <= title_height as f32 || (r.manual && !r.remove) {
                 continue;
             }
-            if s.remove_values
+            if value_removal_enabled(r, s)
+                && r.remove
                 && !r.manual
                 && r.kind == Kind::Label
                 && crate::numeric::parse_numeric_reading(&r.text).is_some()
@@ -55,7 +56,8 @@ impl Audit {
                         && other.x - local.x - local.w <= local.h * 1.2
                 })
             };
-            if s.remove_values
+            if value_removal_enabled(r, s)
+                && r.remove
                 && !r.manual
                 && r.kind == Kind::Value
                 && !r.authorized_for_removal()
@@ -65,7 +67,8 @@ impl Audit {
             {
                 audit.pending += 1;
             }
-            let numeric = r.kind == Kind::Value && r.authorized_for_removal() && s.remove_values;
+            let numeric =
+                r.kind == Kind::Value && r.authorized_for_removal() && value_removal_enabled(r, s);
             let status = r.kind == Kind::Status && region_is_removable(r, page, s);
             if !numeric && !status {
                 continue;
@@ -292,7 +295,6 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
         ),
         (cleanup.remaining_status, "status com tinta residual"),
         (cleanup.pending, "leituras numéricas sem confirmação"),
-        (cleanup.labels, "rótulos numéricos exigem revisão"),
     ] {
         if count > 0 {
             report.reasons.push(format!("{label}: {count}"));
@@ -372,6 +374,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: true,
+            review_choice: None,
             text: "8".into(),
             kind: Kind::Value,
             rect: BoxN {

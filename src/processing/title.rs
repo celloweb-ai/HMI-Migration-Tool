@@ -1,6 +1,55 @@
 //! Preserve a heading even when a native OCR tile boundary splits a long text line.
 use super::*;
 
+/// Reclaim only demonstrably blank outer rows left after Station cleanup.
+/// Content is fitted once by the shared geometry; no symbol is stretched.
+pub(super) fn leading_blank_rows(
+    image: &RgbImage,
+    page: &Page,
+    end: u32,
+    heading: Option<BoxN>,
+) -> u32 {
+    let Some(heading) = heading else {
+        return 0;
+    };
+    let (w, h) = image.dimensions();
+    let (_, top, _, bottom) = heading.to_pixel_rect(w, h);
+    let cut = top
+        .saturating_sub(((bottom - top) / 10).clamp(2, 6))
+        .min(end.saturating_sub(1));
+    if cut == 0 {
+        return 0;
+    }
+    let area = BoxN {
+        x: 0.,
+        y: 0.,
+        w: 1.,
+        h: cut as f32 / h as f32,
+    };
+    if page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .any(|r| r.iou(area) > 0.)
+    {
+        return 0;
+    }
+    let fill = image.get_pixel(0, 0).0;
+    (0..cut)
+        .take_while(|&y| {
+            (0..w).all(|x| {
+                image
+                    .get_pixel(x, y)
+                    .0
+                    .iter()
+                    .zip(fill)
+                    .all(|(a, b)| a.abs_diff(b) <= 2)
+            })
+        })
+        .count() as u32
+}
+
 pub(super) fn heading_box(image: &RgbImage, page: &Page, end: u32) -> Option<BoxN> {
     let h = image.height();
     let semantic = page

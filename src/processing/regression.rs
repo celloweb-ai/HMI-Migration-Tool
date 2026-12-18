@@ -23,6 +23,7 @@ fn valve_position_status_obeys_both_cleanup_switches_and_manual_keep() {
         number_bbox: None,
         confidence: Some(0.99),
         independently_confirmed: true,
+        review_choice: None,
     };
     let mut settings = Settings::default();
     assert!(region_is_removable(&region, &page, &settings));
@@ -82,6 +83,7 @@ fn real_glyph_baselines_beside_units_do_not_become_protected_pipes() {
             number_bbox: Some(bounds),
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "28".into(),
             kind: Kind::Value,
             rect: bounds,
@@ -207,6 +209,7 @@ fn raster_header_candidate_cannot_clip_a_complete_left_aligned_semantic_title() 
         number_bbox: None,
         confidence: Some(1.),
         independently_confirmed: true,
+        review_choice: None,
     });
     let heading = title::heading_box(&source, &page, 40).unwrap();
     assert!(heading.x <= rect.x && heading.x + heading.w >= rect.x + rect.w);
@@ -254,6 +257,7 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: true,
+            review_choice: None,
         });
     }
     let keep = BoxN {
@@ -278,6 +282,7 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
         number_bbox: None,
         confidence: None,
         independently_confirmed: false,
+        review_choice: None,
     });
     for x in 20..700 {
         source.put_pixel(x, 250, Rgb([82; 3]));
@@ -404,6 +409,7 @@ fn per_region_unit_removal_overrides_legacy_global_policy_and_manual_keep_wins()
         number_bbox: None,
         confidence: None,
         independently_confirmed: false,
+        review_choice: None,
     };
     page.regions.push(unit.clone());
     let mut settings = Settings::default();
@@ -476,6 +482,7 @@ fn identified_static_color_and_an_intentional_saturated_canvas_do_not_fail_qa() 
         number_bbox: None,
         confidence: Some(1.),
         independently_confirmed: true,
+        review_choice: None,
     });
     let original = DynamicImage::ImageRgb8(source);
     let settings = Settings {
@@ -504,5 +511,99 @@ fn identified_static_color_and_an_intentional_saturated_canvas_do_not_fail_qa() 
         frame.qa.passed,
         "Intentional protected colors/canvas: {:?}",
         frame.qa.reasons
+    );
+}
+
+#[test]
+fn blank_station_rows_above_title_are_reclaimed_by_shared_geometry_with_protection_priority() {
+    let mut image = RgbImage::from_pixel(600, 1000, Rgb([192; 3]));
+    for y in 0..80 {
+        for x in 0..600 {
+            image.put_pixel(x, y, Rgb([40; 3]));
+        }
+    }
+    for y in 80..150 {
+        for x in 0..600 {
+            image.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    draw_text_mut(
+        &mut image,
+        Rgb([20; 3]),
+        120,
+        110,
+        28.,
+        &font(),
+        "OVERVIEW TEST DISPLAY",
+    );
+    for y in 300..500 {
+        for x in 200..400 {
+            image.put_pixel(x, y, Rgb([20; 3]));
+        }
+    }
+    let mut page = Page::new(
+        0,
+        "blank header".into(),
+        crate::model::Source::Image("unused".into()),
+    );
+    page.regions.push(crate::model::Region {
+        review_choice: None,
+        manual: false,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: Some(1.),
+        independently_confirmed: true,
+        text: "OVERVIEW TEST DISPLAY".into(),
+        rect: BoxN {
+            x: 0.2,
+            y: 0.11,
+            w: 0.65,
+            h: 0.034,
+        },
+        kind: Kind::Label,
+    });
+    let (before, _) = station_bounds_with_title(&image, &page);
+    let settings = Settings {
+        deskew: false,
+        onnx_seg_mode: crate::model::OnnxSegMode::Off,
+        ..Settings::default()
+    };
+    let original = DynamicImage::ImageRgb8(image);
+    let (canvas, geometry, _) = prepare_canvas(&original, &page, &settings);
+    assert!(
+        geometry.crop.1 > before.1,
+        "Blank leading rows should be removed"
+    );
+    assert!(geometry.crop.1 <= 110, "Title must remain inside the crop");
+    assert_eq!(canvas.height(), geometry.crop.3);
+    let old = ImageGeometry::new((600, 1000), before, 0., settings.size());
+    assert!(
+        geometry.fitted.2 > old.fitted.2,
+        "A height-limited synoptic can use a larger proportional fit"
+    );
+    let region = BoxN {
+        x: 0.4,
+        y: 0.35,
+        w: 0.02,
+        h: 0.02,
+    };
+    let mapped = geometry.map_rect(region).unwrap();
+    let restored = geometry.unmap_rect(mapped).unwrap();
+    assert!((restored.y - region.y).abs() < 1e-5);
+    let mut guard = page.regions[0].clone();
+    guard.kind = Kind::Protect;
+    guard.manual = true;
+    guard.rect = BoxN {
+        x: 0.,
+        y: before.1 as f32 / 1000.,
+        w: 1.,
+        h: 0.02,
+    };
+    page.regions.push(guard);
+    let (_, guarded, _) = prepare_canvas(&original, &page, &settings);
+    assert_eq!(
+        guarded.crop.1, before.1,
+        "Explicit protection wins over space reclamation"
     );
 }

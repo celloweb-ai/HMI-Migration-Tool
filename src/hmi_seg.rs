@@ -96,6 +96,8 @@ struct ModelKey {
     modified: Option<SystemTime>,
     contract_size: u64,
     contract_modified: Option<SystemTime>,
+    model_version: crate::model::SourceVersion,
+    contract_version: crate::model::SourceVersion,
 }
 impl ModelKey {
     fn read(path: &Path) -> Option<Self> {
@@ -107,8 +109,20 @@ impl ModelKey {
             modified: metadata.modified().ok(),
             contract_size: contract.len(),
             contract_modified: contract.modified().ok(),
+            model_version: crate::model::Source::Image(path.to_owned())
+                .version()
+                .ok()?,
+            contract_version: crate::model::Source::Image(path.with_extension("json"))
+                .version()
+                .ok()?,
         })
     }
+}
+
+pub(crate) fn model_identity() -> Option<Vec<u8>> {
+    let path = ocr::hmi_seg_model_path()?;
+    let key = ModelKey::read(&path)?;
+    serde_json::to_vec(&(key.path, key.model_version, key.contract_version)).ok()
 }
 struct CachedSession {
     key: ModelKey,
@@ -120,6 +134,9 @@ static MAP: OnceLock<Mutex<MapCache>> = OnceLock::new();
 static STATUS: AtomicU8 = AtomicU8::new(0);
 static MISSING_LOGGED: AtomicBool = AtomicBool::new(false);
 static ERROR_LOGGED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static TEST_INFERENCES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Contract validity is checked without initializing OCR or performing inference.
 pub fn model_available() -> bool {
@@ -352,6 +369,8 @@ fn segment_at(img: &RgbImage, path: &Path) -> Result<Arc<HmiSegMap>> {
     let cached = session.as_mut().unwrap();
     let contract = cached.contract.clone();
     let engine = &mut cached.session;
+    #[cfg(test)]
+    TEST_INFERENCES.fetch_add(1, Ordering::Relaxed);
     let map = Arc::new(reconstruct(img, area, &contract, |tile| {
         tile_probabilities(engine, img, &contract, tile)
     })?);

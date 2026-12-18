@@ -194,7 +194,7 @@ impl App {
             "3",
             "Etapa 3 — Configurar, filtros e revisão QA",
             &[
-                "O OCR inicia automaticamente quando necessário. Reanalisar telas pendentes permite repetir uma análise desatualizada ou que falhou.",
+                "Confirmar recortes prepara o lote automaticamente, priorizando a tela em foco. Revise as telas prontas enquanto as demais são processadas. Use Tentar novamente para recuperar falhas.",
                 "A aparência original é o padrão. Revise as leituras confirmadas e use Proteger, preservar ou corrigir na região selecionada.",
                 "Prévia e exportação usam a mesma geometria final. Arraste o divisor na imagem para comparar as camadas; arraste o fundo para navegar e use os controles de zoom.",
             ],

@@ -709,6 +709,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: Some(num_box),
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            review_choice: None,
                             text: parsed.numeric_text,
                             rect: num_box,
                             kind: Kind::Value,
@@ -726,6 +727,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: None,
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            review_choice: None,
                             text: unit_str.clone(),
                             rect: unit_box,
                             kind: Kind::Unit,
@@ -750,6 +752,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                         number_bbox: None,
                         confidence: Some(det.confidence),
                         independently_confirmed: false,
+                        review_choice: None,
                         text: trimmed.to_owned(),
                         rect: det.rect,
                         kind: Kind::Value,
@@ -769,6 +772,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                 number_bbox: Some(det.rect),
                 confidence: Some(det.confidence),
                 independently_confirmed: false,
+                review_choice: None,
                 text: parsed.numeric_text.clone(),
                 rect: det.rect,
                 kind: Kind::Value,
@@ -827,6 +831,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: Some(num_box),
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            review_choice: None,
                             text: p_head.numeric_text.clone(),
                             rect: num_box,
                             kind: Kind::Value,
@@ -844,6 +849,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                             number_bbox: None,
                             confidence: Some(det.confidence),
                             independently_confirmed: false,
+                            review_choice: None,
                             text: tail_trimmed.to_owned(),
                             rect: badge_box,
                             kind: Kind::Label,
@@ -867,6 +873,7 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
             number_bbox: None,
             confidence: Some(det.confidence),
             independently_confirmed: false,
+            review_choice: None,
             text: trimmed.to_owned(),
             rect: det.rect,
             kind,
@@ -970,6 +977,7 @@ fn merge_split_tags(regions: &mut Vec<Region>) {
                                     numeric_only: false,
                                     number_bbox: None,
                                     confidence: regions[ids[0]].confidence,
+                                    review_choice: None,
                                     independently_confirmed: ids
                                         .iter()
                                         .any(|&id| regions[id].independently_confirmed),
@@ -1179,6 +1187,8 @@ pub(super) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
+    #[cfg(test)]
+    TEST_ANALYSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     check_cancel(cancel)?;
     let source_version = page.source.version()?;
     let original = ingest::load_native(&page.source)?;
@@ -1201,6 +1211,9 @@ pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+pub(crate) static TEST_ANALYSES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 #[test]

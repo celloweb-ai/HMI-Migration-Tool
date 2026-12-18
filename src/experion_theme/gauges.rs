@@ -160,6 +160,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.),
             independently_confirmed: true,
+            review_choice: None,
             text: "VES-1001".into(),
             kind: Kind::Tag,
             rect: BoxN {

@@ -549,24 +549,35 @@ fn suspect_duplicate_unit(region: &crate::model::Region, page: &Page) -> bool {
 }
 
 fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Settings) -> bool {
+    if matches!(
+        region.review_choice,
+        Some(crate::model::ReviewChoice::Keep | crate::model::ReviewChoice::Pending)
+    ) {
+        return false;
+    }
     if crate::safety::is_safety(region) {
         return crate::safety::removable(region, settings);
     }
-    (settings.remove_values && region.authorized_for_removal())
+    (value_removal_enabled(region, settings) && region.authorized_for_removal())
         || ((if region.manual {
             region.remove
         } else {
             settings.remove_units
         }) && region.kind == Kind::Unit
-            && !suspect_duplicate_unit(region, page))
+            && (region.manual || !suspect_duplicate_unit(region, page)))
         || (status_removal_enabled(region, settings)
             && region.kind == Kind::Status
             && region.remove)
 }
 
+pub(super) fn value_removal_enabled(region: &crate::model::Region, settings: &Settings) -> bool {
+    settings.remove_values || region.review_choice == Some(crate::model::ReviewChoice::Remove)
+}
+
 fn status_removal_enabled(region: &crate::model::Region, settings: &Settings) -> bool {
-    settings.remove_dynamic_status
-        && (settings.remove_values
+    (settings.remove_dynamic_status
+        || region.review_choice == Some(crate::model::ReviewChoice::Remove))
+        && (value_removal_enabled(region, settings)
             || !crate::numeric::parse_numeric_reading(&region.text)
                 .is_some_and(|p| p.unit_suffix.as_deref() == Some("%")))
 }
@@ -601,10 +612,10 @@ fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) 
                 || region.manual
                 || region.confidence.unwrap_or(1.0) >= 0.50
         }
-        Kind::Unit => false,
+        Kind::Unit => region.manual && !region.remove,
         Kind::Status => !(status_removal_enabled(region, settings) && region.remove),
         Kind::Value => {
-            !(settings.remove_values && region.remove)
+            !(value_removal_enabled(region, settings) && region.remove)
                 && (region.manual || region.confidence.unwrap_or(1.0) >= 0.75)
         }
     }
@@ -872,7 +883,7 @@ pub(crate) fn prepare_canvas(
         return (img, geometry, 0);
     }
     let base_crop = geometry::crop_pixels((original.width(), original.height()), page.crop);
-    let (trim, title_height) = if settings.trim_system_chrome {
+    let (trim, mut title_height) = if settings.trim_system_chrome {
         station_bounds_with_title(&img, page)
     } else {
         ((0, 0, img.width(), img.height()), 0)
@@ -903,6 +914,24 @@ pub(crate) fn prepare_canvas(
                 source.global(geometry.source_crop()),
                 dx as f32 / original.width() as f32,
             ));
+        }
+        let cut = title::leading_blank_rows(&img, &adjusted, title_height, heading);
+        if cut > 0 {
+            img = imageops::crop_imm(&img, 0, cut, img.width(), img.height() - cut).to_image();
+            let relocation = geometry.title_relocation;
+            geometry = ImageGeometry::new(
+                geometry.source_size,
+                (
+                    geometry.crop.0,
+                    geometry.crop.1 + cut,
+                    geometry.crop.2,
+                    geometry.crop.3 - cut,
+                ),
+                geometry.rotation,
+                geometry.output_size,
+            );
+            geometry.title_relocation = relocation;
+            title_height = title_height.saturating_sub(cut);
         }
     }
     (img, geometry, title_height)
@@ -944,14 +973,6 @@ pub(crate) fn clean_with_geometry(
         crate::experion_theme::clean_popup_chrome(&mut img, page);
     }
 
-    // Inspect complete alarm icons before number/pill cleanup can erase their
-    // colored seeds and leave the black outline without a detectable center.
-    if settings.remove_dynamic_status {
-        crate::experion_theme::remove_warning_triangles(&mut img, page);
-    }
-
-    cleanup_audit.refresh_positions(&img, page, settings, title_height);
-
     // The model sees only the detected process canvas; the retained process title
     // stays outside its inference area and keeps its existing comparison geometry.
     let mut seg_layer = segmentation::Layer::prepare(&img, page, settings);
@@ -963,12 +984,25 @@ pub(crate) fn clean_with_geometry(
         );
     }
 
+    // Inspect complete alarm icons before number/pill cleanup can erase their
+    // colored seeds and leave the black outline without a detectable center.
+    if settings.remove_dynamic_status {
+        let snapshot = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
+        crate::experion_theme::remove_warning_triangles(&mut img, page);
+        if let (Some(layer), Some(snapshot)) = (seg_layer.as_mut(), snapshot) {
+            layer.confirm_snapshot(snapshot, &img);
+        }
+    }
+
+    cleanup_audit.refresh_positions(&img, page, settings, title_height);
+
     let canvas_valve_pct: Vec<bool> = page
         .regions
         .iter()
         .map(|r| {
             settings.remove_values
                 && settings.remove_dynamic_status
+                && !(r.manual && !r.remove)
                 && is_canvas_valve_percent_unit(r, page, &img)
         })
         .collect();
@@ -1075,7 +1109,7 @@ pub(crate) fn clean_with_geometry(
             &line_text_boxes,
             seg_layer.as_ref(),
         );
-        if settings.remove_values
+        if value_removal_enabled(region, settings)
             && settings.remove_dynamic_status
             && region.kind == Kind::Value
             && region.authorized_for_removal()
@@ -3293,6 +3327,7 @@ mod tests {
                     number_bbox: Some(rect),
                     confidence: Some(1.),
                     independently_confirmed: true,
+                    review_choice: None,
                     text: "28".into(),
                     kind: Kind::Value,
                     rect,
@@ -3304,6 +3339,7 @@ mod tests {
                     number_bbox: None,
                     confidence: Some(1.),
                     independently_confirmed: false,
+                    review_choice: None,
                     text: "°C".into(),
                     kind: Kind::Unit,
                     rect: BoxN {
@@ -3352,6 +3388,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: true,
+                review_choice: None,
                 kind,
                 text: text.into(),
                 rect: BoxN { x, y, w, h },
@@ -3542,6 +3579,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "14".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -3558,6 +3596,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "bar".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -3599,6 +3638,7 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
             text: "protegido".into(),
             kind: Kind::Protect,
             rect: BoxN {
@@ -3710,6 +3750,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "28".into(),
             kind: Kind::Value,
             rect: BoxN {
@@ -3760,6 +3801,7 @@ mod tests {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                review_choice: None,
                 text: "14.85".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -3776,6 +3818,7 @@ mod tests {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                review_choice: None,
                 text: "68.2".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -3792,6 +3835,7 @@ mod tests {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                review_choice: None,
                 text: "overlap".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4044,6 +4088,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "-0.00".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4060,6 +4105,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "Bar".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -4129,6 +4175,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "1".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4145,6 +4192,7 @@ mod tests {
                 number_bbox: None,
                 confidence: None,
                 independently_confirmed: false,
+                review_choice: None,
                 text: "legacy".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4265,6 +4313,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "5".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4281,6 +4330,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "%".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -4428,6 +4478,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "1.24".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4444,6 +4495,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "0.0".into(),
                 kind: Kind::Value,
                 rect: BoxN {
@@ -4460,6 +4512,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.95),
                 independently_confirmed: true,
+                review_choice: None,
                 text: "OFF".into(),
                 kind: Kind::Status,
                 rect: BoxN {
@@ -4660,6 +4713,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "DAY".into(),
                 kind: Kind::Label,
                 rect: BoxN {
@@ -4676,6 +4730,7 @@ mod tests {
                 number_bbox: None,
                 confidence: Some(0.99),
                 independently_confirmed: false,
+                review_choice: None,
                 text: "MMSCFD".into(),
                 kind: Kind::Unit,
                 rect: BoxN {
@@ -4804,6 +4859,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.95),
             independently_confirmed: true,
+            review_choice: None,
             text: "12.5".into(),
             kind: Kind::Value,
             rect: BoxN {

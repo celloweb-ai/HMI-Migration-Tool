@@ -2,7 +2,7 @@ use super::*;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 type Harness = (App, Sender<(u64, Message)>, Receiver<(u64, Task)>);
-fn app(ctx: &egui::Context) -> Harness {
+pub(super) fn app(ctx: &egui::Context) -> Harness {
     let (tx, work) = channel();
     let (out, rx) = channel();
     (
@@ -18,7 +18,7 @@ fn app(ctx: &egui::Context) -> Harness {
         work,
     )
 }
-fn source(name: &str) -> Source {
+pub(super) fn source(name: &str) -> Source {
     let path = std::env::temp_dir().join(format!(
         "hmi-app-regression-{}-{name}.bmp",
         std::process::id()
@@ -204,6 +204,7 @@ fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached()
         number_bbox: None,
         confidence: Some(0.99),
         independently_confirmed: false,
+        review_choice: None,
     });
     app.pages.push(page);
     app.preview_geometry = Some(crate::processing::ImageGeometry::new(
@@ -250,6 +251,7 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
         number_bbox: None,
         confidence: Some(1.),
         independently_confirmed: true,
+        review_choice: None,
     });
     app.pages = vec![page.clone()];
     app.session_path = Some("saved.pivision".into());
@@ -320,6 +322,21 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     app.advance_workflow();
     assert_eq!(app.step, 2);
     assert!(app.pages[0].crop_confirmed());
+    let pending: Vec<_> = work
+        .try_iter()
+        .filter_map(|(_, task)| {
+            if let Task::PreparePage(job) = task {
+                Some(*job)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for job in pending {
+        let (ticket, id, key) = (job.ticket, job.page.id, job.input.clone());
+        let prepared = worker::prepare_for_review(job, &mut None, &mut None).unwrap();
+        app.receive_prepared(&ctx, ticket, id, key, Ok(Box::new(prepared)));
+    }
     let regions = app.pages[0].regions.clone();
     let history = app.history.len();
     app.go(1);

@@ -36,6 +36,12 @@ fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
         && pages.len() <= MAX_PAGES
         && pages.iter().all(|page| {
             page.crop.valid()
+                && page.readout_links.len() <= page.regions.len()
+                && page.readout_links.iter().all(|link| {
+                    link.value.valid()
+                        && link.tag.is_none_or(|r| r.valid())
+                        && link.unit.is_none_or(|r| r.valid())
+                })
                 && page.pipeline_version <= PIPELINE_VERSION
                 && page.regions.len() <= 50000
                 && page.angle.is_finite()
@@ -200,6 +206,7 @@ mod tests {
             numeric_only: true,
             confidence: Some(0.9),
             independently_confirmed: false,
+            review_choice: None,
         });
         let mut session = Session {
             version: PIPELINE_VERSION,

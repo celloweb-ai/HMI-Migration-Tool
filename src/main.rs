@@ -20,6 +20,7 @@ mod preferences;
 mod privacy;
 mod processing;
 mod quality;
+mod review;
 mod safety;
 mod self_test;
 mod session;

@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 13;
+pub const PIPELINE_VERSION: u32 = 14;
 
 /// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -183,7 +183,7 @@ impl Kind {
         match self {
             Self::Label => "Rótulo",
             Self::Tag => "Tag",
-            Self::Value => "Remover",
+            Self::Value => "Valor",
             Self::Unit => "Unidade",
             Self::Status => "Status",
             Self::Alarm => "Limite / Alarme",
@@ -195,6 +195,8 @@ impl Kind {
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Region {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_choice: Option<ReviewChoice>,
     #[serde(default)]
     pub manual: bool,
     #[serde(default = "remove_default")]
@@ -212,10 +214,21 @@ pub struct Region {
     pub rect: BoxN,
     pub kind: Kind,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ReviewChoice {
+    Keep,
+    Remove,
+    Pending,
+}
 fn remove_default() -> bool {
     true
 }
 impl Region {
+    pub fn choose(&mut self, choice: ReviewChoice) {
+        self.review_choice = Some(choice);
+        self.remove = choice == ReviewChoice::Remove;
+        self.manual = true;
+    }
     pub fn numeric_value(&self) -> bool {
         self.kind == Kind::Value && crate::numeric::parse_numeric_reading(&self.text).is_some()
     }
@@ -284,12 +297,16 @@ pub struct Page {
     pub crop: BoxN,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_approval: Option<CropApproval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readout_links: Vec<crate::review::ReadoutLink>,
     pub regions: Vec<Region>,
     pub analyzed: bool,
     #[serde(default)]
     pub pipeline_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_source_version: Option<SourceVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_crop: Option<BoxN>,
     pub angle: f32,
     #[serde(default)]
     pub manual_angle: bool,
@@ -305,10 +322,12 @@ impl Page {
             selected: false,
             crop: BoxN::default(),
             crop_approval: None,
+            readout_links: Vec::new(),
             regions: vec![],
             analyzed: false,
             pipeline_version: PIPELINE_VERSION,
             analysis_source_version: source_version,
+            analysis_crop: None,
             angle: 0.,
             manual_angle: false,
             warnings: vec![],
@@ -336,6 +355,11 @@ impl Page {
         true
     }
     pub fn normalize_loaded_session(&mut self) {
+        for region in &mut self.regions {
+            if let Some(choice) = region.review_choice {
+                region.choose(choice);
+            }
+        }
         if self.analysis_source_version.is_none() && self.angle.is_finite() && self.angle != 0. {
             self.manual_angle = true;
         }
@@ -356,6 +380,7 @@ impl Page {
     }
     pub fn needs_ocr(&self) -> bool {
         !self.analyzed
+            || self.analysis_crop.is_some_and(|crop| crop != self.crop)
             || self.pipeline_version != PIPELINE_VERSION
             || self
                 .source
@@ -370,6 +395,7 @@ impl Page {
             .analysis_source_version
             .map_or(!self.regions.is_empty(), |old| old != current);
         if changed {
+            self.readout_links.clear();
             for region in &mut self.regions {
                 if region.manual && region.kind == Kind::Value {
                     region.text.clear();
@@ -399,6 +425,7 @@ impl Page {
         }
         self.analyzed = true;
         self.analysis_source_version = Some(source_version);
+        self.analysis_crop = Some(self.crop);
         self.warnings.clear();
         if changed_source {
             self.warnings.push(
@@ -426,6 +453,7 @@ impl Page {
     }
     pub fn set_crop(&mut self, crop: BoxN) {
         if crop.valid() && self.crop != crop {
+            self.readout_links.clear();
             self.crop = crop;
             self.regions.retain(|region| region.manual);
             self.analyzed = false;
@@ -440,16 +468,23 @@ impl Page {
         let mut keep_manual = Vec::new();
         for m in manual {
             if m.kind == Kind::Value && !m.numeric_only {
-                let mut resolved_any = false;
-                for r in &mut detected {
-                    if matches_manual_value(r, m.rect) {
-                        r.remove = m.remove;
-                        r.manual = true;
-                        resolved_any = true;
-                    }
+                let matches: Vec<_> = detected
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| matches_manual_value(r, m.rect))
+                    .map(|(i, _)| i)
+                    .collect();
+                let resolved_any = matches.len() == 1;
+                if let [index] = matches.as_slice() {
+                    let r = &mut detected[*index];
+                    r.remove = m.remove;
+                    r.manual = true;
+                    r.review_choice = m.review_choice;
                 }
                 if !resolved_any {
-                    unresolved_manual.push(m);
+                    let mut pending = m;
+                    pending.choose(ReviewChoice::Pending);
+                    unresolved_manual.push(pending);
                 }
             } else {
                 keep_manual.push(m);
@@ -863,6 +898,7 @@ mod tests {
             remove: false,
             confidence: Some(0.9),
             independently_confirmed: true,
+            review_choice: None,
         }
     }
 
@@ -1225,6 +1261,7 @@ mod tests {
             }),
             confidence: Some(0.95),
             independently_confirmed: true,
+            review_choice: None,
             text: "28".into(),
             rect: BoxN {
                 x: 0.25,

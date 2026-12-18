@@ -5,8 +5,11 @@ use crate::{
     model::{BoxN, Page, Settings, Source, SourceVersion},
     ocr, processing,
 };
+mod preparation;
 use eframe::egui;
 use image::DynamicImage;
+pub(crate) use preparation::prepare as prepare_for_review;
+pub use preparation::{preparation_key, PreparationJob, PreparedPage};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -23,14 +26,15 @@ pub enum Task {
     LoadZoom(usize, Source),
     SearchText(Vec<Page>, String, u64),
     Preview(Box<Page>, Settings, u64, bool),
+    PreparePage(Box<PreparationJob>),
+    PrioritizePreparation(usize),
     RecognizeManualPatch {
         page_id: usize,
         source: Source,
         region_idx: usize,
         rect: BoxN,
     },
-    Analyze(Vec<Page>),
-    ValidateReview(Vec<Page>, Settings, u64),
+    ValidateReview(Vec<Page>, Settings, u64, Vec<PreparedValidation>),
     AutoCrop(Vec<Page>),
     Export(Vec<Page>, Settings, PathBuf),
     ExportInventory(Vec<Page>, Settings, PathBuf),
@@ -54,6 +58,8 @@ pub enum Message {
         result: Result<ManualPatchResult, String>,
     },
     Updated(Box<Page>),
+    Prepared(u64, usize, Vec<u8>, Result<Box<PreparedPage>, String>),
+    PreparationStarted(u64, usize),
     ReviewValidated(u64, Result<ValidatedReview, String>),
     Progress(usize, usize, String),
     Finished,
@@ -67,6 +73,12 @@ pub struct ReviewIssue {
     pub region: Option<usize>,
     pub message: String,
 }
+#[derive(Clone)]
+pub struct PreparedValidation {
+    pub page_id: usize,
+    pub configuration: String,
+    pub qa: crate::experion_theme::QaGateReport,
+}
 pub struct ValidatedReview {
     pub pages: Vec<Page>,
     pub issues: Vec<ReviewIssue>,
@@ -77,6 +89,7 @@ fn validate_review(
     mut pages: Vec<Page>,
     settings: &Settings,
     cancel: &AtomicBool,
+    cached: Vec<PreparedValidation>,
     mut progress: impl FnMut(usize, usize, String),
 ) -> anyhow::Result<ValidatedReview> {
     let mut issues = Vec::new();
@@ -85,19 +98,24 @@ fn validate_review(
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
         progress(index, total, format!("Validando · {}", page.label));
         let result = (|| -> anyhow::Result<_> {
-            if page.needs_ocr() {
-                ocr::analyze_with_cancel(page, cancel)?;
-            }
-            let original = ingest::load_native(&page.source)?;
-            anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
-            let rendered = processing::render_final(&original, page, settings);
-            Ok(rendered.qa)
+            anyhow::ensure!(
+                !page.needs_ocr(),
+                "A análise desta tela precisa ser retomada"
+            );
+            let configuration = export::review_configuration(std::slice::from_ref(page), settings);
+            let prepared = cached
+                .iter()
+                .find(|entry| entry.page_id == page.id && entry.configuration == configuration)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("A origem ou a revisão mudou; prepare esta tela novamente")
+                })?;
+            Ok(prepared.qa.clone())
         })();
-        let region = page.regions.iter().position(|r| {
-            r.rect.clipped_local(page.crop).is_some()
-                && (r.blocks_export()
-                    || (settings.remove_values && r.numeric_value() && !r.remove && !r.manual))
-        });
+        let region = page
+            .regions
+            .iter()
+            .enumerate()
+            .find_map(|(i, _)| crate::review::requested_issue(page, i, settings).map(|_| i));
         match result {
             Ok(qa) if !qa.passed => issues.push(ReviewIssue {
                 page_id: page.id,
@@ -121,8 +139,8 @@ fn validate_review(
             if !issues.iter().any(|i| i.page_id == page.id) {
                 issues.push(ReviewIssue {
                     page_id: page.id,
-                    region: page.regions.iter().position(|r| {
-                        r.blocks_export() && r.rect.clipped_local(page.crop).is_some()
+                    region: page.regions.iter().enumerate().find_map(|(i, _)| {
+                        crate::review::requested_issue(page, i, settings).map(|_| i)
                     }),
                     message,
                 });
@@ -212,7 +230,12 @@ type AnalysisCache = Option<(Vec<u8>, Page)>;
 type OriginalCache = Option<(Source, SourceVersion, Arc<DynamicImage>)>;
 
 fn analysis_key(page: &Page) -> anyhow::Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&(page, page.source.version().ok()))?)
+    Ok(serde_json::to_vec(&(
+        &page.source,
+        page.source.version().ok(),
+        page.crop,
+        crate::model::PIPELINE_VERSION,
+    ))?)
 }
 
 fn load_cached_original(
@@ -244,18 +267,15 @@ fn render_cached_preview(
     full: bool,
     analysis: &mut AnalysisCache,
 ) -> anyhow::Result<PreviewImages> {
-    if full || !page.needs_ocr() {
-        return render_preview(page, original, settings, full);
+    if full {
+        return render_preview(page, original, settings, true);
     }
-    let key = analysis_key(page)?;
-    if let Some((_, recognized)) = analysis.as_ref().filter(|(old, _)| *old == key) {
-        let mut result = render_preview(recognized, original, settings, false)?;
-        result.analyzed_page = Some(Box::new(recognized.clone()));
-        return Ok(result);
-    }
-    let result = render_preview(page, original, settings, false)?;
-    if let Some(recognized) = result.analyzed_page.as_ref() {
-        *analysis = Some((key, (**recognized).clone()));
+    let mut current = page.clone();
+    let needs_ocr = current.needs_ocr();
+    preparation::ensure_ocr(&mut current, analysis, &AtomicBool::new(false))?;
+    let mut result = render_preview(&current, original, settings, false)?;
+    if needs_ocr {
+        result.analyzed_page = Some(Box::new(current));
     }
     Ok(result)
 }
@@ -475,6 +495,19 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                     }
                     send(Message::SearchResults(query, matches, search_rev));
                 }
+                Task::PreparePage(job) => {
+                    let (ticket, id, key) = (job.ticket, job.page.id, job.input.clone());
+                    send(Message::PreparationStarted(ticket, id));
+                    let result =
+                        prepare_for_review(*job, &mut preview_analysis, &mut original_preview);
+                    send(Message::Prepared(
+                        ticket,
+                        id,
+                        key,
+                        result.map(Box::new).map_err(|e| format!("{e:#}")),
+                    ));
+                }
+                Task::PrioritizePreparation(_) => unreachable!("Handled by scheduler"),
                 Task::Preview(page, settings, rev, full) => {
                     let result = (|| -> anyhow::Result<_> {
                         let (original, version) =
@@ -530,48 +563,11 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         result,
                     });
                 }
-                Task::Analyze(pages) => {
-                    let total = pages.len();
-                    use rayon::prelude::*;
-                    let completed = std::sync::atomic::AtomicUsize::new(0);
-                    let workers =
-                        std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 2));
-                    match rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
-                        Ok(pool) => pool.install(|| {
-                            pages.into_par_iter().for_each(|mut page| {
-                                if cancel.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                if let Err(error) = ocr::analyze_with_cancel(&mut page, &cancel) {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    page.analyzed = false;
-                                    page.warnings = vec![format!("OCR: {error:#}")];
-                                    send(Message::Error(format!("{}: {error:#}", page.label)));
-                                }
-                                if cancel.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let count = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                                send(Message::Progress(
-                                    count,
-                                    total,
-                                    format!("OCR original · {}", page.label),
-                                ));
-                                send(Message::Updated(Box::new(page)));
-                            })
-                        }),
-                        Err(error) => send(Message::Error(format!(
-                            "Falha ao iniciar OCR em lote: {error}"
-                        ))),
-                    }
-                    send(Message::Finished);
-                }
-                Task::ValidateReview(pages, settings, revision) => {
-                    let result = validate_review(pages, &settings, &cancel, |i, n, text| {
-                        send(Message::Progress(i, n, text))
-                    });
+                Task::ValidateReview(pages, settings, revision, cached) => {
+                    let result =
+                        validate_review(pages, &settings, &cancel, cached, |i, n, text| {
+                            send(Message::Progress(i, n, text))
+                        });
                     send(Message::ReviewValidated(
                         revision,
                         result.map_err(|e| format!("{e:#}")),
@@ -657,6 +653,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
 struct Scheduler {
     generation: u64,
     jobs: VecDeque<Task>,
+    background: VecDeque<PreparationJob>,
     visible: VecDeque<Page>,
     prefetch: VecDeque<Page>,
 }
@@ -679,6 +676,17 @@ impl Scheduler {
     }
     fn enqueue(&mut self, task: Task) {
         match task {
+            Task::PreparePage(job) => {
+                self.background.retain(|old| old.page.id != job.page.id);
+                self.background.push_back(*job);
+            }
+            Task::PrioritizePreparation(id) => {
+                if let Some(index) = self.background.iter().position(|job| job.page.id == id) {
+                    let mut job = self.background.remove(index).unwrap();
+                    job.focused = true;
+                    self.background.push_front(job);
+                }
+            }
             Task::Thumbnails(visible, prefetch) => {
                 self.visible = visible.into();
                 self.prefetch = prefetch.into();
@@ -695,12 +703,23 @@ impl Scheduler {
         }
     }
     fn empty(&self) -> bool {
-        self.jobs.is_empty() && self.visible.is_empty() && self.prefetch.is_empty()
+        self.jobs.is_empty()
+            && self.background.is_empty()
+            && self.visible.is_empty()
+            && self.prefetch.is_empty()
     }
     fn next(&mut self) -> Option<Work> {
         self.jobs
             .pop_front()
             .map(|task| Work::Task(Box::new(task)))
+            .or_else(|| {
+                while let Some(job) = self.background.pop_front() {
+                    if !job.cancel.load(Ordering::Relaxed) {
+                        return Some(Work::Task(Box::new(Task::PreparePage(Box::new(job)))));
+                    }
+                }
+                None
+            })
             .or_else(|| {
                 self.visible
                     .pop_front()
@@ -718,11 +737,42 @@ impl Scheduler {
 mod tests {
     use super::*;
     #[test]
+    fn preparation_queue_deduplicates_prioritizes_focus_and_yields_to_user_commands() {
+        let mut scheduler = Scheduler::default();
+        let make = |id, ticket| PreparationJob {
+            ticket,
+            input: vec![id as u8],
+            page: Box::new(page(id)),
+            settings: heuristic_settings(),
+            focused: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        scheduler.enqueue(Task::PreparePage(Box::new(make(1, 1))));
+        scheduler.enqueue(Task::PreparePage(Box::new(make(2, 2))));
+        scheduler.enqueue(Task::PreparePage(Box::new(make(1, 3))));
+        assert_eq!(scheduler.background.len(), 2);
+        scheduler.enqueue(Task::PrioritizePreparation(2));
+        scheduler.enqueue(Task::Preview(
+            Box::new(page(0)),
+            heuristic_settings(),
+            8,
+            true,
+        ));
+        assert!(matches!(scheduler.next(),Some(Work::Task(t)) if matches!(*t,Task::Preview(..))));
+        assert!(
+            matches!(scheduler.next(),Some(Work::Task(t)) if matches!(&*t,Task::PreparePage(job) if job.page.id==2&&job.focused))
+        );
+        let token = scheduler.background[0].cancel.clone();
+        token.store(true, Ordering::Relaxed);
+        assert!(scheduler.next().is_none());
+        assert!(scheduler.empty());
+    }
+    #[test]
     fn a_new_project_replaces_queued_work_and_rejects_old_generations() {
         let mut scheduler = Scheduler::default();
-        scheduler.enqueue_project(1, Task::Analyze(vec![page(0)]));
+        scheduler.enqueue_project(1, Task::AutoCrop(vec![page(0)]));
         scheduler.enqueue_project(2, Task::ReleaseDocuments);
-        scheduler.enqueue_project(1, Task::Analyze(vec![page(1)]));
+        scheduler.enqueue_project(1, Task::AutoCrop(vec![page(1)]));
         assert_eq!(scheduler.generation, 2);
         assert_eq!(scheduler.jobs.len(), 1);
         assert!(
@@ -733,7 +783,7 @@ mod tests {
     #[test]
     fn latest_preview_replaces_queued_previews_without_discarding_other_work() {
         let mut scheduler = Scheduler::default();
-        scheduler.enqueue(Task::Analyze(vec![page(1)]));
+        scheduler.enqueue(Task::AutoCrop(vec![page(1)]));
         scheduler.enqueue(Task::Preview(
             Box::new(page(0)),
             heuristic_settings(),
@@ -748,7 +798,7 @@ mod tests {
         ));
         assert_eq!(scheduler.jobs.len(), 2);
         assert!(
-            matches!(scheduler.next(), Some(Work::Task(task)) if matches!(*task, Task::Analyze(_)))
+            matches!(scheduler.next(), Some(Work::Task(task)) if matches!(*task, Task::AutoCrop(_)))
         );
         assert!(
             matches!(scheduler.next(), Some(Work::Task(task)) if matches!(&*task, Task::Preview(page, _, 2, false) if page.id == 2))
@@ -818,10 +868,16 @@ mod tests {
 
     #[test]
     fn filter_changes_reuse_pending_ocr_but_crop_changes_do_not() {
-        let input = page(0);
+        let path =
+            std::env::temp_dir().join(format!("worker-analysis-reuse-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(32, 32, image::Rgb([192; 3]))
+            .save(&path)
+            .unwrap();
+        let input = Page::new(0, "reuse".into(), Source::Image(path.clone()));
         let mut recognized = input.clone();
-        recognized.analyzed = true;
-        let mut analysis = Some((analysis_key(&input).unwrap(), recognized));
+        recognized.apply_ocr_result(Vec::new(), 0., recognized.source.version().unwrap());
+        let old_key = analysis_key(&input).unwrap();
+        let mut analysis = Some((old_key.clone(), recognized));
         let result = render_cached_preview(
             &input,
             DynamicImage::new_rgb8(32, 32),
@@ -832,18 +888,14 @@ mod tests {
         .unwrap();
         assert!(result.analyzed_page.unwrap().analyzed);
         let mut crop_changed = input;
-        crop_changed.crop.w = 0.5;
-        assert!(
-            render_cached_preview(
-                &crop_changed,
-                DynamicImage::new_rgb8(32, 32),
-                &heuristic_settings(),
-                false,
-                &mut analysis
-            )
-            .is_err(),
-            "Changed crop must require fresh OCR, not reuse stale boxes"
-        );
+        crop_changed.set_crop(BoxN {
+            x: 0.,
+            y: 0.,
+            w: 0.5,
+            h: 1.,
+        });
+        assert_ne!(analysis_key(&crop_changed).unwrap(), old_key);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn normalized_screen_keeps_the_process_title_above_the_canvas() {
@@ -874,6 +926,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
             text: "OVERVIEW: GAS DEHYDRATION".into(),
             kind: Kind::Label,
             rect: BoxN {
@@ -986,6 +1039,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(1.0),
             independently_confirmed: true,
+            review_choice: None,
             text: "12.5".into(),
             rect: BoxN {
                 x: 0.4,

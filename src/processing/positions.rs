@@ -92,6 +92,7 @@ mod tests {
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
+            review_choice: None,
         });
         let audit = validation::Audit::capture(&image, &page, &Settings::default(), 0);
         clean_canvas_position(
@@ -137,6 +138,7 @@ mod tests {
             number_bbox: None,
             confidence: None,
             independently_confirmed: false,
+            review_choice: None,
         });
         let kept =
             validation::Audit::capture(&original, &page, &Settings::default(), 0).finish(&original);
