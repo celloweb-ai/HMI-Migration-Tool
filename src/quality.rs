@@ -117,6 +117,13 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         !settings.remove_values || selected == 0 || changed > 0,
         "O controle de remoção não alterou nenhum pixel"
     );
+    if let Some(qa) = preview.qa_gate.as_ref() {
+        ensure!(
+            qa.passed,
+            "QA da conversão reprovado: {}",
+            qa.reasons.join("; ")
+        );
+    }
     Ok(())
 }
 

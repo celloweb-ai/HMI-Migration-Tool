@@ -1,0 +1,179 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) struct Seed {
+    pub minx: usize,
+    pub miny: usize,
+    pub maxx: usize,
+    pub maxy: usize,
+    pub count: usize,
+}
+
+/// Find a gauge by its capped parallel walls when its interior has exactly the
+/// vessel's fill color. Such a gauge has no separate bright component to flood.
+pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let tone = crate::cv::Tone::new(img);
+    let scale = crate::cv::Scale::for_page(w, h, page);
+    let dark = |x: usize, y: usize| {
+        let p = img.get_pixel(x as u32, y as u32).0;
+        tone.luma(p) <= 145 && sat(p) <= 20
+    };
+    let mut seeds: Vec<Seed> = Vec::new();
+    for tag in page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Tag && r.confidence.unwrap_or(1.) >= 0.75)
+    {
+        let prefix = tag
+            .text
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if [
+            "PV", "LV", "TV", "FV", "XV", "SDV", "BDV", "PIC", "TIC", "FIC", "LIC", "PI", "TI",
+            "FI", "LI",
+        ]
+        .contains(&prefix.as_str())
+        {
+            continue;
+        }
+        let Some(r) = tag.rect.clipped_local(page.crop) else {
+            continue;
+        };
+        let x0 = (r.x * w as f32 - (w as f32 * 0.13).max(r.h * h as f32 * 10.)).max(0.) as usize;
+        let x1 = (((r.x + r.w + 0.05).min(1.) * w as f32) as usize).min(w);
+        let cy = (r.y + r.h * 0.5) * h as f32;
+        let reach = (r.h * h as f32 * 14.).max(h as f32 * 0.09);
+        let y0 = (cy - reach).max(0.) as usize;
+        let y1 = ((cy + reach).min(h as f32) as usize).min(h);
+        let mut walls = Vec::new();
+        for x in x0..x1 {
+            let mut y = y0;
+            while y < y1 {
+                if !dark(x, y) {
+                    y += 1;
+                    continue;
+                }
+                let start = y;
+                let mut last = y;
+                while y < y1 && y - last <= scale.pixels(1.) {
+                    if dark(x, y) {
+                        last = y;
+                    }
+                    y += 1;
+                }
+                if last - start >= scale.pixels(55.) {
+                    walls.push((x, start, last));
+                }
+            }
+        }
+        for (i, &(lx, ly0, ly1)) in walls.iter().enumerate() {
+            for &(rx, ry0, ry1) in &walls[i + 1..] {
+                if rx - lx > scale.pixels(26.) {
+                    break;
+                }
+                if rx - lx < scale.pixels(5.) {
+                    continue;
+                }
+                let top = ly0.max(ry0);
+                let bottom = ly1.min(ry1);
+                if bottom <= top
+                    || bottom - top < (rx - lx) * 4
+                    || (bottom - top) * 100 < (ly1 - ly0).max(ry1 - ry0) * 75
+                {
+                    continue;
+                }
+                let cap = |center: usize| {
+                    (center.saturating_sub(scale.pixels(2.)).max(y0)
+                        ..=(center + scale.pixels(2.)).min(y1 - 1))
+                        .find(|&y| {
+                            (lx..=rx).filter(|&x| dark(x, y)).count() * 100 >= (rx - lx + 1) * 75
+                        })
+                };
+                let (Some(top), Some(bottom)) = (cap(top), cap(bottom)) else {
+                    continue;
+                };
+                if bottom <= top + scale.pixels(4.) {
+                    continue;
+                }
+                let seed = Seed {
+                    minx: lx + 1,
+                    miny: top + scale.pixels(2.),
+                    maxx: rx - 1,
+                    maxy: bottom - scale.pixels(2.),
+                    count: (rx - lx - 1) * (bottom - top - 1),
+                };
+                if seed.maxx <= seed.minx || seed.maxy <= seed.miny {
+                    continue;
+                }
+                if seeds.iter().any(|s| {
+                    s.minx <= seed.maxx
+                        && s.maxx >= seed.minx
+                        && s.miny <= seed.maxy
+                        && s.maxy >= seed.miny
+                }) {
+                    continue;
+                }
+                seeds.push(seed);
+            }
+        }
+    }
+    seeds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Region, Source};
+    #[test]
+    fn equal_gauge_and_vessel_fills_still_allow_removing_the_pointer() {
+        let mut img = RgbImage::from_pixel(360, 260, Rgb([192; 3]));
+        for y in 30..230 {
+            for x in 40..150 {
+                img.put_pixel(x, y, Rgb([210; 3]));
+            }
+        }
+        for y in 55..215 {
+            for x in [90, 103] {
+                img.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for y in [55, 214] {
+            for x in 90..=103 {
+                img.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        // Tall, narrow pointer (the real raster ratio is about 0.77).
+        for dy in 0i32..15 {
+            let half = (7 - (dy - 7).abs()) * 5 / 7;
+            for x in 80..=80 + half * 2 {
+                img.put_pixel(x as u32, (160 + dy) as u32, Rgb([20; 3]));
+            }
+        }
+        let mut page = Page::new(0, "gauge".into(), Source::Image("neutral.png".into()));
+        page.regions.push(Region {
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+            text: "VES-1001".into(),
+            kind: Kind::Tag,
+            rect: BoxN {
+                x: 155. / 360.,
+                y: 120. / 260.,
+                w: 65. / 360.,
+                h: 14. / 260.,
+            },
+        });
+        assert!(!wall_seeds(&img, &page).is_empty());
+        clean_vessel_level_gauges(&mut img, &page);
+        assert_eq!(img.get_pixel(84, 165).0, [210; 3]);
+        assert_eq!(img.get_pixel(90, 120).0, [20; 3]);
+        assert_eq!(img.get_pixel(103, 120).0, [20; 3]);
+        assert_eq!(img.get_pixel(96, 55).0, [20; 3]);
+    }
+}

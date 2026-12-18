@@ -1,5 +1,5 @@
 {
-  "version": 10,
+  "version": 11,
   "pages": [
     {
       "id": 0,
@@ -16,7 +16,7 @@
       },
       "regions": [],
       "analyzed": false,
-      "pipeline_version": 10,
+      "pipeline_version": 11,
       "angle": 0.0,
       "warnings": []
     }
@@ -24,7 +24,7 @@
   "settings": {
     "resolution": "PiVision3072x1806",
     "output_format": "Png",
-    "safety_seals": "Preserve",
+    "safety_seals": "Neutralize",
     "preserve_static_labels": true,
     "sharpness": false,
     "detail": 0,

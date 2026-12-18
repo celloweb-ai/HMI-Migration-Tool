@@ -1,0 +1,311 @@
+//! Reference-based cleanup checks run before palette changes and resizing.
+use super::*;
+use std::collections::HashSet;
+
+const MAX_POINTS: usize = 200_000;
+#[derive(Default)]
+pub(super) struct Audit {
+    edges: Vec<(u32, u32, [u8; 3])>,
+    readouts: Vec<(bool, Vec<(u32, u32)>)>,
+    pending: usize,
+    labels: usize,
+    limited: bool,
+}
+#[derive(Default)]
+pub(super) struct Report {
+    pub checked_edges: usize,
+    pub damaged_edges: usize,
+    pub remaining_values: usize,
+    pub remaining_status: usize,
+    pub pending: usize,
+    pub labels: usize,
+    pub limited: bool,
+}
+
+impl Audit {
+    pub fn capture(img: &RgbImage, page: &Page, s: &Settings, title_height: u32) -> Self {
+        let (w, h) = img.dimensions();
+        let tone = crate::cv::Tone::new(img);
+        let mut audit = Self::default();
+        let mut seen = HashSet::new();
+        let mut points = 0;
+        for (index, r) in page.regions.iter().enumerate() {
+            let Some(local) = r.rect.clipped_local(page.crop) else {
+                continue;
+            };
+            if local.y * h as f32 <= title_height as f32 || (r.manual && !r.remove) {
+                continue;
+            }
+            if s.remove_values
+                && !r.manual
+                && r.kind == Kind::Label
+                && crate::numeric::parse_numeric_reading(&r.text).is_some()
+            {
+                audit.labels += 1;
+            }
+            let near_unit = || {
+                page.regions.iter().any(|unit| {
+                    let other = unit.rect.local(page.crop);
+                    unit.kind == Kind::Unit
+                        && (other.y + other.h * 0.5 - local.y - local.h * 0.5).abs()
+                            <= local.h.max(other.h) * 0.8
+                        && other.x >= local.x
+                        && other.x - local.x - local.w <= local.h * 1.2
+                })
+            };
+            if s.remove_values
+                && !r.manual
+                && r.kind == Kind::Value
+                && !r.authorized_for_removal()
+                && (near_unit()
+                    || crate::numeric::parse_numeric_reading(&r.text)
+                        .is_some_and(|p| p.has_unit_suffix))
+            {
+                audit.pending += 1;
+            }
+            let numeric = r.kind == Kind::Value && r.authorized_for_removal() && s.remove_values;
+            let status = r.kind == Kind::Status && region_is_removable(r, page, s);
+            if !numeric && !status {
+                continue;
+            }
+            let target = if numeric {
+                r.effective_numeric_rect()
+            } else {
+                r.rect
+            };
+            let Some(target) = target.clipped_local(page.crop) else {
+                continue;
+            };
+            let (x0, y0, x1, y1) = target.to_pixel_rect(w, h);
+            if status
+                && crate::numeric::parse_numeric_reading(&r.text)
+                    .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
+            {
+                let mut ink =
+                    crate::cv::readout::Readout::new(img, target, tone.canvas(), None).points();
+                let detected = ink.len();
+                let kept: Vec<_> = page
+                    .regions
+                    .iter()
+                    .filter(|other| other.kind == Kind::Protect || (other.manual && !other.remove))
+                    .filter_map(|r| r.rect.clipped_local(page.crop))
+                    .collect();
+                ink.retain(|&(x, y)| {
+                    !kept.iter().any(|r| {
+                        r.contains((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32)
+                    })
+                });
+                if detected == 0 {
+                    audit.pending += 1;
+                } else if !ink.is_empty() {
+                    audit.readouts.push((true, ink));
+                }
+                continue;
+            }
+            let glyph = (y1 - y0).max(4);
+            let search = (glyph * 6).min(w);
+            let left = x0.saturating_sub(search);
+            let right = (x1 + search).min(w);
+            let top = y0.saturating_sub(glyph / 2);
+            let bottom = (y1 + glyph / 2).min(h);
+            let gap = (glyph / 5).max(2);
+            // Long, thin neutral runs beside a readout are static frames/pipes.
+            // Filled mode squares and individual letter strokes cannot qualify.
+            for y in top..bottom {
+                let mut x = left;
+                while x < right {
+                    let dark = |xx: u32| {
+                        let p = img.get_pixel(xx, y).0;
+                        tone.luma(p) <= 175 && px_sat(p) <= 18
+                    };
+                    if !dark(x) {
+                        x += 1;
+                        continue;
+                    }
+                    let start = x;
+                    while x < right && dark(x) {
+                        x += 1;
+                    }
+                    if x - start < glyph * 6 {
+                        continue;
+                    }
+                    let upper = y.saturating_sub(gap);
+                    let lower = (y + gap).min(h - 1);
+                    let quiet = (start..x)
+                        .filter(|&xx| {
+                            tone.luma(img.get_pixel(xx, upper).0) >= 180
+                                && tone.luma(img.get_pixel(xx, lower).0) >= 180
+                        })
+                        .count();
+                    if quiet * 100 < ((x - start) as usize) * 75 {
+                        continue;
+                    }
+                    for xx in start..x {
+                        if seen.len() >= MAX_POINTS {
+                            audit.limited = true;
+                            break;
+                        }
+                        if seen.insert((xx, y)) {
+                            audit.edges.push((xx, y, img.get_pixel(xx, y).0));
+                        }
+                    }
+                }
+            }
+            let protect: Vec<_> = page
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(i, other)| {
+                    *i != index
+                        && (matches!(
+                            other.kind,
+                            Kind::Tag | Kind::Label | Kind::Unit | Kind::Protect
+                        ) || crate::safety::is_safety(other)
+                            || (other.manual && !other.remove))
+                })
+                .filter_map(|(_, other)| other.rect.clipped_local(page.crop))
+                .collect();
+            let step = (((x1 - x0) as usize * (y1 - y0) as usize) / 4096).max(1);
+            let mut ink = Vec::new();
+            for (offset, (x, y)) in (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .enumerate()
+            {
+                if offset % step != 0 {
+                    continue;
+                }
+                if points >= MAX_POINTS {
+                    audit.limited = true;
+                    break;
+                }
+                let p = img.get_pixel(x, y).0;
+                if tone.luma(p) <= 145
+                    && px_sat(p) <= 32
+                    && !seen.contains(&(x, y))
+                    && !px_protected(
+                        x as usize,
+                        y as usize,
+                        w as usize,
+                        h as usize,
+                        &protect,
+                        &[],
+                    )
+                {
+                    ink.push((x, y));
+                    points += 1;
+                }
+            }
+            if !ink.is_empty() {
+                audit.readouts.push((status, ink));
+            }
+        }
+        audit
+    }
+
+    pub fn finish(self, img: &RgbImage) -> Report {
+        let tone = crate::cv::Tone::new(img);
+        let mut result = Report {
+            checked_edges: self.edges.len(),
+            pending: self.pending,
+            labels: self.labels,
+            limited: self.limited,
+            ..Report::default()
+        };
+        result.damaged_edges = self
+            .edges
+            .iter()
+            .filter(|&&(x, y, before)| {
+                let after = img.get_pixel(x, y).0;
+                before.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 16)
+            })
+            .count();
+        for (status, ink) in self.readouts {
+            let remaining = ink
+                .iter()
+                .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155)
+                .count();
+            if remaining >= 3 && remaining * 100 >= ink.len() * 12 {
+                if status {
+                    result.remaining_status += 1;
+                } else {
+                    result.remaining_values += 1;
+                }
+            }
+        }
+        result
+    }
+}
+
+pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &Report) {
+    report.static_edge_pixels_checked = cleanup.checked_edges;
+    report.damaged_static_edge_pixels = cleanup.damaged_edges;
+    report.remaining_numeric_regions = cleanup.remaining_values;
+    report.remaining_dynamic_regions = cleanup.remaining_status;
+    report.unreviewed_numeric_regions = cleanup.pending;
+    report.numeric_labels_for_review = cleanup.labels;
+    report.cleanup_audit_limited = cleanup.limited;
+    for (count, label) in [
+        (
+            cleanup.damaged_edges,
+            "pixels de contorno estático alterados",
+        ),
+        (
+            cleanup.remaining_values,
+            "leituras numéricas com tinta residual",
+        ),
+        (cleanup.remaining_status, "status com tinta residual"),
+        (cleanup.pending, "leituras numéricas sem confirmação"),
+        (cleanup.labels, "rótulos numéricos exigem revisão"),
+    ] {
+        if count > 0 {
+            report.reasons.push(format!("{label}: {count}"));
+        }
+    }
+    if cleanup.limited {
+        report
+            .reasons
+            .push("auditoria de limpeza atingiu o limite de amostragem".into());
+    }
+    report.passed = report.reasons.is_empty();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Region, Source};
+    #[test]
+    fn cleanup_audit_reports_remaining_ink_and_erased_static_frames() {
+        let mut img = RgbImage::from_pixel(300, 120, Rgb([192; 3]));
+        for x in 20..280 {
+            img.put_pixel(x, 30, Rgb([153; 3]));
+        }
+        for y in 38..50 {
+            for x in 80..89 {
+                img.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        let mut page = Page::new(0, "audit".into(), Source::Image("neutral.png".into()));
+        page.regions.push(Region {
+            manual: false,
+            remove: true,
+            numeric_only: true,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+            text: "8".into(),
+            kind: Kind::Value,
+            rect: BoxN {
+                x: 80. / 300.,
+                y: 36. / 120.,
+                w: 12. / 300.,
+                h: 16. / 120.,
+            },
+        });
+        let audit = Audit::capture(&img, &page, &Settings::default(), 0);
+        img.put_pixel(85, 30, Rgb([221; 3]));
+        let result = audit.finish(&img);
+        assert!(result.checked_edges > 0);
+        assert_eq!(result.damaged_edges, 1);
+        assert_eq!(result.remaining_values, 1);
+    }
+}

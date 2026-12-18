@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SealPolicy {
-    #[default]
     Preserve,
+    #[default]
     Neutralize,
 }
 
@@ -56,7 +56,109 @@ pub struct Snapshot {
     y: u32,
     pixels: RgbImage,
     canvas: [u8; 3],
+    core: (u32, u32, u32, u32),
     mask: Vec<bool>,
+}
+
+fn should_neutralize(region: &Region, settings: &Settings) -> bool {
+    (region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock))
+        && confirmed(region)
+        && settings.remove_dynamic_status
+        && settings.safety_seals == SealPolicy::Neutralize
+        && !(region.manual && !region.remove)
+}
+
+/// Render a white-on-color active badge as dark ink on its neutral surrounding
+/// surface. Grayscale alone would retain the dark, filled appearance of a trip.
+struct InactiveBadge {
+    surface: [u8; 3],
+    fill: Option<[u8; 3]>,
+}
+
+impl InactiveBadge {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        let (x0, y0, x1, y1) = snapshot.core;
+        let dark = crate::processing::luma(snapshot.canvas) < 96;
+        let mut colors = Vec::new();
+        let mut surroundings = Vec::new();
+        for (x, y, p) in snapshot.pixels.enumerate_pixels() {
+            let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
+            if inside && crate::processing::px_sat(p.0) > 24 {
+                colors.push(p.0);
+            } else if !inside
+                && crate::processing::px_sat(p.0) <= 18
+                && if dark {
+                    crate::processing::luma(p.0)
+                        <= crate::processing::luma(snapshot.canvas).saturating_add(80)
+                } else {
+                    crate::processing::luma(p.0) >= 140
+                }
+            {
+                surroundings.push(p.0);
+            }
+        }
+        let median = |samples: &mut Vec<[u8; 3]>, fallback| {
+            if samples.is_empty() {
+                return fallback;
+            }
+            std::array::from_fn(|c| {
+                samples.sort_unstable_by_key(|p| p[c]);
+                samples[samples.len() / 2][c]
+            })
+        };
+        let surface = median(&mut surroundings, snapshot.canvas);
+        let light_glyphs = snapshot.pixels.enumerate_pixels().any(|(x, y, p)| {
+            x >= x0
+                && x < x1
+                && y >= y0
+                && y < y1
+                && crate::processing::px_sat(p.0) <= 24
+                && crate::processing::luma(p.0)
+                    > crate::processing::luma(surface).saturating_add(15).max(180)
+        });
+        let filled = light_glyphs && colors.len() * 4 >= ((x1 - x0) * (y1 - y0)) as usize;
+        Self {
+            surface,
+            fill: filled.then(|| median(&mut colors, snapshot.canvas)),
+        }
+    }
+
+    fn pixel(&self, p: [u8; 3], inside: bool) -> [u8; 3] {
+        let colored = crate::processing::px_sat(p) > 24;
+        if let Some(fill) = self.fill {
+            if colored || (inside && crate::processing::luma(p) >= 180) {
+                // The two low channels distinguish white glyph coverage from the
+                // colored fill, including the antialiased edge of each letter.
+                let mut channels = [0, 1, 2];
+                channels.sort_unstable_by_key(|&c| fill[c]);
+                let alpha = channels[..2]
+                    .iter()
+                    .map(|&c| {
+                        (f32::from(p[c]) - f32::from(fill[c]))
+                            / f32::from(255u8.saturating_sub(fill[c]).max(1))
+                    })
+                    .sum::<f32>()
+                    .mul_add(0.5, 0.)
+                    .clamp(0., 1.);
+                let ink = if crate::processing::luma(self.surface) < 96 {
+                    235.
+                } else {
+                    32.
+                };
+                return self
+                    .surface
+                    .map(|v| (f32::from(v) + (ink - f32::from(v)) * alpha).round() as u8);
+            }
+        } else if colored {
+            // Colored letters without a filled badge remain letters.
+            return [if crate::processing::luma(self.surface) < 96 {
+                235
+            } else {
+                crate::processing::luma(p).min(80)
+            }; 3];
+        }
+        p
+    }
 }
 
 // Keep only components belonging to the identifier or its enclosing frame.
@@ -122,7 +224,8 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                 (y1 + pad).min(h) - y,
             )
             .to_image();
-            let mut mask = identifier_mask(&pixels, (x0 - x, y0 - y, x1 - x, y1 - y), canvas);
+            let core = (x0 - x, y0 - y, x1 - x, y1 - y);
+            let mut mask = identifier_mask(&pixels, core, canvas);
             for other in page.regions.iter().filter(|other| !std::ptr::eq(*other, r)) {
                 let Some(other) = other.rect.clipped_local(page.crop) else {
                     continue;
@@ -142,6 +245,7 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                 y,
                 pixels,
                 canvas,
+                core,
                 mask,
             })
         })
@@ -160,12 +264,8 @@ pub fn restore(
         if !safety {
             continue;
         }
-        let interlock =
-            region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock);
-        let neutralize = interlock
-            && confirmed(region)
-            && settings.remove_dynamic_status
-            && settings.safety_seals == SealPolicy::Neutralize;
+        let neutralize = should_neutralize(region, settings);
+        let badge = neutralize.then(|| InactiveBadge::from_snapshot(snapshot));
         if removable(region, settings) {
             continue;
         }
@@ -181,11 +281,11 @@ pub fn restore(
             {
                 continue;
             }
-            if neutralize && crate::processing::px_sat(p) > 24 {
-                // Preserve the luminance contrast of both the identifier and its frame.
-                let gray = crate::processing::luma(p);
-                p = [gray; 3];
-                changed = true;
+            if let Some(badge) = &badge {
+                let (x0, y0, x1, y1) = snapshot.core;
+                let inactive = badge.pixel(p, x >= x0 && x < x1 && y >= y0 && y < y1);
+                changed |= inactive != p;
+                p = inactive;
             }
             image.put_pixel(snapshot.x + x, snapshot.y + y, Rgb(p));
         }
@@ -211,12 +311,7 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
         .into_iter()
         .filter(|s| is_safety(&s.region))
         .map(|snapshot| {
-            let region = snapshot.region;
-            let neutralized = settings.remove_dynamic_status
-                && (region.kind == Kind::Interlock
-                    || semantic_kind(&region.text) == Some(Kind::Interlock))
-                && settings.safety_seals == SealPolicy::Neutralize
-                && confirmed(&region)
+            let neutralized = should_neutralize(&snapshot.region, settings)
                 && snapshot
                     .pixels
                     .pixels()
@@ -230,6 +325,7 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
                                 .zip(snapshot.canvas)
                                 .all(|(a, b)| a.abs_diff(b) <= 4)
                     });
+            let region = snapshot.region;
             let action = if neutralized {
                 "color_neutralized"
             } else if removable(&region, settings) {
@@ -254,7 +350,7 @@ mod tests {
     use crate::model::Source;
 
     #[test]
-    fn default_policy_restores_seals_and_explicit_policy_only_neutralizes_color() {
+    fn explicit_preservation_restores_color_and_default_clears_the_active_fill() {
         let original = RgbImage::from_fn(100, 80, |x, y| {
             if x == 35 && (20..35).contains(&y) {
                 Rgb([250; 3])
@@ -282,6 +378,8 @@ mod tests {
             independently_confirmed: false,
         });
         let mut settings = Settings::default();
+        assert_eq!(settings.safety_seals, SealPolicy::Neutralize);
+        settings.safety_seals = SealPolicy::Preserve;
         let snapshots = capture(&original, &page);
         let mut cleaned = RgbImage::from_pixel(100, 80, Rgb([30; 3]));
         let records = restore(&mut cleaned, &snapshots, &settings);
@@ -294,14 +392,96 @@ mod tests {
         );
         settings.safety_seals = SealPolicy::Neutralize;
         let records = restore(&mut cleaned, &snapshots, &settings);
-        assert_eq!(crate::processing::px_sat(cleaned.get_pixel(25, 25).0), 0);
-        assert_eq!(cleaned.get_pixel(35, 25).0, [250; 3]);
+        assert_eq!(cleaned.get_pixel(25, 25).0, [192; 3]);
+        assert!(crate::processing::luma(cleaned.get_pixel(35, 25).0) < 45);
         assert_eq!(records[0].text, "PSD");
         assert_eq!(records[0].action, "color_neutralized");
         assert_eq!(
             describe(&original, &page, &settings)[0].action,
             records[0].action
         );
+        // A deliberate manual keep and disabling dynamic cleanup both retain
+        // the source appearance; neutralization never erases the identifier.
+        settings.remove_dynamic_status = false;
+        restore(&mut cleaned, &snapshots, &settings);
+        assert_eq!(cleaned.get_pixel(25, 25), original.get_pixel(25, 25));
+        settings.remove_dynamic_status = true;
+        page.regions[0].manual = true;
+        page.regions[0].remove = false;
+        let kept = capture(&original, &page);
+        let records = restore(&mut cleaned, &kept, &settings);
+        assert_eq!(cleaned.get_pixel(25, 25), original.get_pixel(25, 25));
+        assert_eq!(records[0].action, "preserved");
+    }
+
+    #[test]
+    fn inactive_psd_matches_esd_and_keeps_frame_valve_and_antialiased_letters() {
+        for (background, ink, aa) in [(192u8, 32u8, 112u8), (30, 235, 133)] {
+            let mut original = RgbImage::from_pixel(200, 100, Rgb([background; 3]));
+            for offset in [0, 100] {
+                for y in 20..36 {
+                    for x in 20..50 {
+                        let p = if x == 20 || x == 49 || y == 20 || y == 35 {
+                            [65; 3]
+                        } else if x == 30 {
+                            if offset == 0 {
+                                [255; 3]
+                            } else {
+                                [ink; 3]
+                            }
+                        } else if x == 31 {
+                            if offset == 0 {
+                                [232, 145, 145]
+                            } else {
+                                [aa; 3]
+                            }
+                        } else if offset == 0 {
+                            [210, 35, 35]
+                        } else {
+                            [background; 3]
+                        };
+                        original.put_pixel(x + offset, y, Rgb(p));
+                    }
+                }
+                for y in 40..60 {
+                    original.put_pixel(35 + offset, y, Rgb([65; 3]));
+                }
+            }
+            let mut page = Page::new(0, "seals".into(), Source::Image("unused.png".into()));
+            for (text, x) in [("PSD", 0.10), ("ESD", 0.60)] {
+                page.regions.push(Region {
+                    text: text.into(),
+                    kind: Kind::Interlock,
+                    rect: BoxN {
+                        x,
+                        y: 0.20,
+                        w: 0.15,
+                        h: 0.16,
+                    },
+                    manual: false,
+                    remove: false,
+                    numeric_only: false,
+                    number_bbox: None,
+                    confidence: Some(0.99),
+                    independently_confirmed: false,
+                });
+            }
+            let snapshots = capture(&original, &page);
+            let mut cleaned = original.clone();
+            restore(&mut cleaned, &snapshots, &Settings::default());
+            for y in 20..36 {
+                for x in 20..50 {
+                    let a = cleaned.get_pixel(x, y).0;
+                    let b = cleaned.get_pixel(x + 100, y).0;
+                    assert!(
+                        a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1),
+                        "({x}, {y}): {a:?} != {b:?}"
+                    );
+                }
+            }
+            assert_eq!(cleaned.get_pixel(35, 45), original.get_pixel(35, 45));
+            assert_eq!(cleaned.get_pixel(135, 45), original.get_pixel(135, 45));
+        }
     }
 
     #[test]

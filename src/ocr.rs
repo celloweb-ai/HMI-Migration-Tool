@@ -22,6 +22,8 @@ mod fusion;
 mod paddle;
 use fusion::fuse_detections_with_verifier;
 mod recognition_cache;
+mod recovery;
+mod safety_badges;
 mod timing;
 pub(crate) use timing::last_report as last_timing_report;
 pub(crate) fn clear_memory_cache() {
@@ -337,6 +339,7 @@ fn prepare_clean_ocr_patch(
 
 fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, usize, usize)> {
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let scale = crate::cv::Scale::for_viewport(w, h);
     if w < 120 || h < 80 {
         return Vec::new();
     }
@@ -413,8 +416,8 @@ fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, usize, usiz
             if by0 >= (h * 7 / 100)
                 && bx0 >= (w * 2 / 100)
                 && bx1 <= (w * 98 / 100)
-                && (75..=420).contains(&bw)
-                && (18..=105).contains(&bh)
+                && (scale.pixels(75.)..=scale.pixels(420.)).contains(&bw)
+                && (scale.pixels(14.)..=scale.pixels(105.)).contains(&bh)
                 && fill >= 0.45
                 && bw * 10 >= bh * 14
             {
@@ -609,10 +612,24 @@ fn split_number_and_unit_geometry(
     // valley from the rendered image so CTC grids never trim adjacent unit glyphs (`0.0 MMSCFD`).
     let right_chars = text_non_ws.saturating_sub(num_non_ws);
     if det.engine != Engine::PdfNative {
-        if let Some(split) =
+        if let Some((number, mut unit)) =
             split_number_unit_with_upscale_fallback(rgb, det.rect, num_non_ws, right_chars)
         {
-            return Some(split);
+            if unit_end < text_non_ws {
+                // A trailing mode letter belongs to a separate badge, not to
+                // the unit's protection mask. Require its actual ink boundary.
+                let (_, badge) = split_number_unit_with_upscale_fallback(
+                    rgb,
+                    unit,
+                    unit_non_ws,
+                    text_non_ws - unit_end,
+                )?;
+                unit.w = badge.x - unit.x;
+                if !unit.valid() {
+                    return None;
+                }
+            }
+            return Some((number, unit));
         }
     }
 
@@ -635,6 +652,33 @@ struct Candidate {
     parent_rect: Option<BoxN>,
 }
 
+fn trailing_mode_badge(
+    det: &Detection,
+    rgb: &RgbImage,
+    parsed: &ParsedNumeric,
+) -> Option<Detection> {
+    let text = numeric::normalize_minus(det.text.trim());
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let (_, end) = find_non_ws_char_range(&text, parsed.unit_suffix.as_deref()?, 0)?;
+    let suffix: String = compact.chars().skip(end).collect();
+    if suffix.is_empty() || !numeric::is_scada_mode_badge(&suffix) {
+        return None;
+    }
+    let count = compact.chars().count();
+    let rect = if det.char_boxes.len() == count {
+        union_boxes(&det.char_boxes[end..])?
+    } else {
+        split_number_unit_with_upscale_fallback(rgb, det.rect, end, count - end)?.1
+    };
+    Some(Detection {
+        text: suffix,
+        rect,
+        char_boxes: vec![],
+        confidence: det.confidence,
+        engine: det.engine,
+    })
+}
+
 fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
     let trimmed = det.text.trim();
     if trimmed.is_empty() {
@@ -650,7 +694,8 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
             ) {
                 let standalone_parsed = numeric::parse_numeric_reading(&parsed.numeric_text);
                 let tight_parent = union_boxes(&[num_box, unit_box]).or(Some(det.rect));
-                return vec![
+                let badge = trailing_mode_badge(det, rgb, &parsed);
+                let mut parts = vec![
                     Candidate {
                         region: Region {
                             manual: false,
@@ -686,6 +731,10 @@ fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
                         parent_rect: tight_parent,
                     },
                 ];
+                if let Some(badge) = badge {
+                    parts.extend(expand_detection(&badge, rgb));
+                }
+                return parts;
             } else {
                 // Unable to prove clean separation between number and unit: do NOT mark `numeric_only`.
                 return vec![Candidate {
@@ -1058,11 +1107,28 @@ pub(crate) fn recognize_with_pdf(
             Err(error) => return Err(error),
         }
         check_cancel(cancel)?;
+        match safety_badges::recover(models, &rgb, &detections, cancel) {
+            Ok(seals) => detections.extend(seals),
+            Err(error) => {
+                check_cancel(cancel)?;
+                complete = false;
+                timing::warning(format!("Revisão de selos incompleta: {error:#}"));
+            }
+        }
         match paddle::confirmations(models, &rgb, &detections, &pills, cancel) {
             Ok(lines) => detections.extend(lines),
             Err(error) => {
+                check_cancel(cancel)?;
                 complete = false;
                 timing::warning(format!("Confirmação numérica incompleta: {error:#}"));
+            }
+        }
+        match recovery::recover_percent_readings(models, &rgb, &detections, cancel) {
+            Ok(readings) => detections.extend(readings),
+            Err(error) => {
+                check_cancel(cancel)?;
+                complete = false;
+                timing::warning(format!("Revisão de percentuais incompleta: {error:#}"));
             }
         }
     } else {

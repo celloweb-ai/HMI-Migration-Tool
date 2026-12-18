@@ -3,11 +3,14 @@ use crate::{
     processing::{luma, median_rgb_of, px_sat as sat},
 };
 mod borders;
+mod gauges;
 mod palette;
+mod title_toolbar;
 pub use borders::remove_colored_borders;
 use image::{Rgb, RgbImage};
 pub use palette::apply_experion_monochrome;
 use std::collections::VecDeque;
+pub(crate) use title_toolbar::clean_title_toolbar;
 
 fn collect_protect_boxes(page: &Page) -> Vec<BoxN> {
     page.regions
@@ -333,7 +336,7 @@ fn hue_bucket(p: [u8; 3]) -> u8 {
 }
 
 /// Remove both upward (`▲`) and downward (`▼`) yellow or green/cyan SCADA warning triangles
-/// with interior `!` using RGB color masks + 3-px morphological dilation, restoring neutral
+/// with interior `!` using RGB color masks and a glyph-scaled outline mask, restoring neutral
 /// local background (`#C0C0C0` canvas or `#DDDDDD` box) without damaging adjacent valve/pipe lines
 /// or `Kind::Protect` regions.
 pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
@@ -346,7 +349,13 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
     let protect_boxes: Vec<BoxN> = page
         .regions
         .iter()
-        .filter(|r| r.kind == Kind::Protect)
+        .filter(|r| {
+            matches!(r.kind, Kind::Protect | Kind::Tag | Kind::Unit)
+                || (r.manual && !r.remove)
+                || crate::safety::is_safety(r)
+                || (r.kind == Kind::Label
+                    && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+        })
         .map(|r| r.rect.local(page.crop))
         .collect();
 
@@ -392,8 +401,8 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
 
             let bw = maxx - minx + 1;
             let bh = maxy - miny + 1;
-            if bw < scale.pixels(8.)
-                || bh < scale.pixels(8.)
+            if bw < scale.pixels(4.)
+                || bh < scale.pixels(5.)
                 || bw > max_dim
                 || bh > max_dim
                 || pts.len() < scale.area(18.)
@@ -450,13 +459,13 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                 continue;
             }
             let is_upward = top_px > 0
-                && bot_px * 100 >= top_px * 155
+                && bot_px * 100 >= top_px * 125
                 && bot_span >= 6
-                && top_span * 100 <= bot_span * 72;
+                && top_span * 100 <= bot_span * 80;
             let is_downward = bot_px > 0
-                && top_px * 100 >= bot_px * 155
+                && top_px * 100 >= bot_px * 125
                 && top_span >= 6
-                && bot_span * 100 <= top_span * 72;
+                && bot_span * 100 <= top_span * 80;
             if !is_upward && !is_downward {
                 continue;
             }
@@ -470,7 +479,7 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                     }
                 }
             }
-            if tri_area * 100 < bw * bh * 25 || tri_area * 100 > bw * bh * 80 {
+            if tri_area * 100 < bw * bh * 25 || tri_area * 100 > bw * bh * 95 {
                 continue;
             }
 
@@ -497,15 +506,20 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                 continue;
             }
 
-            // Sample quiet local background from the 4..=7px ring outside the triangle.
-            let r_in_x0 = minx.saturating_sub(3);
-            let r_in_y0 = miny.saturating_sub(3);
-            let r_in_x1 = (maxx + 3).min(w - 1);
-            let r_in_y1 = (maxy + 3).min(h - 1);
-            let r_out_x0 = minx.saturating_sub(7);
-            let r_out_y0 = miny.saturating_sub(7);
-            let r_out_x1 = (maxx + 7).min(w - 1);
-            let r_out_y1 = (maxy + 7).min(h - 1);
+            // PDF renderings have several pixels of dark outline and AA beyond
+            // the colored core. Fixed three-pixel masks leave a dotted triangle.
+            let halo = ((bw.min(bh) as f32 * 0.20).ceil() as usize)
+                .clamp(3, scale.pixels(4.).max(3))
+                .min(32);
+            let outer = halo + scale.pixels(4.);
+            let r_in_x0 = minx.saturating_sub(halo);
+            let r_in_y0 = miny.saturating_sub(halo);
+            let r_in_x1 = (maxx + halo).min(w - 1);
+            let r_in_y1 = (maxy + halo).min(h - 1);
+            let r_out_x0 = minx.saturating_sub(outer);
+            let r_out_y0 = miny.saturating_sub(outer);
+            let r_out_x1 = (maxx + outer).min(w - 1);
+            let r_out_y1 = (maxy + outer).min(h - 1);
             let mut bg_ch = [Vec::new(), Vec::new(), Vec::new()];
             for py in r_out_y0..=r_out_y1 {
                 for px in r_out_x0..=r_out_x1 {
@@ -520,6 +534,35 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                     }
                 }
             }
+            // Icons can sit at either end of a field. Sample the quiet corners
+            // of their own bounding box, where the triangular silhouette leaves
+            // the actual underlying surface visible, instead of favoring a side.
+            let mut interior_ch = [Vec::new(), Vec::new(), Vec::new()];
+            for y in miny..=maxy {
+                for x in minx..=maxx {
+                    let p = src.get_pixel(x as u32, y as u32).0;
+                    let flat = [
+                        (x.saturating_sub(1), y),
+                        ((x + 1).min(w - 1), y),
+                        (x, y.saturating_sub(1)),
+                        (x, (y + 1).min(h - 1)),
+                    ]
+                    .iter()
+                    .all(|&(xx, yy)| {
+                        p.iter()
+                            .zip(src.get_pixel(xx as u32, yy as u32).0)
+                            .all(|(a, b)| a.abs_diff(b) <= 3)
+                    });
+                    if flat && sat(p) <= 18 && (145..=248).contains(&tone.luma(p)) {
+                        for c in 0..3 {
+                            interior_ch[c].push(p[c]);
+                        }
+                    }
+                }
+            }
+            if interior_ch[0].len() >= scale.area(2.) {
+                bg_ch = interior_ch;
+            }
             let bg_rgb = if bg_ch[0].is_empty() {
                 tone.canvas()
             } else {
@@ -533,15 +576,12 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                 ]
             };
 
-            // Build local mask, apply 3-px morphological dilation, and intersect edge expansion
-            // with bounded ink-connected sweep up to 4px so nearby valve stems are never eaten.
-            let px0 = minx.saturating_sub(3);
-            let px1 = (maxx + 3).min(w - 1);
-            let (py0, py1) = if is_upward {
-                (miny.saturating_sub(4), (maxy + 3).min(h - 1))
-            } else {
-                (miny.saturating_sub(2), (maxy + 4).min(h - 1))
-            };
+            // Only connected outline pixels enter the expansion. Long neutral
+            // frames/pipes are excluded even when they touch the icon's fringe.
+            let px0 = minx.saturating_sub(halo);
+            let px1 = (maxx + halo).min(w - 1);
+            let py0 = miny.saturating_sub(halo);
+            let py1 = (maxy + halo).min(h - 1);
             let pw = px1 - px0 + 1;
             let ph = py1 - py0 + 1;
             let mut local_mask = image::GrayImage::new(pw as u32, ph as u32);
@@ -577,12 +617,12 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
             let dilated = imageproc::morphology::dilate(
                 &local_mask,
                 imageproc::distance_transform::Norm::LInf,
-                3,
+                halo as u8,
             );
 
             while let Some((gx, gy)) = eq.pop_front() {
                 let d = dist[(gy - py0) * pw + (gx - px0)];
-                if d >= 4 {
+                if d >= halo as u8 {
                     continue;
                 }
                 for dy in -1i32..=1 {
@@ -609,7 +649,7 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                             .abs_diff(bg_rgb[0])
                             .max(p[1].abs_diff(bg_rgb[1]))
                             .max(p[2].abs_diff(bg_rgb[2]));
-                        if diff >= 12 {
+                        if diff >= 4 {
                             dist[li] = d + 1;
                             eq.push_back((ux, uy));
                         }
@@ -622,8 +662,34 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                     let li = ly * pw + lx;
                     let is_seed = local_mask.get_pixel(lx as u32, ly as u32)[0] == 255;
                     let in_dilated = dilated.get_pixel(lx as u32, ly as u32)[0] == 255;
-                    let in_connected_rim = dist[li] <= 4;
+                    let in_connected_rim = dist[li] <= halo as u8;
+                    let gx = px0 + lx;
+                    let gy = py0 + ly;
+                    let neutral_ink = |x: usize, y: usize| {
+                        let p = src.get_pixel(x as u32, y as u32).0;
+                        sat(p) <= 24 && tone.luma(p) <= tone.luma(bg_rgb).saturating_sub(6)
+                    };
+                    let static_line = if neutral_ink(gx, gy) {
+                        let horizontal = (gx.saturating_sub(bw * 2)..gx)
+                            .rev()
+                            .take_while(|&x| neutral_ink(x, gy))
+                            .count()
+                            + (gx..(gx + bw * 2).min(w))
+                                .take_while(|&x| neutral_ink(x, gy))
+                                .count();
+                        let vertical = (gy.saturating_sub(bh * 2)..gy)
+                            .rev()
+                            .take_while(|&y| neutral_ink(gx, y))
+                            .count()
+                            + (gy..(gy + bh * 2).min(h))
+                                .take_while(|&y| neutral_ink(gx, y))
+                                .count();
+                        horizontal >= bw * 2 || vertical * 2 >= bh * 3
+                    } else {
+                        false
+                    };
                     if (is_seed || (in_dilated && in_connected_rim))
+                        && !static_line
                         && !is_protected_pixel(px0 + lx, py0 + ly, w, h, &protect_boxes)
                     {
                         img.put_pixel((px0 + lx) as u32, (py0 + ly) as u32, Rgb(bg_rgb));
@@ -652,6 +718,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
         .collect();
 
     let src = img.clone();
+    let mut seeds = gauges::wall_seeds(img, page);
     let mut bright = vec![false; w * h];
     for (idx, px) in src.pixels().enumerate() {
         let p = px.0;
@@ -695,231 +762,287 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                 }
             }
 
-            let bw = maxx - minx + 1;
-            let bh = maxy - miny + 1;
-            if bh < scale.pixels(25.)
-                || !(scale.pixels(6.)..=scale.pixels(26.)).contains(&bw)
-                || bh < bw * 2
-                || cnt < bh * scale.pixels(3.)
-                || is_protected_pixel((minx + maxx) / 2, (miny + maxy) / 2, w, h, &protect_boxes)
-            {
-                continue;
-            }
+            seeds.push(gauges::Seed {
+                minx,
+                miny,
+                maxx,
+                maxy,
+                count: cnt,
+            });
+        }
+    }
+    for gauges::Seed {
+        minx,
+        miny,
+        maxx,
+        maxy,
+        count: cnt,
+    } in seeds
+    {
+        let bw = maxx - minx + 1;
+        let bh = maxy - miny + 1;
+        if bh < scale.pixels(25.)
+            || !(scale.pixels(6.)..=scale.pixels(26.)).contains(&bw)
+            || bh < bw * 2
+            || cnt < bh * scale.pixels(3.)
+            || is_protected_pixel((minx + maxx) / 2, (miny + maxy) / 2, w, h, &protect_boxes)
+        {
+            continue;
+        }
 
-            // Locate innermost dark left & right vertical gauge walls along >=70% of bright seed height.
-            let left_wall_x = (1..=scale.pixels(2.))
-                .map(|offset| minx.saturating_sub(offset))
-                .find(|&wx| {
-                    wx < minx && {
-                        let hits = (miny..=maxy)
-                            .filter(|&y| tone.luma(src.get_pixel(wx as u32, y as u32).0) <= 145)
-                            .count();
-                        hits * 100 >= bh * 70
-                    }
-                });
-            let right_wall_x = (1..=scale.pixels(2.))
-                .map(|offset| (maxx + offset).min(w - 1))
-                .find(|&wx| {
-                    wx > maxx && {
-                        let hits = (miny..=maxy)
-                            .filter(|&y| tone.luma(src.get_pixel(wx as u32, y as u32).0) <= 145)
-                            .count();
-                        hits * 100 >= bh * 70
-                    }
-                });
-            let (Some(gx0), Some(gx1)) = (left_wall_x, right_wall_x) else {
-                continue;
-            };
-
-            // Extend vertical bounds downward/upward through any dark/gray interior bar bounded by walls.
-            let mut gy0 = miny.saturating_sub(1);
-            let mut gy1 = (maxy + 1).min(h - 1);
-            while gy1 + 1 < h
-                && gy1 - maxy < scale.pixels(400.)
-                && tone.luma(src.get_pixel(gx0 as u32, (gy1 + 1) as u32).0) <= 155
-                && tone.luma(src.get_pixel(gx1 as u32, (gy1 + 1) as u32).0) <= 155
-            {
-                gy1 += 1;
-            }
-            while gy0 > 0
-                && miny - gy0 < scale.pixels(400.)
-                && tone.luma(src.get_pixel(gx0 as u32, (gy0 - 1) as u32).0) <= 155
-                && tone.luma(src.get_pixel(gx1 as u32, (gy0 - 1) as u32).0) <= 155
-            {
-                gy0 -= 1;
-            }
-            // Trim trailing dark cap beyond bottom horizontal gauge wall.
-            for y in (maxy + 2..=gy1).rev() {
-                let inner_lum_sum: u32 = ((gx0 + 2)..gx1)
-                    .map(|x| tone.luma(src.get_pixel(x as u32, y as u32).0) as u32)
-                    .sum();
-                let inner_cnt = gx1.saturating_sub(gx0 + 2).max(1) as u32;
-                if inner_lum_sum / inner_cnt <= 95 {
-                    gy1 = y;
-                    break;
+        // Locate innermost dark left & right vertical gauge walls along >=70% of bright seed height.
+        let left_wall_x = (1..=scale.pixels(2.))
+            .map(|offset| minx.saturating_sub(offset))
+            .find(|&wx| {
+                wx < minx && {
+                    let hits = (miny..=maxy)
+                        .filter(|&y| tone.luma(src.get_pixel(wx as u32, y as u32).0) <= 145)
+                        .count();
+                    hits * 100 >= bh * 70
                 }
-            }
-            let total_h = gy1.saturating_sub(gy0) + 1;
-            if total_h < scale.pixels(55.) || total_h < bw * 4 {
-                continue;
-            }
-
-            // Sample vessel interior fill median from 14..=24px outside left & right gauge walls.
-            let mut samples = Vec::new();
-            for y in gy0..=gy1 {
-                for dx in scale.pixels(14.)..=scale.pixels(24.) {
-                    for px in [gx0.checked_sub(dx), (gx1 + dx < w).then_some(gx1 + dx)]
-                        .into_iter()
-                        .flatten()
-                    {
-                        let p = src.get_pixel(px as u32, y as u32).0;
-                        if sat(p) <= 14 && tone.luma(p) >= 175 {
-                            samples.push(p);
-                        }
-                    }
+            });
+        let right_wall_x = (1..=scale.pixels(2.))
+            .map(|offset| (maxx + offset).min(w - 1))
+            .find(|&wx| {
+                wx > maxx && {
+                    let hits = (miny..=maxy)
+                        .filter(|&y| tone.luma(src.get_pixel(wx as u32, y as u32).0) <= 145)
+                        .count();
+                    hits * 100 >= bh * 70
                 }
-            }
-            let vessel_bg = median_rgb_of(&samples, tone.native([210; 3]));
+            });
+        let (Some(gx0), Some(gx1)) = (left_wall_x, right_wall_x) else {
+            continue;
+        };
 
-            samples.clear();
-            for y in miny..=maxy {
-                for x in (minx + 1)..maxx {
-                    let p = src.get_pixel(x as u32, y as u32).0;
-                    if tone.luma(p) >= tone.surface_min(195) && sat(p) <= 14 {
+        // Extend vertical bounds downward/upward through any dark/gray interior bar bounded by walls.
+        let mut gy0 = miny.saturating_sub(1);
+        let mut gy1 = (maxy + 1).min(h - 1);
+        while gy1 + 1 < h
+            && gy1 - maxy < scale.pixels(400.)
+            && tone.luma(src.get_pixel(gx0 as u32, (gy1 + 1) as u32).0) <= 155
+            && tone.luma(src.get_pixel(gx1 as u32, (gy1 + 1) as u32).0) <= 155
+        {
+            gy1 += 1;
+        }
+        while gy0 > 0
+            && miny - gy0 < scale.pixels(400.)
+            && tone.luma(src.get_pixel(gx0 as u32, (gy0 - 1) as u32).0) <= 155
+            && tone.luma(src.get_pixel(gx1 as u32, (gy0 - 1) as u32).0) <= 155
+        {
+            gy0 -= 1;
+        }
+        // Trim trailing dark cap beyond bottom horizontal gauge wall.
+        for y in (maxy + 2..=gy1).rev() {
+            let inner_lum_sum: u32 = ((gx0 + 2)..gx1)
+                .map(|x| tone.luma(src.get_pixel(x as u32, y as u32).0) as u32)
+                .sum();
+            let inner_cnt = gx1.saturating_sub(gx0 + 2).max(1) as u32;
+            if inner_lum_sum / inner_cnt <= 95 {
+                gy1 = y;
+                break;
+            }
+        }
+        let total_h = gy1.saturating_sub(gy0) + 1;
+        if total_h < scale.pixels(55.) || total_h < bw * 4 {
+            continue;
+        }
+
+        // Sample vessel interior fill median from 14..=24px outside left & right gauge walls.
+        let mut samples = Vec::new();
+        for y in gy0..=gy1 {
+            for dx in scale.pixels(14.)..=scale.pixels(24.) {
+                for px in [gx0.checked_sub(dx), (gx1 + dx < w).then_some(gx1 + dx)]
+                    .into_iter()
+                    .flatten()
+                {
+                    let p = src.get_pixel(px as u32, y as u32).0;
+                    if sat(p) <= 14 && tone.luma(p) >= 175 {
                         samples.push(p);
                     }
                 }
             }
-            let gauge_bg = median_rgb_of(&samples, tone.native([221; 3]));
-            let gauge_lum = tone.luma(gauge_bg);
+        }
+        let vessel_bg = median_rgb_of(&samples, tone.native([210; 3]));
 
-            // Clear dynamic dark/gray interior bar fills (runs >= 3 rows) while preserving 1-2px ticks.
-            let in_x0 = gx0 + 1;
-            let in_x1 = gx1;
-            if in_x1 > in_x0 && gy1 > gy0 + scale.pixels(6.) {
-                let in_w = in_x1 - in_x0;
-                let mut dark_row = vec![false; gy1 - gy0 + 1];
-                for y in (gy0 + scale.pixels(3.))..gy1.saturating_sub(scale.pixels(2.)) {
-                    let dark_px = (in_x0..in_x1)
-                        .filter(|&x| {
-                            tone.luma(src.get_pixel(x as u32, y as u32).0)
-                                <= gauge_lum.saturating_sub(25)
-                        })
-                        .count();
-                    dark_row[y - gy0] = dark_px * 100 >= in_w * 60;
+        samples.clear();
+        for y in miny..=maxy {
+            for x in (minx + 1)..maxx {
+                let p = src.get_pixel(x as u32, y as u32).0;
+                if tone.luma(p) >= tone.surface_min(195) && sat(p) <= 14 {
+                    samples.push(p);
                 }
-                let mut ry = 0usize;
-                while ry < dark_row.len() {
-                    if !dark_row[ry] {
-                        ry += 1;
+            }
+        }
+        let gauge_bg = median_rgb_of(&samples, tone.native([221; 3]));
+        let gauge_lum = tone.luma(gauge_bg);
+
+        // Clear dynamic dark/gray interior bar fills (runs >= 3 rows) while preserving 1-2px ticks.
+        let in_x0 = gx0 + 1;
+        let in_x1 = gx1;
+        if in_x1 > in_x0 && gy1 > gy0 + scale.pixels(6.) {
+            let in_w = in_x1 - in_x0;
+            let mut dark_row = vec![false; gy1 - gy0 + 1];
+            for y in (gy0 + scale.pixels(3.))..gy1.saturating_sub(scale.pixels(2.)) {
+                let dark_px = (in_x0..in_x1)
+                    .filter(|&x| {
+                        tone.luma(src.get_pixel(x as u32, y as u32).0)
+                            <= gauge_lum.saturating_sub(25)
+                    })
+                    .count();
+                dark_row[y - gy0] = dark_px * 100 >= in_w * 60;
+            }
+            let mut ry = 0usize;
+            while ry < dark_row.len() {
+                if !dark_row[ry] {
+                    ry += 1;
+                    continue;
+                }
+                let rs = ry;
+                while ry < dark_row.len() && dark_row[ry] {
+                    ry += 1;
+                }
+                if ry - rs >= scale.pixels(3.) {
+                    for r in rs..ry {
+                        let y = gy0 + r;
+                        for x in in_x0..in_x1 {
+                            if !is_protected_pixel(x, y, w, h, &protect_boxes) {
+                                img.put_pixel(x as u32, y as u32, Rgb(gauge_bg));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Detect and erase protruding black pointer (`▸`) strictly left of the outer static gauge wall.
+        let mut wall_x0 = gx0;
+        while wall_x0 > 0 && gx0 - wall_x0 < scale.pixels(3.) {
+            let col_dark = (miny..=maxy)
+                .filter(|&y| tone.luma(src.get_pixel((wall_x0 - 1) as u32, y as u32).0) <= 145)
+                .count();
+            if col_dark * 100 >= bh * 60 {
+                wall_x0 -= 1;
+            } else {
+                break;
+            }
+        }
+        let scan_x0 = wall_x0.saturating_sub(scale.pixels(26.));
+        let scan_x1 = wall_x0;
+        if scan_x1 > scan_x0 {
+            let sw_p = scan_x1 - scan_x0;
+            let pointer_y0 = gy0.saturating_sub(scale.pixels(3.));
+            let pointer_y1 = (gy1 + scale.pixels(3.)).min(h - 1);
+            let sh_p = pointer_y1 - pointer_y0 + 1;
+            // A level pointer can touch a vessel's horizontal wall. Separate that
+            // long thin wall before finding the pointer, and preserve its AA fringe.
+            let line_x0 = wall_x0.saturating_sub(scale.pixels(42.));
+            let line_span = wall_x0.saturating_sub(line_x0).max(1);
+            let mut static_rows = vec![false; sh_p];
+            for y in pointer_y0..=pointer_y1 {
+                let hits = (line_x0..wall_x0)
+                    .filter(|&x| tone.luma(src.get_pixel(x as u32, y as u32).0) <= 145)
+                    .count();
+                if hits * 100 >= line_span * 85 {
+                    for yy in y.saturating_sub(scale.pixels(2.)).max(pointer_y0)
+                        ..=(y + scale.pixels(2.)).min(pointer_y1)
+                    {
+                        // Preserve only rows where the wall continues beyond the
+                        // pointer, not blank rows occupied by the pointer itself.
+                        let reference = if scan_x0 > line_x0 {
+                            line_x0..scan_x0
+                        } else {
+                            (gx1 + scale.pixels(4.)).min(w)..(gx1 + scale.pixels(24.)).min(w)
+                        };
+                        let count = reference.len();
+                        let wall_pixels = if count > 0 {
+                            reference
+                                .filter(|&x| {
+                                    tone.luma(src.get_pixel(x as u32, yy as u32).0)
+                                        < tone.luma(vessel_bg).saturating_sub(8)
+                                })
+                                .count()
+                        } else {
+                            0
+                        };
+                        if count > 0 && wall_pixels * 100 >= count * 85 {
+                            static_rows[yy - pointer_y0] = true;
+                        }
+                    }
+                }
+            }
+            let mut p_vis = vec![false; sw_p * sh_p];
+            let mut pq: VecDeque<(usize, usize)> = VecDeque::new();
+            for py in 0..sh_p {
+                for px in 0..sw_p {
+                    let pi = py * sw_p + px;
+                    if p_vis[pi] || static_rows[py] {
                         continue;
                     }
-                    let rs = ry;
-                    while ry < dark_row.len() && dark_row[ry] {
-                        ry += 1;
+                    let p = src
+                        .get_pixel((scan_x0 + px) as u32, (pointer_y0 + py) as u32)
+                        .0;
+                    if tone.luma(p) > 80 || sat(p) > 20 {
+                        continue;
                     }
-                    if ry - rs >= scale.pixels(3.) {
-                        for r in rs..ry {
-                            let y = gy0 + r;
-                            for x in in_x0..in_x1 {
-                                if !is_protected_pixel(x, y, w, h, &protect_boxes) {
-                                    img.put_pixel(x as u32, y as u32, Rgb(gauge_bg));
+                    p_vis[pi] = true;
+                    pq.clear();
+                    pq.push_back((px, py));
+                    let mut cpts = Vec::new();
+                    let mut pminx = px;
+                    let mut pmaxx = px;
+                    let mut pminy = py;
+                    let mut pmaxy = py;
+                    while let Some((cx, cy)) = pq.pop_front() {
+                        cpts.push((cx, cy));
+                        pminx = pminx.min(cx);
+                        pmaxx = pmaxx.max(cx);
+                        pminy = pminy.min(cy);
+                        pmaxy = pmaxy.max(cy);
+                        for dy in -1i32..=1 {
+                            for dx in -1i32..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let nx = cx as i32 + dx;
+                                let ny = cy as i32 + dy;
+                                if nx >= 0
+                                    && ny >= 0
+                                    && (nx as usize) < sw_p
+                                    && (ny as usize) < sh_p
+                                {
+                                    let ux = nx as usize;
+                                    let uy = ny as usize;
+                                    let ni = uy * sw_p + ux;
+                                    if !p_vis[ni] && !static_rows[uy] {
+                                        let np = src
+                                            .get_pixel(
+                                                (scan_x0 + ux) as u32,
+                                                (pointer_y0 + uy) as u32,
+                                            )
+                                            .0;
+                                        if tone.luma(np) <= 80 && sat(np) <= 20 {
+                                            p_vis[ni] = true;
+                                            pq.push_back((ux, uy));
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            }
-
-            // Detect and erase protruding black pointer (`▸`) strictly left of the outer static gauge wall.
-            let mut wall_x0 = gx0;
-            while wall_x0 > 0 && gx0 - wall_x0 < scale.pixels(3.) {
-                let col_dark = (miny..=maxy)
-                    .filter(|&y| tone.luma(src.get_pixel((wall_x0 - 1) as u32, y as u32).0) <= 145)
-                    .count();
-                if col_dark * 100 >= bh * 60 {
-                    wall_x0 -= 1;
-                } else {
-                    break;
-                }
-            }
-            let scan_x0 = wall_x0.saturating_sub(scale.pixels(26.));
-            let scan_x1 = wall_x0;
-            if scan_x1 > scan_x0 {
-                let sw_p = scan_x1 - scan_x0;
-                let pointer_y0 = gy0.saturating_sub(scale.pixels(3.));
-                let pointer_y1 = (gy1 + scale.pixels(3.)).min(h - 1);
-                let sh_p = pointer_y1 - pointer_y0 + 1;
-                // A level pointer can touch a vessel's horizontal wall. Separate that
-                // long thin wall before finding the pointer, and preserve its AA fringe.
-                let line_x0 = wall_x0.saturating_sub(scale.pixels(42.));
-                let line_span = wall_x0.saturating_sub(line_x0).max(1);
-                let mut static_rows = vec![false; sh_p];
-                for y in pointer_y0..=pointer_y1 {
-                    let hits = (line_x0..wall_x0)
-                        .filter(|&x| tone.luma(src.get_pixel(x as u32, y as u32).0) <= 145)
-                        .count();
-                    if hits * 100 >= line_span * 85 {
-                        for yy in y.saturating_sub(scale.pixels(2.)).max(pointer_y0)
-                            ..=(y + scale.pixels(2.)).min(pointer_y1)
-                        {
-                            // Preserve only rows where the wall continues beyond the
-                            // pointer, not blank rows occupied by the pointer itself.
-                            let reference = if scan_x0 > line_x0 {
-                                line_x0..scan_x0
-                            } else {
-                                (gx1 + scale.pixels(4.)).min(w)..(gx1 + scale.pixels(24.)).min(w)
-                            };
-                            let count = reference.len();
-                            let wall_pixels = if count > 0 {
-                                reference
-                                    .filter(|&x| {
-                                        tone.luma(src.get_pixel(x as u32, yy as u32).0)
-                                            < tone.luma(vessel_bg).saturating_sub(8)
-                                    })
-                                    .count()
-                            } else {
-                                0
-                            };
-                            if count > 0 && wall_pixels * 100 >= count * 85 {
-                                static_rows[yy - pointer_y0] = true;
-                            }
-                        }
-                    }
-                }
-                let mut p_vis = vec![false; sw_p * sh_p];
-                let mut pq: VecDeque<(usize, usize)> = VecDeque::new();
-                for py in 0..sh_p {
-                    for px in 0..sw_p {
-                        let pi = py * sw_p + px;
-                        if p_vis[pi] || static_rows[py] {
-                            continue;
-                        }
-                        let p = src
-                            .get_pixel((scan_x0 + px) as u32, (pointer_y0 + py) as u32)
-                            .0;
-                        if tone.luma(p) > 80 || sat(p) > 20 {
-                            continue;
-                        }
-                        p_vis[pi] = true;
-                        pq.clear();
-                        pq.push_back((px, py));
-                        let mut cpts = Vec::new();
-                        let mut pminx = px;
-                        let mut pmaxx = px;
-                        let mut pminy = py;
-                        let mut pmaxy = py;
-                        while let Some((cx, cy)) = pq.pop_front() {
-                            cpts.push((cx, cy));
-                            pminx = pminx.min(cx);
-                            pmaxx = pmaxx.max(cx);
-                            pminy = pminy.min(cy);
-                            pmaxy = pmaxy.max(cy);
-                            for dy in -1i32..=1 {
-                                for dx in -1i32..=1 {
-                                    if dx == 0 && dy == 0 {
-                                        continue;
-                                    }
+                    let pw_c = pmaxx - pminx + 1;
+                    let ph_c = pmaxy - pminy + 1;
+                    if (scale.pixels(5.)..=scale.pixels(26.)).contains(&ph_c)
+                        && (scale.pixels(4.)..=scale.pixels(20.)).contains(&pw_c)
+                        && cpts.len() >= scale.area(20.)
+                        && pminx > 0
+                        && pmaxx + scale.pixels(2.) >= sw_p
+                        && cpts.len() * 100 >= pw_c * ph_c * 30
+                        && pw_c * 100 >= ph_c * 60
+                    {
+                        for &(cx, cy) in &cpts {
+                            for dy in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
+                                for dx in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
                                     let nx = cx as i32 + dx;
                                     let ny = cy as i32 + dy;
                                     if nx >= 0
@@ -927,55 +1050,16 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                                         && (nx as usize) < sw_p
                                         && (ny as usize) < sh_p
                                     {
-                                        let ux = nx as usize;
-                                        let uy = ny as usize;
-                                        let ni = uy * sw_p + ux;
-                                        if !p_vis[ni] && !static_rows[uy] {
-                                            let np = src
-                                                .get_pixel(
-                                                    (scan_x0 + ux) as u32,
-                                                    (pointer_y0 + uy) as u32,
-                                                )
-                                                .0;
-                                            if tone.luma(np) <= 80 && sat(np) <= 20 {
-                                                p_vis[ni] = true;
-                                                pq.push_back((ux, uy));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let pw_c = pmaxx - pminx + 1;
-                        let ph_c = pmaxy - pminy + 1;
-                        if (scale.pixels(5.)..=scale.pixels(26.)).contains(&ph_c)
-                            && (scale.pixels(4.)..=scale.pixels(20.)).contains(&pw_c)
-                            && cpts.len() >= scale.area(20.)
-                            && pminx > 0
-                            && pmaxx + scale.pixels(2.) >= sw_p
-                            && cpts.len() * 100 >= pw_c * ph_c * 30
-                            && pw_c * 100 >= ph_c * 80
-                        {
-                            for &(cx, cy) in &cpts {
-                                for dy in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
-                                    for dx in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
-                                        let nx = cx as i32 + dx;
-                                        let ny = cy as i32 + dy;
-                                        if nx >= 0
-                                            && ny >= 0
-                                            && (nx as usize) < sw_p
-                                            && (ny as usize) < sh_p
+                                        let ux = scan_x0 + nx as usize;
+                                        let uy = pointer_y0 + ny as usize;
+                                        let p = src.get_pixel(ux as u32, uy as u32).0;
+                                        if !static_rows[ny as usize]
+                                            && tone.luma(p)
+                                                <= tone.luma(vessel_bg).saturating_sub(6)
+                                            && sat(p) <= 20
+                                            && !is_protected_pixel(ux, uy, w, h, &protect_boxes)
                                         {
-                                            let ux = scan_x0 + nx as usize;
-                                            let uy = pointer_y0 + ny as usize;
-                                            let p = src.get_pixel(ux as u32, uy as u32).0;
-                                            if !static_rows[ny as usize]
-                                                && tone.luma(p) <= 190
-                                                && sat(p) <= 20
-                                                && !is_protected_pixel(ux, uy, w, h, &protect_boxes)
-                                            {
-                                                img.put_pixel(ux as u32, uy as u32, Rgb(vessel_bg));
-                                            }
+                                            img.put_pixel(ux as u32, uy as u32, Rgb(vessel_bg));
                                         }
                                     }
                                 }
@@ -997,6 +1081,14 @@ pub struct QaGateReport {
     pub yellow_pixels: usize,
     pub cyan_pixels: usize,
     pub experion_chrome_detected: bool,
+    pub residual_toolbar_pixels: usize,
+    pub static_edge_pixels_checked: usize,
+    pub damaged_static_edge_pixels: usize,
+    pub remaining_numeric_regions: usize,
+    pub remaining_dynamic_regions: usize,
+    pub unreviewed_numeric_regions: usize,
+    pub numeric_labels_for_review: usize,
+    pub cleanup_audit_limited: bool,
     pub reasons: Vec<String>,
 }
 
@@ -1038,6 +1130,30 @@ pub(crate) fn run_qa_gate_for_geometry(
     run_qa_gate_with_protect(img, &protect, geometry.output_size, title_height)
 }
 
+pub(crate) fn run_qa_gate_for_settings(
+    img: &RgbImage,
+    page: &Page,
+    geometry: &crate::processing::ImageGeometry,
+    title_height: u32,
+    settings: &Settings,
+) -> QaGateReport {
+    let mut report = run_qa_gate_for_geometry(img, page, geometry, title_height);
+    // Kept colors and navigation are intentional in the Original preset.
+    // Keep their counts visible without reporting a requested preservation as failure.
+    if !settings.remove_dynamic_status && !settings.experion_monochrome {
+        report
+            .reasons
+            .retain(|reason| !reason.starts_with("pixels "));
+    }
+    if !settings.trim_system_chrome {
+        report
+            .reasons
+            .retain(|reason| reason != "barra superior do Experion ainda detectada");
+    }
+    report.passed = report.reasons.is_empty();
+    report
+}
+
 fn run_qa_gate_with_protect(
     img: &RgbImage,
     protect_boxes: &[BoxN],
@@ -1075,7 +1191,10 @@ fn run_qa_gate_with_protect(
     } else {
         0
     };
-    let experion_chrome_detected = detect_experion_chrome_top_from(img, y_off) > 0;
+    let residual_toolbar_pixels =
+        title_toolbar::residual_title_toolbar_pixels(img, title_height, protect_boxes);
+    let experion_chrome_detected =
+        detect_experion_chrome_top_from(img, y_off) > 0 || residual_toolbar_pixels > 6;
     let mut reasons = Vec::new();
     if dimensions != expected_size {
         reasons.push(format!(
@@ -1107,6 +1226,14 @@ fn run_qa_gate_with_protect(
         yellow_pixels,
         cyan_pixels,
         experion_chrome_detected,
+        residual_toolbar_pixels,
+        static_edge_pixels_checked: 0,
+        damaged_static_edge_pixels: 0,
+        remaining_numeric_regions: 0,
+        remaining_dynamic_regions: 0,
+        unreviewed_numeric_regions: 0,
+        numeric_labels_for_review: 0,
+        cleanup_audit_limited: false,
         reasons,
     }
 }
@@ -1604,6 +1731,71 @@ mod tests {
 
         // 6) Protected yellow upward ▲ intact
         assert_eq!(img.get_pixel(113, 92).0, [250, 198, 39]);
+    }
+
+    #[test]
+    fn high_resolution_inverted_triangle_clears_outline_and_aa_but_keeps_field_edges() {
+        let mut image = RgbImage::from_pixel(600, 260, Rgb([192; 3]));
+        for y in 50..=117 {
+            for x in 175..=345 {
+                image.put_pixel(
+                    x,
+                    y,
+                    Rgb([if matches!(y, 50 | 117) || matches!(x, 175 | 345) {
+                        153
+                    } else {
+                        221
+                    }; 3]),
+                );
+            }
+        }
+        for row in 0..48i32 {
+            let half = ((48 - row) as f32 * 0.55).ceil() as i32;
+            for dx in -half..=half {
+                let color = if dx.abs() == half {
+                    [215; 3]
+                } else if !(3..=44).contains(&row)
+                    || dx.abs() > half - 4
+                    || (dx.abs() <= 2 && (12..36).contains(&row))
+                {
+                    [30; 3]
+                } else {
+                    [0, 171, 171]
+                };
+                image.put_pixel((220 + dx) as u32, (60 + row) as u32, Rgb(color));
+            }
+        }
+        for y in 78..96 {
+            image.put_pixel(300, y, Rgb([45; 3]));
+        }
+        let mut page = Page::new(0, "triangle".into(), Source::Image("synthetic.png".into()));
+        page.regions.push(crate::model::Region {
+            text: "FQI-1001".into(),
+            kind: Kind::Tag,
+            rect: BoxN {
+                x: 200. / 600.,
+                y: 5. / 260.,
+                w: 90. / 600.,
+                h: 36. / 260.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+        });
+        remove_warning_triangles(&mut image, &page);
+        for y in 60..108 {
+            for x in 193..248 {
+                assert_eq!(image.get_pixel(x, y).0, [221; 3], "residual at ({x},{y})");
+            }
+        }
+        for x in 175..=345 {
+            assert_eq!(image.get_pixel(x, 50).0, [153; 3]);
+            assert_eq!(image.get_pixel(x, 117).0, [153; 3]);
+        }
+        assert_eq!(image.get_pixel(300, 85).0, [45; 3]);
     }
 
     #[test]

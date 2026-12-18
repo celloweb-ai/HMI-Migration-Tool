@@ -320,7 +320,7 @@ fn recognition_batches<T, U>(
     }
     Ok(output)
 }
-fn lines_cancellable(
+pub(super) fn lines_cancellable(
     models: &Path,
     rgb: &RgbImage,
     rectangles: &[BoxN],
@@ -393,6 +393,81 @@ fn lines_cancellable(
     Ok(output)
 }
 
+fn missing_mode_boxes(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
+    let (w, h) = rgb.dimensions();
+    let mut boxes: Vec<BoxN> = Vec::new();
+    for d in detections.iter().filter(|d| {
+        d.confidence >= 0.85
+            && numeric::parse_numeric_reading(&d.text).is_some_and(|p| p.has_unit_suffix)
+    }) {
+        let (x0, y0, x1, y1) = d.rect.to_pixel_rect(w, h);
+        let glyph = (y1 - y0).max(4);
+        // The detector can include the mode square in its parent box while the
+        // recognizer omits its white letter. Search both sides of that box end.
+        let sx = x1.saturating_sub(glyph * 2).max(x0);
+        let sy = y0.saturating_sub(glyph / 3);
+        let ex = (x1 + glyph * 2).min(w);
+        let ey = (y1 + glyph / 3).min(h);
+        let (sw, sh) = ((ex - sx) as usize, (ey - sy) as usize);
+        let gray = |x: usize, y: usize| {
+            let p = rgb.get_pixel(sx + x as u32, sy + y as u32).0;
+            processing::px_sat(p) <= 18 && (75..=145).contains(&processing::luma(p))
+        };
+        let mut visited = vec![false; sw * sh];
+        let mut fill = crate::cv::components::FloodFill::default();
+        for y in 0..sh {
+            for x in 0..sw {
+                if visited[y * sw + x] || !gray(x, y) {
+                    continue;
+                }
+                let c = fill.take((sw, sh), (x, y), &mut visited, 1, |xx, yy, _, _| {
+                    gray(xx, yy)
+                });
+                let (a, b, cx, cy) = c.bounds;
+                let (bw, bh) = ((cx - a + 1) as u32, (cy - b + 1) as u32);
+                if !(glyph / 2..=glyph * 2).contains(&bh)
+                    || bw * 100 < bh * 55
+                    || bw * 100 > bh * 160
+                    || c.points.len() * 100 < (bw * bh) as usize * 35
+                {
+                    continue;
+                }
+                let rect = BoxN {
+                    x: (sx + a as u32).saturating_sub(2) as f32 / w as f32,
+                    y: (sy + b as u32).saturating_sub(2) as f32 / h as f32,
+                    w: (bw + 4).min(w - (sx + a as u32).saturating_sub(2)) as f32 / w as f32,
+                    h: (bh + 4).min(h - (sy + b as u32).saturating_sub(2)) as f32 / h as f32,
+                };
+                let outside = [
+                    sx.saturating_add(a as u32).saturating_sub(4),
+                    (sx + cx as u32 + 4).min(w - 1),
+                ];
+                let bright = outside.iter().any(|&xx| {
+                    (sy + b as u32..=sy + cy as u32)
+                        .filter(|&yy| processing::luma(rgb.get_pixel(xx, yy).0) >= 200)
+                        .count()
+                        * 100
+                        >= bh as usize * 70
+                });
+                if bright
+                    && !boxes.iter().any(|b| b.iou(rect) > 0.5)
+                    && !detections.iter().any(|d| {
+                        d.confidence >= 0.85
+                            && numeric::is_scada_mode_badge(&d.text)
+                            && overlaps(d.rect, rect)
+                    })
+                {
+                    boxes.push(rect);
+                    if boxes.len() >= 32 {
+                        return boxes;
+                    }
+                }
+            }
+        }
+    }
+    boxes
+}
+
 pub(super) fn confirmations(
     models: &Path,
     rgb: &RgbImage,
@@ -403,7 +478,8 @@ pub(super) fn confirmations(
     let mut rectangles = Vec::new();
     for detection in detections {
         if detection.engine != Engine::PdfNative
-            && numeric::parse_numeric_reading(&detection.text).is_some()
+            && (numeric::parse_numeric_reading(&detection.text).is_some()
+                || super::recovery::position_reading(&detection.text).is_some())
             && detection.confidence >= 0.6
         {
             let pad_x = detection.rect.h * 0.15 * rgb.height() as f32 / rgb.width() as f32;
@@ -430,16 +506,82 @@ pub(super) fn confirmations(
             && !detections
                 .iter()
                 .any(|d| d.engine == Engine::PdfNative && rect.contains_center(d.rect))
-            && !rectangles.iter().any(|r| rect.contains_center(*r))
+            && !rectangles.iter().any(|r| r.iou(rect) > 0.8)
         {
             rectangles.push(rect);
         }
     }
+    rectangles.extend(missing_mode_boxes(rgb, detections));
     lines_cancellable(models, rgb, &rectangles, cancel)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unrecognized_mode_square_schedules_ocr_but_a_thin_gray_line_does_not() {
+        use super::*;
+        let mut rgb = RgbImage::from_pixel(300, 120, image::Rgb([192; 3]));
+        for y in 20..60 {
+            for x in 20..190 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        for y in 30..50 {
+            for x in 150..170 {
+                rgb.put_pixel(x, y, image::Rgb([128; 3]));
+            }
+        }
+        let reading = Detection {
+            text: "28Barg".into(),
+            rect: BoxN {
+                x: 100. / 300.,
+                y: 30. / 120.,
+                w: 45. / 300.,
+                h: 20. / 120.,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let boxes = missing_mode_boxes(&rgb, std::slice::from_ref(&reading));
+        assert_eq!(boxes.len(), 1);
+        assert!(boxes[0].contains(160. / 300., 40. / 120.));
+        let enclosing = Detection {
+            rect: BoxN {
+                w: 75. / 300.,
+                ..reading.rect
+            },
+            ..reading.clone()
+        };
+        assert_eq!(
+            missing_mode_boxes(&rgb, &[enclosing]).len(),
+            1,
+            "A mode visually inside the numeric parent must still be recognized"
+        );
+        let weak = Detection {
+            text: "M".into(),
+            rect: boxes[0],
+            confidence: 0.2,
+            ..reading.clone()
+        };
+        assert_eq!(missing_mode_boxes(&rgb, &[reading.clone(), weak]).len(), 1);
+        let already_read = Detection {
+            text: "M".into(),
+            rect: boxes[0],
+            ..reading.clone()
+        };
+        assert!(missing_mode_boxes(&rgb, &[reading.clone(), already_read]).is_empty());
+        for y in 30..50 {
+            for x in 150..170 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        for y in 30..50 {
+            rgb.put_pixel(150, y, image::Rgb([128; 3]));
+        }
+        assert!(missing_mode_boxes(&rgb, &[reading]).is_empty());
+    }
+
     #[test]
     fn cancellation_between_recognition_batches_prevents_the_next_native_call() {
         use super::*;

@@ -90,8 +90,12 @@ pub(super) fn fuse_detections_with_verifier(
         // When primary (Paddle / native PDF) detections exist, drop full-page secondary noise words
         // (giant line/pipe hallucinations like "Sr"/"COO", labels, or misreads overlapping primary boxes).
         if has_primary && matches!(primary.engine, Engine::LineRecognition) {
-            let too_big_or_label =
-                reg.kind == Kind::Label || reg.rect.w > 0.14 || reg.rect.h > 0.04;
+            let confirmed_mode = numeric::is_scada_mode_badge(&reg.text)
+                && reg.confidence.unwrap_or(0.) >= 0.9
+                && is_inside_status_cell(rgb, reg.rect);
+            let too_big_or_label = (reg.kind == Kind::Label && !confirmed_mode)
+                || reg.rect.w > 0.14
+                || reg.rect.h > 0.04;
             let overlaps_primary = fused.iter().any(|(fr, _)| overlaps(fr.rect, reg.rect));
             if too_big_or_label || overlaps_primary {
                 continue;
@@ -121,6 +125,18 @@ pub(super) fn fuse_detections_with_verifier(
                                 used[j] = true;
                                 from_unit_split |= other.from_unit_split;
                                 if independent_evidence {
+                                    if primary.engine != Engine::PdfNative
+                                        && p_i.numeric_text.starts_with(['.', ','])
+                                        && p_j.numeric_text == format!("0{}", p_i.numeric_text)
+                                        && other.region.confidence.unwrap_or(0.) >= 0.9
+                                    {
+                                        // A full-field confirmation found a leading zero
+                                        // outside the detector's truncated decimal box.
+                                        reg.rect = union_boxes(&[reg.rect, other.region.rect])
+                                            .unwrap_or(reg.rect);
+                                        reg.number_bbox = Some(reg.rect);
+                                        reg.text = p_j.numeric_text.clone();
+                                    }
                                     reg.independently_confirmed = true;
                                     reg.confidence = Some(
                                         reg.confidence
@@ -466,5 +482,6 @@ pub(super) fn fuse_detections_with_verifier(
         }
     }
 
+    super::recovery::apply_positions(&mut regions, &detections, rgb);
     regions
 }

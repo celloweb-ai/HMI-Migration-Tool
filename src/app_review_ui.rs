@@ -241,21 +241,19 @@ impl App {
             );
             egui::ComboBox::from_id_salt("safety-seals")
                 .selected_text(tr(match self.settings.safety_seals {
-                    crate::safety::SealPolicy::Preserve => "Preservar selos PSD/HIPPS/ESD",
-                    crate::safety::SealPolicy::Neutralize => {
-                        "Neutralizar cor dos selos (com registro)"
-                    }
+                    crate::safety::SealPolicy::Preserve => "Manter cores dos selos",
+                    crate::safety::SealPolicy::Neutralize => "Neutralizar selos PSD/HIPPS/ESD",
                 }))
                 .soft_show_ui(ui, |ui| {
                     ui.soft_selectable_value(
                         &mut self.settings.safety_seals,
                         crate::safety::SealPolicy::Preserve,
-                        tr("Preservar selos PSD/HIPPS/ESD"),
+                        tr("Manter cores dos selos"),
                     );
                     ui.soft_selectable_value(
                         &mut self.settings.safety_seals,
                         crate::safety::SealPolicy::Neutralize,
-                        tr("Neutralizar cor dos selos (com registro)"),
+                        tr("Neutralizar selos PSD/HIPPS/ESD"),
                     );
                 });
             ui_kit::checkbox_tip(

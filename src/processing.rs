@@ -6,9 +6,11 @@ mod faceplate;
 use faceplate::clean_status_badge_box;
 mod geometry;
 mod placeholders;
+mod positions;
 #[cfg(test)]
 mod regression;
 mod title;
+mod validation;
 pub(crate) use geometry::ImageGeometry;
 mod segmentation;
 #[cfg(test)]
@@ -552,7 +554,16 @@ fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Se
         || (settings.remove_units
             && region.kind == Kind::Unit
             && !suspect_duplicate_unit(region, page))
-        || (settings.remove_dynamic_status && region.kind == Kind::Status && region.remove)
+        || (status_removal_enabled(region, settings)
+            && region.kind == Kind::Status
+            && region.remove)
+}
+
+fn status_removal_enabled(region: &crate::model::Region, settings: &Settings) -> bool {
+    settings.remove_dynamic_status
+        && (settings.remove_values
+            || !crate::numeric::parse_numeric_reading(&region.text)
+                .is_some_and(|p| p.unit_suffix.as_deref() == Some("%")))
 }
 
 pub(crate) fn removal_action(
@@ -586,7 +597,7 @@ fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) 
                 || region.confidence.unwrap_or(1.0) >= 0.50
         }
         Kind::Unit => false,
-        Kind::Status => !(settings.remove_dynamic_status && region.remove),
+        Kind::Status => !(status_removal_enabled(region, settings) && region.remove),
         Kind::Value => {
             !(settings.remove_values && region.remove)
                 && (region.manual || region.confidence.unwrap_or(1.0) >= 0.75)
@@ -747,6 +758,7 @@ pub(crate) struct Cleaned {
     pub title_height: u32,
     pub onnx_seg_applied: bool,
     pub safety_records: Vec<crate::safety::SafetyRecord>,
+    cleanup_validation: validation::Report,
 }
 
 pub(crate) struct FinalFrame {
@@ -772,12 +784,14 @@ pub(crate) fn render_final(
             .filters_applied
             .insert(0, crate::hmi_seg::FILTER_DESCRIPTION.into());
     }
-    let qa = crate::experion_theme::run_qa_gate_for_geometry(
+    let mut qa = crate::experion_theme::run_qa_gate_for_settings(
         &image,
         page,
         &cleaned.geometry,
         cleaned.geometry.title_end(cleaned.title_height),
+        settings,
     );
+    validation::apply(&mut qa, &cleaned.cleanup_validation);
     FinalFrame {
         image,
         geometry: cleaned.geometry,
@@ -847,7 +861,7 @@ pub(crate) fn prepare_canvas(
     if trim != (0, 0, img.width(), img.height()) {
         img = imageops::crop_imm(&img, trim.0, trim.1, trim.2, trim.3).to_image();
     }
-    let geometry = ImageGeometry::new(
+    let mut geometry = ImageGeometry::new(
         (original.width(), original.height()),
         actual_crop,
         if settings.deskew && page.angle.abs() > 0.05 {
@@ -857,6 +871,19 @@ pub(crate) fn prepare_canvas(
         },
         settings.size(),
     );
+    if settings.trim_system_chrome && title_height > 0 {
+        let mut adjusted = std::borrow::Cow::Borrowed(page);
+        if page.crop != geometry.source_crop() {
+            adjusted.to_mut().crop = geometry.source_crop();
+        }
+        crate::experion_theme::clean_title_toolbar(&mut img, &adjusted, title_height);
+        if let Some((source, dx)) = title::center_title(&mut img, &adjusted, title_height) {
+            geometry.title_relocation = Some((
+                source.global(geometry.source_crop()),
+                dx as f32 / original.width() as f32,
+            ));
+        }
+    }
     (img, geometry, title_height)
 }
 
@@ -879,6 +906,7 @@ pub(crate) fn clean_with_geometry(
             title_height: 0,
             onnx_seg_applied: false,
             safety_records: vec![],
+            cleanup_validation: validation::Report::default(),
         };
     }
 
@@ -889,8 +917,15 @@ pub(crate) fn clean_with_geometry(
     let page = adjusted_page.as_ref();
 
     let safety_snapshots = crate::safety::capture(&img, page);
+    let cleanup_audit = validation::Audit::capture(&img, page, settings, title_height);
     if settings.trim_system_chrome {
         crate::experion_theme::clean_popup_chrome(&mut img, page);
+    }
+
+    // Inspect complete alarm icons before number/pill cleanup can erase their
+    // colored seeds and leave the black outline without a detectable center.
+    if settings.remove_dynamic_status {
+        crate::experion_theme::remove_warning_triangles(&mut img, page);
     }
 
     // The model sees only the detected process canvas; the retained process title
@@ -971,6 +1006,7 @@ pub(crate) fn clean_with_geometry(
 
     // Step 1: Pixel-accurate ink removal and local indicator background infill
     // BEFORE colored border cleanup, monochrome conversion, or global background transfer.
+    let position_canvas = dominant(&img);
     for (idx, region) in page.regions.iter().enumerate() {
         let remove_this = region_is_removable(region, page, settings) || canvas_valve_pct[idx];
         if !remove_this {
@@ -984,6 +1020,19 @@ pub(crate) fn clean_with_geometry(
         let Some(target) = target else {
             continue;
         };
+        if region.kind == Kind::Status
+            && crate::numeric::parse_numeric_reading(&region.text)
+                .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
+        {
+            positions::clean_canvas_position(
+                &mut img,
+                target,
+                &hard_protected_boxes,
+                seg_layer.as_ref(),
+                position_canvas,
+            );
+            continue;
+        }
         remove_ink_with_protection(
             &mut img,
             target,
@@ -1030,7 +1079,6 @@ pub(crate) fn clean_with_geometry(
 
     emit_trace(&mut trace, "colored-borders", &img);
     if settings.remove_dynamic_status {
-        crate::experion_theme::remove_warning_triangles(&mut img, page);
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
     }
 
@@ -1073,6 +1121,7 @@ pub(crate) fn clean_with_geometry(
     }
 
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
+    let cleanup_validation = cleanup_audit.finish(&img);
     // Step 2: Experion ISA-101 monochrome palette conversion or optional global background transfer.
     if settings.experion_monochrome {
         crate::experion_theme::apply_experion_monochrome(&mut img, page, settings);
@@ -1149,6 +1198,7 @@ pub(crate) fn clean_with_geometry(
         title_height,
         onnx_seg_applied: seg_layer.is_some(),
         safety_records,
+        cleanup_validation,
     }
 }
 

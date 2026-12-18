@@ -1,6 +1,6 @@
 [package]
 name = "hmi-migration-tool"
-version = "4.1.1"
+version = "4.1.2"
 edition = "2021"
 description = "HMI Migration Tool: preparação offline de displays industriais para PI Vision"
 license = "MIT"

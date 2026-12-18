@@ -85,10 +85,61 @@ pub(super) fn clean_status_badge_box(
                 if (scale.pixels(7.)..=scale.pixels(28.)).contains(&sq_w)
                     && (scale.pixels(7.)..=scale.pixels(28.)).contains(&sq_h)
                 {
-                    // Trim outer 1px if it touches top/bottom bright-to-gray faceplate frame.
+                    // A badge's padded search can include the faceplate frame. Long
+                    // neutral runs (and their AA fringe) belong to that static frame,
+                    // not to the small mode square. Compute this before painting.
+                    let cx = (minx + maxx) / 2;
+                    let cy = (miny + maxy) / 2;
+                    let edge = |x: usize, y: usize| {
+                        let p = img.get_pixel(x as u32, y as u32).0;
+                        let lum = tone.luma(p);
+                        px_sat(p) <= 18
+                            && (lum
+                                <= tone
+                                    .luma(faceplate_bg)
+                                    .saturating_sub(15)
+                                    .min(tone.luma(tone.canvas()).saturating_sub(8))
+                                || lum >= tone.luma(faceplate_bg).saturating_add(15))
+                    };
+                    let rows: Vec<bool> = (miny..=maxy)
+                        .map(|y| {
+                            let reach = (sq_w * 3).max(scale.pixels(40.));
+                            let left = (cx.saturating_sub(reach)..cx)
+                                .rev()
+                                .take_while(|&x| edge(x, y))
+                                .count();
+                            let right = (cx..(cx + reach).min(w))
+                                .take_while(|&x| edge(x, y))
+                                .count();
+                            left + right >= (sq_w * 2).max(scale.pixels(32.))
+                        })
+                        .collect();
+                    let cols: Vec<bool> = (minx..=maxx)
+                        .map(|x| {
+                            let reach = (sq_h * 2).max(scale.pixels(32.));
+                            let top = (cy.saturating_sub(reach)..cy)
+                                .rev()
+                                .take_while(|&y| edge(x, y))
+                                .count();
+                            let bottom = (cy..(cy + reach).min(h))
+                                .take_while(|&y| edge(x, y))
+                                .count();
+                            top + bottom >= sq_h + scale.pixels(5.)
+                        })
+                        .collect();
                     for gy in miny..=maxy {
                         for gx in minx..=maxx {
-                            if !px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, seg)
+                            if !rows[gy - miny]
+                                && !cols[gx - minx]
+                                && !px_cleanup_protected(
+                                    gx,
+                                    gy,
+                                    w,
+                                    h,
+                                    hard_protected,
+                                    soft_units,
+                                    seg,
+                                )
                             {
                                 img.put_pixel(gx as u32, gy as u32, Rgb(faceplate_bg));
                             }
@@ -184,5 +235,47 @@ pub(super) fn clean_status_badge_box(
     }
     for (gx, gy) in to_clear {
         img.put_pixel(gx as u32, gy as u32, Rgb(canvas_bg));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_cleanup_keeps_the_faceplate_frame_inside_its_padded_search() {
+        let mut image = RgbImage::from_pixel(200, 90, Rgb([192; 3]));
+        for y in 20..=44 {
+            for x in 10..=170 {
+                let edge = matches!(y, 20 | 44) || matches!(x, 10 | 170);
+                image.put_pixel(x, y, Rgb([if edge { 153 } else { 221 }; 3]));
+            }
+        }
+        // The mode fill touches both horizontal edges. The surrounding canvas
+        // must not turn the entire badge column into a protected static wall.
+        for y in 21..=43 {
+            for x in 132..=146 {
+                image.put_pixel(x, y, Rgb([128; 3]));
+            }
+        }
+        clean_status_badge_box(
+            &mut image,
+            BoxN {
+                x: 135. / 200.,
+                y: 27. / 90.,
+                w: 8. / 200.,
+                h: 14. / 90.,
+            },
+            "M",
+            &[],
+            &[],
+            None,
+        );
+        assert_eq!(image.get_pixel(139, 33).0, [221; 3]);
+        for x in 10..=170 {
+            assert_eq!(image.get_pixel(x, 20).0, [153; 3]);
+            assert_eq!(image.get_pixel(x, 44).0, [153; 3]);
+        }
+        assert_eq!(image.get_pixel(139, 46).0, [192; 3]);
     }
 }

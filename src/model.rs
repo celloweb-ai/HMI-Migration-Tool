@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 10;
+pub const PIPELINE_VERSION: u32 = 11;
 
 /// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -560,7 +560,7 @@ impl Default for Settings {
             remove_units: false,
             remove_dynamic_status: true,
             remove_colored_borders: true,
-            safety_seals: crate::safety::SealPolicy::Preserve,
+            safety_seals: crate::safety::SealPolicy::Neutralize,
             preserve_static_labels: true,
             experion_monochrome: false,
             trim_system_chrome: true,
@@ -609,7 +609,7 @@ impl Settings {
         self.remove_units = false;
         self.remove_dynamic_status = true;
         self.remove_colored_borders = true;
-        self.safety_seals = crate::safety::SealPolicy::Preserve;
+        self.safety_seals = crate::safety::SealPolicy::Neutralize;
         self.preserve_static_labels = true;
         self.experion_monochrome = false;
         self.trim_system_chrome = true;

@@ -52,6 +52,7 @@ const KNOWN_UNITS: &[&str] = &[
     "mmhg",
     "inh2o",
     "mmh2o",
+    "mmwc",
     "kg/cm2",
     "kg/cm²",
     "kgf/cm2",
@@ -241,7 +242,7 @@ fn parse_mantissa(mantissa: &str) -> Option<f64> {
     {
         return None;
     }
-    if unsigned.starts_with(['.', ',']) || unsigned.ends_with(['.', ',']) {
+    if unsigned.ends_with(['.', ',']) {
         return None;
     }
     if unsigned.contains("..")
@@ -622,6 +623,22 @@ pub fn numbers_agree(a: &ParsedNumeric, b: &ParsedNumeric) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_water_column_and_leading_decimal_readings_are_numeric() {
+        for (raw, value, unit) in [
+            ("2774mmWc", 2774., "mmWc"),
+            ("-12,5 mmWC", -12.5, "mmWC"),
+            (".00 MMSCF", 0., "MMSCF"),
+            (",25 Barg", 0.25, "Barg"),
+        ] {
+            let parsed = parse_numeric_reading(raw).unwrap();
+            assert_eq!(parsed.canonical_value, value, "{raw}");
+            assert_eq!(parsed.unit_suffix.as_deref(), Some(unit));
+        }
+        for invalid in ["..00 MMSCF", ".0.1 Barg", "2774-MMWC-01", ". MMSCF"] {
+            assert!(parse_numeric_reading(invalid).is_none(), "{invalid}");
+        }
+    }
     use super::*;
 
     #[test]

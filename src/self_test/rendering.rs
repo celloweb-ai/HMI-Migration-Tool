@@ -72,6 +72,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
     untouched.image.save(directory.join("pixel-fidelity.png"))?;
 
     let settings = Settings {
+        safety_seals: crate::safety::SealPolicy::Preserve,
         resolution: OutputResolution::FullHd1920x1080,
         trim_system_chrome: false,
         deskew: false,

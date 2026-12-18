@@ -7,6 +7,38 @@ fn font() -> FontRef<'static> {
 }
 
 #[test]
+fn valve_position_status_obeys_both_cleanup_switches_and_manual_keep() {
+    let page = Page::new(
+        0,
+        "valve".into(),
+        crate::model::Source::Image("unused.png".into()),
+    );
+    let mut region = crate::model::Region {
+        text: "0%".into(),
+        kind: Kind::Status,
+        rect: BoxN::default(),
+        manual: false,
+        remove: true,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: Some(0.99),
+        independently_confirmed: true,
+    };
+    let mut settings = Settings::default();
+    assert!(region_is_removable(&region, &page, &settings));
+    settings.remove_values = false;
+    assert!(!region_is_removable(&region, &page, &settings));
+    assert!(region_is_hard_protected(&region, &settings));
+    settings.remove_values = true;
+    settings.remove_dynamic_status = false;
+    assert!(!region_is_removable(&region, &page, &settings));
+    settings.remove_dynamic_status = true;
+    region.manual = true;
+    region.remove = false;
+    assert!(!region_is_removable(&region, &page, &settings));
+}
+
+#[test]
 fn transparent_pixels_are_composited_before_original_preset_rendering() {
     let mut rgba = image::RgbaImage::from_pixel(2, 1, image::Rgba([200, 0, 0, 0]));
     rgba.put_pixel(1, 0, image::Rgba([200, 0, 0, 128]));

@@ -1,6 +1,96 @@
 //! Preserve a heading even when a native OCR tile boundary splits a long text line.
 use super::*;
 
+/// Translate the existing heading pixels, without resampling or substituting a
+/// font. Return its source box and integer horizontal displacement for geometry.
+pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Option<(BoxN, i32)> {
+    let (w, h) = image.dimensions();
+    if end == 0 || end >= h || end > h / 3 {
+        return None;
+    }
+    let tone = crate::cv::Tone::new(image);
+    let heading = page
+        .regions
+        .iter()
+        .filter(|r| {
+            matches!(r.kind, Kind::Label | Kind::Tag)
+                && r.confidence.unwrap_or(1.) >= 0.6
+                && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 5
+        })
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .filter(|r| (r.y + r.h * 0.5) * (h as f32) < end as f32 && r.w >= 0.10)
+        .max_by(|a, b| a.w.total_cmp(&b.w))
+        .or_else(|| fallback_title(image, end))?;
+    let (x0, y0, x1, y1) = heading.to_pixel_rect(w, h);
+    let pad = ((y1 - y0) / 10).clamp(1, 6);
+    let (x0, y0, x1, y1) = (
+        x0.saturating_sub(pad),
+        y0.saturating_sub(pad),
+        (x1 + pad).min(w),
+        (y1 + pad).min(end),
+    );
+    let mut samples = Vec::new();
+    for y in y0..y1 {
+        for x in (0..w).step_by((w / 200).max(1) as usize) {
+            let p = image.get_pixel(x, y).0;
+            if px_sat(p) <= 12 && tone.luma(p) >= 140 {
+                samples.push(p);
+            }
+        }
+    }
+    let bg = median_rgb_of(&samples, tone.native([221; 3]));
+    let mut ink = Vec::new();
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = image.get_pixel(x, y).0;
+            if tone.luma(p) < tone.luma(bg).saturating_sub(3) {
+                ink.push((x, y, p));
+            }
+        }
+    }
+    let left = ink.iter().map(|p| p.0).min()?;
+    let right = ink.iter().map(|p| p.0).max()? + 1;
+    let top = ink.iter().map(|p| p.1).min()?;
+    let bottom = ink.iter().map(|p| p.1).max()? + 1;
+    let dx = ((w as f32 - left as f32 - right as f32) * 0.5).round() as i32;
+    if dx == 0 {
+        return None;
+    }
+    let source = BoxN {
+        x: left as f32 / w as f32,
+        y: top as f32 / h as f32,
+        w: (right - left) as f32 / w as f32,
+        h: (bottom - top) as f32 / h as f32,
+    };
+    let destination = BoxN {
+        x: source.x + dx as f32 / w as f32,
+        ..source
+    };
+    let blocked = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .any(|r| r.iou(source) > 0. || r.iou(destination) > 0.);
+    let collision = page
+        .regions
+        .iter()
+        .filter(|r| matches!(r.kind, Kind::Label | Kind::Tag) && r.confidence.unwrap_or(1.) >= 0.7)
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .any(|r| !heading.contains_center(r) && r.iou(destination) > 0.);
+    if blocked || collision || !destination.valid() {
+        return None;
+    }
+    // Copy before clearing so overlapping source/destination boxes are safe.
+    for &(x, y, _) in &ink {
+        image.put_pixel(x, y, Rgb(bg));
+    }
+    for (x, y, p) in ink {
+        image.put_pixel((x as i32 + dx) as u32, y, Rgb(p));
+    }
+    Some((source, dx))
+}
+
 pub(super) fn fallback_title(image: &RgbImage, canvas_top: u32) -> Option<BoxN> {
     let (width, height) = image.dimensions();
     if canvas_top == 0 || width < 100 || height < 100 {
@@ -27,7 +117,8 @@ pub(super) fn fallback_title(image: &RgbImage, canvas_top: u32) -> Option<BoxN> 
                 x1 = x1.max(x + 1);
             }
         }
-        if count >= minimum_ink {
+        // A uniform dark navigation band is a surface, not heading text.
+        if count >= minimum_ink && count * 100 < (right - left) * 65 {
             let band = active.get_or_insert((y, y + 1, x0, x1));
             band.1 = y + 1;
             band.2 = band.2.min(x0);
@@ -49,4 +140,94 @@ pub(super) fn fallback_title(image: &RgbImage, canvas_top: u32) -> Option<BoxN> 
             w: (x1 - x0) as f32 / width as f32,
             h: (bottom - top) as f32 / height as f32,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ab_glyph::FontRef;
+    use imageproc::drawing::draw_text_mut;
+    #[test]
+    fn a_dark_source_heading_keeps_its_light_letters_and_native_surface() {
+        let mut image = RgbImage::from_pixel(1000, 400, Rgb([30; 3]));
+        for y in 0..80 {
+            for x in 0..1000 {
+                image.put_pixel(x, y, Rgb([55; 3]));
+            }
+        }
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        draw_text_mut(
+            &mut image,
+            Rgb([235; 3]),
+            120,
+            25,
+            32.,
+            &font,
+            "OVERVIEW: TEST DISPLAY",
+        );
+        let original = image.clone();
+        let page = Page::new(
+            0,
+            "heading".into(),
+            crate::model::Source::Image("synthetic.png".into()),
+        );
+        let (source, dx) = center_title(&mut image, &page, 80).unwrap();
+        let (x0, y0, x1, y1) = source.to_pixel_rect(1000, 400);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = original.get_pixel(x, y);
+                if luma(p.0) > 58 {
+                    assert_eq!(image.get_pixel((x as i32 + dx) as u32, y), p);
+                }
+            }
+        }
+        assert_eq!(image.get_pixel(50, 50).0, [55; 3]);
+        assert_eq!(image.get_pixel(50, 100).0, [30; 3]);
+    }
+
+    #[test]
+    fn heading_centers_without_ocr_and_retains_every_original_glyph_pixel() {
+        let mut image = RgbImage::from_pixel(1000, 400, Rgb([192; 3]));
+        for y in 0..80 {
+            for x in 0..1000 {
+                image.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        draw_text_mut(
+            &mut image,
+            Rgb([20; 3]),
+            120,
+            25,
+            32.,
+            &font,
+            "OVERVIEW: TEST DISPLAY",
+        );
+        let original = image.clone();
+        let page = Page::new(
+            0,
+            "heading".into(),
+            crate::model::Source::Image("synthetic.png".into()),
+        );
+        let (source, dx) = center_title(&mut image, &page, 80).unwrap();
+        let (x0, y0, x1, y1) = source.to_pixel_rect(1000, 400);
+        assert!((((x0 + x1) as f32 * 0.5 + dx as f32) - 500.).abs() <= 0.5);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = original.get_pixel(x, y);
+                if luma(p.0) < 218 {
+                    assert_eq!(
+                        image.get_pixel((x as i32 + dx) as u32, y),
+                        p,
+                        "glyph {x},{y}"
+                    );
+                }
+            }
+        }
+        assert_eq!(image.get_pixel(200, 100), original.get_pixel(200, 100));
+    }
 }

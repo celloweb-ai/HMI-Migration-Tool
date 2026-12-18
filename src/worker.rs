@@ -776,21 +776,22 @@ mod tests {
             "The retained process title must not be reported as leftover system chrome"
         );
         let title_rows = (0..after.height())
-            .filter(|&y| after.get_pixel(1106, y)[0] < 60 && after.get_pixel(860, y)[0] > 150)
+            .filter(|&y| {
+                after.get_pixel(after.width() / 2, y)[0] < 60 && after.get_pixel(860, y)[0] > 150
+            })
             .count();
         assert!(
             (28..=33).contains(&title_rows),
             "Process title was cropped out of the normalized display"
         );
+        let before = result.comparison_original.unwrap().to_rgb8();
+        assert_eq!(before.dimensions(), after.dimensions());
+        let heading = page.regions[0].rect;
+        let normalized_box = result.geometry.unwrap().map_rect(heading).unwrap();
+        assert!((normalized_box.x + normalized_box.w * 0.5 - 0.5).abs() < 0.001);
         assert!(
-            result
-                .comparison_original
-                .unwrap()
-                .to_rgb8()
-                .pixels()
-                .zip(after.pixels())
-                .all(|(a, b)| a.0.iter().zip(b.0).all(|(a, b)| a.abs_diff(b) <= 4)),
-            "Title comparison must share the same geometry"
+            before.pixels().zip(after.pixels()).any(|(a, b)| a != b),
+            "The comparison retains the source title position; normalized title is centered"
         );
     }
 

@@ -37,6 +37,9 @@ pub struct ImageGeometry {
     pub rotated_size: (u32, u32),
     pub output_size: (u32, u32),
     pub fitted: (u32, u32, u32, u32),
+    /// Source heading box and horizontal source-normalized displacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_relocation: Option<(BoxN, f32)>,
 }
 
 impl ImageGeometry {
@@ -62,6 +65,7 @@ impl ImageGeometry {
             rotated_size,
             output_size,
             fitted: fit_rect(rotated_size, output_size),
+            title_relocation: None,
         }
     }
 
@@ -96,6 +100,15 @@ impl ImageGeometry {
     }
 
     pub fn map_point(&self, point: (f32, f32)) -> (f32, f32) {
+        let point = if let Some((source, dx)) = self.title_relocation {
+            if source.contains(point.0, point.1) {
+                (point.0 + dx, point.1)
+            } else {
+                point
+            }
+        } else {
+            point
+        };
         let (x, y) = self.point(
             point.0 * self.source_size.0 as f32,
             point.1 * self.source_size.1 as f32,
@@ -112,15 +125,38 @@ impl ImageGeometry {
             point.1 * self.output_size.1 as f32,
             true,
         );
-        (
+        let source_point = (
             x / self.source_size.0.max(1) as f32,
             y / self.source_size.1.max(1) as f32,
-        )
+        );
+        if let Some((source, dx)) = self.title_relocation {
+            if (BoxN {
+                x: source.x + dx,
+                ..source
+            })
+            .contains(source_point.0, source_point.1)
+            {
+                return (source_point.0 - dx, source_point.1);
+            }
+        }
+        source_point
     }
     pub fn map_rect(&self, rect: BoxN) -> Option<BoxN> {
         let source = rect
             .clipped_local(self.source_crop())?
             .global(self.source_crop());
+        let source = if let Some((title, dx)) = self.title_relocation {
+            if title.contains_center(source) {
+                BoxN {
+                    x: source.x + dx,
+                    ..source
+                }
+            } else {
+                source
+            }
+        } else {
+            source
+        };
         self.transform_box(source, false)
     }
 
@@ -128,7 +164,25 @@ impl ImageGeometry {
         if !rect.valid() {
             return None;
         }
-        self.transform_box(rect, true)?
+        let source = self.transform_box(rect, true)?;
+        let source = if let Some((title, dx)) = self.title_relocation {
+            if (BoxN {
+                x: title.x + dx,
+                ..title
+            })
+            .contains_center(source)
+            {
+                BoxN {
+                    x: source.x - dx,
+                    ..source
+                }
+            } else {
+                source
+            }
+        } else {
+            source
+        };
+        source
             .clipped_local(self.source_crop())
             .map(|r| r.global(self.source_crop()))
     }
@@ -146,6 +200,21 @@ impl ImageGeometry {
             && u64::from(self.crop.1) + u64::from(self.crop.3) <= u64::from(h)
             && self.rotation.is_finite()
             && self.rotation.abs() <= 5.
+            && self.title_relocation.is_none_or(|(title, dx)| {
+                let crop = self.source_crop();
+                title.valid()
+                    && dx.is_finite()
+                    && title.y >= crop.y
+                    && title.y + title.h <= crop.y + crop.h / 3.
+                    && title.clipped_local(crop).is_some()
+                    && (BoxN {
+                        x: title.x + dx,
+                        ..title
+                    })
+                    .valid()
+                    && (dx - (crop.x + crop.w * 0.5 - title.x - title.w * 0.5)).abs()
+                        <= 1. / self.source_size.0.max(1) as f32
+            })
             && crate::model::OutputResolution::ALL
                 .iter()
                 .any(|r| r.size() == self.output_size)
@@ -246,6 +315,36 @@ impl ImageGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn centered_title_geometry_roundtrips_and_does_not_move_process_regions() {
+        let mut geometry = ImageGeometry::new((1200, 800), (100, 80, 900, 600), 0., (1920, 1080));
+        let title = BoxN {
+            x: 300. / 1200.,
+            y: 100. / 800.,
+            w: 300. / 1200.,
+            h: 40. / 800.,
+        };
+        let point = (title.x + title.w * 0.5, title.y + title.h * 0.5);
+        let process = BoxN {
+            x: 0.3,
+            y: 0.5,
+            w: 0.1,
+            h: 0.1,
+        };
+        let process_before = geometry.map_rect(process);
+        geometry.title_relocation = Some((title, 100. / 1200.));
+        assert!(geometry.valid());
+        let mapped = geometry.map_point(point);
+        assert!((mapped.0 - 0.5).abs() < 1e-5);
+        let back = geometry.unmap_point(mapped);
+        assert!((back.0 - point.0).abs() < 1e-5 && (back.1 - point.1).abs() < 1e-5);
+        let rect = geometry.map_rect(title).unwrap();
+        assert!((rect.x + rect.w * 0.5 - 0.5).abs() < 1e-5);
+        assert!(geometry.unmap_rect(rect).unwrap().contains_center(title));
+        assert_eq!(geometry.map_rect(process), process_before);
+        geometry.title_relocation = Some((title, 0.3));
+        assert!(!geometry.valid());
+    }
     #[test]
     fn crop_rotation_and_letterbox_map_known_points_and_keep_corners() {
         let geometry = ImageGeometry::new((1200, 800), (100, 80, 900, 600), 2., (1920, 1080));
