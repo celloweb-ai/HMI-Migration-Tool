@@ -10,34 +10,11 @@ pub(super) enum HelpTab {
     QualityExport,
 }
 
-const HELP_SCREENSHOT_BYTES: [&[u8]; 4] = [
-    include_bytes!("../assets/help/step1_select.png"),
-    include_bytes!("../assets/help/step2_crop.png"),
-    include_bytes!("../assets/help/step3_review.png"),
-    include_bytes!("../assets/help/step4_export.png"),
-];
-
 impl App {
-    fn help_shot(&mut self, ctx: &egui::Context, idx: usize) -> Option<TextureHandle> {
-        if self.help_textures[idx].is_none() {
-            if let Ok(img) = image::load_from_memory(HELP_SCREENSHOT_BYTES[idx]) {
-                self.help_textures[idx] =
-                    Some(texture(ctx, &format!("help-step-{}", idx + 1), &img));
-            }
-        }
-        self.help_textures[idx].clone()
-    }
-
     pub(super) fn help_window(&mut self, ctx: &egui::Context) {
         if !self.show_help || self.confirm_close {
             return;
         }
-        let shots = [
-            self.help_shot(ctx, 0),
-            self.help_shot(ctx, 1),
-            self.help_shot(ctx, 2),
-            self.help_shot(ctx, 3),
-        ];
         egui::Modal::new(egui::Id::new("user-help-modal"))
             .frame(
                 egui::Frame::new()
@@ -100,7 +77,7 @@ impl App {
                     .id_salt("help-content")
                     .max_height(500.)
                     .show(ui, |ui| match self.help_tab {
-                        HelpTab::Steps => Self::help_steps(ui, &shots),
+                        HelpTab::Steps => Self::help_steps(ui),
                         HelpTab::PrecisionCrop => Self::help_precision_crop(ui),
                         HelpTab::FiltersQa => Self::help_filters_qa(ui),
                         HelpTab::Shortcuts => Self::help_shortcuts(ui),
@@ -122,13 +99,7 @@ impl App {
             });
     }
 
-    fn help_section(
-        ui: &mut egui::Ui,
-        number: &str,
-        title: &str,
-        bullets: &[&str],
-        shot: Option<&TextureHandle>,
-    ) {
+    fn help_section(ui: &mut egui::Ui, number: &str, title: &str, bullets: &[&str]) {
         egui::Frame::new()
             .fill(palette().subtle)
             .stroke(Stroke::new(1.0_f32, palette().border))
@@ -146,25 +117,11 @@ impl App {
                 for item in bullets {
                     ui.label(format!("• {}", tr(item)));
                 }
-                if let Some(tex) = shot {
-                    ui.add_space(8.);
-                    let max_w = ui.available_width().min(680.0);
-                    let aspect = tex.size_vec2().y / tex.size_vec2().x.max(1.0);
-                    let size = Vec2::new(max_w, (max_w * aspect).min(380.0));
-                    egui::Frame::new()
-                        .fill(palette().panel)
-                        .stroke(Stroke::new(1.0_f32, palette().border))
-                        .corner_radius(6.)
-                        .inner_margin(4.)
-                        .soft_show(ui, |ui| {
-                            ui.add(egui::Image::new(tex).fit_to_exact_size(size));
-                        });
-                }
             });
         ui.add_space(8.);
     }
 
-    fn help_steps(ui: &mut egui::Ui, shots: &[Option<TextureHandle>; 4]) {
+    fn help_steps(ui: &mut egui::Ui) {
         Self::help_section(
             ui,
             "1",
@@ -175,7 +132,6 @@ impl App {
                 "Use Buscar no documento para localizar texto em PDF ou DOCX e navegar com ← Anterior / Próximo → diretamente para a miniatura.",
                 "Inspecione as miniaturas, marque as telas desejadas e avance por Delimitar telas. As etapas futuras indicam seus pré-requisitos.",
             ],
-            shots[0].as_ref(),
         );
         Self::help_section(
             ui,
@@ -187,29 +143,17 @@ impl App {
                 "Em Precisão e inclinação, use coordenadas em px ou %. Usar página inteira restaura o enquadramento da origem.",
                 "Confira cada recorte e use Confirmar recortes para aceitar o lote. O recorte é livre; o app enquadra a saída sem deformação.",
             ],
-            shots[1].as_ref(),
         );
         Self::help_section(
             ui,
             "3",
-            "Etapa 3 — Configurar, filtros e revisão QA",
+            "Etapa 3 — Revisar e exportar",
             &[
                 "Confirmar recortes prepara o lote automaticamente, priorizando a tela em foco. Revise as telas prontas enquanto as demais são processadas. Use Tentar novamente para recuperar falhas.",
+                "Exportar ZIP valida a revisão e abre o destino. O pacote inclui PNG sem perdas, JPG de qualidade 100 e Tags.xlsx em 3072 × 1806 px.",
                 "A aparência original é o padrão. Revise as leituras confirmadas e use Proteger, preservar ou corrigir na região selecionada.",
                 "Prévia e exportação usam a mesma geometria final. Arraste o divisor na imagem para comparar as camadas; arraste o fundo para navegar e use os controles de zoom.",
             ],
-            shots[2].as_ref(),
-        );
-        Self::help_section(
-            ui,
-            "4",
-            "Etapa 4 — Exportar ZIP (JPG e PNG)",
-            &[
-                "O perfil fixo é 3072 × 1806 px. Escolha PNG sem perdas (padrão) ou JPG com qualidade fixa de 95.",
-                "O ZIP contém somente imagens. Exporte ou importe o inventário separado em CSV, XLSX ou JSON na etapa 3.",
-                "Use Validar e continuar na revisão para verificar o lote. Depois, Exportar ZIP permite escolher o destino. O resultado informa o formato efetivamente gravado.",
-            ],
-            shots[3].as_ref(),
         );
     }
 
@@ -220,10 +164,9 @@ impl App {
             "Limpeza Experion PKS → AVEVA PI Vision",
             &[
                 "Recorte automático das barras superiores do Experion Station (abas, paginação << < 1 > >>) e remoção de bordas residuais de 1–3 px.",
-                "PSD/HIPPS/ESD, limites, tags, unidades e regiões Proteger conservam sua identificação. Novas sessões preservam as cores dos selos.",
+                "PSD/HIPPS/ESD, limites, tags, unidades e regiões Proteger conservam sua identificação. PSD acionado e estados vermelhos de bombas são neutralizados, mantendo as letras legíveis.",
                 "A remoção de valores exige confirmação numérica. Status reconhecidos seguem suas opções de remoção; símbolos não reconhecidos não são apagados apenas pela forma.",
             ],
-            None,
         );
         Self::help_section(
             ui,
@@ -234,17 +177,15 @@ impl App {
                 "Tratar imagem degradada aplica redução de ruído conservadora somente quando solicitado. Novas sessões não aplicam nitidez, Dark-Boost ou uniformização de fundo.",
                 "Sem blur gaussiano global nem binarização P&B (Otsu): linhas tracejadas (- - -) de 1 px e tons de cinza de vasos e faceplates permanecem intactos.",
             ],
-            None,
         );
         Self::help_section(
             ui,
             "3",
             "Ajustes da imagem e QA",
             &[
-                "Ajustes Avançados reúne tratamento de imagem degradada, cor personalizada e segmentação quando há modelo válido. Ajustes legados continuam ativos e são identificados; Restaurar ajustes é reversível.",
+                "Ajustes Avançados reúne tratamento de imagem degradada, cor personalizada. Ajustes legados continuam ativos e são identificados; Restaurar ajustes é reversível.",
                 "O QA Gate valida dimensões, barras superiores e resíduos de cores. As proteções são transformadas para as coordenadas finais e o resultado aparece na revisão e na exportação.",
             ],
-            None,
         );
     }
 
@@ -258,7 +199,6 @@ impl App {
                 "Cabeçalhos de documento, carimbos inferiores e textos verticais de margem (ex.: UNCONTROLLED WHEN PRINTED) são descartados automaticamente.",
                 "Ao final, todas as 4 bordas passam por aparo pixel a pixel para eliminar margens brancas ou franjas claras.",
             ],
-            None,
         );
         Self::help_section(
             ui,
@@ -270,7 +210,6 @@ impl App {
                 "Alterne a unidade entre px e % na barra lateral para digitar coordenadas inteiras de pixel ou ajustar com 0,01% de passo.",
                 "Use Copiar recorte para selecionadas quando todas as páginas do documento tiverem o display na mesma posição.",
             ],
-            None,
         );
     }
 
@@ -319,13 +258,12 @@ impl App {
         Self::help_section(
             ui,
             "1",
-            "Escolha entre JPG compacto e PNG sem perdas",
+            "PNG, JPG e Excel no mesmo pacote",
             &[
                 "PNG sem perdas (padrão, sRGB) preserva os pixels da imagem normalizada sem artefatos de compressão.",
-                "JPG (sRGB) usa qualidade fixa de 95, sem redução automática para atingir um tamanho de arquivo artificial.",
+                "JPG (sRGB) usa qualidade fixa de 100, sem redução automática para atingir um tamanho de arquivo artificial.",
                 "Exporte ou importe o inventário separado na etapa 3 em CSV UTF-8, XLSX ou JSON. As coordenadas correspondem à imagem final exportada.",
             ],
-            None,
         );
         Self::help_section(
             ui,
@@ -335,7 +273,6 @@ impl App {
                 "A saída usa o perfil fixo 3072 × 1806 px com proporções preservadas e margens quando necessárias. Não há seletor de resolução.",
                 "Salve a revisão em .pivision (Ctrl+S). A sessão preserva recortes, decisões e ajustes. A retomada revalida as etapas necessárias.",
             ],
-            None,
         );
     }
 }

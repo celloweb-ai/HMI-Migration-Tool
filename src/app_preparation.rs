@@ -16,6 +16,7 @@ struct Entry {
     configuration: String,
     qa: Option<crate::experion_theme::QaGateReport>,
     message: String,
+    phase: Option<worker::AnalysisPhase>,
 }
 pub(super) struct Preparation {
     entries: HashMap<usize, Entry>,
@@ -62,7 +63,21 @@ impl App {
             .get_mut(&id)
             .filter(|e| e.ticket == ticket)
         {
-            entry.message = tr("Analisando");
+            entry.message = tr("Preparando tela");
+            entry.phase = None;
+        }
+    }
+    pub(super) fn preparation_phase(
+        &mut self,
+        ticket: u64,
+        id: usize,
+        phase: worker::AnalysisPhase,
+    ) {
+        if let Some(entry) = self.preparation.entries.get_mut(&id).filter(|e| {
+            e.ticket == ticket && e.stage == Stage::Queued && !e.token.load(Ordering::Relaxed)
+        }) {
+            entry.message = tr(phase.label());
+            entry.phase = Some(phase);
         }
     }
     pub(super) fn start_preparation(&mut self, retry: bool) {
@@ -149,6 +164,7 @@ impl App {
                     configuration,
                     qa: None,
                     message: tr("Na fila"),
+                    phase: None,
                 },
             );
             if !self.send_task(Task::PreparePage(Box::new(job))) {
@@ -340,6 +356,21 @@ impl App {
         if total > 0 {
             ui.add(egui::ProgressBar::new(ready as f32 / total as f32).desired_height(5.));
         }
+        if let Some((&id, entry)) = self
+            .preparation
+            .entries
+            .iter()
+            .find(|(_, e)| e.stage == Stage::Queued && e.phase.is_some())
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(format!(
+                    "{} · {}",
+                    tr(entry.phase.unwrap().label()),
+                    self.pages[id].label
+                ));
+            });
+        }
         if let Some(id) = self.focus {
             if let Some(entry) = self.preparation.entries.get(&id) {
                 ui.label(tr(&entry.message));
@@ -418,7 +449,7 @@ mod tests {
             page: job.page.clone(),
             ocr_regions: Some(regions),
             qa: Some(qa),
-            effective: "OCR concluído · modelo indisponível · heurísticas ativas".into(),
+            effective: "OCR concluído · comparação pronta".into(),
             images: None,
             cancelled: false,
         };

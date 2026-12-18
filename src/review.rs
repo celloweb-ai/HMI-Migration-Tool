@@ -1,6 +1,12 @@
 //! Occurrence identity and review policy shared by UI, QA and inventory.
 use crate::model::{BoxN, Kind, Page, Region, ReviewChoice, Settings};
 use serde::{Deserialize, Serialize};
+mod spatial;
+use spatial::{expanded, Spatial};
+use std::collections::HashMap;
+#[cfg(test)]
+#[path = "review/regression.rs"]
+mod regression;
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ReadoutLink {
@@ -21,96 +27,150 @@ pub struct Occurrence {
     pub unit: Option<usize>,
 }
 
-fn unique(mut candidates: Vec<(usize, f32)>) -> Option<usize> {
-    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let first = candidates.first()?;
-    (candidates
-        .get(1)
-        .is_none_or(|other| other.1 > first.1 * 1.3 + 0.003))
-    .then_some(first.0)
+fn unique(candidates: impl IntoIterator<Item = (usize, f32)>) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    let mut second = f32::INFINITY;
+    for (index, score) in candidates {
+        if best.is_none_or(|(_, old)| score < old) {
+            second = best.map_or(second, |(_, old)| old);
+            best = Some((index, score));
+        } else {
+            second = second.min(score);
+        }
+    }
+    let (index, score) = best?;
+    (second > score * 1.3 + 0.003).then_some(index)
 }
+#[cfg(test)]
+thread_local! {static SCORES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+
 fn unit_score(v: &Region, u: &Region) -> Option<f32> {
+    #[cfg(test)]
+    SCORES.with(|n| n.set(n.get() + 1));
     let height = v.rect.h.max(u.rect.h);
     let dy = (v.rect.y + v.rect.h / 2. - u.rect.y - u.rect.h / 2.).abs();
     let gap = u.rect.x - v.effective_numeric_rect().x - v.effective_numeric_rect().w;
     (dy < height * 0.65 && gap >= -height * 0.2 && gap < height * 4.)
         .then_some(gap.max(0.) + dy * 2.)
 }
+fn rect_key(rect: BoxN) -> [u32; 4] {
+    [rect.x, rect.y, rect.w, rect.h].map(|v| if v == 0. { 0 } else { v.to_bits() })
+}
 pub fn occurrences(page: &Page) -> Vec<Occurrence> {
-    let values: Vec<_> = page
-        .regions
+    let regions = &page.regions;
+    let values: Vec<_> = regions
         .iter()
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Value)
+        .map(|(i, _)| i)
         .collect();
-    values
-        .iter()
-        .map(|&(index, v)| {
-            if let Some(link) = page.readout_links.iter().find(|link| {
-                link.value_uid.map_or_else(
-                    || {
-                        link.value == v.rect
-                            && values
-                                .iter()
-                                .filter(|(_, other)| other.rect == v.rect)
-                                .count()
-                                == 1
-                    },
-                    |id| id == v.uid,
+    let units = Spatial::new(
+        regions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == Kind::Unit)
+            .map(|(i, r)| (i, expanded(r.rect, 4. * r.rect.h, r.rect.h))),
+    );
+    let value_index = Spatial::new(values.iter().map(|&i| {
+        (
+            i,
+            expanded(regions[i].rect, 4. * regions[i].rect.h, regions[i].rect.h),
+        )
+    }));
+    let tags = Spatial::new(
+        regions
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.kind == Kind::Tag)
+            .map(|(i, r)| {
+                (
+                    i,
+                    expanded(r.rect, 6. * r.rect.h + r.rect.w * 0.25, 5. * r.rect.h),
                 )
-            }) {
-                let resolve = |uid: Option<u64>, rect: Option<BoxN>, kind| {
-                    if let Some(uid) = uid {
-                        return page
-                            .regions
-                            .iter()
-                            .position(|r| r.uid == uid && r.kind == kind);
-                    }
-                    rect.and_then(|rect| {
-                        let matches: Vec<_> = page
-                            .regions
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, r)| r.kind == kind && r.rect == rect)
-                            .map(|(i, _)| i)
-                            .collect();
-                        (matches.len() == 1).then(|| matches[0])
-                    })
-                };
-                return Occurrence {
-                    value: index,
-                    tag: resolve(link.tag_uid, link.tag, Kind::Tag),
-                    unit: resolve(link.unit_uid, link.unit, Kind::Unit),
-                };
+            }),
+    );
+    let ids: HashMap<_, _> = regions
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.uid, i))
+        .collect();
+    let mut rectangles: HashMap<_, Vec<usize>> = HashMap::new();
+    for (i, r) in regions.iter().enumerate() {
+        rectangles
+            .entry((r.kind, rect_key(r.rect)))
+            .or_default()
+            .push(i);
+    }
+    let resolve = |uid: Option<u64>, rect: Option<BoxN>, kind: Kind| -> Option<usize> {
+        if let Some(uid) = uid {
+            return ids.get(&uid).copied().filter(|&i| regions[i].kind == kind);
+        }
+        let found = rectangles.get(&(kind, rect_key(rect?)))?;
+        (found.len() == 1).then(|| found[0])
+    };
+    let mut manual = HashMap::new();
+    let mut reserved = HashMap::new();
+    for link in &page.readout_links {
+        if let Some(value) = resolve(link.value_uid, Some(link.value), Kind::Value) {
+            let unit = resolve(link.unit_uid, link.unit, Kind::Unit);
+            if let Some(unit) = unit {
+                reserved.insert(unit, value);
             }
-            let unit = unique(
-                page.regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        r.kind == Kind::Unit
-                            && !page
-                                .readout_links
-                                .iter()
-                                .any(|link| link.value != v.rect && link.unit == Some(r.rect))
-                    })
-                    .filter_map(|(i, u)| unit_score(v, u).map(|s| (i, s)))
-                    .collect(),
-            )
-            .filter(|&unit| {
-                unique(
-                    values
-                        .iter()
-                        .filter_map(|&(i, v)| unit_score(v, &page.regions[unit]).map(|s| (i, s)))
-                        .collect(),
-                ) == Some(index)
-            });
-            let tag = unique(
-                page.regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| r.kind == Kind::Tag)
-                    .filter_map(|(i, t)| {
+            manual.insert(
+                value,
+                Occurrence {
+                    value,
+                    tag: resolve(link.tag_uid, link.tag, Kind::Tag),
+                    unit,
+                },
+            );
+        }
+    }
+    let mut reverse = HashMap::new();
+    values
+        .into_iter()
+        .map(|index| {
+            if let Some(link) = manual.get(&index) {
+                return link.clone();
+            }
+            let v = &regions[index];
+            let unit = units
+                .query(expanded(v.rect, 4. * v.rect.h, v.rect.h))
+                .and_then(|candidates| {
+                    unique(
+                        candidates
+                            .into_iter()
+                            .filter(|i| reserved.get(i).is_none_or(|&owner| owner == index))
+                            .filter_map(|i| unit_score(v, &regions[i]).map(|score| (i, score))),
+                    )
+                })
+                .filter(|&unit| {
+                    let best = reverse.entry(unit).or_insert_with(|| {
+                        value_index
+                            .query(expanded(
+                                regions[unit].rect,
+                                4. * regions[unit].rect.h,
+                                regions[unit].rect.h,
+                            ))
+                            .and_then(|items| {
+                                unique(items.into_iter().filter_map(|i| {
+                                    unit_score(&regions[i], &regions[unit]).map(|score| (i, score))
+                                }))
+                            })
+                    });
+                    *best == Some(index)
+                });
+            let tag = tags
+                .query(expanded(
+                    v.rect,
+                    6. * v.rect.h + v.rect.w * 0.25,
+                    5. * v.rect.h,
+                ))
+                .and_then(|items| {
+                    unique(items.into_iter().filter_map(|i| {
+                        #[cfg(test)]
+                        SCORES.with(|n| n.set(n.get() + 1));
+                        let t = &regions[i];
                         let h = t.rect.h.max(v.rect.h);
                         let dy = v.rect.y - t.rect.y;
                         let dx = (v.rect.x + v.rect.w / 2. - t.rect.x - t.rect.w / 2.).abs();
@@ -118,9 +178,8 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
                         let above = dy >= 0. && dy < h * 5. && dx < (v.rect.w + t.rect.w) * 0.75;
                         ((same_row && v.rect.x - t.rect.x - t.rect.w < h * 6.) || above)
                             .then_some((i, dx + dy.abs() * 1.5))
-                    })
-                    .collect(),
-            );
+                    }))
+                });
             Occurrence {
                 value: index,
                 tag,
@@ -129,77 +188,115 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
         })
         .collect()
 }
-pub fn conflict(page: &Page, index: usize) -> Option<&'static str> {
-    if !page.regions.get(index)?.remove {
-        return None;
-    }
-    prospective_conflict(page, index)
+
+pub struct Policy<'a> {
+    page: &'a Page,
+    protected: Spatial,
 }
-pub fn prospective_conflict(page: &Page, index: usize) -> Option<&'static str> {
-    let r = page.regions.get(index)?;
-    if !matches!(r.kind, Kind::Value | Kind::Unit | Kind::Status) {
-        return None;
+impl<'a> Policy<'a> {
+    pub fn new(page: &'a Page) -> Self {
+        Self {
+            page,
+            protected: Spatial::new(
+                page.regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        r.kind == Kind::Unit
+                            || r.kind == Kind::Protect
+                            || (r.manual && !r.remove)
+                            || crate::safety::is_safety(r)
+                    })
+                    .map(|(i, r)| (i, r.rect)),
+            ),
+        }
     }
-    let target = if r.kind == Kind::Value {
-        r.effective_numeric_rect()
-    } else {
-        r.rect
-    };
-    page.regions.iter().enumerate().find_map(|(i, other)| {
-        if i == index || target.iou(other.rect) <= 0. {
+    pub fn prospective_conflict(&self, index: usize) -> Option<&'static str> {
+        let r = self.page.regions.get(index)?;
+        if !matches!(r.kind, Kind::Value | Kind::Unit | Kind::Status) {
             return None;
         }
-        if other.kind == Kind::Protect
-            || (other.manual && !other.remove)
-            || crate::safety::is_safety(other)
-        {
-            Some("A remoção sobrepõe um elemento protegido")
-        } else if r.kind == Kind::Value && other.kind == Kind::Unit {
-            Some("O valor e a unidade têm caixas sobrepostas")
+        let target = if r.kind == Kind::Value {
+            r.effective_numeric_rect()
         } else {
-            None
+            r.rect
+        };
+        let Some(items) = self.protected.query(target) else {
+            return Some("Muitos elementos sobrepostos; refine a região antes de retirar");
+        };
+        items.into_iter().find_map(|i| {
+            let other = &self.page.regions[i];
+            if i == index || target.iou(other.rect) <= 0. {
+                return None;
+            }
+            if other.kind == Kind::Protect
+                || (other.manual && !other.remove)
+                || crate::safety::is_safety(other)
+            {
+                Some("A remoção sobrepõe um elemento protegido")
+            } else if r.kind == Kind::Value && other.kind == Kind::Unit {
+                Some("O valor e a unidade têm caixas sobrepostas")
+            } else {
+                None
+            }
+        })
+    }
+    pub fn issue(&self, index: usize) -> Option<&'static str> {
+        let r = self.page.regions.get(index)?;
+        if r.removal_requested && r.review_choice == Some(ReviewChoice::Pending) {
+            return Some("A remoção solicitada aguarda confirmação");
         }
-    })
+        if !r.remove {
+            return None;
+        }
+        if r.blocks_export() {
+            return Some("A leitura solicitada não tem tinta numérica confirmada");
+        }
+        self.prospective_conflict(index)
+    }
+    pub fn requested_issue(&self, index: usize, settings: &Settings) -> Option<&'static str> {
+        let r = self.page.regions.get(index)?;
+        let explicit = r.removal_requested || r.review_choice == Some(ReviewChoice::Remove);
+        if (r.kind == Kind::Value && !settings.remove_values && !explicit)
+            || (r.kind == Kind::Status && !settings.remove_dynamic_status && !explicit)
+        {
+            return None;
+        }
+        self.issue(index)
+    }
+    pub fn choice(&self, index: usize, settings: &Settings) -> ReviewChoice {
+        let r = &self.page.regions[index];
+        if self.requested_issue(index, settings).is_some()
+            || r.review_choice == Some(ReviewChoice::Pending)
+            || (r.kind == Kind::Value && !r.remove && !r.manual)
+        {
+            return ReviewChoice::Pending;
+        }
+        if crate::processing::removal_action(r, self.page, settings) != "preserved" {
+            ReviewChoice::Remove
+        } else {
+            ReviewChoice::Keep
+        }
+    }
 }
 pub fn issue(page: &Page, index: usize) -> Option<&'static str> {
-    let r = page.regions.get(index)?;
-    if r.removal_requested && r.review_choice == Some(ReviewChoice::Pending) {
-        return Some("A remoção solicitada aguarda confirmação");
-    }
-    if !r.remove {
-        return None;
-    }
-    if r.blocks_export() {
-        return Some("A leitura solicitada não tem tinta numérica confirmada");
-    }
-    conflict(page, index)
+    Policy::new(page).issue(index)
 }
+#[cfg(test)]
 pub fn choice(page: &Page, index: usize, settings: &Settings) -> ReviewChoice {
-    let r = &page.regions[index];
-    if requested_issue(page, index, settings).is_some() {
-        return ReviewChoice::Pending;
-    }
-    if r.review_choice == Some(ReviewChoice::Pending)
-        || (r.kind == Kind::Value && !r.remove && !r.manual)
-    {
-        return ReviewChoice::Pending;
-    }
-    if crate::processing::removal_action(r, page, settings) != "preserved" {
-        ReviewChoice::Remove
-    } else {
-        ReviewChoice::Keep
-    }
+    Policy::new(page).choice(index, settings)
 }
-pub fn requested_issue(page: &Page, index: usize, settings: &Settings) -> Option<&'static str> {
-    let r = page.regions.get(index)?;
-    let explicit = r.removal_requested || r.review_choice == Some(ReviewChoice::Remove);
-    if (r.kind == Kind::Value && !settings.remove_values && !explicit)
-        || (r.kind == Kind::Status && !settings.remove_dynamic_status && !explicit)
-    {
-        return None;
-    }
-    issue(page, index)
+pub fn first_requested_issue(page: &Page, settings: &Settings) -> Option<usize> {
+    let policy = Policy::new(page);
+    (0..page.regions.len()).find(|&i| policy.requested_issue(i, settings).is_some())
 }
+pub fn choices(page: &Page, settings: &Settings) -> Vec<ReviewChoice> {
+    let policy = Policy::new(page);
+    (0..page.regions.len())
+        .map(|i| policy.choice(i, settings))
+        .collect()
+}
+
 pub fn label(choice: ReviewChoice) -> &'static str {
     match choice {
         ReviewChoice::Keep => "= Mantido",

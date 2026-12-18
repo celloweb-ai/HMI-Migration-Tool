@@ -54,13 +54,379 @@ fn region(kind: Kind, text: &str, rect: BoxN) -> Region {
 }
 fn settings() -> Settings {
     Settings {
-        onnx_seg_mode: OnnxSegMode::Off,
         deskew: false,
         trim_system_chrome: false,
         clean_experion_controls: false,
         remove_colored_borders: false,
         ..Settings::default()
     }
+}
+
+#[test]
+#[ignore = "Requires an explicitly supplied private review fixture"]
+fn local_review_replay() {
+    let root = PathBuf::from(std::env::var_os("HMI_TEST_REPLAY").unwrap());
+    let mut page: Page =
+        serde_json::from_slice(&std::fs::read(root.join("page.json")).unwrap()).unwrap();
+    let version = page.source.version().unwrap();
+    page.analyzed = true;
+    page.pipeline_version = PIPELINE_VERSION;
+    page.analysis_source_version = Some(version);
+    page.analysis_recognition = Some(crate::ocr::recognition_identity());
+    let original = crate::ingest::load(&page.source, 3200).unwrap();
+    let output = processing::render_final(&original, &page, &Settings::default());
+    output.image.save(root.join("normalized.png")).unwrap();
+    std::fs::write(
+        root.join("qa.json"),
+        serde_json::to_vec_pretty(&output.qa).unwrap(),
+    )
+    .unwrap();
+    eprintln!("QA {:?}", output.qa);
+    assert!(output.qa.passed);
+}
+
+#[test]
+fn a15_inspection_baseline_suspends_explicit_removals_even_when_global_removal_is_off() {
+    use ab_glyph::FontRef;
+    let f = Fixture::new();
+    let mut image = RgbImage::from_pixel(400, 200, Rgb([192; 3]));
+    for y in 75..115 {
+        for x in 70..300 {
+            image.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    let font =
+        FontRef::try_from_slice(include_bytes!("../runtime/models/NotoSans-Regular.ttf")).unwrap();
+    imageproc::drawing::draw_text_mut(&mut image, Rgb([20; 3]), 95, 80, 30., &font, "12.5 bar");
+    let mut page = f.ready("baseline", &image);
+    let mut r = region(
+        Kind::Value,
+        "12.5",
+        BoxN {
+            x: 94. / 400.,
+            y: 80. / 200.,
+            w: 61. / 400.,
+            h: 32. / 200.,
+        },
+    );
+    r.choose(ReviewChoice::Remove);
+    page.regions = vec![r];
+    let session = f.0.join("review.pivision");
+    let s = Settings {
+        remove_values: false,
+        ..settings()
+    };
+    crate::session::write_session_file(&session, &[page], &s).unwrap();
+    let out = f.0.join("inspection");
+    crate::quality::inspect(&session, 1, &out).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(out.join("quality.json")).unwrap()).unwrap();
+    assert_eq!(report["selected_numeric_values"], 1);
+    assert!(report["pixels_changed_by_value_control"].as_u64().unwrap() > 0);
+    assert_ne!(
+        image::open(out.join("normalized.png")).unwrap(),
+        image::open(out.join("values-preserved.png")).unwrap()
+    );
+}
+
+#[test]
+fn bundle_contains_lossless_preview_quality_100_jpg_and_literal_excel_tags_at_final_coordinates() {
+    use calamine::Reader;
+    use image::ImageEncoder;
+    use std::io::{Cursor, Read};
+    let f = Fixture::new();
+    let image = RgbImage::from_fn(400, 200, |x, y| {
+        let gray = if x % 17 == 0 || y % 19 == 0 {
+            74
+        } else {
+            190 + (x % 13) as u8
+        };
+        Rgb([gray; 3])
+    });
+    let mut page = f.ready("bundle", &image);
+    page.label = "=SUM(1,2)".into();
+    page.set_crop(BoxN {
+        x: 0.1,
+        y: 0.1,
+        w: 0.8,
+        h: 0.8,
+    });
+    page.confirm_crop();
+    page.apply_ocr_result(vec![], 0., page.source.version().unwrap());
+    page.regions = vec![
+        region(
+            Kind::Tag,
+            "PT-1001",
+            BoxN {
+                x: 0.2,
+                y: 0.27,
+                w: 0.15,
+                h: 0.03,
+            },
+        ),
+        region(
+            Kind::Value,
+            "12.5",
+            BoxN {
+                x: 0.25,
+                y: 0.32,
+                w: 0.08,
+                h: 0.03,
+            },
+        ),
+        region(
+            Kind::Unit,
+            "bar",
+            BoxN {
+                x: 0.335,
+                y: 0.32,
+                w: 0.08,
+                h: 0.03,
+            },
+        ),
+    ];
+    let settings = Settings {
+        remove_values: false,
+        remove_dynamic_status: false,
+        ..settings()
+    };
+    let frame = processing::render_final(&image::DynamicImage::ImageRgb8(image), &page, &settings);
+    let coordinate = frame.geometry.map_rect(page.regions[0].rect).unwrap();
+    let approval = export::review_configuration(&[page.clone()], &settings);
+    let path = f.0.join("bundle.zip");
+    let report = export::export_reviewed(
+        vec![page],
+        settings,
+        &path,
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| {},
+        &approval,
+    )
+    .unwrap();
+    assert_eq!(report.format, OutputFormat::Both);
+    assert_eq!(report.tags, 1);
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let names: Vec<_> = archive
+        .file_names()
+        .map(Result::unwrap)
+        .map(|n| n.into_owned())
+        .collect();
+    assert_eq!(names.len(), 3);
+    let mut read = |name: &str| {
+        let mut b = vec![];
+        archive.by_name(name).unwrap().read_to_end(&mut b).unwrap();
+        b
+    };
+    let png = read(names.iter().find(|n| n.ends_with(".png")).unwrap());
+    assert!(
+        image::load_from_memory(&png).unwrap().to_rgb8() == frame.image,
+        "PNG must equal review pixels"
+    );
+    let jpg = read(names.iter().find(|n| n.ends_with(".jpg")).unwrap());
+    let workbook = read("Tags.xlsx");
+    let mut expected = vec![];
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, 100);
+    encoder
+        .set_icc_profile(include_bytes!("../assets/sRGB.icc").to_vec())
+        .unwrap();
+    encoder
+        .encode(
+            frame.image.as_raw(),
+            frame.image.width(),
+            frame.image.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    assert!(
+        jpg == expected,
+        "JPG must be quality 100 directly from final RGB"
+    );
+    let mut excel = calamine::Xlsx::new(Cursor::new(workbook.clone())).unwrap();
+    let sheet = excel.worksheet_range("Tags").unwrap();
+    assert_eq!(sheet.height(), 2);
+    assert_eq!(sheet[(1, 0)], calamine::Data::String("=SUM(1,2)".into()));
+    assert_eq!(sheet[(1, 1)], calamine::Data::String("PT-1001".into()));
+    assert_eq!(sheet[(1, 2)], calamine::Data::String("12.5".into()));
+    assert_eq!(sheet[(1, 3)], calamine::Data::String("bar".into()));
+    let calamine::Data::Float(x) = sheet[(1, 4)] else {
+        panic!("numeric output coordinate")
+    };
+    assert!((x - f64::from(coordinate.x)).abs() < 1e-6);
+    let mut inner = zip::ZipArchive::new(Cursor::new(workbook)).unwrap();
+    let mut xml = String::new();
+    inner
+        .by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut xml)
+        .unwrap();
+    assert!(
+        !xml.contains("<f>"),
+        "Tag text must never become an Excel formula"
+    );
+}
+
+#[test]
+fn a08_shared_split_keeps_unit_across_session_reopen_and_gives_it_a_distinct_id() {
+    let mut number = region(Kind::Value, "12.5 bar", BoxN::default());
+    number.choose(ReviewChoice::Remove);
+    let uid = number.uid;
+    let unit = number.split_reading(
+        "12.5".into(),
+        "bar".into(),
+        BoxN {
+            x: 0.,
+            y: 0.,
+            w: 0.4,
+            h: 0.1,
+        },
+        BoxN {
+            x: 0.5,
+            y: 0.,
+            w: 0.2,
+            h: 0.1,
+        },
+    );
+    assert_ne!(uid, unit.uid);
+    assert_eq!(uid, number.uid);
+    let mut p = Page::new(0, "split".into(), Source::Image("unused.png".into()));
+    p.regions = vec![number, unit];
+    let mut loaded: Page = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+    loaded.normalize_loaded_session();
+    assert!(loaded.regions[0].remove);
+    assert!(!loaded.regions[1].remove);
+    assert_eq!(loaded.regions[1].review_choice, Some(ReviewChoice::Keep));
+}
+#[test]
+fn a09_manual_area_is_an_explicit_choice_that_overrides_previous_keep() {
+    let mut p = Page::new(0, "choice".into(), Source::Image("unused.png".into()));
+    let mut r = region(Kind::Value, "12.5", BoxN::default());
+    r.choose(ReviewChoice::Keep);
+    p.regions.push(r);
+    assert_eq!(p.match_manual_value_area(BoxN::default(), true), 1);
+    assert_eq!(
+        processing::removal_action(&p.regions[0], &p, &settings()),
+        "remove_value"
+    );
+    p.match_manual_value_area(BoxN::default(), false);
+    assert_eq!(
+        processing::removal_action(&p.regions[0], &p, &settings()),
+        "preserved"
+    );
+}
+
+#[test]
+fn a17_spreadsheet_safe_csv_and_typed_xlsx_preserve_literal_text_on_roundtrip() {
+    let f = Fixture::new();
+    let mut p = f.ready("formula", &RgbImage::from_pixel(80, 60, Rgb([192; 3])));
+    for text in [
+        "=1+1",
+        "+SUM(A1:A2)",
+        "-12.5",
+        "@SUM(A1)",
+        "\t=1+1",
+        "  =1+1",
+        "'literal",
+        "''literal",
+        "plain",
+    ] {
+        p.regions = vec![region(Kind::Label, text, BoxN::default())];
+        let rows = inventory::collect(
+            std::slice::from_ref(&p),
+            &settings(),
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        )
+        .unwrap();
+        for format in ["csv", "xlsx", "json"] {
+            let bytes = inventory::encode(&rows, format).unwrap();
+            let decoded = inventory::decode(&bytes, format).unwrap();
+            assert_eq!(decoded[0].text, text, "{format}: {text:?}");
+            assert_eq!(decoded[0].region_uid, rows[0].region_uid);
+            if format == "csv" {
+                let mut reader = csv::Reader::from_reader(bytes.as_slice());
+                let headers = reader.headers().unwrap().clone();
+                let i = headers.iter().position(|s| s == "text").unwrap();
+                let record = reader.records().next().unwrap().unwrap();
+                if text.trim_start().starts_with(['=', '+', '-', '@'])
+                    || text.starts_with(['\t', '\r', '\n', '\''])
+                {
+                    assert!(record[i].starts_with('\''));
+                }
+            }
+            if format == "xlsx" {
+                use std::io::Read;
+                let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                let mut sheet = String::new();
+                zip.by_name("xl/worksheets/sheet1.xml")
+                    .unwrap()
+                    .read_to_string(&mut sheet)
+                    .unwrap();
+                assert!(
+                    !sheet.contains("<f>"),
+                    "Inventory text must never become executable formulas"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn red_psd_state_is_neutralized_with_its_letters_and_adjacent_valve_preserved() {
+    let mut image = RgbImage::from_pixel(300, 150, Rgb([192; 3]));
+    for x in 30..70 {
+        for y in 40..60 {
+            image.put_pixel(x, y, Rgb([220, 25, 25]));
+        }
+    }
+    for x in 160..200 {
+        for y in 40..60 {
+            image.put_pixel(x, y, Rgb([220, 25, 25]));
+        }
+    }
+    for y in 43..57 {
+        image.put_pixel(45, y, Rgb([255; 3]));
+        image.put_pixel(175, y, Rgb([255; 3]));
+    }
+    for x in 20..90 {
+        image.put_pixel(x, 66, Rgb([70; 3]));
+    }
+    let mut p = Page::new(0, "seals".into(), Source::Image("unused.png".into()));
+    p.regions = vec![
+        region(
+            Kind::Interlock,
+            "PSD",
+            BoxN {
+                x: 0.1,
+                y: 40. / 150.,
+                w: 40. / 300.,
+                h: 20. / 150.,
+            },
+        ),
+        region(
+            Kind::Interlock,
+            "ESD",
+            BoxN {
+                x: 160. / 300.,
+                y: 40. / 150.,
+                w: 40. / 300.,
+                h: 20. / 150.,
+            },
+        ),
+    ];
+    let snapshots = crate::safety::capture(&image, &p);
+    let mut out = image.clone();
+    let records = crate::safety::restore(&mut out, &snapshots, &Settings::default());
+    assert_eq!(out.get_pixel(35, 45).0, [192; 3]);
+    assert!(processing::luma(out.get_pixel(45, 45).0) < 45);
+    assert_eq!(out.get_pixel(165, 45), image.get_pixel(165, 45));
+    assert_eq!(out.get_pixel(40, 66), image.get_pixel(40, 66));
+    assert_eq!(records[0].action, "color_neutralized");
+    assert_eq!(records[1].action, "preserved");
+    p.regions[0].choose(ReviewChoice::Keep);
+    let protected = crate::safety::capture(&image, &p);
+    let mut kept = image.clone();
+    crate::safety::restore(&mut kept, &protected, &Settings::default());
+    assert_eq!(kept, image, "A manual preservation remains authoritative");
 }
 
 #[test]

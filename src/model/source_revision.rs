@@ -2,21 +2,44 @@
 use super::SourceVersion;
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
-    collections::VecDeque,
+    collections::HashMap,
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, PartialEq, Eq)]
-struct Stamp {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub(crate) struct Stamp {
     length: u64,
     modified: Option<SystemTime>,
     changed: i128,
 }
-thread_local! {static CACHE:RefCell<VecDeque<(PathBuf,Stamp,SourceVersion)>>=const {RefCell::new(VecDeque::new())};}
+// Metadata only: 4096 entries cover the supported multi-file batches. Digests
+// are shared across worker/UI threads; no image/model bytes are retained.
+const MAX_ENTRIES: usize = 4096;
+#[derive(Default)]
+struct Cache {
+    tick: u64,
+    entries: HashMap<PathBuf, (Stamp, SourceVersion, u64)>,
+}
+static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+fn cache() -> std::sync::MutexGuard<'static, Cache> {
+    CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+#[cfg(test)]
+thread_local! { static READ_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn read_bytes() -> u64 {
+    READ_BYTES.with(|n| n.get())
+}
+pub(crate) fn fingerprint(path: &Path) -> io::Result<Option<Stamp>> {
+    stamp(&File::open(path)?)
+}
 
 fn cacheable(stamp: &Stamp) -> bool {
     // ChangeTime can have coarser resolution than rapid writes (including on
@@ -77,17 +100,20 @@ pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
     let mut file = File::open(path)?;
     let before = stamp(&file)?;
     if let Some(stamp) = before.as_ref().filter(|s| cacheable(s)) {
-        if let Some(found) = CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            let index = cache.iter().position(|(p, s, _)| p == path && s == stamp)?;
-            let entry = cache.remove(index)?;
-            let version = entry.2;
-            cache.push_back(entry);
-            Some(version)
-        }) {
-            return Ok(found);
+        let mut cache = cache();
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        if let Some((old, version, used)) = cache
+            .entries
+            .get_mut(path)
+            .filter(|(old, _, _)| old == stamp)
+        {
+            let _ = old;
+            *used = tick;
+            return Ok(*version);
         }
     }
+
     let metadata = file.metadata()?;
     if metadata.len() > crate::ingest::MAX_SOURCE_BYTES {
         return Err(io::Error::other("Arquivo excede 512 MiB"));
@@ -101,6 +127,8 @@ pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
             break;
         }
         total += count as u64;
+        #[cfg(test)]
+        READ_BYTES.with(|n| n.set(n.get() + count as u64));
         if total > crate::ingest::MAX_SOURCE_BYTES {
             return Err(io::Error::other("Arquivo excede 512 MiB"));
         }
@@ -117,21 +145,68 @@ pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
         sha256: Some(hash.finalize().into()),
     };
     if let Some(stamp) = before.filter(cacheable) {
-        CACHE.with(|cache| {
-            let mut cache = cache.borrow_mut();
-            cache.retain(|(p, _, _)| p != path);
-            cache.push_back((path.to_owned(), stamp, version));
-            while cache.len() > 16 {
-                cache.pop_front();
+        let mut cache = cache();
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache
+            .entries
+            .insert(path.to_owned(), (stamp, version, tick));
+        if cache.entries.len() > MAX_ENTRIES {
+            if let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map(|(p, _)| p.clone())
+            {
+                cache.entries.remove(&oldest);
             }
-        });
+        }
     }
+
     Ok(version)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a07_repeated_batches_share_digests_across_threads_without_sixteen_file_thrashing() {
+        let root = std::env::temp_dir().join(format!("hmi-digest-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths: Vec<_> = (0..295)
+            .map(|i| {
+                let p = root.join(format!("{i}.dat"));
+                std::fs::write(&p, vec![i as u8; 1024]).unwrap();
+                p
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(3100));
+        for p in &paths {
+            read(p).unwrap();
+        }
+        let before = read_bytes();
+        for n in [17, 100, 295] {
+            for p in &paths[..n] {
+                read(p).unwrap();
+            }
+        }
+        assert_eq!(
+            read_bytes(),
+            before,
+            "Stable batches must not reread/hash file bodies"
+        );
+        let other = paths.clone();
+        std::thread::spawn(move || {
+            let before = read_bytes();
+            for p in other {
+                read(&p).unwrap();
+            }
+            assert_eq!(read_bytes(), before);
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn same_size_and_restored_mtime_do_not_hide_changed_content() {
         let path =

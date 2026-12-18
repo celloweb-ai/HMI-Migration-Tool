@@ -16,15 +16,13 @@ impl App {
         current
     }
 
-    pub(super) fn export_screen(&mut self, ui: &mut egui::Ui) {
-        ui.heading(tr("Pronto para o PI Vision"));
-        ui.label(
-            RichText::new(tr(
-                "Um pacote contendo exclusivamente as imagens normalizadas PNG ou JPG.",
-            ))
-            .color(palette().muted),
-        );
-        ui.add_space(16.);
+    pub(super) fn export_report_panel(&mut self, ui: &mut egui::Ui) {
+        Self::section_card(ui, "Pacote de saída", |ui| {
+            ui.label(tr("PNG sem perdas + JPG de qualidade 100 + Tags.xlsx"));
+            ui.label(tr(
+                "Perfil fixo: 3072 × 1806 px. Revise as pendências e use Exportar ZIP.",
+            ));
+        });
         let report_current = self.report_matches_current();
         if let Some(report) = self.report.clone() {
             egui::Frame::new()
@@ -119,164 +117,28 @@ impl App {
                 });
             ui.add_space(15.);
         }
-        let size = self.settings.size();
-        let n = self.count();
-        let pending_ocr = self
-            .pages
-            .iter()
-            .filter(|p| p.selected && p.needs_ocr())
-            .count();
-        ui.horizontal_wrapped(|ui| {
-            stat(ui, tr("TELAS SELECIONADAS"), &n.to_string());
-            stat(ui, tr("RESOLUÇÃO"), &format!("{} × {}", size.0, size.1));
-            stat(
-                ui,
-                tr("COR DE FUNDO"),
-                &tr(bg_name(self.settings.background)),
-            );
-            stat(ui, tr("FORMATO"), &tr(self.settings.output_format.name()));
-        });
-        ui.add_space(12.);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr("FORMATO DE SAÍDA"))
-                    .small()
-                    .strong()
-                    .color(palette().accent),
-            );
-            ui_kit::help_tip(
-                ui,
-                "Exporte em PNG sem perdas ou JPG com qualidade fixa de 95.",
-            );
-        });
-        ui.add_enabled_ui(!self.busy, |ui| self.output_format_selector(ui));
-        ui.add_space(12.);
-        let blocked_pages = self.blocked_pages_cached().to_vec();
-        if !blocked_pages.is_empty() {
-            egui::Frame::new()
-                .fill(palette().panel)
-                .stroke(Stroke::new(1.0_f32, palette().danger))
-                .corner_radius(14.)
-                .inner_margin(12.)
-                .soft_show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(tr("Exportação bloqueada por regiões sem confirmação numérica"))
-                            .strong()
-                            .color(palette().danger),
-                    );
-                    ui.label(
-                        RichText::new(tr(
-                            "Áreas genéricas antigas ou manuais não podem apagar retângulos inteiros. Refaça o OCR ou confirme/desmarque essas regiões na revisão:",
-                        ))
-                        .small(),
-                    );
-                    for name in blocked_pages.iter().take(6) {
-                        ui.label(RichText::new(format!("• {name}")).small().color(palette().warning));
-                    }
-                });
-            ui.add_space(8.);
-        }
-        if pending_ocr > 0 {
-            ui.label(
-                RichText::new(tr(format!(
-                    "{} telas exigem nova análise. Volte a Revisar para conferir as máscaras.",
-                    pending_ocr
-                )))
-                .small()
-                .color(palette().warning),
-            );
-            ui.add_space(6.);
-        }
-        ui.collapsing(tr("Detalhes do pacote"),|ui| { egui::Frame::new()
-            .fill(palette().panel)
-            .stroke(Stroke::new(1.0_f32, palette().border))
-            .corner_radius(14.)
-            .inner_margin(16.)
-            .soft_show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(tr("CONTEÚDO DO PACOTE"))
-                        .small()
-                        .strong()
-                        .color(palette().accent),
-                );
-                ui.add_space(4.);
-                if self.settings.output_format.jpeg() {
-                    ui.label(
-                        RichText::new("displays/page_0001_SCREEN_TITLE.jpg")
-                            .monospace()
-                            .small(),
-                    );
-                }
-                if self.settings.output_format.png() {
-                    ui.label(
-                        RichText::new("displays/page_0001_SCREEN_TITLE.png")
-                            .monospace()
-                            .small(),
-                    );
-                }
-                ui.add_space(6.);
-                ui.label(
-                    RichText::new(tr(
-                        "Perfil ICC sRGB · PNG sem perdas ou JPG com qualidade fixa de 95",
-                    ))
-                    .small()
-                    .color(palette().muted),
-                );
-                ui.label(
-                    RichText::new(tr(
-                        "Telas que falharem serão listadas nos avisos. Confira o resultado da exportação.",
-                    ))
-                    .small()
-                    .color(palette().muted),
-                );
-                let target_size = self.settings.size();
-                let upscaled_hint = self.pixels.as_ref().is_some_and(|px| {
-                    let (_, _, cw, ch) = self
-                        .focus
-                        .and_then(|i| self.pages.get(i))
-                        .map(|p| p.crop.to_pixel_rect(px.width(), px.height()))
-                        .unwrap_or((0, 0, px.width(), px.height()));
-                    target_size.0 > cw || target_size.1 > ch
-                });
-                let active_filters = self
-                    .settings
-                    .applied_filters_summary(self.settings.background, upscaled_hint)
-                    .into_iter()
-                    .map(tr)
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                ui.add_space(4.);
-                ui.label(
-                    RichText::new(format!("{}: {active_filters}", tr("Filtros do lote")))
-                        .small()
-                        .color(palette().accent),
-                );
-            });
-        });
-        ui.add_space(16.);
     }
 
     pub(super) fn choose_export(&mut self) {
         if self.busy || self.count() == 0 {
             return;
         }
-        if self.step != 3 || self.checked_workflow_limit() != 3 {
-            self.set_notice(self.transition_reason(3), NoticeKind::Warning);
-            return;
-        }
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(tr("Pacote ZIP"), &["zip"])
-            .set_file_name("PI_Vision_Displays.zip")
-            .save_file()
-        {
-            self.begin_export_to(path);
+        if self.step != 2 || self.checked_workflow_limit() != 3 {
+            self.set_notice(self.transition_reason(2), NoticeKind::Warning);
+        } else {
+            #[cfg(not(test))]
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter(tr("Pacote ZIP"), &["zip"])
+                .set_file_name("PI_Vision_Displays.zip")
+                .save_file()
+            {
+                self.begin_export_to(path);
+            }
         }
     }
 
     pub(super) fn begin_export_to(&mut self, path: PathBuf) -> bool {
-        if self.busy || self.step != 3 || self.checked_workflow_limit() != 3 {
+        if self.busy || self.step != 2 || self.checked_workflow_limit() != 3 {
             return false;
         }
         let Some(approved) = self
@@ -293,53 +155,5 @@ impl App {
             approved,
         ));
         self.busy
-    }
-
-    pub(super) fn output_format_selector(&mut self, ui: &mut egui::Ui) {
-        let before = self.settings.clone();
-        let options = [
-            (
-                OutputFormat::Jpeg,
-                "JPG",
-                "Compressão JPG com qualidade fixa de 95",
-            ),
-            (
-                OutputFormat::Png,
-                "PNG sem perdas",
-                "Máxima nitidez sem artefatos de compressão",
-            ),
-        ];
-        ui.horizontal_wrapped(|ui| {
-            for (format, label, tip) in options {
-                ui.soft_selectable_value(&mut self.settings.output_format, format, tr(label))
-                    .on_hover_text(tr(tip));
-            }
-        });
-        if self.settings.output_format != before.output_format {
-            self.snapshot_settings_discrete(&before);
-        }
-    }
-
-    pub(super) fn export_controls(&mut self, ui: &mut egui::Ui) {
-        Self::section_card(ui, "Telas incluídas no lote", |ui| {
-            ui.label(tr(format!(
-                "{} de {} telas selecionadas",
-                self.count(),
-                self.pages.len()
-            )));
-            ui.label(
-                RichText::new(tr("Para alterar o lote, volte a Selecionar telas."))
-                    .small()
-                    .color(palette().muted),
-            );
-            egui::ScrollArea::vertical()
-                .id_salt("export-pages")
-                .max_height(230.)
-                .show(ui, |ui| {
-                    for page in self.pages.iter().filter(|p| p.selected) {
-                        ui.label(tr(&page.label));
-                    }
-                });
-        });
     }
 }

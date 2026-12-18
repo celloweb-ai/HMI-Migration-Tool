@@ -18,32 +18,6 @@ def checked(data, expected, name):
     return data
 
 
-def provision_optional(destination, manifest):
-    """Local assets never participate in remote downloads or become required offline."""
-    if manifest.get("optional_segmentation"):
-        from model_contract import optional_files
-        source = destination if any((destination / n).exists() for n in ("hmi_canvas_seg.onnx", "hmi_canvas_seg.json")) else ROOT / "runtime/models"
-        for available in optional_files(source):
-            target = destination / available.name
-            if available.resolve() != target.resolve():
-                shutil.copy2(available, target)
-            print(f"Verified optional local asset: {available.name}")
-    for asset in manifest.get("local_optional_assets", []):
-        name = asset["name"]
-        if Path(name).name != name or name in (".", ".."):
-            raise RuntimeError(f"Invalid optional filename: {name}")
-        target = destination / name
-        source = ROOT / "runtime/models" / name
-        available = target if target.is_file() else source
-        if not available.is_file():
-            print(f"Optional local asset absent: {name}")
-            continue
-        checked(available.read_bytes(), asset["sha256"], name)
-        if available.resolve() != target.resolve():
-            shutil.copy2(available, target)
-        print(f"Verified optional local asset: {name}")
-
-
 def provision(destination, offline=False):
     manifest = json.loads((ROOT / "runtime/asset-manifest.json").read_text(encoding="utf-8"))
     destination.mkdir(parents=True, exist_ok=True)
@@ -76,7 +50,6 @@ def provision(destination, offline=False):
         temporary.write_bytes(data)
         temporary.replace(target)
         print(f"Downloaded and verified: {name}")
-    provision_optional(destination, manifest)
     (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Ready: {destination}")
 
@@ -85,10 +58,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", type=Path, default=ROOT / "runtime/models")
     parser.add_argument("--offline", action="store_true", help="Verify existing files without network access")
-    parser.add_argument("--verify-optional", action="store_true", help="Only validate/copy optional local models; never download")
     args = parser.parse_args()
-    if args.verify_optional:
-        args.destination.mkdir(parents=True, exist_ok=True)
-        provision_optional(args.destination, json.loads((ROOT / "runtime/asset-manifest.json").read_text(encoding="utf-8")))
-    else:
-        provision(args.destination, args.offline)
+    provision(args.destination, args.offline)

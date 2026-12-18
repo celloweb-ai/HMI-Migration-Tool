@@ -1,4 +1,4 @@
-//! Semantic safety policy shared by OCR, heuristic cleanup and optional segmentation.
+//! Semantic safety policy shared by OCR, pixel cleanup and final rendering.
 use crate::model::{BoxN, Kind, Page, Region, Settings};
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ pub fn is_safety(region: &Region) -> bool {
 }
 
 pub fn confirmed(region: &Region) -> bool {
-    region.manual || region.confidence.unwrap_or(0.) >= 0.85
+    region.manual || region.independently_confirmed || region.confidence.unwrap_or(0.) >= 0.85
 }
 
 pub fn removable(region: &Region, settings: &Settings) -> bool {
@@ -60,11 +60,23 @@ pub struct Snapshot {
     mask: Vec<bool>,
 }
 
-fn should_neutralize(region: &Region, settings: &Settings) -> bool {
+fn should_neutralize(snapshot: &Snapshot, settings: &Settings) -> bool {
+    let region = &snapshot.region;
     (region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock))
-        && confirmed(region)
-        && settings.safety_seals == SealPolicy::Neutralize
         && !(region.manual && !region.remove)
+        && ((settings.safety_seals == SealPolicy::Neutralize && confirmed(region))
+            || (settings.remove_dynamic_status
+                && (confirmed(region) || region.confidence.unwrap_or(0.) >= 0.72)
+                && region
+                    .text
+                    .trim()
+                    .trim_matches(['[', ']', '(', ')'])
+                    .eq_ignore_ascii_case("PSD")
+                && InactiveBadge::from_snapshot(snapshot)
+                    .fill
+                    .is_some_and(|p| {
+                        p[0] > p[1].saturating_add(40) && p[0] > p[2].saturating_add(40)
+                    })))
 }
 
 /// Render a white-on-color active badge as dark ink on its neutral surrounding
@@ -285,7 +297,7 @@ pub fn restore(
         if !safety {
             continue;
         }
-        let neutralize = should_neutralize(region, settings);
+        let neutralize = should_neutralize(snapshot, settings);
         let badge = neutralize.then(|| InactiveBadge::from_snapshot(snapshot));
         if removable(region, settings) {
             continue;
@@ -332,7 +344,7 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
         .into_iter()
         .filter(|s| is_safety(&s.region))
         .map(|snapshot| {
-            let neutralized = should_neutralize(&snapshot.region, settings)
+            let neutralized = should_neutralize(&snapshot, settings)
                 && snapshot
                     .pixels
                     .pixels()
@@ -371,7 +383,7 @@ mod tests {
     use crate::model::Source;
 
     #[test]
-    fn default_preserves_and_explicit_neutralization_is_independent_of_status_cleanup() {
+    fn disabled_status_preserves_and_explicit_neutralization_is_independent_of_status_cleanup() {
         let original = RgbImage::from_fn(100, 80, |x, y| {
             if x == 35 && (20..35).contains(&y) {
                 Rgb([250; 3])
@@ -401,7 +413,10 @@ mod tests {
             removal_requested: false,
             review_choice: None,
         });
-        let mut settings = Settings::default();
+        let mut settings = Settings {
+            remove_dynamic_status: false,
+            ..Settings::default()
+        };
         assert_eq!(settings.safety_seals, SealPolicy::Preserve);
         settings.safety_seals = SealPolicy::Preserve;
         let snapshots = capture(&original, &page);
@@ -602,7 +617,6 @@ mod regression {
     fn settings() -> Settings {
         let mut s = Settings::default();
         s.apply_preset_original();
-        s.onnx_seg_mode = crate::model::OnnxSegMode::Off;
         s
     }
     #[test]

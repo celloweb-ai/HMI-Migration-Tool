@@ -15,7 +15,9 @@ pub(crate) use title_toolbar::clean_title_toolbar;
 fn collect_protect_boxes(page: &Page) -> Vec<BoxN> {
     page.regions
         .iter()
-        .filter(|r| r.kind == Kind::Protect || crate::safety::is_safety(r))
+        .filter(|r| {
+            r.kind == Kind::Protect || (r.manual && !r.remove) || crate::safety::is_safety(r)
+        })
         .map(|r| r.rect.local(page.crop))
         .collect()
 }
@@ -713,7 +715,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
     let protect_boxes: Vec<BoxN> = page
         .regions
         .iter()
-        .filter(|r| r.kind == Kind::Protect)
+        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
         .map(|r| r.rect.local(page.crop))
         .collect();
 
@@ -782,9 +784,9 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
         let bw = maxx - minx + 1;
         let bh = maxy - miny + 1;
         if bh < scale.pixels(25.)
-            || !(scale.pixels(6.)..=scale.pixels(26.)).contains(&bw)
+            || !(3..=scale.pixels(26.)).contains(&bw)
             || bh < bw * 2
-            || cnt < bh * scale.pixels(3.)
+            || cnt < bh * 2
             || is_protected_pixel((minx + maxx) / 2, (miny + maxy) / 2, w, h, &protect_boxes)
         {
             continue;
@@ -874,7 +876,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                 }
             }
         }
-        let gauge_bg = median_rgb_of(&samples, tone.native([221; 3]));
+        let gauge_bg = median_rgb_of(&samples, vessel_bg);
         let gauge_lum = tone.luma(gauge_bg);
 
         // Clear dynamic dark/gray interior bar fills (runs >= 3 rows) while preserving 1-2px ticks.
@@ -883,7 +885,9 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
         if in_x1 > in_x0 && gy1 > gy0 + scale.pixels(6.) {
             let in_w = in_x1 - in_x0;
             let mut dark_row = vec![false; gy1 - gy0 + 1];
-            for y in (gy0 + scale.pixels(3.))..gy1.saturating_sub(scale.pixels(2.)) {
+            for y in
+                (gy0 + scale.pixels(1.))..gy1.saturating_sub(scale.pixels(1.).saturating_sub(1))
+            {
                 let dark_px = (in_x0..in_x1)
                     .filter(|&x| {
                         tone.luma(src.get_pixel(x as u32, y as u32).0)
@@ -1395,6 +1399,51 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
         return;
     }
 
+    // Station location buttons are identified by their paired frames and
+    // nearby module caption, without coupling cleanup to installation names.
+    let framed_navigation: Vec<_> = page
+        .regions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, r)| {
+            let text = r.text.trim();
+            let rect = r.rect.clipped_local(page.crop)?;
+            if r.kind != Kind::Label
+                || (r.manual && !r.remove)
+                || r.confidence.unwrap_or(0.) < 0.8
+                || !(3..=4).contains(&text.len())
+                || !text.chars().all(|c| c.is_ascii_uppercase())
+                || rect.x < 0.70
+                || rect.y > 0.30
+            {
+                return None;
+            }
+            let module = page.regions.iter().any(|m| {
+                m.text.trim().to_ascii_uppercase().starts_with("MODULE")
+                    && m.rect.clipped_local(page.crop).is_some_and(|m| {
+                        (m.x - rect.x).abs() < 0.12 && (m.y - rect.y).abs() < m.h.max(rect.h) * 5.
+                    })
+            });
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
+            (module
+                && enclosing_control_frame(
+                    img,
+                    (x0 as usize, y0 as usize, x1 as usize, y1 as usize),
+                    tone.canvas(),
+                )
+                .is_some())
+            .then_some((index, rect))
+        })
+        .collect();
+    let navigation: Vec<_> = framed_navigation
+        .iter()
+        .filter(|(i, a)| {
+            framed_navigation.iter().any(|(j, b)| {
+                i != j && (a.y - b.y).abs() < a.h.max(b.h) && (a.x - b.x).abs() < 0.12
+            })
+        })
+        .copied()
+        .collect();
     let is_control_text = |raw: &str| -> bool {
         let up = raw
             .trim()
@@ -1417,11 +1466,20 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
         .iter()
         .enumerate()
         .filter_map(|(idx, r)| {
-            if r.kind == Kind::Protect || r.kind == Kind::Tag {
+            if r.kind == Kind::Protect || r.kind == Kind::Tag || (r.manual && !r.remove) {
                 return None;
             }
             let lr = r.rect.local(page.crop);
-            if lr.valid() && lr.x >= 0.70 && lr.y <= 0.30 && is_control_text(&r.text) {
+            let navigation_caption = r.text.trim().to_ascii_uppercase().starts_with("MODULE")
+                && navigation.iter().any(|(_, o)| {
+                    (o.x - lr.x).abs() < 0.12 && (o.y - lr.y).abs() < o.h.max(lr.h) * 5.
+                });
+            let navigation_button = navigation.iter().any(|(i, _)| *i == idx);
+            if lr.valid()
+                && lr.x >= 0.70
+                && lr.y <= 0.30
+                && (is_control_text(&r.text) || navigation_caption || navigation_button)
+            {
                 Some((idx, lr))
             } else {
                 None

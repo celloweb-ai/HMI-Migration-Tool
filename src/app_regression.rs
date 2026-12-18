@@ -103,6 +103,85 @@ fn automatic_analysis_marks_the_loaded_project_as_unsaved() {
     assert!(app.pages[0].analyzed && app.dirty);
     std::fs::remove_file(src.path()).unwrap();
 }
+
+fn identity_fixture_region() -> Region {
+    Region {
+        uid: new_region_id(),
+        text: String::new(),
+        kind: Kind::Value,
+        rect: BoxN {
+            x: 0.1,
+            y: 0.1,
+            w: 0.1,
+            h: 0.05,
+        },
+        manual: true,
+        remove: true,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: None,
+        independently_confirmed: false,
+        removal_requested: true,
+        review_choice: Some(ReviewChoice::Pending),
+    }
+}
+#[test]
+fn a04_delayed_local_ocr_does_not_modify_a_replacement_value_with_identical_bounds() {
+    let ctx = egui::Context::default();
+    let (mut app, out, _work) = app(&ctx);
+    let src = source("delayed-local-identity");
+    let original = identity_fixture_region();
+    let mut replacement = original.clone();
+    replacement.uid = new_region_id();
+    let mut page = Page::new(0, "current".into(), src.clone());
+    page.regions = vec![replacement.clone()];
+    app.pages = vec![page];
+    app.busy = true;
+    out.send((
+        app.project_generation,
+        Message::ManualPatchRecognized {
+            page_id: 0,
+            source: src.clone(),
+            region_idx: 0,
+            region_uid: original.uid,
+            rect: original.rect,
+            source_version: src.version().ok(),
+            result: Ok(Some(("12.5".into(), original.rect, None))),
+        },
+    ))
+    .unwrap();
+    app.receive(&ctx);
+    assert_eq!(app.pages[0].regions, vec![replacement]);
+    assert!(!app.busy);
+    assert!(!app.dirty);
+    std::fs::remove_file(src.path()).unwrap();
+}
+#[test]
+fn a19_background_page_completion_reuses_focused_associations_but_focused_edits_invalidate_them() {
+    let ctx = egui::Context::default();
+    let (mut app, _out, _work) = app(&ctx);
+    let src = source("focused-review-cache");
+    app.pages = (0..2)
+        .map(|id| Page::new(id, format!("page{id}"), src.clone()))
+        .collect();
+    let mut r = identity_fixture_region();
+    r.text = "12.5".into();
+    r.numeric_only = true;
+    r.number_bbox = Some(r.rect);
+    r.choose(ReviewChoice::Remove);
+    app.pages[0].regions = vec![r];
+    app.focus = Some(0);
+    let states = app.element_states();
+    app.pages[1].apply_ocr_result(vec![], 0., src.version().unwrap());
+    app.bump_content();
+    assert!(Arc::ptr_eq(&states, &app.element_states()));
+    app.pages[0].regions[0].choose(ReviewChoice::Keep);
+    app.invalidate();
+    let changed = app.element_states();
+    assert!(!Arc::ptr_eq(&states, &changed));
+    assert_eq!(changed[0], ReviewChoice::Keep);
+    std::fs::remove_file(src.path()).unwrap();
+}
 #[test]
 fn a_previous_project_cannot_receive_imported_pages_after_loading_a_session() {
     let ctx = egui::Context::default();
@@ -415,7 +494,7 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     .unwrap();
     app.receive(&ctx);
     assert!(!app.busy);
-    assert_eq!(app.step, 3);
+    assert_eq!(app.step, 2);
     app.settings.output_format = OutputFormat::Jpeg;
     assert_eq!(
         app.workflow_limit(),
@@ -450,7 +529,7 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
 }
 
 #[test]
-fn export_snapshot_reports_actual_png_then_jpg_and_rejects_duplicate_dispatches() {
+fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
     let ctx = egui::Context::default();
     let (mut app, out, work) = app(&ctx);
     let source = source("export-snapshot");
@@ -459,17 +538,14 @@ fn export_snapshot_reports_actual_png_then_jpg_and_rejects_duplicate_dispatches(
     page.analyzed = true;
     page.confirm_crop();
     app.pages = vec![page];
-    app.step = 3;
+    app.step = 2;
     app.workflow_reached = 3;
     app.review_validation = Some(worker::ValidatedReview {
         pages: app.selected(),
         issues: vec![],
         configuration: export::review_configuration(&app.selected(), &app.settings),
     });
-    for (index, format, extension) in [
-        (0, OutputFormat::Png, ".png"),
-        (1, OutputFormat::Jpeg, ".jpg"),
-    ] {
+    for (index, format) in [(0, OutputFormat::Png), (1, OutputFormat::Jpeg)] {
         app.settings.output_format = format;
         app.bump_content();
         let destination = std::env::temp_dir().join(format!(
@@ -502,11 +578,11 @@ fn export_snapshot_reports_actual_png_then_jpg_and_rejects_duplicate_dispatches(
             |_, _, _| {},
         )
         .unwrap();
-        assert_eq!(report.format, format);
+        assert_eq!(report.format, OutputFormat::Both);
         assert_eq!(report.dimensions, (3072, 1806));
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let mut entry = zip.by_index(0).unwrap();
-        assert!(entry.name().unwrap().ends_with(extension));
+        assert!(entry.name().unwrap().ends_with(".jpg"));
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut bytes).unwrap();
         let image = image::load_from_memory(&bytes).unwrap();
@@ -517,7 +593,7 @@ fn export_snapshot_reports_actual_png_then_jpg_and_rejects_duplicate_dispatches(
             .unwrap();
         app.receive(&ctx);
         assert!(!app.busy);
-        assert_eq!(app.report.as_ref().unwrap().format, format);
+        assert_eq!(app.report.as_ref().unwrap().format, OutputFormat::Both);
         out.send((
             app.project_generation,
             Message::Exported(Err("fixture write failure".into())),
@@ -531,7 +607,7 @@ fn export_snapshot_reports_actual_png_then_jpg_and_rejects_duplicate_dispatches(
 }
 
 #[test]
-fn segmentation_toggle_and_crop_approvals_survive_save_resume_undo_and_redo() {
+fn cleanup_choice_and_crop_approvals_survive_save_resume_undo_and_redo() {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
     let source = source("resume-approvals");
@@ -543,14 +619,14 @@ fn segmentation_toggle_and_crop_approvals_survive_save_resume_undo_and_redo() {
     app.step = 2;
     let original = app.settings.clone();
     app.snapshot_settings_discrete(&original);
-    app.settings.onnx_seg_mode = OnnxSegMode::Off;
+    app.settings.remove_values = false;
     app.invalidate();
     assert_eq!(app.history.len(), 1);
     app.undo();
-    assert_eq!(app.settings.onnx_seg_mode, OnnxSegMode::ForceOn);
+    assert!(app.settings.remove_values);
     assert!(app.pages[0].crop_confirmed());
     app.redo();
-    assert_eq!(app.settings.onnx_seg_mode, OnnxSegMode::Off);
+    assert!(!app.settings.remove_values);
     assert!(app.pages[0].crop_confirmed());
     let path = session("resume-approvals");
     crate::session::write_session_with_workflow(
@@ -561,7 +637,7 @@ fn segmentation_toggle_and_crop_approvals_survive_save_resume_undo_and_redo() {
     )
     .unwrap();
     let loaded = crate::session::load_validated_session(&path).unwrap();
-    assert_eq!(loaded.settings.onnx_seg_mode, OnnxSegMode::Off);
+    assert!(!loaded.settings.remove_values);
     assert!(loaded.pages[0].crop_confirmed());
     app.configure_start(None, Some(path.clone()));
     assert_eq!(app.step, 2);

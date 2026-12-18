@@ -45,11 +45,57 @@ fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
     (has_top_border && has_bot_border) || dark_status_fill
 }
 
+pub(super) fn normalize_volume_zeros(
+    detections: &mut [Detection],
+    rgb: &RgbImage,
+    value_pills: &[(usize, usize, usize, usize)],
+) {
+    // Only a volume-totalizer chamber can disambiguate an initial O as zero.
+    // Keep the independent-reading requirement below; context alone never
+    // authorizes erasing an OCR guess.
+    let evidence = detections.to_vec();
+    for d in detections {
+        let text = d.text.trim();
+        let Some(unit) = text.strip_prefix(['O', 'o']) else {
+            continue;
+        };
+        if !matches!(
+            unit.trim().to_ascii_uppercase().as_str(),
+            "MMSCF" | "MMSCFD" | "SCF" | "SM3" | "M3"
+        ) || d.confidence < 0.9
+        {
+            continue;
+        }
+        let (cx, cy) = (
+            (d.rect.x + d.rect.w * 0.5) * rgb.width() as f32,
+            (d.rect.y + d.rect.h * 0.5) * rgb.height() as f32,
+        );
+        let chamber = value_pills
+            .iter()
+            .any(|&(a, b, c, e)| cx > a as f32 && cx < c as f32 && cy > b as f32 && cy < e as f32);
+        let totalizer = evidence.iter().any(|tag| {
+            normalize_tag(&tag.text).is_some_and(|t| t.starts_with("FQI-"))
+                && (tag.rect.x - d.rect.x).abs() < 0.06
+                && (tag.rect.y - d.rect.y).abs() < d.rect.h * 6.
+        });
+        let row = evidence.iter().any(|r| {
+            matches!(r.text.trim().to_ascii_uppercase().as_str(), "DAY" | "CUM")
+                && (r.rect.y - d.rect.y).abs() < d.rect.h * 4.
+                && d.rect.x >= r.rect.x
+                && d.rect.x - r.rect.x < 0.10
+        });
+        if chamber && totalizer && row {
+            d.text = format!("0 {}", unit.trim());
+        }
+    }
+}
+
 pub(super) fn fuse_detections_with_verifier(
-    detections: Vec<Detection>,
+    mut detections: Vec<Detection>,
     rgb: &RgbImage,
     value_pills: &[(usize, usize, usize, usize)],
 ) -> Vec<Region> {
+    normalize_volume_zeros(&mut detections, rgb, value_pills);
     let mut expanded = Vec::new();
     for det in &detections {
         expanded.extend(expand_detection(det, rgb));
@@ -535,6 +581,91 @@ pub(super) fn fuse_detections_with_verifier(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn totalizer_zero_confused_with_o_needs_chamber_context_and_an_independent_reading() {
+        use ab_glyph::FontRef;
+        let mut rgb = RgbImage::from_pixel(1000, 500, image::Rgb([192; 3]));
+        for y in 200..235 {
+            for x in 300..520 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            385,
+            203,
+            26.,
+            &font,
+            "0 MMSCF",
+        );
+        let make = |text: &str, rect, engine| Detection {
+            text: text.into(),
+            rect,
+            engine,
+            confidence: 0.99,
+            char_boxes: vec![],
+        };
+        let value = make(
+            "OMMSCF",
+            BoxN {
+                x: 0.385,
+                y: 0.406,
+                w: 0.12,
+                h: 0.056,
+            },
+            Engine::Paddle,
+        );
+        let tag = make(
+            "FQI-1001",
+            BoxN {
+                x: 0.38,
+                y: 0.365,
+                w: 0.1,
+                h: 0.04,
+            },
+            Engine::Paddle,
+        );
+        let day = make(
+            "DAY",
+            BoxN {
+                x: 0.305,
+                y: 0.408,
+                w: 0.04,
+                h: 0.024,
+            },
+            Engine::Paddle,
+        );
+        let proof = Detection {
+            engine: Engine::LineRecognition,
+            ..value.clone()
+        };
+        let regions = fuse_detections_with_verifier(
+            vec![value.clone(), proof, tag.clone(), day.clone()],
+            &rgb,
+            &[(300, 200, 520, 235)],
+        );
+        assert!(
+            regions
+                .iter()
+                .any(|r| r.kind == Kind::Value && r.text == "0" && r.remove),
+            "{regions:#?}"
+        );
+        assert!(regions
+            .iter()
+            .any(|r| r.kind == Kind::Unit && r.text == "MMSCF" && !r.remove));
+        let ambiguous =
+            fuse_detections_with_verifier(vec![value.clone()], &rgb, &[(300, 200, 520, 235)]);
+        assert!(ambiguous
+            .iter()
+            .any(|r| r.kind == Kind::Label && r.text == "OMMSCF"));
+        let single =
+            fuse_detections_with_verifier(vec![value, tag, day], &rgb, &[(300, 200, 520, 235)]);
+        assert!(!single.iter().any(|r| r.kind == Kind::Value && r.remove));
+    }
     #[test]
     fn agreeing_numeric_boxes_recover_a_leading_digit_without_crossing_the_unit() {
         let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));

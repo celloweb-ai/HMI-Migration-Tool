@@ -72,7 +72,13 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         remove_values: false,
         ..settings.clone()
     };
-    let unchanged = worker::render_preview(&page, original, &preserve, false)?;
+    let mut preserved_page = (*page).clone();
+    for region in &mut preserved_page.regions {
+        if region.kind == Kind::Value {
+            region.choose(ReviewChoice::Keep);
+        }
+    }
+    let unchanged = worker::render_preview(&preserved_page, original, &preserve, false)?;
     let preserved = unchanged
         .normalized
         .as_ref()
@@ -93,7 +99,10 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
     let selected = page
         .regions
         .iter()
-        .filter(|r| r.authorized_for_removal())
+        .filter(|r| {
+            r.authorized_for_removal()
+                && processing::removal_action(r, &page, &settings) == "remove_value"
+        })
         .count();
     crate::session::write_session_file(
         &directory.join("review-session.pivision"),
@@ -110,11 +119,10 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
             "selected_numeric_values": selected, "pixels_changed_by_value_control": changed,
             "warnings": page.warnings, "regions": page.regions, "qa_gate": preview.qa_gate,
             "filters_applied":preview.filters_applied,
-            "onnx_seg_applied":preview.filters_applied.iter().any(|f|f==crate::hmi_seg::FILTER_DESCRIPTION)
         }))?,
     )?;
     ensure!(
-        !settings.remove_values || selected == 0 || changed > 0,
+        selected == 0 || changed > 0,
         "O controle de remoção não alterou nenhum pixel"
     );
     if let Some(qa) = preview.qa_gate.as_ref() {

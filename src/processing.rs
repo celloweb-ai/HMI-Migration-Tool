@@ -8,18 +8,19 @@ use faceplate::clean_status_badge_box;
 mod geometry;
 mod placeholders;
 mod positions;
+mod pump_states;
 mod pumps;
 #[cfg(test)]
 mod regression;
+mod selectors;
 mod title;
 mod validation;
-pub(crate) use geometry::ImageGeometry;
-mod segmentation;
 #[cfg(test)]
 use filters::{apply_background_snap, apply_dark_boost, apply_grayscale_guard};
 #[cfg(test)]
 pub(crate) use filters::{apply_post_filters_proxy, fit};
 pub use filters::{fit_with_report, PostProcessReport};
+pub(crate) use geometry::ImageGeometry;
 use image::{
     imageops::{self, FilterType},
     DynamicImage, Rgb, RgbImage,
@@ -623,12 +624,7 @@ fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) 
 
 fn is_valve_tag_text(text: &str) -> bool {
     let up = text.trim().to_ascii_uppercase();
-    [
-        "FV-", "PV-", "PDV-", "TV-", "LV-", "PCV-", "FCV-", "LCV-", "TCV-", "XV-", "SDV-", "BDV-",
-        "MOV-", "HCV-",
-    ]
-    .iter()
-    .any(|p| up.starts_with(p))
+    crate::model::is_valve_tag(&up)
 }
 
 fn is_canvas_valve_percent_unit(
@@ -772,7 +768,6 @@ pub(crate) struct Cleaned {
     pub image: RgbImage,
     pub geometry: ImageGeometry,
     pub title_height: u32,
-    pub onnx_seg_applied: bool,
     pub safety_records: Vec<crate::safety::SafetyRecord>,
     cleanup_validation: validation::Report,
     protected_mask: Option<image::GrayImage>,
@@ -795,18 +790,14 @@ pub(crate) fn render_final(
     let bg = settings
         .background
         .unwrap_or_else(|| dominant(&cleaned.image));
-    let (image, mut report) = filters::fit_with_protection(
+    let (image, report) = filters::fit_with_protection(
         &cleaned.image,
         settings.size(),
         bg,
         settings,
         cleaned.protected_mask.as_ref(),
     );
-    if cleaned.onnx_seg_applied {
-        report
-            .filters_applied
-            .insert(0, crate::hmi_seg::FILTER_DESCRIPTION.into());
-    }
+
     let mut qa = crate::experion_theme::run_qa_gate_for_settings(
         &image,
         page,
@@ -846,7 +837,7 @@ fn station_bounds_with_title(img: &RgbImage, page: &Page) -> ((u32, u32, u32, u3
                 (matches!(region.kind, Kind::Label | Kind::Tag)
                     && region.confidence.unwrap_or(1.) >= 0.5
                     && region.text.chars().filter(|c| c.is_alphabetic()).count() >= 4
-                    && r.w >= 0.10
+                    && r.w >= 0.04
                     && (0.10..=0.90).contains(&center_x)
                     && r.y >= 0.
                     && r.y * fh < trim.1 as f32
@@ -954,7 +945,6 @@ pub(crate) fn clean_with_geometry(
                 settings.size(),
             ),
             title_height: 0,
-            onnx_seg_applied: false,
             safety_records: vec![],
             cleanup_validation: validation::Report::default(),
             protected_mask: None,
@@ -973,25 +963,10 @@ pub(crate) fn clean_with_geometry(
         crate::experion_theme::clean_popup_chrome(&mut img, page);
     }
 
-    // The model sees only the detected process canvas; the retained process title
-    // stays outside its inference area and keeps its existing comparison geometry.
-    let mut seg_layer = segmentation::Layer::prepare(&img, page, settings);
-    if let Some(layer) = seg_layer.as_ref().filter(|_| trace.is_some()) {
-        emit_trace(
-            &mut trace,
-            "onnx_seg_mask",
-            &layer.map.render_debug_overlay(&img),
-        );
-    }
-
     // Inspect complete alarm icons before number/pill cleanup can erase their
     // colored seeds and leave the black outline without a detectable center.
     if settings.remove_dynamic_status {
-        let snapshot = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
         crate::experion_theme::remove_warning_triangles(&mut img, page);
-        if let (Some(layer), Some(snapshot)) = (seg_layer.as_mut(), snapshot) {
-            layer.confirm_snapshot(snapshot, &img);
-        }
     }
 
     cleanup_audit.refresh_positions(&img, page, settings, title_height);
@@ -1014,6 +989,18 @@ pub(crate) fn clean_with_geometry(
         .iter()
         .filter(|r| {
             if !region_is_hard_protected(r, settings) {
+                return false;
+            }
+            if r.kind == Kind::Label
+                && !r.manual
+                && r.confidence.unwrap_or(1.) < 0.6
+                && r.text.trim().chars().count() <= 2
+                && page.regions.iter().any(|other| {
+                    other.kind == Kind::Value
+                        && region_is_removable(other, page, settings)
+                        && other.effective_numeric_rect().contains_center(r.rect)
+                })
+            {
                 return false;
             }
             if r.kind == Kind::Value && !r.manual && settings.remove_values {
@@ -1086,7 +1073,6 @@ pub(crate) fn clean_with_geometry(
                 &mut img,
                 target,
                 &hard_protected_boxes,
-                seg_layer.as_ref(),
                 position_canvas,
             );
             continue;
@@ -1098,7 +1084,6 @@ pub(crate) fn clean_with_geometry(
                 &region.text,
                 &hard_protected_boxes,
                 &soft_unit_boxes,
-                seg_layer.as_ref(),
             );
         }
         remove_ink_with_protection(
@@ -1107,52 +1092,37 @@ pub(crate) fn clean_with_geometry(
             &hard_protected_boxes,
             &soft_unit_boxes,
             &line_text_boxes,
-            seg_layer.as_ref(),
         );
         if value_removal_enabled(region, settings)
             && settings.remove_dynamic_status
             && region.kind == Kind::Value
             && region.authorized_for_removal()
         {
-            let before_alarm = seg_layer
-                .as_ref()
-                .map(|layer| layer.snapshot(&img, Some(target)));
             remove_in_pill_alarm_icons(
                 &mut img,
                 target,
                 &pill_hard_protected_boxes,
                 &soft_unit_boxes,
             );
-            if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_alarm) {
-                layer.confirm_snapshot(before, &img);
-            }
         }
     }
 
     emit_trace(&mut trace, "numeric-masks", &img);
-    let before_dynamic = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
     if settings.remove_colored_borders {
         crate::experion_theme::remove_colored_borders(&mut img, page, settings);
     }
 
     emit_trace(&mut trace, "colored-borders", &img);
     if settings.remove_dynamic_status {
+        selectors::neutralize(&mut img, page);
+        pump_states::neutralize(&mut img, page);
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
-        pumps::neutralize(
-            &mut img,
-            page,
-            &hard_protected_boxes,
-            seg_layer.as_ref(),
-            position_canvas,
-        );
+        pumps::neutralize(&mut img, page, &hard_protected_boxes, position_canvas);
     }
 
     emit_trace(&mut trace, "dynamic-status", &img);
-    if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_dynamic) {
-        layer.confirm_snapshot(before, &img);
-    }
+
     if settings.remove_values || settings.remove_dynamic_status {
-        let before_area = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
         apply_area_filter(
             &mut img,
             page,
@@ -1161,28 +1131,15 @@ pub(crate) fn clean_with_geometry(
             &soft_unit_boxes,
             &canvas_valve_pct,
         );
-        if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_area) {
-            layer.confirm_snapshot(before, &img);
-        }
     }
 
     emit_trace(&mut trace, "area-filter", &img);
-    let before_controls = seg_layer.as_ref().map(|layer| layer.snapshot(&img, None));
     if settings.clean_experion_controls {
         crate::experion_theme::clean_experion_top_right_controls(
             &mut img,
             page,
             &settings.interactive_controls,
         );
-    }
-
-    if let (Some(layer), Some(before)) = (seg_layer.as_mut(), before_controls) {
-        layer.confirm_snapshot(before, &img);
-    }
-
-    if let Some(layer) = &seg_layer {
-        layer.apply(&mut img, page, settings);
-        emit_trace(&mut trace, "onnx_seg_cleanup", &img);
     }
 
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
@@ -1308,7 +1265,6 @@ pub(crate) fn clean_with_geometry(
         image: img,
         geometry,
         title_height,
-        onnx_seg_applied: seg_layer.is_some(),
         safety_records,
         cleanup_validation,
         protected_mask: protected_mask
@@ -1745,7 +1701,6 @@ fn remove_ink_with_protection(
     hard_protected_boxes: &[BoxN],
     soft_unit_boxes: &[BoxN],
     line_text_boxes: &[BoxN],
-    seg: Option<&segmentation::Layer>,
 ) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 || !local_rect.valid() {
@@ -1987,9 +1942,7 @@ fn remove_ink_with_protection(
         for lx in 0..sw {
             let px = (sx0 + lx) as f32 + 0.5;
             let nx = px / w as f32;
-            if chamber_hard.iter().any(|b| b.contains(nx, ny))
-                || seg.is_some_and(|layer| layer.protects(sx0 + lx, sy0 + ly))
-            {
+            if chamber_hard.iter().any(|b| b.contains(nx, ny)) {
                 hard_mask[ly * sw + lx] = true;
             }
             if chamber_soft.iter().any(|b| b.contains(nx, ny)) {
@@ -3370,7 +3323,6 @@ mod tests {
     }
     fn heuristic_settings() -> Settings {
         Settings {
-            onnx_seg_mode: crate::model::OnnxSegMode::Off,
             ..Settings::default()
         }
     }
@@ -3438,7 +3390,7 @@ mod tests {
             w: 30. / 400.,
             h: 45. / 160.,
         };
-        remove_ink_with_protection(&mut img, rect, &[], &[], &[], None);
+        remove_ink_with_protection(&mut img, rect, &[], &[], &[]);
         assert_eq!(
             img.get_pixel(150, 64).0,
             [192, 192, 192],
@@ -3483,7 +3435,7 @@ mod tests {
             w: 0.15,
             h: 29. / 160.,
         };
-        remove_ink_with_protection(&mut img, number, &[heading], &[], &[], None);
+        remove_ink_with_protection(&mut img, number, &[heading], &[], &[]);
         for y in 70..90 {
             for x in 110..123 {
                 assert_eq!(
@@ -4790,10 +4742,9 @@ mod tests {
             deskew: false,
             ..heuristic_settings()
         };
-        let source_for_seg = img.clone();
         // Semantic protection covering one end must not split a connected frame
         // into a short fragment that the residual cleaner then mistakes for ink.
-        let mut connected_frame = source_for_seg.clone();
+        let mut connected_frame = img.clone();
         for x in 41..111 {
             connected_frame.put_pixel(x, 52, Rgb([130; 3]));
         }
@@ -4824,47 +4775,6 @@ mod tests {
             &soft_units,
             &[false, false],
         );
-
-        let mut collaborative = source_for_seg.clone();
-        let mut layer = segmentation::Layer::static_test_prediction(
-            &source_for_seg,
-            BoxN {
-                x: 210. / 320.,
-                y: 45. / 140.,
-                w: 28. / 320.,
-                h: 28. / 140.,
-            },
-        );
-        let before = layer.snapshot(&collaborative, None);
-        apply_area_filter(
-            &mut collaborative,
-            &page,
-            &settings,
-            &hard_prot,
-            &soft_units,
-            &[false, false],
-        );
-        layer.confirm_snapshot(before, &collaborative);
-        layer.apply(&mut collaborative, &page, &settings);
-        assert_eq!(
-            collaborative.get_pixel(220, 56).0,
-            [20; 3],
-            "An unconfirmed right-edge limit must remain visible"
-        );
-        assert_eq!(collaborative.get_pixel(150, 55).0, [18; 3]);
-        assert_eq!(collaborative.get_pixel(71, 24).0, [45; 3]);
-
-        // Unconfirmed fragments, mode glyphs and limits must all be preserved.
-        assert_eq!(img.get_pixel(97, 59).0, [20; 3]);
-        assert_eq!(img.get_pixel(196, 55).0, [245; 3]);
-        assert_eq!(img.get_pixel(220, 56).0, [20, 20, 20]);
-        assert_eq!(img.get_pixel(111, 85).0, [25; 3]);
-        assert_eq!(img.get_pixel(84, 55).0, [192, 192, 192]);
-        assert_eq!(img.get_pixel(80, 44).0, [130, 130, 130]);
-        // Protected DAY, unit MMSCFD, and dashed signal line preserved
-        assert_eq!(img.get_pixel(58, 55).0, [45, 45, 45]);
-        assert_eq!(img.get_pixel(150, 55).0, [18, 18, 18]);
-        assert_eq!(img.get_pixel(71, 24).0, [45, 45, 45]);
     }
 
     #[test]

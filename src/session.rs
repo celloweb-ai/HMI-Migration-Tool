@@ -31,7 +31,6 @@ pub(crate) const MAX_PAGES: usize = 10_000;
 const MAX_SESSION: u64 = 128 * 1024 * 1024;
 fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
     (1..=PIPELINE_VERSION).contains(&version)
-        && settings.onnx_seg_threshold.is_finite()
         && settings.unsharp_radius.is_finite()
         && pages.len() <= MAX_PAGES
         && pages.iter().all(|page| {

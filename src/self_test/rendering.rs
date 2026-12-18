@@ -52,7 +52,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
         Source::Image("synthetic.png".into()),
     );
     page.regions = vec![
-        region("PSD", Kind::Interlock, rectangle(100., 100., 100., 40.)),
+        region("ESD", Kind::Interlock, rectangle(100., 100., 100., 40.)),
         region(
             "Protected symbol",
             Kind::Protect,
@@ -80,7 +80,6 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
         resolution: OutputResolution::FullHd1920x1080,
         trim_system_chrome: false,
         deskew: false,
-        onnx_seg_mode: OnnxSegMode::Off,
         ..Settings::default()
     };
     let cleaned = processing::render_final(&image, &page, &settings);

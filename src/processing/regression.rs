@@ -301,7 +301,6 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
     let control = Settings {
         trim_system_chrome: false,
         deskew: false,
-        onnx_seg_mode: crate::model::OnnxSegMode::Off,
         remove_dynamic_status: false,
         remove_values: false,
         ..Settings::default()
@@ -504,7 +503,6 @@ fn identified_static_color_and_an_intentional_saturated_canvas_do_not_fail_qa() 
         experion_monochrome: true,
         trim_system_chrome: false,
         deskew: false,
-        onnx_seg_mode: crate::model::OnnxSegMode::Off,
         ..Settings::default()
     };
     let frame = render_final(&original, &page, &settings);
@@ -582,7 +580,6 @@ fn blank_station_rows_above_title_are_reclaimed_by_shared_geometry_with_protecti
     let (before, _) = station_bounds_with_title(&image, &page);
     let settings = Settings {
         deskew: false,
-        onnx_seg_mode: crate::model::OnnxSegMode::Off,
         ..Settings::default()
     };
     let original = DynamicImage::ImageRgb8(image);

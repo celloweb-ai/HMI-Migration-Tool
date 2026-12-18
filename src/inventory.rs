@@ -148,12 +148,55 @@ pub fn collect(
     Ok(rows)
 }
 
-fn csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
+fn raw_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
         .from_writer(Vec::new());
     for row in rows {
         writer.serialize(row)?;
+    }
+    Ok(writer.into_inner()?)
+}
+
+const CSV_ENCODING: &str = "hmi-apostrophe-v1";
+fn text_column(name: &str) -> bool {
+    matches!(name, "screen" | "text" | "unit" | "value" | "policy_action")
+}
+fn escape_spreadsheet_text(value: &str) -> String {
+    if value.starts_with('\'')
+        || value.starts_with(['\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@'])
+    {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    }
+}
+fn spreadsheet_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
+    let raw = raw_csv_bytes(rows)?;
+    let mut reader = csv::Reader::from_reader(raw.as_slice());
+    let headers = reader.headers()?.clone();
+    let mut extended = headers.clone();
+    extended.push_field("text_encoding");
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(Vec::new());
+    writer.write_record(&extended)?;
+    for record in reader.records() {
+        let record = record?;
+        let mut fields: Vec<_> = record
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                if text_column(&headers[i]) {
+                    escape_spreadsheet_text(value)
+                } else {
+                    value.to_owned()
+                }
+            })
+            .collect();
+        fields.push(CSV_ENCODING.into());
+        writer.write_record(fields)?;
     }
     Ok(writer.into_inner()?)
 }
@@ -165,9 +208,9 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
     );
     match extension.to_ascii_lowercase().as_str() {
         "json" => Ok(serde_json::to_vec_pretty(rows)?),
-        "csv" => csv_bytes(rows),
+        "csv" => spreadsheet_csv_bytes(rows),
         "xlsx" => {
-            let csv = csv_bytes(rows)?;
+            let csv = raw_csv_bytes(rows)?;
             let mut reader = csv::Reader::from_reader(csv.as_slice());
             let headers = reader.headers()?.clone();
             let mut workbook = rust_xlsxwriter::Workbook::new();
@@ -229,9 +272,45 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
 
 fn parse_csv(bytes: &[u8]) -> Result<Vec<Row>> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+    let mut reader = csv::Reader::from_reader(bytes);
+    let headers = reader.headers()?.clone();
+    let markers: Vec<_> = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| *name == "text_encoding")
+        .map(|(i, _)| i)
+        .collect();
+    ensure!(markers.len() <= 1, "Marcador de CSV duplicado");
+    let marker = markers.first().copied();
+    let filtered: csv::StringRecord = headers
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != marker)
+        .map(|(_, v)| v)
+        .collect();
     let mut rows = Vec::new();
-    for row in csv::Reader::from_reader(bytes).deserialize() {
-        rows.push(row?);
+    for record in reader.records() {
+        let record = record?;
+        if let Some(marker) = marker {
+            ensure!(
+                record.get(marker) == Some(CSV_ENCODING),
+                "Codificação de texto CSV desconhecida"
+            );
+        }
+        let values: Vec<_> = record
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != marker)
+            .map(|(i, v)| {
+                if marker.is_some() && text_column(&headers[i]) {
+                    v.strip_prefix('\'').unwrap_or(v)
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let row = csv::StringRecord::from(values).deserialize(Some(&filtered))?;
+        rows.push(row);
         ensure!(rows.len() <= MAX_ROWS, "Inventário excede 100.000 regiões");
     }
     Ok(rows)

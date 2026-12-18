@@ -16,21 +16,20 @@
       },
       "regions": [],
       "analyzed": false,
-      "pipeline_version": 13,
+      "pipeline_version": 15,
       "angle": 0.0,
       "warnings": []
     }
   ],
   "settings": {
     "resolution": "PiVision3072x1806",
-    "output_format": "Png",
+    "output_format": "Both",
     "safety_seals": "Preserve",
     "preserve_static_labels": true,
     "sharpness": false,
     "detail": 0,
     "value_placeholder": "Off",
-    "onnx_seg_mode": true,
     "background_snap": false,
-    "quality": 95
+    "quality": 100
   }
 }

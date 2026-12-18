@@ -77,9 +77,9 @@ pub fn run(directory: &Path) -> Result<()> {
         .file_names()
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let png_names: Vec<String> = names
-        .into_iter()
+        .iter()
         .filter(|n| n.ends_with(".png"))
-        .map(|n| n.into_owned())
+        .map(|n| n.to_string())
         .collect();
     ensure!(png_names.len() == 2, "PNG de uma das telas ausente");
     for name in &png_names {
@@ -90,10 +90,25 @@ pub fn run(directory: &Path) -> Result<()> {
             (decoded.width(), decoded.height()) == settings.size(),
             "Dimensões PNG incorretas"
         );
+        let jpeg_name = format!("{}.jpg", name.trim_end_matches(".png"));
+        let mut jpeg = Vec::new();
+        archive.by_name(&jpeg_name)?.read_to_end(&mut jpeg)?;
+        let decoded = image::load_from_memory(&jpeg)?;
+        ensure!(
+            (decoded.width(), decoded.height()) == settings.size(),
+            "Dimensões JPG incorretas"
+        );
     }
+    let mut workbook = Vec::new();
+    archive.by_name("Tags.xlsx")?.read_to_end(&mut workbook)?;
+    let mut excel = zip::ZipArchive::new(std::io::Cursor::new(workbook))?;
     ensure!(
-        archive.len() == 2,
-        "ZIP contém arquivos que não são imagens normalizadas"
+        excel.by_name("xl/worksheets/sheet1.xml")?.size() > 0,
+        "Planilha de tags vazia ou inválida"
+    );
+    ensure!(
+        archive.len() == 5,
+        "O pacote deve conter PNG e JPG de cada tela e Tags.xlsx"
     );
     ensure!(
         export::export(
@@ -154,7 +169,7 @@ pub fn run(directory: &Path) -> Result<()> {
         directory.join("self-test.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"), "passed": true,
-            "checks": ["paddle_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "image_only_zip", "no_overwrite", "generic_region_block", "cancel_cleanup", "pixel_fidelity", "psd_preservation", "uniform_background_no_halos", "final_coordinates", "geometry_qa_gate"],
+            "checks": ["paddle_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "jpeg_dimensions", "tags_workbook", "complete_bundle", "no_overwrite", "generic_region_block", "cancel_cleanup", "pixel_fidelity", "psd_preservation", "uniform_background_no_halos", "final_coordinates", "geometry_qa_gate"],
             "exported": report.exported, "tags": report.tags
         }))?,
     )?;

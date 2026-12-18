@@ -161,7 +161,11 @@ pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
         egui::FontId::proportional(11.0),
         text_c,
     );
-    resp.on_hover_text(tr(tooltip))
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(360.);
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        ui.label(egui::RichText::new(tr(tooltip)).size(14.));
+    })
 }
 
 pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &str) -> Response {

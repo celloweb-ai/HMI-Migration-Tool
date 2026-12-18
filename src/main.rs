@@ -10,7 +10,6 @@ mod cv;
 mod experion_theme;
 mod export;
 mod history;
-mod hmi_seg;
 mod ingest;
 mod inventory;
 mod localization;

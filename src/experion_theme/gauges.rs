@@ -19,7 +19,7 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
         let p = img.get_pixel(x as u32, y as u32).0;
         tone.luma(p) <= 145 && sat(p) <= 20
     };
-    let mut seeds: Vec<Seed> = Vec::new();
+    let mut candidates: Vec<Seed> = Vec::new();
     for tag in page
         .regions
         .iter()
@@ -31,11 +31,8 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
             .next()
             .unwrap_or("")
             .to_ascii_uppercase();
-        if [
-            "PV", "LV", "TV", "FV", "XV", "SDV", "BDV", "PIC", "TIC", "FIC", "LIC", "PI", "TI",
-            "FI", "LI",
-        ]
-        .contains(&prefix.as_str())
+        if crate::model::is_valve_tag(&tag.text.to_ascii_uppercase())
+            || ["PIC", "TIC", "FIC", "LIC", "PI", "TI", "FI", "LI"].contains(&prefix.as_str())
         {
             continue;
         }
@@ -74,7 +71,7 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
                 if rx - lx > scale.pixels(26.) {
                     break;
                 }
-                if rx - lx < scale.pixels(5.) {
+                if rx - lx < 3 {
                     continue;
                 }
                 let top = ly0.max(ry0);
@@ -108,16 +105,19 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
                 if seed.maxx <= seed.minx || seed.maxy <= seed.miny {
                     continue;
                 }
-                if seeds.iter().any(|s| {
-                    s.minx <= seed.maxx
-                        && s.maxx >= seed.minx
-                        && s.miny <= seed.maxy
-                        && s.maxy >= seed.miny
-                }) {
-                    continue;
-                }
-                seeds.push(seed);
+                candidates.push(seed);
             }
+        }
+    }
+    // A filled bar supplies many parallel dark columns. Prefer its complete
+    // capped chamber, not the first narrow pair found inside the fill.
+    candidates.sort_unstable_by_key(|s| std::cmp::Reverse(s.count));
+    let mut seeds: Vec<Seed> = Vec::new();
+    for seed in candidates {
+        if !seeds.iter().any(|s| {
+            s.minx <= seed.maxx && s.maxx >= seed.minx && s.miny <= seed.maxy && s.maxy >= seed.miny
+        }) {
+            seeds.push(seed);
         }
     }
     seeds
@@ -127,6 +127,115 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+    #[test]
+    fn completely_filled_gauge_empties_the_complete_chamber_without_softening_rails() {
+        let mut image = RgbImage::from_pixel(360, 260, Rgb([192; 3]));
+        for y in 30..230 {
+            for x in 40..150 {
+                image.put_pixel(x, y, Rgb([210; 3]));
+            }
+        }
+        for y in 55..215 {
+            for x in 90..104 {
+                image.put_pixel(
+                    x,
+                    y,
+                    Rgb(if x == 90 || x == 103 || y == 55 || y == 214 {
+                        [20; 3]
+                    } else {
+                        [128; 3]
+                    }),
+                );
+            }
+        }
+        let mut page = Page::new(0, "gauge".into(), Source::Image("unused".into()));
+        page.regions.push(Region {
+            kind: Kind::Tag,
+            text: "VES-1001".into(),
+            rect: BoxN {
+                x: 155. / 360.,
+                y: 120. / 260.,
+                w: 65. / 360.,
+                h: 14. / 260.,
+            },
+            uid: crate::model::new_region_id(),
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        let original = image.clone();
+        clean_vessel_level_gauges(&mut image, &page);
+        assert_eq!(image.get_pixel(96, 120).0, [210; 3]);
+        for y in 56..214 {
+            for x in 91..103 {
+                assert_eq!(image.get_pixel(x, y).0, [210; 3], "level fill at {x},{y}");
+            }
+        }
+        for y in 55..215 {
+            for x in [90, 103] {
+                assert_eq!(image.get_pixel(x, y), original.get_pixel(x, y));
+            }
+        }
+        for x in 90..104 {
+            assert_eq!(image.get_pixel(x, 55), original.get_pixel(x, 55));
+            assert_eq!(image.get_pixel(x, 214), original.get_pixel(x, 214));
+        }
+    }
+    #[test]
+    fn narrow_level_chamber_is_detected_independently_of_large_tag_font_size() {
+        let mut image = RgbImage::from_pixel(600, 400, Rgb([192; 3]));
+        for y in 20..380 {
+            for x in 50..250 {
+                image.put_pixel(x, y, Rgb([210; 3]));
+            }
+        }
+        for y in 50..350 {
+            for x in 150..157 {
+                image.put_pixel(
+                    x,
+                    y,
+                    Rgb(if x == 150 || x == 156 || y == 50 || y == 349 {
+                        [20; 3]
+                    } else {
+                        [128; 3]
+                    }),
+                );
+            }
+        }
+        let mut page = Page::new(0, "narrow gauge".into(), Source::Image("unused".into()));
+        page.regions.push(Region {
+            kind: Kind::Tag,
+            text: "VES-1001".into(),
+            rect: BoxN {
+                x: 260. / 600.,
+                y: 180. / 400.,
+                w: 130. / 600.,
+                h: 42. / 400.,
+            },
+            uid: crate::model::new_region_id(),
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        let original = image.clone();
+        clean_vessel_level_gauges(&mut image, &page);
+        assert_eq!(image.get_pixel(153, 180).0, [210; 3]);
+        for y in 50..350 {
+            for x in [150, 156] {
+                assert_eq!(image.get_pixel(x, y), original.get_pixel(x, y));
+            }
+        }
+    }
     #[test]
     fn equal_gauge_and_vessel_fills_still_allow_removing_the_pointer() {
         let mut img = RgbImage::from_pixel(360, 260, Rgb([192; 3]));

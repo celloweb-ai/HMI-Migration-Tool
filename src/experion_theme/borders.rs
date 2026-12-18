@@ -11,6 +11,12 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         return;
     }
     let protect_boxes = collect_protect_boxes(page);
+    let explicit_keep: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .collect();
 
     let src = img.clone();
     let mut sat_mask = vec![false; w * h];
@@ -77,6 +83,15 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         }
         let bw = c.maxx - c.minx + 1;
         let bh = c.maxy - c.miny + 1;
+        let component_box = BoxN {
+            x: c.minx as f32 / w as f32,
+            y: c.miny as f32 / h as f32,
+            w: bw as f32 / w as f32,
+            h: bh as f32 / h as f32,
+        };
+        if explicit_keep.iter().any(|r| r.iou(component_box) > 0.) {
+            return false;
+        }
         if bw > max_w || bh > max_h || bw < scale.pixels(4.) || bh < scale.pixels(4.) {
             return false;
         }
@@ -153,9 +168,35 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         if !c.alive || c.pts.len() < scale.area(35.) {
             continue;
         }
+        let boxn = BoxN {
+            x: c.minx as f32 / w as f32,
+            y: c.miny as f32 / h as f32,
+            w: (c.maxx - c.minx + 1) as f32 / w as f32,
+            h: (c.maxy - c.miny + 1) as f32 / h as f32,
+        };
+        if explicit_keep.iter().any(|r| r.iou(boxn) > 0.) {
+            continue;
+        }
         let bw = c.maxx - c.minx + 1;
         let bh = c.maxy - c.miny + 1;
-        if bw < scale.pixels(16.) || bh < scale.pixels(14.) {
+        // Compact tag highlights can be shorter than a readout pill. Require
+        // both the recognized tag and a complete rectangular colored frame;
+        // a small colored line or a process symbol alone is not a highlight.
+        let tag_frame = page.regions.iter().any(|r| {
+            r.kind == Kind::Tag
+                && r.confidence.unwrap_or(0.) >= 0.85
+                && r.rect.clipped_local(page.crop).is_some_and(|r| {
+                    let (x0, y0, x1, y1) = r.to_pixel_rect(w as u32, h as u32);
+                    let pad = scale.pixels(3.);
+                    x0 as usize + pad >= c.minx
+                        && y0 as usize + pad >= c.miny
+                        && x1 as usize <= c.maxx + pad + 1
+                        && y1 as usize <= c.maxy + pad + 1
+                        && (x1 - x0) as usize * 4 >= bw * 3
+                        && (y1 - y0) as usize * 2 >= bh
+                })
+        });
+        if bw < scale.pixels(16.) || bh < scale.pixels(if tag_frame { 6. } else { 14. }) {
             continue;
         }
         let fill = c.pts.len() as f32 / (bw * bh) as f32;
@@ -189,7 +230,13 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         let right_rows = right_seen.iter().filter(|&&v| v).count() as f32 / bh as f32;
         let interior = interior_cnt as f32 / c.pts.len() as f32;
 
-        let fill_cap = if bh <= scale.pixels(22.) { 0.48 } else { 0.36 };
+        let fill_cap = if tag_frame {
+            0.6
+        } else if bh <= scale.pixels(22.) {
+            0.48
+        } else {
+            0.36
+        };
         let closed_rect = bw <= max_w
             && bh <= max_h
             && fill <= fill_cap
@@ -436,6 +483,69 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_cyan_tag_outline_is_removed_without_losing_black_letters_or_colored_pipes() {
+        let mut image = RgbImage::from_pixel(800, 400, Rgb([192; 3]));
+        for y in 80..=92 {
+            for x in 100..=170 {
+                if y == 80 || y == 92 || x == 100 || x == 170 {
+                    image.put_pixel(x, y, Rgb([0, 170, 185]));
+                }
+            }
+        }
+        for y in 83..90 {
+            for x in [106, 113, 120, 127, 134, 141, 148, 155, 162] {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for x in 400..520 {
+            image.put_pixel(x, 200, Rgb([0, 170, 185]));
+        }
+        let mut page = Page::new(
+            0,
+            "small tag".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions.push(crate::model::Region {
+            text: "HPL-1001A".into(),
+            kind: Kind::Tag,
+            rect: BoxN {
+                x: 102. / 800.,
+                y: 81. / 400.,
+                w: 67. / 800.,
+                h: 10. / 400.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
+            review_choice: None,
+        });
+        let original = image.clone();
+        remove_colored_borders(&mut image, &page, &Settings::default());
+        for y in 80..=92 {
+            for x in 100..=170 {
+                assert_eq!(sat(image.get_pixel(x, y).0), 0, "cyan residue {x},{y}");
+                if original.get_pixel(x, y).0 == [20; 3] {
+                    assert_eq!(image.get_pixel(x, y), original.get_pixel(x, y));
+                }
+            }
+        }
+        for x in 400..520 {
+            assert_eq!(image.get_pixel(x, 200), original.get_pixel(x, 200));
+        }
+        page.regions[0].choose(crate::model::ReviewChoice::Keep);
+        let mut kept = original.clone();
+        remove_colored_borders(&mut kept, &page, &Settings::default());
+        assert!(
+            kept == original,
+            "Manual keep must retain the complete annotation frame"
+        );
+    }
     #[test]
     fn interrupted_readout_border_requires_field_context_and_keeps_a_crossing_pipe() {
         let mut source = RgbImage::from_pixel(640, 320, Rgb([192; 3]));

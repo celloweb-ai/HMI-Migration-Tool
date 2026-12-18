@@ -6,7 +6,6 @@ import os
 import shutil
 import subprocess
 import zipfile
-import struct
 import tomllib
 import tempfile
 import uuid
@@ -14,6 +13,11 @@ try:
     from .windows_icon import embed_icon
 except ImportError:
     from windows_icon import embed_icon
+
+try:
+    from .pe_imports import pe_imports
+except ImportError:
+    from pe_imports import pe_imports
 
 ROOT = Path(__file__).resolve().parents[1]
 def copy_unblock_scripts(destination):
@@ -87,15 +91,8 @@ def main():
         target_asset.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_asset, target_asset)
     shutil.copy2(models / "manifest.json", DEST / "models" / "manifest.json")
-    try:
-        from .model_contract import optional_files
-    except ImportError:
-        from model_contract import optional_files
-    for optional in optional_files(models, redistribution=True):
-        shutil.copy2(optional, DEST / "models" / optional.name)
     shutil.copytree(ROOT / "docs", DEST / "docs", dirs_exist_ok=True)
     shutil.copytree(ROOT / "templates", DEST / "templates")
-    shutil.copytree(ROOT / "assets/help", DEST / "assets/help")
     shutil.copy2(ROOT / "assets/Demo_Separacao.jpg", DEST / "Demo_Separacao.jpg")
     shutil.copy2(icon,DEST / "HMI_Migration_Tool.ico")
     (DEST / "Abrir_HMI_Migration_Tool.cmd").write_bytes(b'@echo off\r\nstart "HMI Migration Tool" "%~dp0HMI_Migration_Tool.exe"\r\n')
@@ -190,37 +187,6 @@ def main():
         "psapi.dll", "bcryptprimitives.dll", "setupapi.dll", "dbghelp.dll", "dxgi.dll",
         "d3d12.dll",  # Windows 10/11 Direct3D runtime imported by optional DirectML.
     }
-    def pe_imports(pe_path: Path):
-        data = pe_path.read_bytes()
-        pe = struct.unpack_from("<I", data, 0x3c)[0]
-        nsec = struct.unpack_from("<H", data, pe + 6)[0]
-        opt = struct.unpack_from("<H", data, pe + 20)[0]
-        magic = struct.unpack_from("<H", data, pe + 24)[0]
-        imp_rva = struct.unpack_from("<I", data, pe + 24 + (120 if magic == 0x20b else 104))[0]
-        secs = []
-        off = pe + 24 + opt
-        for _ in range(nsec):
-            va, vs, raw = struct.unpack_from("<III", data, off + 12)
-            rp = struct.unpack_from("<I", data, off + 20)[0]
-            secs.append((va, max(vs, raw), rp))
-            off += 40
-        def rva2off(r):
-            for va, sz, rp in secs:
-                if va <= r < va + sz:
-                    return rp + (r - va)
-            return None
-        cur = rva2off(imp_rva)
-        out = []
-        while cur is not None:
-            _, _, _, name_rva, _ = struct.unpack_from("<IIIII", data, cur)
-            if name_rva == 0:
-                break
-            no = rva2off(name_rva)
-            end = data.index(b"\x00", no)
-            out.append(data[no:end].decode("ascii", "ignore").lower())
-            cur += 20
-        return out
-
     for pe_file in (packaged_executable, *sorted(DEST.glob("*.dll")), *sorted((DEST / "models").rglob("*.dll"))):
         for dll in pe_imports(pe_file):
             if dll in std_win_dlls or dll.startswith(import_sys_prefixes):

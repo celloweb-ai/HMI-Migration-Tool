@@ -8,6 +8,7 @@ use crate::{
 mod preparation;
 use eframe::egui;
 use image::DynamicImage;
+#[cfg(test)]
 pub(crate) use preparation::prepare as prepare_for_review;
 pub use preparation::{preparation_key, PreparationJob, PreparedPage};
 use std::{
@@ -32,6 +33,7 @@ pub enum Task {
         page_id: usize,
         source: Source,
         region_idx: usize,
+        region_uid: u64,
         rect: BoxN,
     },
     ValidateReview(Vec<Page>, Settings, u64, Vec<PreparedValidation>),
@@ -43,6 +45,21 @@ pub enum Task {
 }
 pub type ManualPatchResult = Option<(String, BoxN, Option<(String, BoxN)>)>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisPhase {
+    Recognizing,
+    Reusing,
+    Rendering,
+}
+impl AnalysisPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recognizing => "Reconhecendo texto (OCR)",
+            Self::Reusing => "Reutilizando OCR",
+            Self::Rendering => "Preparando comparação",
+        }
+    }
+}
 pub enum Message {
     Imported(Vec<Page>, Vec<String>),
     Thumbnail(usize, Source, Result<DynamicImage, String>),
@@ -53,6 +70,7 @@ pub enum Message {
         page_id: usize,
         source: Source,
         region_idx: usize,
+        region_uid: u64,
         rect: BoxN,
         source_version: Option<SourceVersion>,
         result: Result<ManualPatchResult, String>,
@@ -60,6 +78,7 @@ pub enum Message {
     Updated(Box<Page>),
     Prepared(u64, usize, Vec<u8>, Result<Box<PreparedPage>, String>),
     PreparationStarted(u64, usize),
+    PreparationPhase(u64, usize, AnalysisPhase),
     ReviewValidated(u64, Result<ValidatedReview, String>),
     Progress(usize, usize, String),
     Finished,
@@ -111,11 +130,7 @@ fn validate_review(
                 })?;
             Ok(prepared.qa.clone())
         })();
-        let region = page
-            .regions
-            .iter()
-            .enumerate()
-            .find_map(|(i, _)| crate::review::requested_issue(page, i, settings).map(|_| i));
+        let region = crate::review::first_requested_issue(page, settings);
         match result {
             Ok(qa) if !qa.passed => issues.push(ReviewIssue {
                 page_id: page.id,
@@ -139,9 +154,7 @@ fn validate_review(
             if !issues.iter().any(|i| i.page_id == page.id) {
                 issues.push(ReviewIssue {
                     page_id: page.id,
-                    region: page.regions.iter().enumerate().find_map(|(i, _)| {
-                        crate::review::requested_issue(page, i, settings).map(|_| i)
-                    }),
+                    region: crate::review::first_requested_issue(page, settings),
                     message,
                 });
             }
@@ -235,6 +248,9 @@ fn analysis_key(page: &Page) -> anyhow::Result<Vec<u8>> {
         page.source.version().ok(),
         page.crop,
         crate::model::PIPELINE_VERSION,
+        crate::privacy::generation(),
+        ocr::recognition_identity(),
+        ocr::recognition_content_identity(),
     ))?)
 }
 
@@ -266,13 +282,14 @@ fn render_cached_preview(
     settings: &Settings,
     full: bool,
     analysis: &mut AnalysisCache,
+    report: impl FnMut(AnalysisPhase),
 ) -> anyhow::Result<PreviewImages> {
     if full {
         return render_preview(page, original, settings, true);
     }
     let mut current = page.clone();
     let needs_ocr = current.needs_ocr();
-    preparation::ensure_ocr(&mut current, analysis, &AtomicBool::new(false))?;
+    preparation::ensure_ocr(&mut current, analysis, &AtomicBool::new(false), report)?;
     let mut result = render_preview(&current, original, settings, false)?;
     if needs_ocr {
         result.analyzed_page = Some(Box::new(current));
@@ -498,8 +515,12 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                 Task::PreparePage(job) => {
                     let (ticket, id, key) = (job.ticket, job.page.id, job.input.clone());
                     send(Message::PreparationStarted(ticket, id));
-                    let result =
-                        prepare_for_review(*job, &mut preview_analysis, &mut original_preview);
+                    let result = preparation::prepare_with_progress(
+                        *job,
+                        &mut preview_analysis,
+                        &mut original_preview,
+                        |phase| send(Message::PreparationPhase(ticket, id, phase)),
+                    );
                     send(Message::Prepared(
                         ticket,
                         id,
@@ -518,6 +539,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                             &settings,
                             full,
                             &mut preview_analysis,
+                            |phase| send(Message::Progress(0, 1, phase.label().into())),
                         )?;
                         anyhow::ensure!(
                             page.source.version()? == version,
@@ -535,11 +557,17 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                     page_id,
                     source,
                     region_idx,
+                    region_uid,
                     rect,
                 } => {
                     let result = (|| -> anyhow::Result<_> {
                         let (original, version) =
                             load_cached_original(&source, &mut original_preview)?;
+                        send(Message::Progress(
+                            0,
+                            1,
+                            "Reconhecendo texto da área (OCR)".into(),
+                        ));
                         let result = ocr::recognize_manual_value_patch(&original, rect)?;
                         anyhow::ensure!(
                             source.version()? == version,
@@ -558,6 +586,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         page_id,
                         source,
                         region_idx,
+                        region_uid,
                         rect,
                         source_version,
                         result,
@@ -660,6 +689,7 @@ struct Scheduler {
     background: VecDeque<PreparationJob>,
     visible: VecDeque<Page>,
     prefetch: VecDeque<Page>,
+    visible_run: u8,
 }
 enum Work {
     Task(Box<Task>),
@@ -713,33 +743,61 @@ impl Scheduler {
             && self.prefetch.is_empty()
     }
     fn next(&mut self) -> Option<Work> {
-        self.jobs
+        if let Some(task) = self.jobs.pop_front() {
+            return Some(Work::Task(Box::new(task)));
+        }
+        // Four visible thumbnails at most before advancing preparation once.
+        if self.visible_run < 4 || self.background.is_empty() {
+            if let Some(page) = self.visible.pop_front() {
+                self.visible_run = self.visible_run.saturating_add(1);
+                return Some(Work::Thumbnail(Box::new(page), true));
+            }
+        }
+        while let Some(job) = self.background.pop_front() {
+            if !job.cancel.load(Ordering::Relaxed) {
+                self.visible_run = 0;
+                return Some(Work::Task(Box::new(Task::PreparePage(Box::new(job)))));
+            }
+        }
+        if let Some(page) = self.visible.pop_front() {
+            self.visible_run = 1;
+            return Some(Work::Thumbnail(Box::new(page), true));
+        }
+        self.prefetch
             .pop_front()
-            .map(|task| Work::Task(Box::new(task)))
-            .or_else(|| {
-                while let Some(job) = self.background.pop_front() {
-                    if !job.cancel.load(Ordering::Relaxed) {
-                        return Some(Work::Task(Box::new(Task::PreparePage(Box::new(job)))));
-                    }
-                }
-                None
-            })
-            .or_else(|| {
-                self.visible
-                    .pop_front()
-                    .map(|p| Work::Thumbnail(Box::new(p), true))
-            })
-            .or_else(|| {
-                self.prefetch
-                    .pop_front()
-                    .map(|p| Work::Thumbnail(Box::new(p), false))
-            })
+            .map(|p| Work::Thumbnail(Box::new(p), false))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a12_visible_thumbnails_precede_preparation_with_a_bounded_fairness_quota() {
+        let mut scheduler = Scheduler::default();
+        scheduler.enqueue(Task::Thumbnails(
+            (0..12).map(page).collect(),
+            vec![page(99)],
+        ));
+        scheduler.enqueue(Task::PreparePage(Box::new(PreparationJob {
+            ticket: 1,
+            input: vec![],
+            page: Box::new(page(20)),
+            settings: Settings::default(),
+            focused: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        })));
+        for id in 0..4 {
+            assert!(matches!(scheduler.next(), Some(Work::Thumbnail(p,true)) if p.id==id));
+        }
+        assert!(
+            matches!(scheduler.next(),Some(Work::Task(task)) if matches!(*task, Task::PreparePage(_)))
+        );
+        for id in 4..12 {
+            assert!(matches!(scheduler.next(), Some(Work::Thumbnail(p,true)) if p.id==id));
+        }
+        assert!(matches!(scheduler.next(), Some(Work::Thumbnail(p,false)) if p.id==99));
+    }
     #[test]
     fn preparation_queue_deduplicates_prioritizes_focus_and_yields_to_user_commands() {
         let mut scheduler = Scheduler::default();
@@ -865,7 +923,6 @@ mod tests {
     }
     fn heuristic_settings() -> Settings {
         Settings {
-            onnx_seg_mode: crate::model::OnnxSegMode::Off,
             ..Settings::default()
         }
     }
@@ -888,6 +945,7 @@ mod tests {
             &heuristic_settings(),
             false,
             &mut analysis,
+            |_| {},
         )
         .unwrap();
         assert!(result.analyzed_page.unwrap().analyzed);

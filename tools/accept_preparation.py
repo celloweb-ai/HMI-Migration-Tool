@@ -1,4 +1,4 @@
-"""Exercise automatic preparation with isolated, untrained ONNX fixture assets."""
+"""Exercise automatic preparation with real OCR and isolated evidence."""
 import json
 import os
 from pathlib import Path
@@ -29,15 +29,9 @@ def main():
     directory = Path(tempfile.mkdtemp(prefix="preparation-contract-", dir=evidence))
     executable = directory / executables[0].name
     shutil.copy2(executables[0], executable)
-    models = directory / "models"
-    models.mkdir()
-    shutil.copy2(ROOT / "tests/fixtures/hmi_canvas_seg_synthetic.onnx", models / "hmi_canvas_seg.onnx")
-    contract = json.loads((ROOT / "tests/fixtures/hmi_canvas_seg_synthetic.json").read_text(encoding="utf-8"))
-    contract["model_file"] = "hmi_canvas_seg.onnx"
-    (models / "hmi_canvas_seg.json").write_text(json.dumps(contract, indent=2), encoding="utf-8")
     environment = {**os.environ, "HMI_TEST_PREPARATION_ROOT": str(directory), "HMI_MIGRATION_FORCE_CPU": "1"}
-    print(f"Synthetic preparation evidence: {directory}", flush=True)
-    subprocess.run([str(executable), "preparation_reuses_ocr_and_segmentation_for_preview_and_png_export",
+    print(f"OCR preparation evidence: {directory}", flush=True)
+    subprocess.run([str(executable), "preparation_reuses_ocr_for_preview_and_png_export",
                     "--ignored", "--nocapture", "--test-threads=1"], cwd=ROOT, env=environment, check=True)
 
 
