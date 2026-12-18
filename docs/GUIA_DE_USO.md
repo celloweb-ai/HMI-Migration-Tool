@@ -1,6 +1,6 @@
 # Guia de uso — HMI Migration Tool 4.1
 
-O fluxo da versão 4.1.1 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
+O fluxo da versão 4.1.2 compreende seleção, recorte, configuração/revisão e exportação de fundos raster para Experion PKS e PI Vision.
 
 ## Navegação e controles
 
@@ -14,9 +14,11 @@ PDF, PNG, JPG/JPEG, BMP, TIF/TIFF e imagens raster de DOCX. Não há importaçã
 
 ## Revisão
 
-Inclua o título no recorte. Confira regiões de valor e preserve selos estáticos. Use Dois painéis ou Comparação, zoom, divisória e arraste para avaliar os pixels. Os controles ficam na área das imagens. Uma região numérica sem confirmação não autoriza repintar um retângulo inteiro.
+Inclua o título no recorte. A normalização centraliza as letras originais na faixa do título, sem mudar a fonte. Uma preservação manual nessa faixa impede a movimentação. O preset Original conserva a posição da origem. Confira regiões de valor e preserve selos estáticos. Use Dois painéis ou Comparação, zoom, divisória e arraste para avaliar os pixels. Os controles ficam na área das imagens. Uma região numérica sem confirmação não autoriza repintar um retângulo inteiro.
 
-Marque os valores a remover e desmarque os que devem permanecer. A preservação manual tem prioridade sobre uma remoção sobreposta. PSD/HIPPS/ESD e limites L/LL/H/HH são tipos semânticos próprios e permanecem por padrão. A neutralização explícita de selos conserva o identificador e registra a ação; não é uma inferência de estado operacional.
+Marque os valores a remover e desmarque os que devem permanecer. A preservação manual tem prioridade sobre uma remoção sobreposta. Os identificadores PSD/HIPPS/ESD e os limites L/LL/H/HH permanecem por padrão. Com a remoção de estados dinâmicos, o fundo colorido de acionamento dos selos é neutralizado e as letras passam a tinta escura sobre a superfície neutra. A ação é registrada no inventário; não representa uma inferência de estado operacional. O preset Original mantém as cores da origem. Em sessões antigas que guardam a política de preservação, escolha **Neutralizar selos PSD/HIPPS/ESD** ou reaplique o preset PI Vision.
+
+O M de modo/MOS é removido junto com os estados dinâmicos quando reconhecido dentro do campo, preservando a unidade e a moldura. Leituras percentuais no fundo junto a válvulas exigem reconhecimento confirmado; sua remoção depende das opções de valores e estados dinâmicos.
 
 O preset Original desliga limpeza e filtros. Os demais presets oferecem remoção numérica, estados dinâmicos e bordas. Os padrões de controles Station são configuráveis (`CTRL:*`, `SHOW *`, `LOCAL`, `REMOTE`); `*` ao final representa prefixo. A segmentação é complementar e opcional.
 
@@ -54,4 +56,4 @@ As miniaturas novas usam um subdiretório exclusivo. A limpeza também reconhece
 
 O cancelamento é cooperativo entre tiles e lotes de reconhecimento. Uma chamada nativa já em andamento pode precisar terminar antes de o pedido ser concluído.
 
-Veja [Instaladores Windows](INSTALADORES_WINDOWS.md) para MSI/Setup e [Correções da auditoria](CORRECOES_AUDITORIA_4.1.1.md) para os 23 findings tratados.
+Veja [Instaladores Windows](INSTALADORES_WINDOWS.md) para MSI/Setup, [Qualidade 4.1.2](QUALIDADE_4.1.2.md) para a limpeza visual e [Correções da auditoria](CORRECOES_AUDITORIA_4.1.1.md) para os 23 findings anteriores.

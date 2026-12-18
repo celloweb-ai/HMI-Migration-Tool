@@ -1,6 +1,17 @@
 # Histórico — HMI Migration Tool
 
-A versão atual dos fontes é **4.1.1**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+A versão atual dos fontes é **4.1.2**, sobre a base 4.0.0 aprovada no CI. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação da nova versão.
+
+## 4.1.2 — Qualidade da conversão
+
+- Reconhece mantissas iniciadas por ponto/vírgula e unidades mmWC; confirma o campo inteiro quando o detector perde o zero inicial.
+- Recupera indicadores M/MOS em células cinza junto à unidade e limpa o fundo sem apagar molduras, unidades ou limites.
+- Revisa percentuais junto a válvulas com contexto geométrico e confirmação de leitura; a limpeza usa componentes limitados e conserva símbolos/tubulações vizinhos.
+- Limpa triângulos, contornos antialias e ponteiros dinâmicos com fundo local, incluindo campos claros sobre canvas cinza.
+- Neutraliza a aparência acionada de PSD/ESD/HIPPS sem apagar identificadores; o preset Original e a preservação explícita mantêm a origem.
+- Remove controles da faixa superior mantendo o título, que é centralizado por translação de pixels e incluído na geometria de inventário/revisão.
+- Acrescenta QA por referência para bordas estáticas, resíduos e leituras pendentes; `--inspect` registra evidências e retorna erro se o QA falhar.
+- Atualiza o pipeline para 11 e revalida análises antigas. Não acrescenta dependências. Veja [validação e limites](docs/QUALIDADE_4.1.2.md).
 
 ## 4.1.1 — Correções da auditoria
 
