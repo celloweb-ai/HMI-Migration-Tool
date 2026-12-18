@@ -7,6 +7,13 @@ pub(super) struct Glyphs {
     components: Vec<Vec<(u32, u32, [u8; 3])>>,
 }
 impl Glyphs {
+    pub fn erase_confirmed(&self, img: &mut RgbImage) {
+        for component in &self.components {
+            for &(x, y, _) in component {
+                img.put_pixel(x, y, Rgb(self.background));
+            }
+        }
+    }
     pub fn finish(&self, img: &mut RgbImage) {
         for component in &self.components {
             let removed = component
@@ -21,6 +28,18 @@ impl Glyphs {
     }
 }
 pub(super) fn capture(img: &RgbImage, target: BoxN, hard: &[BoxN], units: &[BoxN]) -> Glyphs {
+    capture_inner(img, target, hard, units, false)
+}
+pub(super) fn capture_alarm(img: &RgbImage, target: BoxN, hard: &[BoxN], units: &[BoxN]) -> Glyphs {
+    capture_inner(img, target, hard, units, true)
+}
+fn capture_inner(
+    img: &RgbImage,
+    target: BoxN,
+    hard: &[BoxN],
+    units: &[BoxN],
+    alarm: bool,
+) -> Glyphs {
     let empty = || Glyphs {
         background: [221; 3],
         components: vec![],
@@ -47,7 +66,7 @@ pub(super) fn capture(img: &RgbImage, target: BoxN, hard: &[BoxN], units: &[BoxN
     // Bright antialias pixels are still glyph ink. Dense labels can contribute
     // up to one fifth of these samples; they must not disqualify a flat field.
     // Bounded components and positive erasure evidence below remain mandatory.
-    if luma(background) < 200
+    if luma(background) < if alarm { 180 } else { 200 }
         || samples
             .iter()
             .filter(|&&p| color_dist(p, background) <= 4.)
@@ -57,7 +76,7 @@ pub(super) fn capture(img: &RgbImage, target: BoxN, hard: &[BoxN], units: &[BoxN
     {
         return empty();
     }
-    let pad = (height / 4).clamp(2, 32);
+    let pad = (height / if alarm { 2 } else { 4 }).clamp(2, 32);
     let (x0, y0, x1, y1) = (
         a.saturating_sub(pad),
         b.saturating_sub(pad),
@@ -130,6 +149,41 @@ pub(super) fn capture(img: &RgbImage, target: BoxN, hard: &[BoxN], units: &[BoxN
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn confirmed_gray_canvas_limit_is_text_while_crossing_lines_and_keeps_survive() {
+        let mut image = RgbImage::from_pixel(240, 160, Rgb([192; 3]));
+        for y in 65..86 {
+            for x in 100..104 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for y in 82..86 {
+            for x in 100..118 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for x in 0..240 {
+            image.put_pixel(x, 110, Rgb([80; 3]));
+        }
+        let target = BoxN {
+            x: 98. / 240.,
+            y: 64. / 160.,
+            w: 22. / 240.,
+            h: 24. / 160.,
+        };
+        let original = image.clone();
+        capture_alarm(&image, target, &[target], &[]).erase_confirmed(&mut image);
+        assert!(image == original);
+        capture_alarm(&image, target, &[], &[]).erase_confirmed(&mut image);
+        for y in 60..90 {
+            for x in 95..123 {
+                assert_eq!(image.get_pixel(x, y).0, [192; 3]);
+            }
+        }
+        for x in 0..240 {
+            assert_eq!(image.get_pixel(x, 110).0, [80; 3]);
+        }
+    }
     #[test]
     fn faint_connected_glyph_edges_are_removed_only_with_positive_erasure_evidence() {
         let mut image = RgbImage::from_pixel(240, 140, Rgb([221; 3]));

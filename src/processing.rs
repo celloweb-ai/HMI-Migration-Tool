@@ -1092,7 +1092,13 @@ pub(crate) fn clean_with_geometry(
         }
         let fringes = ((region.kind == Kind::Value && region.authorized_for_removal())
             || crate::review::optional_indicator(region))
-        .then(|| fringes::capture(&img, target, &hard_protected_boxes, &soft_unit_boxes));
+        .then(|| {
+            if region.kind == Kind::Alarm {
+                fringes::capture_alarm(&img, target, &hard_protected_boxes, &soft_unit_boxes)
+            } else {
+                fringes::capture(&img, target, &hard_protected_boxes, &soft_unit_boxes)
+            }
+        });
         if region.kind == Kind::Status {
             clean_status_badge_box(
                 &mut img,
@@ -1110,7 +1116,11 @@ pub(crate) fn clean_with_geometry(
             &line_text_boxes,
         );
         if let Some(fringes) = fringes {
-            fringes.finish(&mut img);
+            if region.kind == Kind::Alarm {
+                fringes.erase_confirmed(&mut img);
+            } else {
+                fringes.finish(&mut img);
+            }
         }
         if value_removal_enabled(region, settings)
             && settings.remove_dynamic_status
