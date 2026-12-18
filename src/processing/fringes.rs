@@ -1,5 +1,5 @@
-//! Recover the complete source glyph only after the normal cleaner removed ink.
-//! Bounded flat readouts only; crossing lines, units and explicit keeps survive.
+//! Recover bounded glyph fringes after positive erasure evidence. Confirmed
+//! alarm letters also support clipped OCR boxes; crossing lines and keeps survive.
 use super::*;
 
 pub(super) struct Glyphs {
@@ -76,7 +76,12 @@ fn capture_inner(
     {
         return empty();
     }
-    let pad = (height / if alarm { 2 } else { 4 }).clamp(2, 32);
+    let pad = if alarm {
+        height * 3 / 4 + 2
+    } else {
+        height / 4
+    }
+    .clamp(2, 32);
     let (x0, y0, x1, y1) = (
         a.saturating_sub(pad),
         b.saturating_sub(pad),
@@ -114,7 +119,13 @@ fn capture_inner(
                 || r + 1 == sw
                 || bb + 1 == sh
                 || cc.points.len() < 2
-                || bb - t + 1 > height as usize * 6 / 5
+                || bb - t + 1
+                    > if alarm {
+                        height as usize * 2
+                    } else {
+                        height as usize * 6 / 5
+                    }
+                || (alarm && r - l + 1 > height as usize * 2)
             {
                 continue;
             }
@@ -152,7 +163,7 @@ mod tests {
     #[test]
     fn confirmed_gray_canvas_limit_is_text_while_crossing_lines_and_keeps_survive() {
         let mut image = RgbImage::from_pixel(240, 160, Rgb([192; 3]));
-        for y in 65..86 {
+        for y in 55..86 {
             for x in 100..104 {
                 image.put_pixel(x, y, Rgb([0; 3]));
             }
@@ -167,15 +178,15 @@ mod tests {
         }
         let target = BoxN {
             x: 98. / 240.,
-            y: 64. / 160.,
+            y: 65. / 160.,
             w: 22. / 240.,
-            h: 24. / 160.,
+            h: 21. / 160.,
         };
         let original = image.clone();
         capture_alarm(&image, target, &[target], &[]).erase_confirmed(&mut image);
         assert!(image == original);
         capture_alarm(&image, target, &[], &[]).erase_confirmed(&mut image);
-        for y in 60..90 {
+        for y in 50..90 {
             for x in 95..123 {
                 assert_eq!(image.get_pixel(x, y).0, [192; 3]);
             }
@@ -183,6 +194,16 @@ mod tests {
         for x in 0..240 {
             assert_eq!(image.get_pixel(x, 110).0, [80; 3]);
         }
+        let mut crossed = original;
+        for x in 0..240 {
+            crossed.put_pixel(x, 75, Rgb([0; 3]));
+        }
+        let reference = crossed.clone();
+        capture_alarm(&crossed, target, &[], &[]).erase_confirmed(&mut crossed);
+        assert!(
+            crossed == reference,
+            "An attached process line needs manual separation"
+        );
     }
     #[test]
     fn faint_connected_glyph_edges_are_removed_only_with_positive_erasure_evidence() {
