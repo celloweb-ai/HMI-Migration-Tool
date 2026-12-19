@@ -825,5 +825,8 @@
   "{} itens serão alterados em {} telas": "{} items will change on {} screens",
   "Sem alteração: {} itens para revisar · {} decisões manuais preservadas": "Unchanged: {} items to review · {} manual preservation decisions",
   "Confirmar alterações": "Confirm changes",
-  "Alinha a mesma região do processo nos dois painéis. Os percentuais podem ser diferentes porque a origem e a saída têm dimensões distintas. Use os controles de qualquer imagem para ampliar ou mover as duas.": "Aligns the same process region in both panels. Percentages may differ because source and output dimensions differ. Use either image controls to zoom or pan both."
+  "Alinha a mesma região do processo nos dois painéis. Os percentuais podem ser diferentes porque a origem e a saída têm dimensões distintas. Use os controles de qualquer imagem para ampliar ou mover as duas.": "Aligns the same process region in both panels. Percentages may differ because source and output dimensions differ. Use either image controls to zoom or pan both.",
+  "{} itens selecionados nesta tela": "{} items selected on this screen",
+  "Retira a unidade selecionada. A leitura associada não é retirada por esta ação.": "Removes the selected unit. This action does not remove the associated reading.",
+  "Confirma a retirada da seleção nesta tela. Confira os limites do destaque; as unidades associadas são mantidas. Decisões manuais de preservação não são removidas em grupo.": "Confirms removal of the selection on this screen. Check the highlighted bounds; associated units are preserved. Manual preservation decisions are not removed in a group."
 }

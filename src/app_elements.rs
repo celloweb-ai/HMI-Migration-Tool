@@ -656,6 +656,12 @@ impl App {
             if let Some(index) = self.selected_region.filter(|&i| i < total) {
                 let r = self.pages[page].regions[index].clone();
                 ui.label(RichText::new(format!("{} · {}", tr(r.kind.name()), r.text)).strong());
+                if self.elements.selected.len() > 1 {
+                    ui.label(tr(format!(
+                        "{} itens selecionados nesta tela",
+                        self.elements.selected.len()
+                    )));
+                }
                 if let Some(reason) = crate::review::issue(&self.pages[page], index) {
                     ui.colored_label(palette().warning, tr(reason));
                 } else if self.elements.states[index] == ReviewChoice::Pending {
@@ -675,7 +681,11 @@ impl App {
                         || crate::review::optional_indicator(&r))
                         && ui
                             .soft_button(tr("Retirar"))
-                            .on_hover_text(tr("Confirma a retirada da ocorrência selecionada. Confira os limites do destaque; as unidades associadas são mantidas."))
+                            .on_hover_text(tr(if r.kind == Kind::Unit {
+                                "Retira a unidade selecionada. A leitura associada não é retirada por esta ação."
+                            } else {
+                                "Confirma a retirada da seleção nesta tela. Confira os limites do destaque; as unidades associadas são mantidas. Decisões manuais de preservação não são removidas em grupo."
+                            }))
                             .clicked()
                     {
                         self.decide_elements(ReviewChoice::Remove, false);
