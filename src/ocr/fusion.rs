@@ -148,6 +148,50 @@ pub(super) fn normalize_volume_zeros(
     }
 }
 
+fn repair_unit_boundaries(regions: &mut [Region], rgb: &RgbImage) {
+    let snapshot = regions.to_vec();
+    for (i, value) in snapshot.iter().enumerate().filter(|(_, r)| {
+        r.kind == Kind::Value && !r.manual && r.independently_confirmed && r.numeric_only
+    }) {
+        let candidates: Vec<_> = snapshot
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| {
+                u.kind == Kind::Unit
+                    && !u.manual
+                    && u.confidence.unwrap_or(0.) >= 0.85
+                    && value.effective_numeric_rect().iou(u.rect) > 0.
+                    && u.rect.x > value.rect.x
+                    && (value.rect.y + value.rect.h * 0.5 - u.rect.y - u.rect.h * 0.5).abs()
+                        <= value.rect.h.max(u.rect.h) * 0.6
+            })
+            .collect();
+        if candidates.len() != 1 {
+            continue;
+        }
+        let (j, unit) = candidates[0];
+        let Some(bounds) = union_boxes(&[value.rect, unit.rect]) else {
+            continue;
+        };
+        let Some((number, engineering)) = processing::split_number_unit_by_ink_projection(
+            rgb,
+            bounds,
+            value.text.chars().filter(|c| !c.is_whitespace()).count(),
+            unit.text.chars().filter(|c| !c.is_whitespace()).count(),
+        ) else {
+            continue;
+        };
+        if value.rect.contains_center(number)
+            && unit.rect.iou(engineering) >= 0.5
+            && (unit.rect.x - engineering.x).abs() <= value.rect.h * 0.5
+        {
+            regions[i].rect = number;
+            regions[i].number_bbox = Some(number);
+            regions[j].rect = engineering;
+        }
+    }
+}
+
 pub(super) fn fuse_detections_with_verifier(
     mut detections: Vec<Detection>,
     rgb: &RgbImage,
@@ -325,13 +369,27 @@ pub(super) fn fuse_detections_with_verifier(
                 });
             let in_cell = is_inside_status_cell(rgb, reg.rect);
             let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
+            let quality_flag = norm_up == "BAD"
+                && snapshot.iter().any(|other| {
+                    matches!(other.kind, Kind::Value | Kind::Unit)
+                        && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
+                            <= reg.rect.h.max(other.rect.h) * 0.9
+                        && other.rect.x + other.rect.w <= rx0 + reg.rect.h * 0.25
+                        && rx0 - other.rect.x - other.rect.w <= reg.rect.h * 3.
+                });
             reg.remove = conf_ok
                 && !inline_prose
-                && (long_state || is_timer || in_cell || reg.independently_confirmed);
+                && (long_state
+                    || is_timer
+                    || in_cell
+                    || quality_flag
+                    || reg.independently_confirmed);
             continue;
         }
         if reg.kind != Kind::Value || !reg.numeric_only {
-            reg.remove = false;
+            reg.remove = reg.kind == Kind::Alarm
+                && crate::safety::semantic_kind(&reg.text) == Some(Kind::Alarm)
+                && crate::safety::confirmed(reg);
             continue;
         }
         let cy = reg.rect.y + reg.rect.h * 0.5;
@@ -633,6 +691,38 @@ pub(super) fn fuse_detections_with_verifier(
 
     super::recovery::apply_positions(&mut regions, &detections, rgb);
     super::modes::apply(&mut regions, &detections, rgb);
+    super::overrides::apply(&mut regions, &detections, rgb);
+    crate::processing::normalize_mode_labels(&mut regions, rgb);
+    // L (litres) and h (hours) inside a bright value field remain units.
+    // The separate limit labels sit outside the field and keep Alarm semantics.
+    let roles = regions.clone();
+    for r in regions
+        .iter_mut()
+        .filter(|r| r.kind == Kind::Alarm && matches!(r.text.trim(), "L" | "l" | "h"))
+    {
+        let reading = roles.iter().any(|v| {
+            v.kind == Kind::Value
+                && (v.rect.y + v.rect.h * 0.5 - r.rect.y - r.rect.h * 0.5).abs() <= r.rect.h * 0.7
+                && v.rect.x + v.rect.w <= r.rect.x
+                && r.rect.x - v.rect.x - v.rect.w <= r.rect.h * 0.8
+        });
+        let (x0, y0, x1, y1) = r.rect.to_pixel_rect(rgb.width(), rgb.height());
+        let mut samples = Vec::new();
+        for y in y0..y1 {
+            for x in [x0.saturating_sub(2), (x1 + 2).min(rgb.width() - 1)] {
+                let p = rgb.get_pixel(x, y).0;
+                if processing::px_sat(p) < 15 {
+                    samples.push(processing::luma(p));
+                }
+            }
+        }
+        samples.sort_unstable();
+        if reading && samples.get(samples.len() / 2).is_some_and(|&v| v >= 210) {
+            r.kind = Kind::Unit;
+            r.remove = false;
+        }
+    }
+    repair_unit_boundaries(&mut regions, rgb);
     prune_shadow_labels(&mut regions);
     regions
 }
@@ -640,6 +730,111 @@ pub(super) fn fuse_detections_with_verifier(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_confirmation_recovers_the_complete_unit_ink_before_final_audit() {
+        use ab_glyph::FontRef;
+        use imageproc::drawing::{draw_text_mut, text_size};
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        let mut rgb = RgbImage::from_pixel(600, 180, image::Rgb([221; 3]));
+        draw_text_mut(&mut rgb, image::Rgb([0; 3]), 100, 65, 42., &font, "1MMSCF");
+        let nw = text_size(42., &font, "1").0;
+        let (tw, th) = text_size(42., &font, "1MMSCF");
+        let make = |kind, text: &str, x, w| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: x / 600.,
+                y: 65. / 180.,
+                w: w / 600.,
+                h: th as f32 / 180.,
+            },
+            manual: false,
+            remove: kind == Kind::Value,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut regions = vec![
+            make(Kind::Value, "1", 100., nw as f32 + 12.),
+            make(
+                Kind::Unit,
+                "MMSCF",
+                100. + nw as f32 + 8.,
+                tw as f32 - nw as f32 - 8.,
+            ),
+        ];
+        let clipped = regions[1].rect;
+        repair_unit_boundaries(&mut regions, &rgb);
+        assert!(regions[1].rect.x < clipped.x);
+        assert_eq!(regions[0].rect.iou(regions[1].rect), 0.);
+        assert!(regions[0].rect.x + regions[0].rect.w < regions[1].rect.x);
+    }
+    #[test]
+    fn bad_beside_a_readout_is_removed_but_bad_prose_is_not() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
+        let make = |text: &str, x, w| Detection {
+            text: text.into(),
+            rect: BoxN {
+                x,
+                y: 0.4,
+                w,
+                h: 0.04,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let regions = fuse_detections_with_verifier(
+            vec![make("Barg", 0.25, 0.08), make("BAD", 0.37, 0.06)],
+            &rgb,
+            &[],
+        );
+        let bad = regions.iter().find(|r| r.text == "BAD").unwrap();
+        assert_eq!(bad.kind, Kind::Status);
+        assert!(bad.remove);
+        let regions = fuse_detections_with_verifier(vec![make("BAD ACTOR", 0.25, 0.2)], &rgb, &[]);
+        assert!(regions.iter().all(|r| !r.remove));
+    }
+    #[test]
+    fn litre_and_hour_units_inside_readouts_are_distinct_from_external_alarm_limits() {
+        let mut rgb = RgbImage::from_pixel(1000, 500, image::Rgb([192; 3]));
+        for y in 190..235 {
+            for x in 100..340 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let make = |text: &str, x| Detection {
+            text: text.into(),
+            rect: BoxN {
+                x,
+                y: 0.4,
+                w: 0.03,
+                h: 0.04,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        for unit in ["L", "h"] {
+            let r = fuse_detections_with_verifier(
+                vec![make("10", 0.2), make(unit, 0.24), make("H", 0.36)],
+                &rgb,
+                &[],
+            );
+            let inside = r.iter().find(|v| v.text == unit).unwrap();
+            assert_eq!(inside.kind, Kind::Unit);
+            assert!(!inside.remove);
+            let outside = r.iter().find(|v| v.text == "H").unwrap();
+            assert_eq!(outside.kind, Kind::Alarm);
+            assert!(outside.remove);
+        }
+    }
     #[test]
     fn unit_and_timer_shadow_boxes_cannot_override_semantic_geometry_or_manual_keep() {
         let rect = BoxN {

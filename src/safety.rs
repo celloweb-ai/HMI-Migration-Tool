@@ -24,7 +24,8 @@ pub fn semantic_kind(text: &str) -> Option<Kind> {
 }
 
 pub fn is_safety(region: &Region) -> bool {
-    matches!(region.kind, Kind::Interlock | Kind::Alarm) || semantic_kind(&region.text).is_some()
+    matches!(region.kind, Kind::Interlock | Kind::Alarm)
+        || (region.kind != Kind::Unit && semantic_kind(&region.text).is_some())
 }
 
 pub fn confirmed(region: &Region) -> bool {
@@ -36,8 +37,11 @@ pub fn removable(region: &Region, settings: &Settings) -> bool {
     if region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock) {
         return false;
     }
-    !settings.preserve_static_labels
-        && settings.remove_dynamic_status
+    let requested_limit =
+        region.kind == Kind::Alarm && semantic_kind(&region.text) == Some(Kind::Alarm);
+    (!settings.preserve_static_labels || requested_limit)
+        && (settings.remove_dynamic_status
+            || region.review_choice == Some(crate::model::ReviewChoice::Remove))
         && region.remove
         && confirmed(region)
 }
@@ -380,6 +384,44 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_alarm_limits_are_removable_without_disabling_label_protection() {
+        let mut r = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Alarm,
+            text: "L".into(),
+            rect: BoxN::default(),
+            manual: false,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut settings = Settings::default();
+        assert!(settings.preserve_static_labels);
+        for text in ["L", "LL", "H", "HH"] {
+            r.text = text.into();
+            assert!(removable(&r, &settings));
+        }
+        r.choose(crate::model::ReviewChoice::Keep);
+        assert!(!removable(&r, &settings));
+        r.choose(crate::model::ReviewChoice::Remove);
+        settings.remove_dynamic_status = false;
+        assert!(removable(&r, &settings));
+        settings.remove_dynamic_status = true;
+        r.kind = Kind::Unit;
+        r.text = "L".into();
+        assert!(!is_safety(&r));
+        assert!(!removable(&r, &settings));
+        r.kind = Kind::Interlock;
+        for text in ["ESD", "PSD", "HIPPS"] {
+            r.text = text.into();
+            assert!(!removable(&r, &settings));
+        }
+    }
     use crate::model::Source;
 
     #[test]
@@ -545,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_need_explicit_selection_and_static_preservation_opt_out() {
+    fn limits_follow_status_selection_while_labels_and_seals_stay_protected() {
         let mut region = Region {
             text: "HH".into(),
             kind: Kind::Alarm,
@@ -561,8 +603,7 @@ mod tests {
             review_choice: None,
         };
         let mut settings = Settings::default();
-        assert!(!removable(&region, &settings));
-        settings.preserve_static_labels = false;
+        assert!(settings.preserve_static_labels);
         assert!(removable(&region, &settings));
         settings.safety_seals = SealPolicy::Neutralize;
         let mut page = Page::new(0, "limits".into(), Source::Image("unused.png".into()));

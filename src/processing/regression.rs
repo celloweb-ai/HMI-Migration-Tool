@@ -7,6 +7,136 @@ fn font() -> FontRef<'static> {
 }
 
 #[test]
+fn optional_mos_and_alarm_decisions_change_only_the_selected_glyphs() {
+    let mut image = RgbImage::from_pixel(800, 240, Rgb([221; 3]));
+    let mut page = Page::new(
+        0,
+        "optional indicators".into(),
+        crate::model::Source::Image("unused.png".into()),
+    );
+    for (i, text) in ["MOS", "L", "LL", "H", "HH"].iter().enumerate() {
+        let x = 40 + i as u32 * 150;
+        let (tw, th) = text_size(32., &font(), text);
+        draw_text_mut(&mut image, Rgb([50; 3]), x as i32, 90, 32., &font(), text);
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: if i == 0 { Kind::Status } else { Kind::Alarm },
+            text: (*text).into(),
+            rect: BoxN {
+                x: x as f32 / 800.,
+                y: 90. / 240.,
+                w: tw as f32 / 800.,
+                h: th as f32 / 240.,
+            },
+            manual: false,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+    }
+    let settings = Settings {
+        deskew: false,
+        trim_system_chrome: false,
+        remove_colored_borders: false,
+        clean_experion_controls: false,
+        remove_dynamic_status: false,
+        denoise: false,
+        sharpness: false,
+        ..Settings::default()
+    };
+    let source = DynamicImage::ImageRgb8(image.clone());
+    if let Some(dir) = std::env::var_os("HMI_TEST_FIDELITY_DIR") {
+        image
+            .save(std::path::Path::new(&dir).join("optional-source.png"))
+            .unwrap();
+    }
+    for selected in 0..5 {
+        for (i, r) in page.regions.iter_mut().enumerate() {
+            r.choose(if i == selected {
+                crate::model::ReviewChoice::Remove
+            } else {
+                crate::model::ReviewChoice::Keep
+            });
+        }
+        let out = clean(&source, &page, &settings);
+        if let Some(dir) = std::env::var_os("HMI_TEST_FIDELITY_DIR") {
+            out.save(std::path::Path::new(&dir).join(format!("optional-{selected}.png")))
+                .unwrap();
+        }
+        for (i, r) in page.regions.iter().enumerate() {
+            let (x0, y0, x1, y1) = r.rect.to_pixel_rect(800, 240);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if i == selected {
+                        // The local infill can differ by four RGB levels;
+                        // dark letters and their faint ink must be absent.
+                        assert!(
+                            color_dist(out.get_pixel(x, y).0, [221; 3]) <= 8.,
+                            "selected={selected}, pixel={x},{y}: {:?}",
+                            out.get_pixel(x, y).0
+                        );
+                    } else {
+                        assert_eq!(
+                            out.get_pixel(x, y),
+                            image.get_pixel(x, y),
+                            "Kept region {i} changed at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Requires an explicitly supplied private session and pixel expectations"]
+fn local_native_cleanup_regression() {
+    #[derive(serde::Deserialize)]
+    struct ExpectedPixel {
+        stage: String,
+        x: u32,
+        y: u32,
+        rgb: [u8; 3],
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("HMI_TEST_NATIVE_REVIEW").unwrap());
+    let session: crate::session::Session =
+        serde_json::from_slice(&std::fs::read(root.join("review-session.pivision")).unwrap())
+            .unwrap();
+    let expected: Vec<ExpectedPixel> =
+        serde_json::from_slice(&std::fs::read(root.join("expected-pixels.json")).unwrap()).unwrap();
+    assert!(!expected.is_empty());
+    let page = &session.pages[0];
+    let original = crate::ingest::load_native(&page.source).unwrap();
+    let out = root.join("replay");
+    std::fs::create_dir_all(&out).unwrap();
+    let (prepared, _, _) = prepare_canvas(&original, page, &session.settings);
+    prepared.save(out.join("prepared.png")).unwrap();
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    clean_with_trace(&original, page, &session.settings, |stage, image| {
+        if expected.iter().any(|p| p.stage == stage) {
+            image.save(out.join(format!("stage-{stage}.png"))).unwrap();
+        }
+        for pixel in expected.iter().filter(|p| p.stage == stage) {
+            checked += 1;
+            let actual = image.get_pixel(pixel.x, pixel.y).0;
+            if actual != pixel.rgb {
+                failures.push(format!(
+                    "{stage} ({},{}): {actual:?} != {:?}",
+                    pixel.x, pixel.y, pixel.rgb
+                ));
+            }
+        }
+    });
+    assert_eq!(checked, expected.len(), "Unknown expected stage");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn valve_position_status_obeys_both_cleanup_switches_and_manual_keep() {
     let page = Page::new(
         0,

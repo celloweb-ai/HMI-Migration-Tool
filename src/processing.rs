@@ -2,19 +2,28 @@ use crate::model::{BoxN, Kind, Page, Settings};
 mod appearance;
 mod area;
 mod filters;
+mod fringes;
+#[cfg(test)]
+mod noise_regression;
+mod protection;
 pub(crate) use area::apply_area_filter;
 mod faceplate;
+mod framed_status;
 use faceplate::clean_status_badge_box;
 mod geometry;
 mod placeholders;
 mod positions;
 mod pump_states;
+pub(crate) use pump_states::normalize_mode_labels;
 mod pumps;
 #[cfg(test)]
 mod regression;
 mod selectors;
+mod signals;
 mod title;
 mod validation;
+mod valve_alarms;
+mod valve_fills;
 #[cfg(test)]
 use filters::{apply_background_snap, apply_dark_boost, apply_grayscale_guard};
 #[cfg(test)]
@@ -807,8 +816,8 @@ pub(crate) fn render_final(
         report.protected_final_mask.as_ref(),
     );
     validation::apply(&mut qa, &cleaned.cleanup_validation);
-    qa.protected_pixels_checked = report.protected_pixels_checked;
-    qa.damaged_protected_pixels = report.damaged_protected_pixels;
+    qa.protected_pixels_checked += report.protected_pixels_checked;
+    qa.damaged_protected_pixels += report.damaged_protected_pixels;
     if report.damaged_protected_pixels > 0 {
         qa.reasons
             .push("pixels protegidos alterados no render final".into());
@@ -959,6 +968,28 @@ pub(crate) fn clean_with_geometry(
 
     let safety_snapshots = crate::safety::capture(&img, page);
     let mut cleanup_audit = validation::Audit::capture(&img, page, settings, title_height);
+    let mut source_static_points = cleanup_audit.static_points();
+    let source_status_frames: Vec<_> =
+        page.regions
+            .iter()
+            .map(|region| {
+                (region.kind == Kind::Status
+                    && region.independently_confirmed
+                    && region_is_removable(region, page, settings))
+                .then(|| {
+                    region.rect.clipped_local(page.crop).and_then(|rect| {
+                        framed_status::Reference::capture(&img, rect, &region.text)
+                    })
+                })
+                .flatten()
+            })
+            .collect();
+    let valve_alarms = if settings.remove_dynamic_status {
+        valve_alarms::detect(&img, page)
+    } else {
+        Vec::new()
+    };
+    cleanup_audit.track_alarm_icons(&valve_alarms);
     if settings.trim_system_chrome {
         crate::experion_theme::clean_popup_chrome(&mut img, page);
     }
@@ -966,6 +997,9 @@ pub(crate) fn clean_with_geometry(
     // Inspect complete alarm icons before number/pill cleanup can erase their
     // colored seeds and leave the black outline without a detectable center.
     if settings.remove_dynamic_status {
+        for alarm in &valve_alarms {
+            alarm.erase(&mut img);
+        }
         crate::experion_theme::remove_warning_triangles(&mut img, page);
     }
 
@@ -1048,10 +1082,26 @@ pub(crate) fn clean_with_geometry(
         .filter(|r| r.kind != Kind::Value)
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .collect();
+    let numeric_text_boxes: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Value)
+        .filter_map(|r| r.effective_numeric_rect().clipped_local(page.crop))
+        .collect();
 
     // Step 1: Pixel-accurate ink removal and local indicator background infill
     // BEFORE colored border cleanup, monochrome conversion, or global background transfer.
+    let border_reference = crate::experion_theme::BorderReference::capture(&img, page, settings);
+    source_static_points.extend(border_reference.coordinates());
+    source_static_points.sort_unstable();
+    source_static_points.dedup();
     let position_canvas = dominant(&img);
+    let pinned_boxes: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .collect();
     for (idx, region) in page.regions.iter().enumerate() {
         let remove_this = region_is_removable(region, page, settings) || canvas_valve_pct[idx];
         if !remove_this {
@@ -1065,6 +1115,15 @@ pub(crate) fn clean_with_geometry(
         let Some(target) = target else {
             continue;
         };
+        if let Some(frame) = &source_status_frames[idx] {
+            frame.erase(
+                &mut img,
+                &hard_protected_boxes,
+                &soft_unit_boxes,
+                &source_static_points,
+            );
+            continue;
+        }
         if region.kind == Kind::Status
             && crate::numeric::parse_numeric_reading(&region.text)
                 .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
@@ -1077,6 +1136,15 @@ pub(crate) fn clean_with_geometry(
             );
             continue;
         }
+        let fringes = ((region.kind == Kind::Value && region.authorized_for_removal())
+            || crate::review::optional_indicator(region))
+        .then(|| {
+            if region.kind == Kind::Alarm {
+                fringes::capture_alarm(&img, target, &hard_protected_boxes, &soft_unit_boxes)
+            } else {
+                fringes::capture(&img, target, &hard_protected_boxes, &soft_unit_boxes)
+            }
+        });
         if region.kind == Kind::Status {
             clean_status_badge_box(
                 &mut img,
@@ -1084,15 +1152,28 @@ pub(crate) fn clean_with_geometry(
                 &region.text,
                 &hard_protected_boxes,
                 &soft_unit_boxes,
+                &source_static_points,
             );
         }
-        remove_ink_with_protection(
+        remove_ink_with_layout(
             &mut img,
             target,
             &hard_protected_boxes,
             &soft_unit_boxes,
-            &line_text_boxes,
+            InkLayout {
+                line_text_boxes: &line_text_boxes,
+                pinned_boxes: &pinned_boxes,
+                numeric_text_boxes: &numeric_text_boxes,
+                source_static_points: &source_static_points,
+            },
         );
+        if let Some(fringes) = fringes {
+            if region.kind == Kind::Alarm {
+                fringes.erase_confirmed(&mut img);
+            } else {
+                fringes.finish(&mut img);
+            }
+        }
         if value_removal_enabled(region, settings)
             && settings.remove_dynamic_status
             && region.kind == Kind::Value
@@ -1109,7 +1190,7 @@ pub(crate) fn clean_with_geometry(
 
     emit_trace(&mut trace, "numeric-masks", &img);
     if settings.remove_colored_borders {
-        crate::experion_theme::remove_colored_borders(&mut img, page, settings);
+        border_reference.apply(&mut img, page);
     }
 
     emit_trace(&mut trace, "colored-borders", &img);
@@ -1118,6 +1199,7 @@ pub(crate) fn clean_with_geometry(
         pump_states::neutralize(&mut img, page);
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
         pumps::neutralize(&mut img, page, &hard_protected_boxes, position_canvas);
+        valve_fills::neutralize(&mut img, page);
     }
 
     emit_trace(&mut trace, "dynamic-status", &img);
@@ -1143,6 +1225,7 @@ pub(crate) fn clean_with_geometry(
     }
 
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
+    cleanup_audit.restore_explicit(&mut img);
     let cleanup_validation = cleanup_audit.finish(&img);
     let mut protected_mask = image::GrayImage::new(img.width(), img.height());
     crate::safety::mark_final_protection(&mut protected_mask, &safety_snapshots, settings);
@@ -1695,6 +1778,7 @@ fn mark_long_lines(
     line_protected
 }
 
+#[cfg(test)]
 fn remove_ink_with_protection(
     img: &mut RgbImage,
     local_rect: BoxN,
@@ -1702,6 +1786,40 @@ fn remove_ink_with_protection(
     soft_unit_boxes: &[BoxN],
     line_text_boxes: &[BoxN],
 ) {
+    remove_ink_with_layout(
+        img,
+        local_rect,
+        hard_protected_boxes,
+        soft_unit_boxes,
+        InkLayout {
+            line_text_boxes,
+            pinned_boxes: hard_protected_boxes,
+            numeric_text_boxes: &[],
+            source_static_points: &[],
+        },
+    );
+}
+
+struct InkLayout<'a> {
+    line_text_boxes: &'a [BoxN],
+    pinned_boxes: &'a [BoxN],
+    numeric_text_boxes: &'a [BoxN],
+    source_static_points: &'a [(u32, u32)],
+}
+
+fn remove_ink_with_layout(
+    img: &mut RgbImage,
+    local_rect: BoxN,
+    hard_protected_boxes: &[BoxN],
+    soft_unit_boxes: &[BoxN],
+    layout: InkLayout<'_>,
+) {
+    let InkLayout {
+        line_text_boxes,
+        pinned_boxes,
+        numeric_text_boxes,
+        source_static_points,
+    } = layout;
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 || !local_rect.valid() {
         return;
@@ -1784,6 +1902,21 @@ fn remove_ink_with_protection(
         (core_w, core_h),
         &line_exclusions,
     );
+    let signal_exclusions: Vec<_> = line_exclusions
+        .iter()
+        .copied()
+        .chain(numeric_text_boxes.iter().copied().filter(|r| {
+            r.iou(local_rect) < 0.05
+                && !r.contains_center(local_rect)
+                && !local_rect.contains_center(*r)
+        }))
+        .collect();
+    for (x, y) in signals::dashed_vertical(img, local_rect, &signal_exclusions) {
+        let (x, y) = (x as usize, y as usize);
+        if x >= sx0 && x < sx1 && y >= sy0 && y < sy1 {
+            line_protected[(y - sy0) * sw + x - sx0] = true;
+        }
+    }
 
     // Seal the indicator interior chamber at detected horizontal/vertical frame lines so outer canvas pixels
     // cannot contaminate either background fitting or Laplace reconstruction.
@@ -1886,6 +2019,19 @@ fn remove_ink_with_protection(
         }
     }
 
+    // Source-proved structures also protect the padding. Chamber heuristics
+    // cannot revoke evidence captured before any cleanup pass.
+    let first_static = source_static_points.partition_point(|&(x, _)| x < sx0 as u32);
+    for &(x, y) in source_static_points[first_static..]
+        .iter()
+        .take_while(|&&(x, _)| x < sx1 as u32)
+    {
+        let (x, y) = (x as usize, y as usize);
+        if x >= sx0 && x < sx1 && y >= sy0 && y < sy1 {
+            line_protected[(y - sy0) * sw + x - sx0] = true;
+        }
+    }
+
     // Only apply protected_boxes that live inside the same sealed chamber, and trim adjacent-row
     // boxes whose vertical OCR padding grazes the edge of our indicator text line.
     let filter_chamber = |boxes: &[BoxN]| -> Vec<BoxN> {
@@ -1926,8 +2072,11 @@ fn remove_ink_with_protection(
             })
             .collect()
     };
-    let chamber_hard = filter_chamber(hard_protected_boxes);
-    let chamber_soft = filter_chamber(soft_unit_boxes);
+    let mut chamber_hard = filter_chamber(hard_protected_boxes);
+    chamber_hard.extend_from_slice(pinned_boxes);
+    // Unit glyphs remain protected even when their OCR rectangle crosses the
+    // reading's top/bottom. Only heuristic hard OCR layout may be trimmed.
+    let chamber_soft = soft_unit_boxes.to_vec();
     let chamber_all: Vec<BoxN> = chamber_hard
         .iter()
         .chain(chamber_soft.iter())
@@ -2002,7 +2151,6 @@ fn remove_ink_with_protection(
         max_x: usize,
         max_y: usize,
         pixels: Vec<(usize, usize)>,
-        mean_rgb: [f32; 3],
         core_count: usize,
         intersects_core: bool,
         touches_hard: bool,
@@ -2028,7 +2176,6 @@ fn remove_ink_with_protection(
             let mut max_x = sx;
             let mut min_y = sy;
             let mut max_y = sy;
-            let mut rgb_sum = [0u64; 3];
             let mut core_count = 0usize;
             let mut intersects_core = false;
             let mut touches_hard = false;
@@ -2045,10 +2192,6 @@ fn remove_ink_with_protection(
                 if gx >= cx0 && gx < cx1 && gy >= cy0 && gy < cy1 {
                     intersects_core = true;
                     core_count += 1;
-                }
-                let p = img.get_pixel(gx as u32, gy as u32).0;
-                for c in 0..3 {
-                    rgb_sum[c] += p[c] as u64;
                 }
                 for dy in -1i32..=1 {
                     for dx in -1i32..=1 {
@@ -2076,14 +2219,12 @@ fn remove_ink_with_protection(
                 }
             }
 
-            let count = pixels.len().max(1) as f32;
             comps.push(Comp {
                 min_x,
                 min_y,
                 max_x,
                 max_y,
                 pixels,
-                mean_rgb: rgb_sum.map(|s| s as f32 / count),
                 core_count,
                 intersects_core,
                 touches_hard,
@@ -2117,75 +2258,21 @@ fn remove_ink_with_protection(
     };
 
     let mut selected = vec![false; comps.len()];
-    let mut ink_sum = [0.0_f32; 3];
-    let mut ink_weight = 0.0_f32;
 
     for (idx, c) in comps.iter().enumerate() {
         let cw = c.max_x - c.min_x + 1;
         let ch = c.max_y - c.min_y + 1;
         if c.intersects_core && !comp_protected(c) && ch <= max_comp_h && cw <= max_comp_w {
             selected[idx] = true;
-            let wgt = c.pixels.len() as f32;
-            for (chn, slot) in ink_sum.iter_mut().enumerate() {
-                *slot += c.mean_rgb[chn] * wgt;
-            }
-            ink_weight += wgt;
         }
     }
 
-    if ink_weight == 0.0 {
+    if !selected.iter().any(|&selected| selected) {
         return;
     }
-    let mean_ink = ink_sum.map(|s| s / ink_weight);
-    let max_gap = ((core_h as f32) * 0.48).round().clamp(3.0, 12.0) as usize;
 
-    // Iteratively absorb complete digits slightly extending outside core OCR bounds (e.g. final `0` in `-0.00`).
-    loop {
-        let mut changed = false;
-        for idx in 0..comps.len() {
-            if selected[idx] {
-                continue;
-            }
-            let c = &comps[idx];
-            if comp_protected(c) {
-                continue;
-            }
-            let cw = c.max_x - c.min_x + 1;
-            let ch = c.max_y - c.min_y + 1;
-            if ch > max_comp_h || cw > max_comp_w {
-                continue;
-            }
-            let c_cy = sy0 + (c.min_y + c.max_y) / 2;
-            if c_cy + 2 < cy0 || c_cy > cy1 + 2 {
-                continue;
-            }
-            let ink_diff = color_dist_f(
-                mean_ink.map(|v| v.round().clamp(0., 255.) as u8),
-                c.mean_rgb,
-            );
-            if ink_diff > 90.0 {
-                continue;
-            }
-            let close_to_selected = comps.iter().enumerate().any(|(j, s)| {
-                if !selected[j] {
-                    return false;
-                }
-                let h_gap = if c.min_x > s.max_x {
-                    c.min_x - s.max_x
-                } else {
-                    s.min_x.saturating_sub(c.max_x)
-                };
-                h_gap <= max_gap
-            });
-            if close_to_selected {
-                selected[idx] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    // The selected component may extend past a clipped OCR edge, but a whole
+    // separate occurrence outside the core is not authorized by mere proximity.
 
     let mut remove_mask = vec![false; sw * sh];
     for (idx, c) in comps.iter().enumerate() {
@@ -2194,6 +2281,62 @@ fn remove_ink_with_protection(
                 remove_mask[py * sw + px] = true;
             }
         }
+    }
+
+    // A reading can contain separate strokes with different opacity. Keep the
+    // strong seed used to reject the outer canvas, then recover weaker, bounded
+    // components wholly inside the numeric core. Never grow across a protection
+    // or a structural line, or absorb a component extending outside that core.
+    let weak_ink = |x: usize, y: usize| {
+        let i = y * sw + x;
+        !remove_mask[i]
+            && !hard_mask[i]
+            && !soft_mask[i]
+            && !line_protected[i]
+            && delta_grid[i] >= ink_thresh
+    };
+    let mut weak_seen = vec![false; sw * sh];
+    let mut weak_fill = crate::cv::components::FloodFill::default();
+    let mut recovered = Vec::new();
+    for y in 0..sh {
+        for x in 0..sw {
+            if weak_seen[y * sw + x] || !weak_ink(x, y) {
+                continue;
+            }
+            let component = weak_fill.take((sw, sh), (x, y), &mut weak_seen, 1, |xx, yy, _, _| {
+                weak_ink(xx, yy)
+            });
+            let (a, b, c, d) = component.bounds;
+            if component.points.len() < 2
+                || a < lcx0
+                || c >= lcx1
+                || b < lcy0
+                || d >= lcy1
+                || c - a + 1 > core_h * 3 / 2
+                || d - b + 1 > max_comp_h
+            {
+                continue;
+            }
+            let touches_protection = component.points.iter().any(|&(xx, yy)| {
+                (-1i32..=1).any(|dy| {
+                    (-1i32..=1).any(|dx| {
+                        let (nx, ny) = (xx as i32 + dx, yy as i32 + dy);
+                        if nx < 0 || ny < 0 || nx >= sw as i32 || ny >= sh as i32 {
+                            return false;
+                        }
+                        let i = ny as usize * sw + nx as usize;
+                        delta_grid[i] >= ink_thresh
+                            && (hard_mask[i] || soft_mask[i] || line_protected[i])
+                    })
+                })
+            });
+            if !touches_protection {
+                recovered.extend(component.points);
+            }
+        }
+    }
+    for (x, y) in recovered {
+        remove_mask[y * sw + x] = true;
     }
 
     // Expand removal mask over antialiasing fringe pixels immediately bordering removed character ink.

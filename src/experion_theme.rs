@@ -7,6 +7,7 @@ mod gauges;
 mod palette;
 mod title_toolbar;
 pub use borders::remove_colored_borders;
+pub(crate) use borders::Reference as BorderReference;
 use image::{Rgb, RgbImage};
 pub use palette::apply_experion_monochrome;
 use std::collections::VecDeque;
@@ -348,7 +349,7 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
     if w < 24 || h < 24 {
         return;
     }
-    let protect_boxes: Vec<BoxN> = page
+    let protection: Vec<_> = page
         .regions
         .iter()
         .filter(|r| {
@@ -358,7 +359,21 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                 || (r.kind == Kind::Label
                     && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
         })
-        .map(|r| r.rect.local(page.crop))
+        .map(|r| {
+            (
+                r.rect.local(page.crop),
+                r.kind == Kind::Tag
+                    && !r.manual
+                    && r.review_choice.is_none()
+                    && r.confidence.unwrap_or(0.) >= 0.85
+                    && !crate::safety::is_safety(r),
+            )
+        })
+        .collect();
+    let protect_boxes: Vec<_> = protection.iter().map(|&(rect, _)| rect).collect();
+    let fixed_protect_boxes: Vec<_> = protection
+        .iter()
+        .filter_map(|&(rect, automatic_tag)| (!automatic_tag).then_some(rect))
         .collect();
 
     let src = img.clone();
@@ -622,6 +637,63 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                 halo as u8,
             );
 
+            // OCR can include the left rim of a separate warning in a broad
+            // automatic Tag box. Release only the source component joined to
+            // this proven colored core, and only when it is wholly isolated
+            // inside the bounded warning halo. Typography, punctuation and
+            // pipes joined to anything outside that halo retain protection.
+            let warning_box = BoxN {
+                x: px0 as f32 / w as f32,
+                y: py0 as f32 / h as f32,
+                w: pw as f32 / w as f32,
+                h: ph as f32 / h as f32,
+            };
+            let mut isolated_rim = vec![false; pw * ph];
+            if protection
+                .iter()
+                .any(|&(rect, automatic_tag)| automatic_tag && rect.iou(warning_box) > 0.)
+            {
+                let mut connected = vec![false; pw * ph];
+                let mut queue = VecDeque::new();
+                let (sx, sy) = (pts[0].0 - px0, pts[0].1 - py0);
+                connected[sy * pw + sx] = true;
+                queue.push_back((sx, sy));
+                let mut isolated = true;
+                while let Some((x, y)) = queue.pop_front() {
+                    if x == 0 || y == 0 || x + 1 == pw || y + 1 == ph {
+                        isolated = false;
+                        break;
+                    }
+                    for dy in -1i32..=1 {
+                        for dx in -1i32..=1 {
+                            let (xx, yy) = ((x as i32 + dx) as usize, (y as i32 + dy) as usize);
+                            let index = yy * pw + xx;
+                            if connected[index] {
+                                continue;
+                            }
+                            let p = src.get_pixel((px0 + xx) as u32, (py0 + yy) as u32).0;
+                            let difference = p
+                                .iter()
+                                .zip(bg_rgb)
+                                .map(|(a, b)| a.abs_diff(b))
+                                .max()
+                                .unwrap_or(0);
+                            if difference >= 4 {
+                                connected[index] = true;
+                                queue.push_back((xx, yy));
+                            }
+                        }
+                    }
+                }
+                if isolated
+                    && pts
+                        .iter()
+                        .all(|&(x, y)| connected[(y - py0) * pw + x - px0])
+                {
+                    isolated_rim = connected;
+                }
+            }
+
             while let Some((gx, gy)) = eq.pop_front() {
                 let d = dist[(gy - py0) * pw + (gx - px0)];
                 if d >= halo as u8 {
@@ -690,9 +762,12 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                     } else {
                         false
                     };
+                    let protected = is_protected_pixel(gx, gy, w, h, &protect_boxes);
+                    let isolated_automatic_tag_rim =
+                        isolated_rim[li] && !is_protected_pixel(gx, gy, w, h, &fixed_protect_boxes);
                     if (is_seed || (in_dilated && in_connected_rim))
                         && !static_line
-                        && !is_protected_pixel(px0 + lx, py0 + ly, w, h, &protect_boxes)
+                        && (!protected || isolated_automatic_tag_rim)
                     {
                         img.put_pixel((px0 + lx) as u32, (py0 + ly) as u32, Rgb(bg_rgb));
                     }
@@ -884,10 +959,40 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
         let in_x1 = gx1;
         if in_x1 > in_x0 && gy1 > gy0 + scale.pixels(6.) {
             let in_w = in_x1 - in_x0;
+            let mut wall_levels: Vec<_> = (miny..=maxy)
+                .flat_map(|y| {
+                    [
+                        tone.luma(src.get_pixel(gx0 as u32, y as u32).0),
+                        tone.luma(src.get_pixel(gx1 as u32, y as u32).0),
+                    ]
+                })
+                .collect();
+            wall_levels.sort_unstable();
+            let wall_level = wall_levels[wall_levels.len() / 2];
+            let cap_row = |y: usize| {
+                (in_x0..in_x1)
+                    .filter(|&x| {
+                        let p = src.get_pixel(x as u32, y as u32).0;
+                        sat(p) <= 24 && tone.luma(p).abs_diff(wall_level) <= 3
+                    })
+                    .count()
+                    * 100
+                    >= in_w * 85
+            };
+            let probe = (bw / 2).max(scale.pixels(4.)).min(total_h / 4);
+            let cap_depth = |from_top: bool| {
+                (0..probe).find(|&depth| !cap_row(if from_top { gy0 + depth } else { gy1 - depth }))
+            };
+            let top_depth = cap_depth(true).filter(|&d| d > 0);
+            let bottom_depth = cap_depth(false).filter(|&d| d > 0);
+            let (Some(top_depth), Some(bottom_depth)) = (top_depth, bottom_depth) else {
+                // A black bar joined to a cap does not reveal that cap's
+                // thickness. The opposite cap can be asymmetric, so its depth
+                // cannot authorize erasing this ambiguous part of the raster.
+                continue;
+            };
             let mut dark_row = vec![false; gy1 - gy0 + 1];
-            for y in
-                (gy0 + scale.pixels(1.))..gy1.saturating_sub(scale.pixels(1.).saturating_sub(1))
-            {
+            for y in (gy0 + top_depth)..=gy1.saturating_sub(bottom_depth) {
                 let dark_px = (in_x0..in_x1)
                     .filter(|&x| {
                         tone.luma(src.get_pixel(x as u32, y as u32).0)
@@ -993,6 +1098,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
             }
             let mut p_vis = vec![false; sw_p * sh_p];
             let mut pq: VecDeque<(usize, usize)> = VecDeque::new();
+            let mut bottom_pointer_span = None;
             for py in 0..sh_p {
                 for px in 0..sw_p {
                     let pi = py * sw_p + px;
@@ -1052,14 +1158,33 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                     }
                     let pw_c = pmaxx - pminx + 1;
                     let ph_c = pmaxy - pminy + 1;
-                    if (scale.pixels(5.)..=scale.pixels(26.)).contains(&ph_c)
+                    // At zero level the pointer is flattened against the bottom
+                    // cap. It is wider and shorter than a mid-scale triangle.
+                    let bottom_pointer = (pointer_y0 + pmaxy).abs_diff(gy1) <= scale.pixels(6.)
+                        && pw_c * 2 >= ph_c * 3;
+                    // Some zero pointers have a detached, short underline below
+                    // the cap. Its shape alone is not proof: require a pointer
+                    // already removed immediately above it in the same column.
+                    let bottom_fringe = bottom_pointer_span.is_some_and(|(left, right)| {
+                        pointer_y0 + pminy > gy1
+                            && pointer_y0 + pmaxy <= gy1 + scale.pixels(3.)
+                            && ph_c <= scale.pixels(2.)
+                            && pminx + scale.pixels(1.) >= left
+                            && pmaxx <= right + scale.pixels(1.)
+                    });
+                    let min_height = scale.pixels(if bottom_pointer { 2. } else { 5. });
+                    let min_area = scale.area(if bottom_pointer { 6. } else { 20. });
+                    if ((min_height..=scale.pixels(26.)).contains(&ph_c) || bottom_fringe)
                         && (scale.pixels(4.)..=scale.pixels(20.)).contains(&pw_c)
-                        && cpts.len() >= scale.area(20.)
+                        && (cpts.len() >= min_area || bottom_fringe)
                         && pminx > 0
                         && pmaxx + scale.pixels(2.) >= sw_p
                         && cpts.len() * 100 >= pw_c * ph_c * 30
                         && pw_c * 100 >= ph_c * 60
                     {
+                        if bottom_pointer && !bottom_fringe {
+                            bottom_pointer_span = Some((pminx, pmaxx));
+                        }
                         for &(cx, cy) in &cpts {
                             for dy in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
                                 for dx in -(scale.pixels(3.) as i32)..=scale.pixels(3.) as i32 {
@@ -1686,6 +1811,142 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
 mod tests {
     use super::*;
     #[test]
+    fn zero_level_pointer_and_detached_underline_at_native_scale_leave_no_ghost() {
+        let mut image = RgbImage::from_pixel(900, 720, Rgb([210; 3]));
+        for y in 210..=540 {
+            image.put_pixel(360, y, Rgb([0; 3]));
+            image.put_pixel(390, y, Rgb([0; 3]));
+        }
+        for x in 345..=390 {
+            image.put_pixel(x, 210, Rgb([0; 3]));
+        }
+        for x in 360..=390 {
+            image.put_pixel(x, 540, Rgb([0; 3]));
+        }
+        for y in [270, 330, 390, 450, 510] {
+            for x in 345..360 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        // A nearby detached static signal does not belong to the pointer.
+        for x in 300..321 {
+            image.put_pixel(x, 545, Rgb([0; 3]));
+        }
+        let original = image.clone();
+        for y in 527..=540 {
+            let width = (6 + (y - 527) / 4 * 7).min(26);
+            for x in 334..334 + width {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for y in 544..547 {
+            for x in 344..360 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        image.put_pixel(333, 530, Rgb([160; 3]));
+        let mut page = Page::new(0, "gauge".into(), Source::Image("unused.png".into()));
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "MBD-1001".into(),
+            rect: BoxN {
+                x: 0.6,
+                y: 0.1,
+                w: 0.2,
+                h: 42. / 720.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        clean_vessel_level_gauges(&mut image, &page);
+        assert!(
+            image == original,
+            "Pointer cleanup changed the static gauge or left dynamic ink"
+        );
+    }
+    #[test]
+    fn flattened_zero_level_pointer_is_removed_without_erasing_rails_ticks_or_vessel_wall() {
+        let mut image = RgbImage::from_pixel(300, 240, Rgb([210; 3]));
+        for x in 10..290 {
+            for y in [50, 200] {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for y in 70..181 {
+            for x in 121..130 {
+                image.put_pixel(x, y, Rgb([220; 3]));
+            }
+            image.put_pixel(120, y, Rgb([20; 3]));
+            image.put_pixel(130, y, Rgb([20; 3]));
+        }
+        for x in 115..=130 {
+            image.put_pixel(x, 70, Rgb([20; 3]));
+        }
+        for x in 120..=130 {
+            image.put_pixel(x, 180, Rgb([20; 3]));
+        }
+        for y in [90, 110, 130, 150, 170] {
+            for x in 115..120 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        let static_image = image.clone();
+        for y in 175..179 {
+            for x in 110..120 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        image.put_pixel(109, 176, Rgb([160; 3]));
+        let mut page = Page::new(
+            0,
+            "gauge".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "MBD-1001".into(),
+            rect: BoxN {
+                x: 0.6,
+                y: 0.1,
+                w: 0.2,
+                h: 14. / 240.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        clean_vessel_level_gauges(&mut image, &page);
+        for y in 175..179 {
+            for x in 109..120 {
+                assert_eq!(image.get_pixel(x, y).0, [210; 3]);
+            }
+        }
+        for y in 0..240 {
+            for x in 0..300 {
+                if static_image.get_pixel(x, y).0 == [20; 3] {
+                    assert_eq!(
+                        image.get_pixel(x, y),
+                        static_image.get_pixel(x, y),
+                        "static ink {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn wide_show_and_ctrl_frames_follow_only_the_selected_rules_and_keep_neighbors() {
         let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));
         for top in [50, 120] {
@@ -2135,6 +2396,145 @@ mod tests {
     }
 
     #[test]
+    fn isolated_warning_rim_can_escape_only_an_automatic_tags_broad_ocr_box() {
+        let mut source = RgbImage::from_pixel(320, 160, Rgb([192; 3]));
+        for y in 40..105 {
+            for x in 25..275 {
+                source.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        // Real tag typography and a legitimate, disconnected comma remain
+        // separate source components, even inside the same broad OCR box.
+        for y in 55..=75 {
+            for x in 170..180 {
+                if !(172..178).contains(&x) || !(57..74).contains(&y) {
+                    source.put_pixel(x, y, Rgb([20; 3]));
+                }
+            }
+        }
+        source.put_pixel(171, 60, Rgb([20, 90, 210]));
+        for y in 72..78 {
+            for x in 183..186 {
+                source.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for row in 0..18i32 {
+            let half = (row * 10 / 18).max(1);
+            let y = (58 + row) as u32;
+            for x in [200 - half - 2, 200 + half + 2] {
+                source.put_pixel(x as u32, y, Rgb([180; 3]));
+            }
+            for x in 200 - half - 1..=200 + half + 1 {
+                let outline = row == 0 || row == 17 || x < 200 - half || x > 200 + half;
+                let mark = (199..=200).contains(&x) && (4..=15).contains(&row) && row != 14;
+                source.put_pixel(
+                    x as u32,
+                    y,
+                    Rgb(if outline || mark {
+                        [20; 3]
+                    } else {
+                        [250, 198, 39]
+                    }),
+                );
+            }
+        }
+        let mut page = Page::new(
+            0,
+            "tag and separate warning".into(),
+            Source::Image("unused.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
+            review_choice: None,
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            text: "BP-UCP-1010,".into(),
+            kind: Kind::Tag,
+            rect: BoxN {
+                x: 50. / 320.,
+                y: 53. / 160.,
+                w: 141. / 320.,
+                h: 27. / 160.,
+            },
+        });
+        let mut cleaned = source.clone();
+        remove_warning_triangles(&mut cleaned, &page);
+        for (x, y, original) in source.enumerate_pixels() {
+            let expected = if (187..214).contains(&x) && (58..76).contains(&y) {
+                Rgb([221; 3])
+            } else {
+                *original
+            };
+            assert_eq!(
+                *cleaned.get_pixel(x, y),
+                expected,
+                "source component at {x},{y}"
+            );
+        }
+        for keep in [false, true] {
+            let mut manual = page.clone();
+            manual.regions[0].manual = true;
+            if keep {
+                manual.regions[0].choose(crate::model::ReviewChoice::Keep);
+            }
+            let mut result = source.clone();
+            remove_warning_triangles(&mut result, &manual);
+            let (x0, y0, x1, y1) = manual.regions[0].rect.to_pixel_rect(320, 160);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    assert_eq!(
+                        result.get_pixel(x, y),
+                        source.get_pixel(x, y),
+                        "manual tag at {x},{y}"
+                    );
+                }
+            }
+        }
+        // A genuine Tag box containing the warning's center is never released.
+        let mut contained = page.clone();
+        contained.regions[0].rect.w = 165. / 320.;
+        let mut result = source.clone();
+        remove_warning_triangles(&mut result, &contained);
+        assert_eq!(result, source);
+        let mut protected = page.clone();
+        let mut guard = page.regions[0].clone();
+        guard.kind = Kind::Protect;
+        guard.rect = BoxN {
+            x: 185. / 320.,
+            y: 55. / 160.,
+            w: 32. / 320.,
+            h: 25. / 160.,
+        };
+        protected.regions.push(guard);
+        let mut result = source.clone();
+        remove_warning_triangles(&mut result, &protected);
+        assert_eq!(result, source);
+        // If a real tag stroke joins the rim, source isolation is insufficient.
+        // Keep the complete protected typography and the overlapping rim.
+        let mut joined = source.clone();
+        for x in 178..191 {
+            joined.put_pixel(x, 75, Rgb([20; 3]));
+        }
+        let original = joined.clone();
+        remove_warning_triangles(&mut joined, &page);
+        let (x0, y0, x1, y1) = page.regions[0].rect.to_pixel_rect(320, 160);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                assert_eq!(
+                    joined.get_pixel(x, y),
+                    original.get_pixel(x, y),
+                    "joined tag at {x},{y}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn station_bounds_strip_navigation_and_residual_edges() {
         let mut img = RgbImage::from_pixel(400, 300, Rgb([192, 192, 192]));
         // Experion top tabs/header rows y=0..18 + light title banner y=18..42 + #C0C0C0 body y>=42
@@ -2163,6 +2563,87 @@ mod tests {
         assert_eq!(trimmed.dimensions(), (399, 256));
         assert_eq!(trimmed.get_pixel(10, 0).0, [192, 192, 192]);
         assert_eq!(trimmed.get_pixel(398, 255).0, [192, 192, 192]);
+    }
+
+    #[test]
+    fn gauge_cap_tone_separates_darker_level_fills_without_assuming_symmetric_caps() {
+        for factor in [1u32, 2] {
+            for inverted in [false, true] {
+                for (wall, fill) in [(45u8, 40u8), (80, 20)] {
+                    for (top_cap, bottom_cap) in [(1, 3), (3, 1), (2, 2)] {
+                        for touches_top in [false, true] {
+                            let native =
+                                |value: u8| Rgb([if inverted { 255 - value } else { value }; 3]);
+                            let mut image =
+                                RgbImage::from_pixel(360 * factor, 260 * factor, native(210));
+                            let left = 90 * factor;
+                            let right = 114 * factor;
+                            let top = 55 * factor;
+                            let bottom = 215 * factor;
+                            let inside = |x, y| {
+                                (left + 3 * factor..right - 3 * factor).contains(&x)
+                                    && (top + top_cap * factor..bottom - bottom_cap * factor)
+                                        .contains(&y)
+                            };
+                            let bar = |x, y| {
+                                inside(x, y)
+                                    && if touches_top {
+                                        y < 135 * factor
+                                    } else {
+                                        y >= 135 * factor
+                                    }
+                            };
+                            for y in top..bottom {
+                                for x in left..right {
+                                    image.put_pixel(
+                                        x,
+                                        y,
+                                        native(if !inside(x, y) {
+                                            wall
+                                        } else if bar(x, y) {
+                                            fill
+                                        } else {
+                                            221
+                                        }),
+                                    );
+                                }
+                            }
+                            let original = image.clone();
+                            let mut page = Page::new(
+                                0,
+                                "darker gauge fill".into(),
+                                Source::Image("unused.png".into()),
+                            );
+                            page.regions.push(crate::model::Region {
+                                uid: crate::model::new_region_id(),
+                                removal_requested: false,
+                                review_choice: None,
+                                manual: false,
+                                remove: false,
+                                numeric_only: false,
+                                number_bbox: None,
+                                confidence: Some(0.99),
+                                independently_confirmed: false,
+                                text: "VES-1001".into(),
+                                kind: Kind::Tag,
+                                rect: BoxN {
+                                    x: 155. / 360.,
+                                    y: 120. / 260.,
+                                    w: 65. / 360.,
+                                    h: 14. / 260.,
+                                },
+                            });
+                            clean_vessel_level_gauges(&mut image, &page);
+                            for (x, y, before) in original.enumerate_pixels() {
+                                let expected = if bar(x, y) { native(221) } else { *before };
+                                assert_eq!(*image.get_pixel(x, y), expected,
+                                    "scale={factor}, dark={inverted}, wall={wall}, fill={fill}, caps={top_cap}/{bottom_cap}, top={touches_top}, at {x},{y}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

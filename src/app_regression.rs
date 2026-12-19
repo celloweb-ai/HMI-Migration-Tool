@@ -4,6 +4,75 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 type Harness = (App, Sender<(u64, Message)>, Receiver<(u64, Task)>);
 
 #[test]
+fn optional_mos_and_alarm_selection_is_per_occurrence_reversible_and_persisted() {
+    let ctx = egui::Context::default();
+    let (mut a, _, _) = app(&ctx);
+    let src = source("optional-indicators");
+    let mut p = Page::new(0, "selection".into(), src.clone());
+    for (i, (kind, text)) in [
+        (Kind::Status, "MOS"),
+        (Kind::Alarm, "L"),
+        (Kind::Alarm, "LL"),
+        (Kind::Alarm, "H"),
+        (Kind::Alarm, "HH"),
+        (Kind::Unit, "L"),
+        (Kind::Interlock, "PSD"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p.regions.push(Region {
+            uid: new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: 0.02 + i as f32 * 0.13,
+                y: 0.4,
+                w: 0.08,
+                h: 0.04,
+            },
+            manual: false,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+    }
+    a.pages = vec![p];
+    a.focus = Some(0);
+    a.set_optional_indicator_removal(0, 0, false);
+    assert_eq!(a.element_states()[0], ReviewChoice::Keep);
+    assert_eq!(a.element_states()[1], ReviewChoice::Remove);
+    a.undo();
+    assert_eq!(a.element_states()[0], ReviewChoice::Remove);
+    a.redo();
+    assert_eq!(a.element_states()[0], ReviewChoice::Keep);
+    a.settings.remove_dynamic_status = false;
+    for index in 0..5 {
+        a.set_optional_indicator_removal(0, index, true);
+        assert_eq!(a.element_states()[index], ReviewChoice::Remove);
+        a.set_optional_indicator_removal(0, index, false);
+        assert_eq!(a.element_states()[index], ReviewChoice::Keep);
+    }
+    let guarded = a.pages[0].regions[5..].to_vec();
+    a.set_optional_indicator_removal(0, 5, false);
+    a.set_optional_indicator_removal(0, 6, false);
+    assert_eq!(a.pages[0].regions[5..], guarded);
+    let path = session("optional-indicators");
+    crate::session::write_session_file(&path, &a.pages, &a.settings).unwrap();
+    let saved = crate::session::load_validated_session(&path).unwrap();
+    for r in &saved.pages[0].regions[..5] {
+        assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+        assert!(r.manual);
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
 fn a04_selection_does_not_move_to_an_equal_bounds_protection_after_deletion() {
     let ctx = egui::Context::default();
     let (mut a, _, _) = app(&ctx);

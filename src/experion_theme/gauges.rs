@@ -62,12 +62,36 @@ pub(super) fn wall_seeds(img: &RgbImage, page: &Page) -> Vec<Seed> {
                     y += 1;
                 }
                 if last - start >= scale.pixels(55.) {
-                    walls.push((x, start, last));
+                    let mut levels: Vec<_> = (start..=last)
+                        .map(|yy| tone.luma(img.get_pixel(x as u32, yy as u32).0))
+                        .collect();
+                    levels.sort_unstable();
+                    walls.push((x, start, last, levels[levels.len() / 2]));
                 }
             }
         }
-        for (i, &(lx, ly0, ly1)) in walls.iter().enumerate() {
-            for &(rx, ry0, ry1) in &walls[i + 1..] {
+        // Several adjacent columns can be the same thick rail. Pair the
+        // inward-facing edges of those bands, never their outermost columns.
+        // The tone test keeps a gray bar distinct even when it spans the
+        // complete height between black caps.
+        let mut bands: Vec<(usize, usize, usize, usize, u8)> = Vec::new();
+        for (x, top, bottom, level) in walls {
+            if let Some(band) = bands.last_mut() {
+                if x == band.1 + 1
+                    && top.abs_diff(band.2) <= scale.pixels(1.)
+                    && bottom.abs_diff(band.3) <= scale.pixels(1.)
+                    && level.abs_diff(band.4) <= 4
+                {
+                    band.1 = x;
+                    band.2 = band.2.max(top);
+                    band.3 = band.3.min(bottom);
+                    continue;
+                }
+            }
+            bands.push((x, x, top, bottom, level));
+        }
+        for (i, &(_, lx, ly0, ly1, _)) in bands.iter().enumerate() {
+            for &(rx, _, ry0, ry1, _) in &bands[i + 1..] {
                 if rx - lx > scale.pixels(26.) {
                     break;
                 }
@@ -167,6 +191,122 @@ mod tests {
             review_choice: None,
         });
         page
+    }
+
+    #[test]
+    fn thick_rails_caps_and_ticks_survive_partial_and_complete_level_bars() {
+        for scale in [1u32, 2] {
+            for inverted in [false, true] {
+                for (left_width, right_width, cap_height) in [(1, 1, 1), (3, 3, 3), (4, 3, 3)] {
+                    for (fill, full) in [(128, false), (0, false), (128, true), (221, false)] {
+                        let native =
+                            |level: u8| Rgb([if inverted { 255 - level } else { level }; 3]);
+                        let mut image = RgbImage::from_pixel(360 * scale, 260 * scale, native(210));
+                        let (left, right, top, bottom) =
+                            (90 * scale, 117 * scale, 55 * scale, 215 * scale);
+                        let inner_left = left + left_width * scale;
+                        let inner_right = right - right_width * scale;
+                        let inner_top = top + cap_height * scale;
+                        let inner_bottom = bottom - cap_height * scale;
+                        for y in top..bottom {
+                            for x in left..right {
+                                let inside = x >= inner_left
+                                    && x < inner_right
+                                    && y >= inner_top
+                                    && y < inner_bottom;
+                                let level = if !inside {
+                                    0
+                                } else if full
+                                    || (y >= 150 * scale && (fill != 0 || y < 180 * scale))
+                                {
+                                    fill
+                                } else {
+                                    221
+                                };
+                                image.put_pixel(x, y, native(level));
+                            }
+                        }
+                        for y in [100 * scale, 170 * scale] {
+                            for x in 80 * scale..left {
+                                image.put_pixel(x, y, native(0));
+                            }
+                        }
+                        let original = image.clone();
+                        let page = vessel_page();
+                        clean_vessel_level_gauges(&mut image, &page);
+                        for (x, y, before) in original.enumerate_pixels() {
+                            let chamber = x >= inner_left
+                                && x < inner_right
+                                && y >= inner_top
+                                && y < inner_bottom;
+                            let bar = full || (y >= 150 * scale && (fill != 0 || y < 180 * scale));
+                            let expected = if chamber && bar && fill != 221 {
+                                native(if full { 210 } else { 221 })
+                            } else {
+                                *before
+                            };
+                            assert_eq!(*image.get_pixel(x, y), expected,
+                                "scale={scale}, dark={inverted}, rails={left_width}/{right_width}, cap={cap_height}, fill={fill}, full={full}, at {x},{y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completely_black_rectangle_without_a_separable_chamber_is_preserved() {
+        let mut image = RgbImage::from_pixel(360, 260, Rgb([210; 3]));
+        for y in 55..215 {
+            for x in 90..104 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        let original = image.clone();
+        let page = vessel_page();
+        assert!(wall_seeds(&image, &page).is_empty());
+        clean_vessel_level_gauges(&mut image, &page);
+        assert_eq!(image, original);
+    }
+
+    #[test]
+    fn asymmetric_caps_are_preserved_when_a_black_bar_hides_either_boundary() {
+        for (top_cap, bottom_cap) in [(1, 3), (3, 1)] {
+            for touches_top in [false, true] {
+                for fill in [0, 128] {
+                    let mut image = RgbImage::from_pixel(360, 260, Rgb([210; 3]));
+                    for y in 55..215 {
+                        for x in 90..114 {
+                            let chamber =
+                                (93..111).contains(&x) && y >= 55 + top_cap && y < 215 - bottom_cap;
+                            let bar = chamber && if touches_top { y < 130 } else { y >= 130 };
+                            image.put_pixel(
+                                x,
+                                y,
+                                Rgb([if !chamber {
+                                    0
+                                } else if bar {
+                                    fill
+                                } else {
+                                    221
+                                }; 3]),
+                            );
+                        }
+                    }
+                    let original = image.clone();
+                    clean_vessel_level_gauges(&mut image, &vessel_page());
+                    for (x, y, before) in original.enumerate_pixels() {
+                        let expected = if fill == 128 && before.0 == [128; 3] {
+                            Rgb([221; 3])
+                        } else {
+                            *before
+                        };
+                        assert_eq!(*image.get_pixel(x, y), expected,
+                            "caps={top_cap}/{bottom_cap}, top={touches_top}, fill={fill}, at {x},{y}");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn thick_process_pipe_near_a_vessel_is_not_a_filled_level_chamber() {

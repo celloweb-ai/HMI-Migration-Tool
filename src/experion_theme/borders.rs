@@ -1,5 +1,40 @@
 use super::*;
 
+/// Keep the border proof intact while text cleanup changes neighboring ink.
+/// Only pixels the existing classifier actually removes are recorded.
+pub(crate) struct Reference {
+    pixels: Vec<(u32, u32, [u8; 3])>,
+}
+
+impl Reference {
+    pub(crate) fn capture(source: &RgbImage, page: &Page, settings: &Settings) -> Self {
+        let mut cleaned = source.clone();
+        super::remove_colored_borders(&mut cleaned, page, settings);
+        let pixels = source
+            .enumerate_pixels()
+            .filter_map(|(x, y, before)| {
+                let after = cleaned.get_pixel(x, y).0;
+                (before.0 != after && sat(before.0) >= 10).then_some((x, y, after))
+            })
+            .collect();
+        Self { pixels }
+    }
+
+    pub(crate) fn coordinates(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.pixels.iter().map(|&(x, y, _)| (x, y))
+    }
+
+    pub(crate) fn apply(&self, image: &mut RgbImage, page: &Page) {
+        let protected = collect_protect_boxes(page);
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        for &(x, y, background) in &self.pixels {
+            if !is_protected_pixel(x as usize, y as usize, w, h, &protected) {
+                image.put_pixel(x, y, Rgb(background));
+            }
+        }
+    }
+}
+
 /// Remove colored SCADA alarm/status highlight borders (cyan/blue, yellow/amber, red, green,
 /// magenta) around indicator pills, valves, vessel level bars, and top navigation tabs, while
 /// preserving neutral gray borders, crossing pipes/signal lines, solid badges (`PSD`, `R U T O`),
@@ -15,6 +50,12 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         .regions
         .iter()
         .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .collect();
+    let kept_annotations: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Tag && r.manual && !r.remove)
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .collect();
 
@@ -41,6 +82,26 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         pts: Vec<(usize, usize)>,
         alive: bool,
     }
+
+    let explicitly_kept = |component: &BorderComp| {
+        let touches_ink = component
+            .pts
+            .iter()
+            .any(|&(x, y)| is_protected_pixel(x, y, w, h, &explicit_keep));
+        // A compact annotation's text and its enclosing highlight are one
+        // reviewed Tag. Interior readout values/units do not own their frame.
+        let annotation = kept_annotations.iter().any(|rect| {
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
+            let pad = scale.pixels(3.);
+            x0 as usize + pad >= component.minx
+                && y0 as usize + pad >= component.miny
+                && x1 as usize <= component.maxx + pad + 1
+                && y1 as usize <= component.maxy + pad + 1
+                && (x1 - x0) as usize * 4 >= (component.maxx - component.minx + 1) * 3
+                && (y1 - y0) as usize * 2 > component.maxy - component.miny
+        });
+        touches_ink || annotation
+    };
 
     let mut comps: Vec<BorderComp> = Vec::new();
     let mut vis = vec![false; w * h];
@@ -83,13 +144,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         }
         let bw = c.maxx - c.minx + 1;
         let bh = c.maxy - c.miny + 1;
-        let component_box = BoxN {
-            x: c.minx as f32 / w as f32,
-            y: c.miny as f32 / h as f32,
-            w: bw as f32 / w as f32,
-            h: bh as f32 / h as f32,
-        };
-        if explicit_keep.iter().any(|r| r.iou(component_box) > 0.) {
+        if explicitly_kept(c) {
             return false;
         }
         if bw > max_w || bh > max_h || bw < scale.pixels(4.) || bh < scale.pixels(4.) {
@@ -168,13 +223,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         if !c.alive || c.pts.len() < scale.area(35.) {
             continue;
         }
-        let boxn = BoxN {
-            x: c.minx as f32 / w as f32,
-            y: c.miny as f32 / h as f32,
-            w: (c.maxx - c.minx + 1) as f32 / w as f32,
-            h: (c.maxy - c.miny + 1) as f32 / h as f32,
-        };
-        if explicit_keep.iter().any(|r| r.iou(boxn) > 0.) {
+        if explicitly_kept(c) {
             continue;
         }
         let bw = c.maxx - c.minx + 1;
@@ -483,6 +532,182 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn two_readout_frames() -> RgbImage {
+        let mut image = RgbImage::from_pixel(640, 320, Rgb([192; 3]));
+        for left in [100, 350] {
+            for y in 100..=150 {
+                for x in left..=left + 200 {
+                    let border = y == 100 || y == 150 || x == left || x == left + 200;
+                    image.put_pixel(x, y, Rgb(if border { [0, 180, 190] } else { [221; 3] }));
+                }
+            }
+            for x in left + 3..left + 198 {
+                image.put_pixel(x, 103, Rgb([153; 3]));
+                image.put_pixel(x, 147, Rgb([153; 3]));
+            }
+            for y in 115..135 {
+                image.put_pixel(left + 60, y, Rgb([20; 3]));
+            }
+        }
+        image
+    }
+
+    fn kept_region(kind: Kind, rect: BoxN) -> crate::model::Region {
+        let mut region = crate::model::Region {
+            text: if kind == Kind::Unit { "Barg" } else { "0" }.into(),
+            kind,
+            rect,
+            manual: false,
+            remove: false,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
+            review_choice: None,
+        };
+        region.choose(crate::model::ReviewChoice::Keep);
+        region
+    }
+
+    #[test]
+    fn source_reference_removes_a_frame_even_if_text_cleanup_breaks_its_outline() {
+        let source = two_readout_frames();
+        let page = Page::new(
+            0,
+            "source border".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let reference = Reference::capture(&source, &page, &Settings::default());
+        let mut damaged = source.clone();
+        for x in 145..265 {
+            damaged.put_pixel(x, 150, Rgb([192; 3]));
+        }
+        let mut late_detection = damaged.clone();
+        remove_colored_borders(&mut late_detection, &page, &Settings::default());
+        assert!(
+            late_detection.pixels().any(|pixel| sat(pixel.0) >= 22),
+            "A broken outline must not gain an unproved generic classification"
+        );
+        reference.apply(&mut damaged, &page);
+        assert!(!damaged.pixels().any(|pixel| sat(pixel.0) >= 22));
+        for x in 103..298 {
+            assert_eq!(damaged.get_pixel(x, 103), source.get_pixel(x, 103));
+            assert_eq!(damaged.get_pixel(x, 147), source.get_pixel(x, 147));
+        }
+        assert_eq!(damaged.get_pixel(160, 120), source.get_pixel(160, 120));
+    }
+
+    #[test]
+    fn source_reference_rechecks_explicit_protection_before_applying() {
+        let source = two_readout_frames();
+        let mut page = Page::new(
+            0,
+            "protected border".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let reference = Reference::capture(&source, &page, &Settings::default());
+        page.regions.push(kept_region(
+            Kind::Protect,
+            BoxN {
+                x: 98. / 640.,
+                y: 98. / 320.,
+                w: 8. / 640.,
+                h: 8. / 320.,
+            },
+        ));
+        let mut after = source.clone();
+        reference.apply(&mut after, &page);
+        for y in 98..106 {
+            for x in 98..106 {
+                assert_eq!(after.get_pixel(x, y), source.get_pixel(x, y));
+            }
+        }
+        assert!(after
+            .get_pixel(350, 100)
+            .0
+            .iter()
+            .all(|&channel| channel >= 180));
+    }
+
+    #[test]
+    fn kept_value_or_unit_inside_a_field_does_not_keep_its_colored_frame() {
+        for kind in [Kind::Value, Kind::Unit] {
+            let original = two_readout_frames();
+            let mut image = original.clone();
+            let mut page = Page::new(
+                0,
+                "interior keep".into(),
+                crate::model::Source::Image("unused".into()),
+            );
+            page.regions.push(kept_region(
+                kind,
+                BoxN {
+                    x: 150. / 640.,
+                    y: 115. / 320.,
+                    w: 80. / 640.,
+                    h: 25. / 320.,
+                },
+            ));
+            remove_colored_borders(&mut image, &page, &Settings::default());
+            assert!(
+                !image.pixels().any(|pixel| sat(pixel.0) >= 22),
+                "Interior {kind:?} Keep must not own a surrounding frame"
+            );
+            for y in 115..140 {
+                for x in 150..230 {
+                    assert_eq!(image.get_pixel(x, y), original.get_pixel(x, y));
+                }
+            }
+            for x in 103..298 {
+                assert_eq!(image.get_pixel(x, 103).0, [153; 3]);
+                assert_eq!(image.get_pixel(x, 147).0, [153; 3]);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_contact_with_colored_ink_keeps_that_complete_component_only() {
+        for kind in [Kind::Protect, Kind::Value, Kind::Unit] {
+            let original = two_readout_frames();
+            let mut image = original.clone();
+            let mut page = Page::new(
+                0,
+                "frame keep".into(),
+                crate::model::Source::Image("unused".into()),
+            );
+            page.regions.push(kept_region(
+                kind,
+                BoxN {
+                    x: 99. / 640.,
+                    y: 112. / 320.,
+                    w: 4. / 640.,
+                    h: 20. / 320.,
+                },
+            ));
+            remove_colored_borders(&mut image, &page, &Settings::default());
+            for y in 99..152 {
+                for x in 99..302 {
+                    assert_eq!(
+                        image.get_pixel(x, y),
+                        original.get_pixel(x, y),
+                        "The contacted frame remains one protected component"
+                    );
+                }
+            }
+            for y in 100..=150 {
+                for x in 350..=550 {
+                    assert_eq!(
+                        sat(image.get_pixel(x, y).0),
+                        0,
+                        "A neighboring frame is independently removable"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn compact_cyan_tag_outline_is_removed_without_losing_black_letters_or_colored_pipes() {
         let mut image = RgbImage::from_pixel(800, 400, Rgb([192; 3]));

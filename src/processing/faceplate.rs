@@ -10,16 +10,48 @@ fn px_cleanup_protected(
     h: usize,
     hard: &[BoxN],
     soft: &[BoxN],
+    static_points: &[(u32, u32)],
 ) -> bool {
-    px_protected(x, y, w, h, hard, soft)
+    static_points.binary_search(&(x as u32, y as u32)).is_ok()
+        || px_protected(x, y, w, h, hard, soft)
 }
 
+/// Half-open paint footprint of boxed badges, including the same scaled five
+/// pixel padding used by cleanup. Source QA can inspect it before any mutation.
+pub(super) fn boxed_footprint(img: &RgbImage, rect: BoxN, text: &str) -> Option<BoxN> {
+    let up = text.trim().to_ascii_uppercase();
+    if !rect.valid() || !matches!(up.as_str(), "MOS" | "ASUO" | "MSUO" | "B" | "SI") {
+        return None;
+    }
+    let (w, h) = img.dimensions();
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let (a, b, c, d) = rect.to_pixel_rect(w, h);
+    let pad = crate::cv::Scale::for_glyph(rect.h * h as f32).pixels(5.) as u32;
+    let (left, top, right, bottom) = (
+        a.saturating_sub(pad),
+        b.saturating_sub(pad),
+        (c + pad).min(w),
+        (d + pad).min(h),
+    );
+    Some(BoxN {
+        x: left as f32 / w as f32,
+        y: top as f32 / h as f32,
+        w: (right - left) as f32 / w as f32,
+        h: (bottom - top) as f32 / h as f32,
+    })
+}
+
+/// `static_points` is the sorted source-reference geometry captured before any
+/// status pass, not geometry inferred from an already modified badge footprint.
 pub(super) fn clean_status_badge_box(
     img: &mut RgbImage,
     local_rect: BoxN,
     text: &str,
     hard_protected: &[BoxN],
     soft_units: &[BoxN],
+    static_points: &[(u32, u32)],
 ) {
     let up = text.trim().to_ascii_uppercase();
     let is_flag = matches!(
@@ -112,6 +144,7 @@ pub(super) fn clean_status_badge_box(
                                 h,
                                 hard_protected,
                                 soft_units,
+                                static_points,
                             )
                         {
                             img.put_pixel(x, y, Rgb(bg));
@@ -208,7 +241,15 @@ pub(super) fn clean_status_badge_box(
                         for gx in minx..=maxx {
                             if !rows[gy - miny]
                                 && !cols[gx - minx]
-                                && !px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units)
+                                && !px_cleanup_protected(
+                                    gx,
+                                    gy,
+                                    w,
+                                    h,
+                                    hard_protected,
+                                    soft_units,
+                                    static_points,
+                                )
                             {
                                 img.put_pixel(gx as u32, gy as u32, Rgb(faceplate_bg));
                             }
@@ -224,10 +265,12 @@ pub(super) fn clean_status_badge_box(
     if !matches!(up.as_str(), "MOS" | "ASUO" | "MSUO" | "B" | "SI") {
         return;
     }
-    let rx0 = cx0.saturating_sub(scale.pixels(5.));
-    let ry0 = cy0.saturating_sub(scale.pixels(5.));
-    let rx1 = (cx1 + scale.pixels(5.)).min(w);
-    let ry1 = (cy1 + scale.pixels(5.)).min(h);
+    let tone = crate::cv::Tone::for_region(img, local_rect);
+    let Some(footprint) = boxed_footprint(img, local_rect, text) else {
+        return;
+    };
+    let (rx0, ry0, rx1, ry1) = footprint.to_pixel_rect(w as u32, h as u32);
+    let (rx0, ry0, rx1, ry1) = (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize);
     let ox0 = cx0.saturating_sub(scale.pixels(11.));
     let oy0 = cy0.saturating_sub(scale.pixels(11.));
     let ox1 = (cx1 + scale.pixels(11.)).min(w);
@@ -255,28 +298,36 @@ pub(super) fn clean_status_badge_box(
     let bh = cy1 - cy0;
     let max_h_span = bw + scale.pixels(14.);
     let max_v_span = bh + scale.pixels(14.);
-    let is_outline_px = |gx: usize, gy: usize| -> bool {
+    // Continuity uses the same sensitivity on both sides of the OCR boundary.
+    // The stricter outside threshold authorizes erasure only; it must not hide
+    // the continuation of a faint static pipe from the span checks.
+    let structural_ink = |gx: usize, gy: usize| -> bool {
         let p = img.get_pixel(gx as u32, gy as u32).0;
-        color_dist(p, canvas_bg) >= 18.0 && px_sat(p) <= 24
+        color_dist(p, canvas_bg) >= 6. && px_sat(p) <= 24
+    };
+    let removable_ink = |gx: usize, gy: usize| -> bool {
+        let p = img.get_pixel(gx as u32, gy as u32).0;
+        let inside = gx >= cx0 && gx < cx1 && gy >= cy0 && gy < cy1;
+        color_dist(p, canvas_bg) >= if inside { 6. } else { 18. } && px_sat(p) <= 24
     };
     let mut to_clear = Vec::new();
     for gy in ry0..ry1 {
         for gx in rx0..rx1 {
-            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units)
-                || !is_outline_px(gx, gy)
+            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, static_points)
+                || !removable_ink(gx, gy)
             {
                 continue;
             }
             let mut h_span = 1usize;
             for step in 1..=max_h_span {
-                if gx >= step && is_outline_px(gx - step, gy) {
+                if gx >= step && structural_ink(gx - step, gy) {
                     h_span += 1;
                 } else {
                     break;
                 }
             }
             for step in 1..=max_h_span {
-                if gx + step < w && is_outline_px(gx + step, gy) {
+                if gx + step < w && structural_ink(gx + step, gy) {
                     h_span += 1;
                 } else {
                     break;
@@ -284,14 +335,14 @@ pub(super) fn clean_status_badge_box(
             }
             let mut v_span = 1usize;
             for step in 1..=max_v_span {
-                if gy >= step && is_outline_px(gx, gy - step) {
+                if gy >= step && structural_ink(gx, gy - step) {
                     v_span += 1;
                 } else {
                     break;
                 }
             }
             for step in 1..=max_v_span {
-                if gy + step < h && is_outline_px(gx, gy + step) {
+                if gy + step < h && structural_ink(gx, gy + step) {
                     v_span += 1;
                 } else {
                     break;
@@ -310,6 +361,215 @@ pub(super) fn clean_status_badge_box(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_static_reference_shields_dashes_in_msuos_padding_before_painting() {
+        use ab_glyph::FontRef;
+        use imageproc::drawing::draw_text_mut;
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        let rect = BoxN {
+            x: 65. / 480.,
+            y: 95. / 320.,
+            w: 130. / 480.,
+            h: 54. / 320.,
+        };
+        for timer in [false, true] {
+            let mut source = RgbImage::from_pixel(480, 320, Rgb([192; 3]));
+            draw_text_mut(&mut source, Rgb([182; 3]), 65, 95, 32., &font, "MSUO");
+            if timer {
+                draw_text_mut(&mut source, Rgb([20; 3]), 220, 100, 30., &font, "02:00:00");
+            }
+            for top in [16, 52, 88, 124, 160, 196] {
+                for y in top..top + 27 {
+                    for x in 202..206 {
+                        source.put_pixel(x, y, Rgb([95; 3]));
+                    }
+                }
+            }
+            let footprint = boxed_footprint(&source, rect, "MSUO").unwrap();
+            let (left, top, right, bottom) = footprint.to_pixel_rect(480, 320);
+            assert!(left < 65 && top < 95 && right >= 206 && bottom > 149);
+            let static_points = signals::dashed_vertical(&source, footprint, &[]);
+            assert_eq!(
+                static_points.len(),
+                6 * 27 * 4,
+                "source proof with timer={timer}"
+            );
+            // The old consumer, with no source geometry, really does cut the
+            // independent dash. This fixture is not a vacuous mask assertion.
+            let mut unguarded = source.clone();
+            clean_status_badge_box(&mut unguarded, rect, "MSUO", &[], &[], &[]);
+            let damaged = static_points
+                .iter()
+                .filter(|&&(x, y)| unguarded.get_pixel(x, y) != source.get_pixel(x, y))
+                .count();
+            assert!(
+                damaged >= 108,
+                "old footprint did not exercise the regression"
+            );
+            let mut image = source.clone();
+            clean_status_badge_box(&mut image, rect, "MSUO", &[], &[], &static_points);
+            for &(x, y) in &static_points {
+                assert_eq!(
+                    image.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "source dash at {x},{y}"
+                );
+            }
+            let mut removed = 0;
+            for y in 95..149 {
+                for x in 65..195 {
+                    if source.get_pixel(x, y).0 == [182; 3] {
+                        removed += 1;
+                        assert!(color_dist(image.get_pixel(x, y).0, [192; 3]) <= 8.);
+                    }
+                }
+            }
+            assert!(removed > 30);
+            for soft in [false, true] {
+                let mut kept = source.clone();
+                if soft {
+                    clean_status_badge_box(&mut kept, rect, "MSUO", &[], &[rect], &static_points);
+                } else {
+                    clean_status_badge_box(&mut kept, rect, "MSUO", &[rect], &[], &static_points);
+                }
+                for y in 95..149 {
+                    for x in 65..195 {
+                        assert_eq!(
+                            kept.get_pixel(x, y),
+                            source.get_pixel(x, y),
+                            "kept core {x},{y}"
+                        );
+                    }
+                }
+                for &(x, y) in &static_points {
+                    assert_eq!(kept.get_pixel(x, y), source.get_pixel(x, y));
+                }
+            }
+        }
+        let blank = RgbImage::from_pixel(480, 320, Rgb([192; 3]));
+        assert!(boxed_footprint(&blank, rect, "M").is_none());
+        assert!(boxed_footprint(&blank, rect, "TITLE").is_none());
+        for label in ["MOS", "ASUO", "MSUO", "B", "SI"] {
+            assert!(boxed_footprint(&blank, rect, label).is_some());
+        }
+    }
+
+    fn faint_mos(canvas: u8, ink: u8) -> (RgbImage, BoxN) {
+        use ab_glyph::FontRef;
+        use imageproc::drawing::draw_text_mut;
+        let mut image = RgbImage::from_pixel(240, 160, Rgb([canvas; 3]));
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        draw_text_mut(&mut image, Rgb([ink; 3]), 80, 60, 32., &font, "MOS");
+        let rect = BoxN {
+            x: 80. / 240.,
+            y: 60. / 160.,
+            w: 80. / 240.,
+            h: 40. / 160.,
+        };
+        (image, rect)
+    }
+
+    #[test]
+    fn weak_mos_ink_is_removed_without_structural_continuation() {
+        for (canvas, ink) in [(192, 182), (63, 73)] {
+            let (mut image, rect) = faint_mos(canvas, ink);
+            let original = image.clone();
+            let original_core = original.pixels().filter(|p| p.0 == [ink; 3]).count();
+            assert!(original_core > 30);
+            clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
+            for (x, y, before) in original.enumerate_pixels() {
+                if (80..160).contains(&x) && (60..100).contains(&y) {
+                    assert!(
+                        color_dist(image.get_pixel(x, y).0, [canvas; 3]) <= 8.,
+                        "residual MOS at {x},{y}, canvas={canvas}"
+                    );
+                } else {
+                    assert_eq!(image.get_pixel(x, y), before);
+                }
+            }
+            for soft in [false, true] {
+                let mut protected = original.clone();
+                if soft {
+                    clean_status_badge_box(&mut protected, rect, "MOS", &[], &[rect], &[]);
+                } else {
+                    clean_status_badge_box(&mut protected, rect, "MOS", &[rect], &[], &[]);
+                }
+                assert_eq!(protected, original);
+            }
+        }
+    }
+
+    #[test]
+    fn weak_horizontal_and_vertical_pipes_remain_continuous_across_mos() {
+        for (canvas, ink) in [(192, 182), (63, 73)] {
+            for horizontal in [false, true] {
+                let (mut image, rect) = faint_mos(canvas, ink);
+                if horizontal {
+                    for x in 20..225 {
+                        image.put_pixel(x, 82, Rgb([ink; 3]));
+                    }
+                } else {
+                    for y in 20..145 {
+                        image.put_pixel(110, y, Rgb([ink; 3]));
+                    }
+                }
+                let original = image.clone();
+                clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
+                let mut erased_glyph = 0;
+                for (x, y, before) in original.enumerate_pixels() {
+                    let pipe = if horizontal {
+                        y == 82 && (20..225).contains(&x)
+                    } else {
+                        x == 110 && (20..145).contains(&y)
+                    };
+                    if pipe {
+                        assert_eq!(
+                            image.get_pixel(x, y),
+                            before,
+                            "pipe cut at {x},{y}, horizontal={horizontal}, canvas={canvas}"
+                        );
+                    } else if before.0 == [ink; 3] {
+                        erased_glyph += 1;
+                        assert!(
+                            color_dist(image.get_pixel(x, y).0, [canvas; 3]) <= 8.,
+                            "MOS must remain removable beside the pipe at {x},{y}"
+                        );
+                    }
+                }
+                assert!(erased_glyph > 30);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_mos_uses_its_field_polarity_instead_of_the_outer_canvas() {
+        for (outer, field, ink) in [(30, 221, 182), (221, 30, 225)] {
+            let (glyphs, rect) = faint_mos(field, ink);
+            let mut image = RgbImage::from_pixel(240, 160, Rgb([outer; 3]));
+            for y in 40..115 {
+                for x in 60..190 {
+                    image.put_pixel(x, y, *glyphs.get_pixel(x, y));
+                }
+            }
+            let original = image.clone();
+            clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
+            for (x, y, before) in original.enumerate_pixels() {
+                if (80..160).contains(&x) && (60..100).contains(&y) {
+                    assert!(
+                        color_dist(image.get_pixel(x, y).0, [field; 3]) <= 8.,
+                        "field={field}, outer={outer}, at {x},{y}"
+                    );
+                } else {
+                    assert_eq!(image.get_pixel(x, y), before);
+                }
+            }
+        }
+    }
 
     #[test]
     fn mode_cleanup_keeps_the_faceplate_frame_inside_its_padded_search() {
@@ -336,6 +596,7 @@ mod tests {
                 h: 14. / 90.,
             },
             "M",
+            &[],
             &[],
             &[],
         );

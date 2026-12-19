@@ -69,7 +69,7 @@ const STEPS: [&str; 3] = ["Selecionar telas", "Delimitar", "Revisar e exportar"]
 
 pub struct App {
     show_help: bool,
-    help_tab: help_ui::HelpTab,
+    help: help_ui::HelpState,
     highlighted_bbox: Option<BoxN>,
     preferences: Preferences,
     preferences_path: Option<PathBuf>,
@@ -229,7 +229,7 @@ impl App {
             pages: vec![],
             settings: Settings::default(),
             show_help: false,
-            help_tab: help_ui::HelpTab::default(),
+            help: help_ui::HelpState::default(),
             highlighted_bbox: None,
             step: 0,
             workflow_reached: 0,
@@ -3044,12 +3044,8 @@ impl eframe::App for App {
                 self.import(paths);
             }
         }
-        if !self.busy
-            && !self.show_about
-            && !self.confirm_close
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1))
-        {
-            self.show_help = !self.show_help;
+        if !self.show_about && !self.confirm_close {
+            help_ui::handle_shortcuts(ctx, &mut self.show_help);
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if self.confirm_close {
@@ -3058,8 +3054,6 @@ impl eframe::App for App {
                 self.show_about = false;
             } else if self.busy {
                 // Escape never interrupts a running job; use the "Cancelar" button.
-            } else if self.show_help {
-                self.show_help = false;
             } else if self.thumb_zoom.is_some() {
                 self.thumb_zoom = None;
             } else if self.expanded.is_some() {

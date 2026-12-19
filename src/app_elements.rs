@@ -19,6 +19,26 @@ pub(super) struct ElementReview {
     cache: Option<(u64, usize, Arc<Vec<crate::review::Occurrence>>)>,
 }
 impl App {
+    pub(super) fn set_optional_indicator_removal(
+        &mut self,
+        page: usize,
+        index: usize,
+        remove: bool,
+    ) {
+        let Some(region) = self.pages.get(page).and_then(|p| p.regions.get(index)) else {
+            return;
+        };
+        if !crate::review::optional_indicator(region) || self.busy {
+            return;
+        }
+        self.snapshot();
+        self.pages[page].regions[index].choose(if remove {
+            ReviewChoice::Remove
+        } else {
+            ReviewChoice::Keep
+        });
+        self.invalidate();
+    }
     pub(super) fn element_states(&mut self) -> Arc<Vec<ReviewChoice>> {
         self.element_links();
         self.elements.states.clone()
@@ -198,7 +218,9 @@ impl App {
                 if decision == ReviewChoice::Remove && multiple && region.manual && !region.remove {
                     continue;
                 }
-                if matches!(region.kind, Kind::Value | Kind::Unit | Kind::Status) {
+                if matches!(region.kind, Kind::Value | Kind::Unit | Kind::Status)
+                    || crate::review::optional_indicator(region)
+                {
                     region.choose(decision);
                 }
             }
@@ -272,6 +294,49 @@ impl App {
                 "{} valores a retirar · {} unidades mantidas · {} pendências",
                 removed, units, pending
             )));
+            let optional: Vec<_> = self.pages[page]
+                .regions
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    crate::review::optional_indicator(r)
+                        && r.rect.clipped_local(self.pages[page].crop).is_some()
+                })
+                .map(|(i, r)| {
+                    (
+                        i,
+                        r.text.clone(),
+                        self.elements.states[i] == ReviewChoice::Remove,
+                    )
+                })
+                .collect();
+            if !optional.is_empty() {
+                egui::CollapsingHeader::new(tr(format!("MOS e alarmes · {} ocorrências", optional.len())))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(tr("Marque para retirar; desmarque para manter no sinótico. As escolhas são salvas na sessão."));
+                        egui::ScrollArea::vertical().id_salt("optional-indicators").max_height(150.)
+                            .show_rows(ui, 28., optional.len(), |ui, range| {
+                                for (index, text, selected) in &optional[range] {
+                                    ui.push_id(index, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let mut remove = *selected;
+                                            ui.add_enabled_ui(!self.busy, |ui| {
+                                                if ui.soft_checkbox(&mut remove, tr(format!("Retirar {} [#{}]", text, index + 1)))
+                                                    .on_hover_text(tr("Esta escolha altera somente esta ocorrência. Desmarcar preserva o indicador na imagem e no ZIP; marcar confirma sua retirada."))
+                                                    .changed() {
+                                                    self.set_optional_indicator_removal(page, *index, remove);
+                                                }
+                                            });
+                                            if ui.soft_small_button(tr("Ver na imagem")).clicked() {
+                                                self.select_element(page, *index, false);
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    });
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.soft_selectable_value(&mut self.elements.all, false, tr("Precisam de revisão"));
                 ui.soft_selectable_value(&mut self.elements.all, true, tr("Todos os elementos"));
@@ -363,12 +428,15 @@ impl App {
                     {
                         self.decide_elements(ReviewChoice::Keep, false);
                     }
-                    if matches!(r.kind, Kind::Value | Kind::Unit | Kind::Status)
+                    if (matches!(r.kind, Kind::Value | Kind::Unit | Kind::Status)
+                        || crate::review::optional_indicator(&r))
                         && ui
                             .soft_button(tr(if r.kind == Kind::Unit {
                                 "Confirmar retirada da unidade"
                             } else if r.kind == Kind::Value {
                                 "Confirmar retirada do valor"
+                            } else if r.kind == Kind::Alarm {
+                                "Confirmar retirada do alarme"
                             } else {
                                 "Confirmar retirada do estado"
                             }))
@@ -496,9 +564,12 @@ impl App {
             if pointer.is_some_and(|p| bounds.contains(p)) {
                 hits.push(index);
             }
-            if self.elements.selected.contains(&index)
-                || self.selected_region == Some(index)
-                || pair.contains(&index)
+            // Keep the resting comparison faithful to the rendered pixels.
+            // Tiny selected OCR boxes otherwise look like cyan image residue.
+            if image.response.hovered()
+                && (self.elements.selected.contains(&index)
+                    || self.selected_region == Some(index)
+                    || pair.contains(&index))
             {
                 ui.painter().with_clip_rect(image.clip).rect_stroke(
                     bounds,
@@ -546,7 +617,10 @@ impl App {
                     pending += 1;
                     continue;
                 }
-                if decision == ReviewChoice::Remove && kind == Kind::Status && !r.remove {
+                if decision == ReviewChoice::Remove
+                    && matches!(kind, Kind::Status | Kind::Alarm)
+                    && !r.remove
+                {
                     pending += 1;
                     continue;
                 }
@@ -583,6 +657,17 @@ impl App {
                     Kind::Status,
                     ReviewChoice::Remove,
                     "Retirar status identificados",
+                ),
+                (Kind::Status, ReviewChoice::Keep, "Manter status"),
+                (
+                    Kind::Alarm,
+                    ReviewChoice::Remove,
+                    "Retirar alarmes L / LL / H / HH",
+                ),
+                (
+                    Kind::Alarm,
+                    ReviewChoice::Keep,
+                    "Manter alarmes L / LL / H / HH",
                 ),
             ] {
                 if ui.soft_button(tr(title)).clicked() {

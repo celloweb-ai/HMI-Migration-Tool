@@ -1,4 +1,4 @@
-# Sessões e inventários — 4.1.3
+# Sessões e inventários — 4.1.4
 
 - `session.example.pivision`: schema/pipeline **15**, sem OCR persistido; aparência original, pacote PNG+JPG+Excel e perfil 3072 × 1806. Ajuste o caminho da origem.
 - `preferences.example.json`: idioma e tema.

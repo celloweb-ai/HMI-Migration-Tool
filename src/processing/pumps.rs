@@ -120,10 +120,13 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
             // A pump has a foot below its circular casing. Concentric instrument
             // bubbles alone do not authorize modifying a symbol's fill.
             let foot = (d + 1..(d + glyph as usize).min(sh)).find(|&yy| {
+                let contour_limit = luma(outer.color)
+                    .min(luma(surfaces[inner].color))
+                    .saturating_sub(12);
                 let dark = (a.saturating_sub(4)..(c + 5).min(sw))
                     .filter(|&xx| {
-                        luma(source.get_pixel(x0 + xx as u32, y0 + yy as u32).0)
-                            < luma(canvas).saturating_sub(40).min(145)
+                        let p = source.get_pixel(x0 + xx as u32, y0 + yy as u32).0;
+                        px_sat(p) <= 24 && luma(p) <= contour_limit
                     })
                     .count();
                 dark * 100 >= bw as usize * 75
@@ -331,6 +334,13 @@ mod tests {
             assert!(neutralize(&mut img, &page, &[], [192; 3]) > 100);
             assert_eq!(img.get_pixel(100, 100).0, [192; 3]);
             assert_eq!(img.get_pixel(125, 100).0, [192; 3]);
+            // The separate, closed foot is fill too. Its gray interior cannot
+            // count as the dark base and truncate the symbol's search bounds.
+            for (x, y, p) in source.enumerate_pixels() {
+                if x < 160 && p.0 == [128; 3] {
+                    assert_eq!(img.get_pixel(x, y).0, [192; 3], "fill {x},{y}");
+                }
+            }
             for (x, y, p) in source.enumerate_pixels() {
                 if p.0 == [edge; 3] {
                     assert_eq!(img.get_pixel(x, y), p, "outline {x},{y}");
