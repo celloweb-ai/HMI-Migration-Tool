@@ -1,6 +1,6 @@
 # Correções dos 21 achados — 4.1.3
 
-Base: auditoria do commit `197ef82`, descrita no [relatório original](AUDITORIA_TRIPLA_4.1.2_197ef82.md). Pipeline atual: **15**. O relatório original descreve defeitos da versão auditada; suas sondas não são testes de aceitação das correções.
+Base: auditoria do commit `197ef82`, descrita no [relatório original](AUDITORIA_TRIPLA_4.1.2_197ef82.md). Pipeline à época: **15**; consulte o [estado atual](ESTADO_ATUAL.md) para a versão corrente. O relatório original descreve defeitos da versão auditada; suas sondas não são testes de aceitação das correções.
 
 ## Integridade da revisão — P1
 

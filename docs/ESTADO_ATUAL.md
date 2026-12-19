@@ -1,6 +1,6 @@
 # Estado atual — HMI Migration Tool 4.1.4
 
-Versão **4.1.4**, pipeline interno **15**, reconhecimento **v10**. Esta versão acrescenta as correções gráficas e o guia completo sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md). A aceitação da versão atual é registrada abaixo; aprovações anteriores não a substituem.
+Versão **4.1.4**, pipeline interno **16**, reconhecimento **v10**. Esta versão acrescenta as correções gráficas, o guia completo e a [revisão final de interface e proteção](REVISAO_FINAL_4.1.4.md) sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md). A aceitação da versão atual é registrada abaixo; aprovações anteriores não a substituem.
 
 ## Fluxo e saída
 
@@ -16,7 +16,7 @@ O Help foi substituído por um guia completo em português e inglês, incorporad
 
 A rodada 4.1.4 acrescenta regressões para alertas quadrados junto a válvulas, R/U/T/O vazados, ponteiro de nível achatado, preenchimentos cinza de válvulas, BAD, limites L/LL/H/HH e franjas numéricas. A nova regra de limites substitui a preservação automática anterior somente para limites confirmados e selecionados; unidades e regiões mantidas manualmente continuam protegidas. Consulte o [registro das correções gráficas](CORRECOES_GRAFICAS_4.1.4.md).
 
-A suíte completa desta rodada passou com **322 testes Rust**, **1 teste CLI** e **17 testes Python**, sem falhas. Os 14 testes Rust ignorados requerem execução explícita com assets, fixtures locais ou diagnóstico e não são contados nesses 322. A aceitação de preparação com OCR real foi executada separadamente e passou, verificando reaproveitamento e igualdade entre prévia e PNG exportado. `cargo fmt --all -- --check`, Clippy com `-D warnings` e a checagem de neutralidade passaram. A base de dependências não mudou; o CI mantém audit e deny com sua própria base atualizada. A [auditoria de ruídos](AUDITORIA_RUIDOS_4.1.4.md) registra 14 achados corrigidos e a verificação independente dos patches.
+A suíte completa da base anterior à revisão final passou com **322 testes Rust**, **1 teste CLI** e **17 testes Python**, sem falhas. Os 14 testes Rust ignorados requerem execução explícita com assets, fixtures locais ou diagnóstico e não são contados nesses 322. A aceitação de preparação com OCR real foi executada separadamente e passou, verificando reaproveitamento e igualdade entre prévia e PNG exportado. `cargo fmt --all -- --check`, Clippy com `-D warnings` e a checagem de neutralidade passaram. A base de dependências não mudou; o CI mantém audit e deny com sua própria base atualizada. A [auditoria de ruídos](AUDITORIA_RUIDOS_4.1.4.md) registra 14 achados corrigidos e a verificação independente dos patches.
 
 MOS e alarmes L/LL/H/HH têm seleção por ocorrência, localização na imagem, persistência na sessão e desfazer/refazer. As regressões verificam retirada e manutenção de cada tipo com a limpeza geral de status desligada, preservando exatamente os indicadores mantidos. O executável portátil passou na aceitação offline e em 20 cenários de interface, sem erros nem gravação de preferências. A integridade do ZIP e a presença dos scripts de desbloqueio foram verificadas.
 

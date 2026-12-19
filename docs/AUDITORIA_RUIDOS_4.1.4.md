@@ -56,7 +56,7 @@ As quatro migrações v9 de sessões anteriores, cruzando leitura recuperada e m
 
 ### Validação final com reconhecimento v10
 
-O reconhecimento foi atualizado para v10 para invalidar o cache que conservava `MSU` como Label; o pipeline permanece em 15. Passaram as regressões dirigidas de recuperação, migração, molduras, estruturas e toolbar/título. Os controles cobrem ausência de prova, contradição entre motores, contexto obrigatório, moldura incompleta ou ambígua, vizinhas e decisões Manter/Pendente/Remover. O teste de bordas demonstra que o detector tardio continua recusando a moldura aberta, enquanto a referência comprovada na fonte permite concluir sua remoção.
+O reconhecimento foi atualizado para v10 para invalidar o cache que conservava `MSU` como Label; na conclusão inicial o pipeline permanecia em 15. O [complemento de interface e proteção](REVISAO_FINAL_4.1.4.md) passa a 16. Passaram as regressões dirigidas de recuperação, migração, molduras, estruturas e toolbar/título. Os controles cobrem ausência de prova, contradição entre motores, contexto obrigatório, moldura incompleta ou ambígua, vizinhas e decisões Manter/Pendente/Remover. O teste de bordas demonstra que o detector tardio continua recusando a moldura aberta, enquanto a referência comprovada na fonte permite concluir sua remoção.
 
 O teste local ignorado de recuperação foi executado separadamente e passou: Line leu `MSUO` com confiança 0,9918 e Page com 0,9727, ambos associados à moldura completa da fonte. O helper de render revalidou sua geometria e o fundo 192 sem executar OCR.
 

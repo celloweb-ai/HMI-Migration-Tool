@@ -10,7 +10,12 @@ A versão atual é **4.1.4**. O histórico abaixo registra o comportamento de ca
 - Neutralização de preenchimentos cinza comprovados de válvulas e remoção de ponteiros de nível achatados na base.
 - BAD e limites de alarme confirmados L/LL/H/HH passam a seguir a limpeza de status, conforme a nova decisão de produto. Unidades L/h, identificadores e escolhas manuais continuam protegidos.
 - MOS e alarmes L/LL/H/HH têm seleção por ocorrência na revisão: marcar retira, desmarcar mantém. As decisões são persistentes, reversíveis e respeitadas pela prévia e pelo ZIP, inclusive com a limpeza geral de status desligada.
-- Seleções na imagem normalizada aparecem durante a interação com a imagem, evitando confundir contornos de revisão com resíduos da conversão.
+- Seleções são destacadas na original; a normalizada permanece fiel aos pixels de saída, inclusive durante a interação, evitando marcas ciano de revisão sobre o sinótico.
+- Pendências reorganizadas em lista de conferência, ações Manter/Retirar e navegação para o próximo item. MOS e alarmes são opcionais; decisões em lote têm grupo, ação, alcance e confirmação com contagem.
+- Sincronização de zoom alinha imediatamente a região do processo, inclusive em Ajustar. A comparação usa somente a divisória interna, sem slider duplicado.
+- PSD branco sobre cinza escuro é convertido em letras pretas sobre cinza claro, mantendo contornos, antialias e escolhas manuais.
+- A limpeza de navegação aceita caixas OCR que incluem o bisel; válvulas com apenas uma metade preenchida exigem prova do contorno espelhado antes da limpeza. Percentuais confirmados com caixa recortada não deixam tinta pela metade.
+- Mensagem de importação revisada para descrever a preparação de sinóticos e os formatos aceitos. Pipeline atualizado para 16, com revalidação das sessões e preservação das decisões compatíveis.
 - Identidade do reconhecimento atualizada para revalidar classificações antigas, preservando decisões manuais compatíveis.
 - Auditoria de ruídos com dois auditores e um verificador: proteção contra a fonte original, recuperação local de leituras e M*, QA de tinta fraca, preservação de trilhos e tubulações e limpeza completa da base de bombas. Veja os [achados e controles de regressão](docs/AUDITORIA_RUIDOS_4.1.4.md).
 - Recuperação local comprovada de MSUO com a moldura completa, sem converter globalmente a palavra MSU; decisões manuais compatíveis são migradas e o reconhecimento passa a v10.
