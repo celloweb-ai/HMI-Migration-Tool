@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 pub(crate) const MODEL_SHA256: &str =
     "b55f5c408c16b1906ad6ba5b20bbcb1080ba80ed461961829efabcda685dab64";
-pub(crate) const POLICY_ID: &str = "neutral-fill-v12/core5-rim1-text-veto/cpu/v1";
+pub(crate) const POLICY_ID: &str = "neutral-fill-v12/core5-rim1-text-title-veto/cpu/v2";
 const MODEL: &[u8] = include_bytes!("../assets/models/neutral_fill_v12.onnx");
 const PATCH: usize = 192;
 const THRESHOLD: f64 = 0.95;

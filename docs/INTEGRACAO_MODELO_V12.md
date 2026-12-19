@@ -20,7 +20,9 @@ cinza 192. A saída `fill_probs` deve ser finita, no intervalo [0,1], com forma
 O controlador usa componentes neutros da fonte, conectividade de oito vizinhos,
 limites de geometria e densidade e preservação da borda de um pixel, inclusive
 nos vazios internos. Qualquer interseção com texto reconhecido ou máscara
-protegida veta o componente inteiro. Somente pixels ainda neutros no resultado
+protegida veta o componente inteiro. O título centralizado conserva proteção
+nas posições de origem e destino, inclusive sem texto OCR correspondente.
+Somente pixels ainda neutros no resultado
 podem mudar. A cor clara vem da mediana da superfície clara local. A aplicação
 ocorre depois da limpeza heurística e antes da adaptação de fundo, rotação e
 enquadramento. O QA de limpeza inclui o resultado do modelo antes das mudanças
@@ -65,7 +67,7 @@ substitui o reconhecimento de texto.
 
 ## Resultados da integração
 
-- Formatação e Clippy com `-D warnings` aprovados; 421 testes unitários e um
+- Formatação e Clippy com `-D warnings` aprovados; 422 testes unitários e um
   teste CLI aprovados. Os 19 testes opt-in são separados da suíte normal.
 - 17 testes Python de ferramentas e 25 de treinamento/promoção aprovados.
   Verificação offline de assets, neutralidade, audit e deny aprovados, mantendo

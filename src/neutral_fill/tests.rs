@@ -108,6 +108,44 @@ fn patches_use_neutral_padding_and_preserve_native_coordinates() {
 }
 
 #[test]
+fn centered_heading_protects_both_positions_without_hiding_the_process_canvas() {
+    let page = Page::new(0, "heading".into(), Source::Image("unused.png".into()));
+    let mut geometry =
+        crate::processing::ImageGeometry::new((256, 128), (0, 0, 256, 128), 0., (3072, 1806));
+    geometry.title_relocation = Some((
+        BoxN {
+            x: 10. / 256.,
+            y: 20. / 128.,
+            w: 14. / 256.,
+            h: 24. / 128.,
+        },
+        110. / 256.,
+    ));
+    let mut source = RgbImage::from_pixel(256, 128, Rgb([192; 3]));
+    for top in [20, 70] {
+        for y in top..top + 24 {
+            for x in 120..134 {
+                source.put_pixel(x, y, Rgb([135; 3]));
+            }
+        }
+    }
+    let mut protected = GrayImage::new(256, 128);
+    assert_eq!(
+        controller::candidates(&source, &source, &protected)
+            .unwrap()
+            .len(),
+        2
+    );
+    controller::protect_text(&mut protected, &page, &geometry).unwrap();
+    assert!(protected.get_pixel(12, 24)[0] > 0);
+    assert!(protected.get_pixel(122, 24)[0] > 0);
+    assert_eq!(protected.get_pixel(122, 80)[0], 0);
+    let candidates = controller::candidates(&source, &source, &protected).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].bounds, [120, 70, 14, 24]);
+}
+
+#[test]
 fn uncertain_or_malformed_outputs_never_modify_the_image() {
     let (source, protected) = fixture();
     let candidates = controller::candidates(&source, &source, &protected).unwrap();

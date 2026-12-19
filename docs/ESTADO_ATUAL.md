@@ -10,7 +10,7 @@ A validação anterior da UX passou com **408 testes unitários**, **1 teste CLI
 
 ## Fluxo e saída
 
-A integração v12 passou em 421 testes unitários, um CLI e 42 testes Python.
+A integração v12 passou em 422 testes unitários, um CLI e 42 testes Python.
 As 40 referências conferiram pixel a pixel nas imagens nativas e finais; uma
 verificação independente confirmou os 80 arquivos RGB completos. As duas
 referências com ganho do modelo e QA aprovado exportaram PNG/JPG e Excel com

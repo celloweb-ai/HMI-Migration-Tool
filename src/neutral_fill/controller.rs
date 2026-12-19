@@ -21,8 +21,22 @@ pub(super) fn protect_text(
 ) -> Result<()> {
     let (sw, sh) = geometry.source_size;
     let (cx, cy, _, _) = geometry.crop;
-    for region in page.regions.iter().filter(|r| !r.text.trim().is_empty()) {
-        let r = region.rect;
+    let mut rectangles: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| !r.text.trim().is_empty())
+        .map(|r| r.rect)
+        .collect();
+    // prepare_canvas can center the heading before this stage. Its destination
+    // must remain protected even if OCR missed the heading or its faint ink.
+    if let Some((title, dx)) = geometry.title_relocation {
+        rectangles.push(title);
+        rectangles.push(crate::model::BoxN {
+            x: title.x + dx,
+            ..title
+        });
+    }
+    for r in rectangles {
         ensure!(r.valid(), "Limites de texto inválidos para preenchimentos");
         // f64 also matches the serialized OCR coordinates used by the research controller.
         let x0 = ((f64::from(r.x) * f64::from(sw)).floor() - f64::from(cx) - 1.).max(0.) as u32;
