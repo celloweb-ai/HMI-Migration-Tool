@@ -532,7 +532,8 @@ fn a02_final_qa_failure_never_counts_as_a_successful_image() {
     assert!(!zip.with_extension("zip.partial").exists());
 }
 #[test]
-fn a03_requested_pending_survives_ocr_and_session_but_unrequested_doubt_is_informational() {
+fn a03_analysis_pending_survives_ocr_session_and_legacy_flags_but_unsolicited_doubt_is_informational(
+) {
     let mut p = Page::new(0, "pending".into(), Source::Image("unused.png".into()));
     let mut r = region(Kind::Value, "", BoxN::default());
     r.numeric_only = false;
@@ -548,10 +549,51 @@ fn a03_requested_pending_survives_ocr_and_session_but_unrequested_doubt_is_infor
     let mut loaded: Page = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
     loaded.normalize_loaded_session();
     assert!(loaded.regions[0].removal_requested);
-    loaded.regions[0].choose(ReviewChoice::Keep);
+    assert_eq!(
+        review::choice(&loaded, 0, &settings()),
+        ReviewChoice::Pending
+    );
+    let uid = loaded.regions[0].uid;
+    assert!(
+        !loaded.regions[0].confirm_analysis(),
+        "An empty generic mask cannot be confirmed"
+    );
+    // The operator corrects the classification; no Keep/Remove choice is needed.
+    loaded.regions[0].kind = Kind::Label;
+    loaded.regions[0].text = "STATIC LABEL".into();
+    loaded.regions[0].refresh_numeric_confirmation();
+    assert!(loaded.regions[0].confirm_analysis());
+    assert_eq!(loaded.regions[0].uid, uid);
+    assert!(!loaded.regions[0].remove);
     assert!(export::validate_for_export(&[loaded], &settings()).is_empty());
+
+    // Clearing legacy intent flags cannot erase an actual failed-analysis state.
     p.regions[0].removal_requested = false;
-    assert!(export::validate_for_export(&[p], &settings()).is_empty());
+    let legacy_disabled = Settings {
+        remove_values: false,
+        remove_dynamic_status: false,
+        ..settings()
+    };
+    assert_eq!(
+        review::choice(&p, 0, &legacy_disabled),
+        ReviewChoice::Pending
+    );
+    assert_eq!(export::validate_for_export(&[p], &legacy_disabled).len(), 1);
+
+    // A weak, unrequested OCR hypothesis has never entered analysis Pending.
+    let mut weak = region(Kind::Value, "?", BoxN::default());
+    weak.remove = false;
+    weak.numeric_only = false;
+    weak.number_bbox = None;
+    weak.confidence = Some(0.35);
+    weak.independently_confirmed = false;
+    let mut informational = Page::new(0, "weak OCR".into(), Source::Image("unused.png".into()));
+    informational.regions = vec![weak];
+    assert_eq!(
+        review::choice(&informational, 0, &settings()),
+        ReviewChoice::Keep
+    );
+    assert!(export::validate_for_export(&[informational], &settings()).is_empty());
 }
 #[test]
 fn a04_stale_inventory_cannot_replace_a_protection_at_the_same_bounds() {
