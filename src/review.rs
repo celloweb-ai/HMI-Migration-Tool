@@ -252,6 +252,7 @@ pub fn issue(page: &Page, index: usize) -> Option<&'static str> {
 pub fn choice(page: &Page, index: usize, settings: &Settings) -> ReviewChoice {
     Policy::new(page).choice(index, settings)
 }
+#[cfg(test)]
 pub fn first_requested_issue(page: &Page, settings: &Settings) -> Option<usize> {
     let policy = Policy::new(page);
     (0..page.regions.len()).find(|&i| policy.requested_issue(i, settings).is_some())
@@ -261,12 +262,4 @@ pub fn choices(page: &Page, settings: &Settings) -> Vec<ReviewChoice> {
     (0..page.regions.len())
         .map(|i| policy.choice(i, settings))
         .collect()
-}
-
-pub fn label(choice: ReviewChoice) -> &'static str {
-    match choice {
-        ReviewChoice::Keep => "= Mantido",
-        ReviewChoice::Remove => "- A retirar",
-        ReviewChoice::Pending => "? Revisar",
-    }
 }

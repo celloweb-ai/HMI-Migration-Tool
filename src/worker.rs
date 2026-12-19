@@ -30,6 +30,7 @@ pub enum Task {
     PreparePage(Box<PreparationJob>),
     PrioritizePreparation(usize),
     RecognizeManualPatch {
+        request: Option<u64>,
         page_id: usize,
         source: Source,
         region_idx: usize,
@@ -41,6 +42,7 @@ pub enum Task {
     Export(Vec<Page>, Settings, PathBuf, String),
     ExportInventory(Vec<Page>, Settings, PathBuf),
     ImportInventory(Vec<Page>, PathBuf),
+    ControlCandidates(Vec<Page>, Settings, String),
     ReleaseDocuments,
 }
 pub type ManualPatchResult = Option<(String, BoxN, Option<(String, BoxN)>)>;
@@ -67,6 +69,7 @@ pub enum Message {
     SearchResults(String, Vec<usize>, u64),
     Preview(u64, Result<Box<PreviewImages>, String>),
     ManualPatchRecognized {
+        request: Option<u64>,
         page_id: usize,
         source: Source,
         region_idx: usize,
@@ -75,6 +78,7 @@ pub enum Message {
         source_version: Option<SourceVersion>,
         result: Result<ManualPatchResult, String>,
     },
+    ControlCandidates(String, Result<Vec<(usize, Vec<u64>)>, String>),
     Updated(Box<Page>),
     Prepared(u64, usize, Vec<u8>, Result<Box<PreparedPage>, String>),
     PreparationStarted(u64, usize),
@@ -87,6 +91,7 @@ pub enum Message {
     InventoryImported(Result<Vec<Page>, String>),
     Error(String),
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewIssue {
     pub page_id: usize,
     pub region: Option<usize>,
@@ -104,6 +109,66 @@ pub struct ValidatedReview {
     pub configuration: String,
 }
 
+pub(crate) fn regional_issues(page: &Page, settings: &Settings) -> Vec<ReviewIssue> {
+    crate::review::choices(page, settings)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, state)| {
+            *state == crate::model::ReviewChoice::Pending
+                && page.regions[*i].rect.clipped_local(page.crop).is_some()
+        })
+        .map(|(i, _)| ReviewIssue {
+            page_id: page.id,
+            region: Some(i),
+            message: crate::review::issue(page, i)
+                .unwrap_or("Reconhecimento incerto. Confira o texto e os limites da região.")
+                .into(),
+        })
+        .collect()
+}
+
+/// A region is a destination only when this exact cause has spatial provenance.
+/// `review_regions.first()` is intentionally not a fallback for global failures.
+pub(crate) fn quality_issues(
+    page: &Page,
+    qa: &crate::experion_theme::QaGateReport,
+) -> Vec<ReviewIssue> {
+    let mut issues = Vec::new();
+    for reason in &qa.reasons {
+        let mut located = false;
+        for finding in qa.findings.iter().filter(|f| {
+            reason == &f.reason
+                || reason
+                    .strip_prefix(&f.reason)
+                    .is_some_and(|tail| tail.starts_with(":"))
+        }) {
+            if let Some(index) = finding.region_uid.and_then(|uid| {
+                page.regions
+                    .iter()
+                    .position(|r| r.uid == uid && r.rect.clipped_local(page.crop).is_some())
+            }) {
+                let issue = ReviewIssue {
+                    page_id: page.id,
+                    region: Some(index),
+                    message: reason.clone(),
+                };
+                if !issues.contains(&issue) {
+                    issues.push(issue);
+                }
+                located = true;
+            }
+        }
+        if !located {
+            issues.push(ReviewIssue {
+                page_id: page.id,
+                region: None,
+                message: reason.clone(),
+            });
+        }
+    }
+    issues
+}
+
 fn validate_review(
     mut pages: Vec<Page>,
     settings: &Settings,
@@ -117,6 +182,10 @@ fn validate_review(
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
         progress(index, total, format!("Validando · {}", page.label));
         let result = (|| -> anyhow::Result<_> {
+            crate::experion_theme::validate_control_rules(
+                &settings.interactive_controls.join("\n"),
+            )
+            .map_err(|e| anyhow::anyhow!("Regras da estação inválidas: {e}"))?;
             anyhow::ensure!(
                 !page.needs_ocr(),
                 "A análise desta tela precisa ser retomada"
@@ -130,31 +199,41 @@ fn validate_review(
                 })?;
             Ok(prepared.qa.clone())
         })();
-        let region = crate::review::first_requested_issue(page, settings);
+        let regional = regional_issues(page, settings);
         match result {
-            Ok(qa) if !qa.passed => issues.push(ReviewIssue {
-                page_id: page.id,
-                region: region.or_else(|| qa.review_regions.first().copied()),
-                message: qa.reasons.join("; "),
-            }),
+            Ok(qa) if !qa.passed => {
+                issues.extend(quality_issues(page, &qa).into_iter().filter(|issue| {
+                    regional.is_empty()
+                        || !issue
+                            .message
+                            .starts_with("leituras numéricas sem confirmação")
+                }))
+            }
             Err(error) => issues.push(ReviewIssue {
                 page_id: page.id,
-                region,
+                region: None,
                 message: format!("{error:#}"),
             }),
             _ => {}
         }
+        for issue in regional {
+            if !issues.contains(&issue) {
+                issues.push(issue);
+            }
+        }
     }
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
     for page in &pages {
-        if let Some(message) = export::validate_for_export(std::slice::from_ref(page), settings)
-            .into_iter()
-            .next()
-        {
-            if !issues.iter().any(|i| i.page_id == page.id) {
+        // Regional causes already have precise destinations. Export-level
+        // errors without provenance remain global, even on a page with boxes.
+        for message in export::validate_for_export(std::slice::from_ref(page), settings) {
+            if !issues
+                .iter()
+                .any(|i| i.page_id == page.id && (i.region.is_some() || i.message == message))
+            {
                 issues.push(ReviewIssue {
                     page_id: page.id,
-                    region: crate::review::first_requested_issue(page, settings),
+                    region: None,
                     message,
                 });
             }
@@ -557,7 +636,34 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         result.map(Box::new).map_err(|e| format!("{e:#}")),
                     ));
                 }
+                Task::ControlCandidates(pages, settings, configuration) => {
+                    let result = (|| -> anyhow::Result<_> {
+                        let mut out = Vec::new();
+                        for page in pages {
+                            anyhow::ensure!(
+                                !cancel.load(Ordering::Relaxed),
+                                "Verificação cancelada"
+                            );
+                            anyhow::ensure!(
+                                !page.needs_ocr(),
+                                "Prepare o OCR de todas as telas antes de conferir as regras."
+                            );
+                            let version = page.source.version()?;
+                            let original = ingest::load_native(&page.source)?;
+                            let frame = processing::render_final(&original, &page, &settings);
+                            anyhow::ensure!(
+                                page.source.version()? == version,
+                                "A origem mudou durante a verificação das regras."
+                            );
+                            out.push((page.id, frame.qa.station_candidates));
+                        }
+                        Ok(out)
+                    })()
+                    .map_err(|e| format!("{e:#}"));
+                    send(Message::ControlCandidates(configuration, result));
+                }
                 Task::RecognizeManualPatch {
+                    request,
                     page_id,
                     source,
                     region_idx,
@@ -587,6 +693,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         ),
                     };
                     send(Message::ManualPatchRecognized {
+                        request,
                         page_id,
                         source,
                         region_idx,

@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 17;
+pub const PIPELINE_VERSION: u32 = 18;
 
 #[cfg(test)]
 mod operational_policy_tests {

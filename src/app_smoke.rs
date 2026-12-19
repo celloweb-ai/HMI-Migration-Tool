@@ -39,7 +39,7 @@ pub(super) fn save_rgba_screenshot(
     Ok(())
 }
 
-const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 21] = [
+const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 23] = [
     (
         "01-about-pt-light",
         Language::Portuguese,
@@ -117,7 +117,7 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 21] = [
         Language::Portuguese,
         Theme::Light,
         false,
-        1,
+        2,
     ),
     (
         "14-comparison-pt-light",
@@ -174,6 +174,20 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 21] = [
         Theme::Light,
         false,
         3,
+    ),
+    (
+        "22-review-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        2,
+    ),
+    (
+        "23-region-editor-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        2,
     ),
 ];
 
@@ -243,6 +257,11 @@ impl App {
         self.errors.clear();
         self.notice = "Processamento concluído. Confira os resultados e eventuais avisos.".into();
         self.notice_kind = NoticeKind::Info;
+        self.workspace = app_review_workspace::Workspace::default();
+        if stage == 9 {
+            self.workspace.pane = app_review_workspace::Pane::Adjustments;
+            self.open_adjustment();
+        }
         self.settings = Settings::default();
         self.normalized_view.fit();
         self.comparison_view.fit();
@@ -347,6 +366,24 @@ impl App {
 
     pub(super) fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
         self.drive_smoke_workflow();
+        if self
+            .diagnostics
+            .smoke
+            .as_ref()
+            .is_some_and(|s| s.stage == 22)
+            && self.step == 2
+            && self.workspace.draft.is_none()
+        {
+            if let Some((page, index)) = self.focus.and_then(|p| {
+                self.pages[p]
+                    .regions
+                    .iter()
+                    .position(|r| r.kind == Kind::Value)
+                    .map(|i| (p, i))
+            }) {
+                self.focus_region(page, index);
+            }
+        }
         let review_ready = self.step != 2 || self.focus.is_none_or(|id| self.preparation_ready(id));
         let Some(smoke) = self.diagnostics.smoke.as_mut() else {
             return;

@@ -84,41 +84,48 @@ Inspect every selected comparison. Cleanup automatically removes confirmed readi
 
 Compound fields require proven numeric geometry or source-ink separation. When safe separation is unavailable, removal is blocked for analysis correction. Tags, static identifiers and Protect regions retain priority.
 
-### Pending items: analysis exceptions
+### Header, queue and editor
 
-- Review pending items lists recognition or geometry exceptions. Pending only filters the list; All elements shows the others.
-- Next pending item locates another exception. More review options sets navigation to this screen or selected screens.
-- Click a row to highlight the region. For overlapping boxes, choose the correct element from the list.
-- Correct highlighted area opens region analysis. Correct region and association provides ink-based number/unit splitting and tag/unit association corrections.
-- Rectangle selection and Ctrl/Shift help locate multiple regions; selection does not edit pixels.
+The header identifies the current screen, its preparation, current quality and batch progress. Review a ready screen while others continue preparing. Known blockers in other screens are reported separately; remaining analysis can reveal further problems. Outdated quality is not an approval.
 
-There are no routine Keep/Remove choices or category removal batches. Readings, modes, alarms and units follow the automatic policy. Correct analysis or protect static content instead of authorizing an unconfirmed generic mask.
+- Pending issues combines source, preparation, recognition and quality problems. All regions includes other occurrences eligible under crop validation.
+- Scope starts at This screen. Next issue and Alt+Up/Down respect that scope without automatically leaving the screen. View in batch explicitly broadens the search; Return to previous position restores focus and framing while source and crop remain compatible.
+- One click in the queue or on the original opens the editor directly. Overlaps provide a candidate list. Proven local failures open their corresponding region; Compare screen clears old highlights for global causes.
+- An uncertain optional association can remain blank. It neither blocks export by itself nor authorizes pixel removal.
+- View tags opens a temporary view. Back to review preserves context. Diagnostics and What is preserved? are under More.
 
-Proven dark fills in levels, valves, actuators and circular fields become light. Text, outlines, graduations and units remain. A PSD with a proven fill uses black lettering on light gray; ESD/PSD/HIPPS identification is retained.
+There are no routine Keep/Remove choices or category removal batches. Correct analysis or protect static content. The prepared background represents the idle system: equipment off, tanks empty, alarms inactive, inhibitions disabled and commands not actuated. Recognized dark dynamic fills become light gray; text, outlines, graduations and units remain. A PSD uses black lettering on light gray with proven fill geometry; ESD/PSD/HIPPS retain their identifiers.
 
 ## Compare and edit regions
 
-Two panels displays source and normalized images side by side. Comparison aligns the layers and lets you drag the divider inside the image. Sync zoom is the default; percentages may differ because the original page and final canvas have different dimensions.
+Two panels shows original and normalized images side by side. Comparison aligns the layers and provides an in-image divider. Sync zoom is the default; percentages can differ because the original page and output canvas have different dimensions. Use + and −, 100%, Fit and enlarge. Ctrl+wheel zooms at the cursor; Space+drag or the middle button pans. In Comparison, drag the background to pan and the divider to reveal before/after.
 
-Use + and −, 100%, Fit and the image enlargement control. Ctrl+wheel zooms at the cursor. Space+drag or the middle button pans. In comparison, drag the background to pan and the divider to reveal before/after.
-
-Colored selection boxes appear on the original. The normalized image shows the output pixels without these boxes, even while hovered. A mark also present in the PNG belongs to the result and needs review.
+The toolbar is outside the image. Select, Protect area, Add region and Inspect with rectangle are exclusive modes. More tools contains rectangle inspection and Show OCR regions. Hiding general boxes retains click selection; only the chosen occurrence receives a temporary highlight. The normalized image displays output pixels only. Return to original to draw lets you create a region on the source while in Comparison.
 
 ### Correct an item
 
-- Use Preserve region and draw over the source symbol or text. Protect has priority over cleanup.
-- For a missing reading, use Mark value, frame only the reading and open its editor. Enter the correct number or use Recognize text (OCR) on an empty box when available.
-- A generic box without numeric confirmation does not authorize erasure. Correct its text, recognition and boundaries.
-- If the region remains pending after correction, use Confirm corrected analysis. This action requires valid text and geometry and does not replace number/unit separation.
-- Split value and unit, or Split number and unit in the editor, corrects compound fields. The unit is always retained.
-- Tag and unit for this reading corrects that occurrence's association, also used in inventory and the workbook.
-- Delete removes an incorrect analysis box; it is not an eraser. Ctrl+Z undoes deletion.
+1. Select an occurrence in the queue or image. Its editor displays text, classification, planned treatment, cause and boundaries.
+2. Correct text or type. To create, choose Add region → Value, Tag, Unit or Status and drag on the original. New tags and statuses start empty. Protect area retains the selected pixels after confirmation.
+3. For a compound Value, Split value and unit previews the number to remove and unit to preserve. It requires proven geometry or source pixels; failure removes nothing. For a label, apply its Value classification separately before splitting.
+4. Recognize text in this region supports a Value with empty text and no numeric confirmation. The result goes to the draft for checking. Recognized text is not equivalent to confirmed numeric boundaries.
+5. Inventory association offers Tag and Unit, including No association. Changing only the link preserves the existing cleanup decision.
+6. Apply confirms the correction as one undo operation and updates image and quality. Discard edit cancels the draft. Back to list returns to the queue. Delete annotation removes the analysis occurrence while preserving the source.
+
+Additions and edits remain drafts until Apply. Drafts are excluded from sessions, inventories and the ZIP. When saving, validating, navigating or closing a changed edit, choose Apply and continue, Discard and continue or Keep editing. A real tag named TAG-000 can be confirmed normally; its text alone does not make an occurrence provisional. Old OCR and validation replies cannot replace a current edit.
 
 ## Automatic image treatment
 
 Preparation does not require choosing modes, alarms or units. Dark fills become light only when shape and context prove the component; proximity to a tag does not authorize erasing another symbol. Outlines, text, pipes, units and Protect regions remain preserved.
 
-Older sessions revalidate analysis under pipeline 17. Preferences or choices conflicting with automatic policy are migrated; legacy unit-removal settings cannot erase units.
+Older sessions revalidate analysis under the current pipeline version. Preferences or choices conflicting with automatic policy are migrated; legacy unit-removal settings cannot erase units.
+
+### Batch adjustments and station rules
+
+Under Batch adjustments, Treat degraded image uses a conservative 15% strength. The background can be customized. Experiment on the focused screen: moving the color picker does not reprocess the batch. Apply to batch (N) shows the scope and confirms one revision and one undo operation. Discard preview restores confirmed background, contrast and adjustments.
+
+Restore appearance affects draft filters and background while preserving crops, OCR, corrections and station rules. Confirm it to apply. Active legacy adjustments are identified; inspect appearance when resuming an older session.
+
+Under More → Station rules, enter exact text or a prefix with a trailing asterisk, one rule per line. A wildcard alone, more than 64 rules or more than 4,096 characters are rejected in full. Check candidates in batch uses the processing engine's identification conditions and lets you inspect candidates. Check an identifier misclassified as a label before confirming; tags, protections and preserved manual annotations are excluded by the engine. Rules belong to this project. Restore station rules is separate from Restore appearance.
 
 Hover over buttons, icons and fields for contextual help. Disabled controls also explain their function and prerequisites. F1 opens the guide with its index and search.
 
@@ -126,7 +133,7 @@ Prefer a sharp source: enlargement or treatment cannot recover details absent fr
 
 ## 4. Export and check the package
 
-In the fourth step, Export, check the batch summary and click Export ZIP. The app follows queued work and checks source, crop, analysis, automatic policy and QA. If blocked, use Review issue and inspect the indicated screen or region.
+In the fourth step, Export, check the batch summary and click Export ZIP. The app follows queued work and checks source, crop, analysis, automatic policy and QA. If blocked, use Review blockers and inspect the indicated screen or region.
 
 QA is the automatic quality check: it checks final dimensions, protections, outlines and detected residue. It helps locate problems and complements your visual inspection.
 
@@ -146,15 +153,15 @@ After a review change, an earlier result is marked as historical. Export again t
 
 ## Tags and inventory
 
-Tags.xlsx is mandatory in the ZIP. Its Tags sheet provides every recognized tag occurrence, screen, associated original reading and unit, normalized and pixel position/size, and PNG/JPG filenames. Original readings remain in the workbook after removal from the image. Normalized coordinates use 0 to 1 and refer to the final canvas.
+Tags.xlsx is mandatory in the ZIP. Its Tags sheet provides occurrences eligible under final geometry, including literal tags without normalization, screen, associated original reading and unit, normalized and pixel position/size, and PNG/JPG filenames. Original readings remain in the workbook after removal from the image. Normalized coordinates use 0 to 1 and refer to the final canvas.
 
-A tag can have several occurrences. Reading or unit fields may be empty without a unique confirmed association. Check Tag and unit for this reading to correct the link.
+A tag can have several occurrences. Reading or unit fields may be empty without a unique confirmed association. Check Inventory association to correct the link.
 
-For spreadsheet editing of regions or integration, use Analysis and tags → Inventory → Export inventory… as UTF-8 CSV, XLSX or JSON. This editable inventory differs from Tags.xlsx.
+For spreadsheet editing of regions or integration, use File → Inventory → Export inventory… as UTF-8 CSV, XLSX or JSON. This editable inventory differs from Tags.xlsx.
 
 Use Import inventory… within the same review. Use the inventory to correct analysis and final coordinates, either normalized or in pixels; when changing both representations, they must agree. Units and static identifiers cannot be reclassified for removal. Decision fields obey automatic policy. Preserve identities, revision, source signature, source_* fields and the geometry field. Do not reuse rows from deleted regions. Re-export incompatible older inventories. A rejected import does not partially apply changes.
 
-The unit, value and policy_action fields are derived and for reference only: editing them does not change the review. Correct associations in Tag and unit for this reading. In CSV, preserve text_encoding; this marker safely restores text escaped against formulas. XLSX preserves these fields as text.
+The unit, value and policy_action fields are derived and for reference only: editing them does not change the review. Correct associations in Inventory association. In CSV, preserve text_encoding; this marker safely restores text escaped against formulas. XLSX preserves these fields as text.
 
 ## Sessions, privacy and preferences
 
@@ -180,11 +187,11 @@ Select only necessary screens and follow the focused screen. Read progress befor
 
 ### A reading, color or triangle remains, or a symbol was cut
 
-Compare with the source at 100%. Check box, type, confirmation and associations. Correct or rerun local OCR for the reading. For static content, use Preserve region over everything that must remain intact. Undo an incorrect correction and check the new preview.
+Compare with the source at 100%. Check box, type, confirmation and associations. Correct or rerun local OCR for the reading. For static content, use Protect area over everything that must remain intact. Undo an incorrect correction and check the new preview.
 
 ### Blocked export, empty workbook or old result
 
-Read the blocker and use Review issue to correct analysis without authorizing generic masks. For missing tags, check that analysis finished and identifiers appear in Original tags. Correct classification or associations. Check the exported batch and open Tags.xlsx from the new ZIP rather than an earlier result.
+Read the blocker and use Review blockers to correct analysis without authorizing generic masks. For missing tags, check that analysis finished and identifiers appear in View tags. Correct classification or associations. Check the exported batch and open Tags.xlsx from the new ZIP rather than an earlier result.
 
 ### The app does not start on Windows
 
@@ -204,6 +211,8 @@ Shortcuts follow focus and operation availability. While typing, check focus bef
 - Ctrl+wheel: zoom at the cursor.
 - Space+drag or middle button: pan.
 - Alt+← / Alt+→ or PgUp / PgDn: navigate selected screens in Crop/Review.
-- Alt+↑ / Alt+↓ in element review: navigate review items.
+- Alt+↑ / Alt+↓ with the queue focused: navigate issues within the current scope.
+- Enter in the queue: open the occurrence. Tab: move between fields without applying.
+- Esc: cancel a drag or exit the mode; decide about a changed draft before closing it.
 - Ctrl or Shift when selecting regions: extend selection.
-- Delete: remove a review region; Ctrl+Z undoes it.
+- Delete outside text fields: delete an analysis annotation; Ctrl+Z undoes the confirmed operation. While typing, Delete edits text only and Enter does not trigger the global action.

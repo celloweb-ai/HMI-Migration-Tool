@@ -48,6 +48,8 @@ impl App {
     /// Clears every piece of per-project UI/worker state so nothing from a previous document
     /// (textures, search hits, selections, in-flight results) can leak into the next one.
     pub(super) fn reset_project_state(&mut self) {
+        self.workspace = Default::default();
+        self.elements = Default::default();
         self.preparation = Default::default();
         self.project_generation = self.project_generation.wrapping_add(1);
         self.pending_import = None;
@@ -145,6 +147,10 @@ impl App {
         }
     }
     pub(super) fn undo(&mut self) {
+        if self.guard_review(app_review_workspace::Action::Undo) {
+            return;
+        }
+        self.workspace.draft = None;
         if let Some(session) = self.history.pop_back() {
             self.redo_history.push_back(self.current_history_state());
             self.restore_history(session);
@@ -152,6 +158,10 @@ impl App {
         }
     }
     pub(super) fn redo(&mut self) {
+        if self.guard_review(app_review_workspace::Action::Redo) {
+            return;
+        }
+        self.workspace.draft = None;
         if let Some(session) = self.redo_history.pop_back() {
             self.history.push_back(self.current_history_state());
             self.restore_history(session);
@@ -233,6 +243,9 @@ impl App {
     }
 
     pub(super) fn save(&mut self) {
+        if self.guard_review(app_review_workspace::Action::Save) {
+            return;
+        }
         let path = self.session_path.clone().or_else(|| {
             rfd::FileDialog::new()
                 .add_filter(tr("Sessão PI Vision"), &["pivision"])
@@ -320,7 +333,23 @@ impl App {
         self.restore_workflow(workflow);
         Ok(true)
     }
+    pub(super) fn new_project(&mut self) {
+        if self.guard_review(app_review_workspace::Action::New) {
+            return;
+        }
+        if self.allow_project_replacement() {
+            self.snapshot();
+            self.pages.clear();
+            self.settings = Settings::default();
+            self.session_path = None;
+            self.reset_project_state();
+            self.dirty = false;
+        }
+    }
     pub(super) fn open(&mut self) {
+        if self.guard_review(app_review_workspace::Action::Open) {
+            return;
+        }
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(tr("Sessão PI Vision"), &["pivision"])
             .pick_file()

@@ -433,6 +433,7 @@ fn a04_delayed_local_ocr_does_not_modify_a_replacement_value_with_identical_boun
     out.send((
         app.project_generation,
         Message::ManualPatchRecognized {
+            request: None,
             page_id: 0,
             source: src.clone(),
             region_idx: 0,
@@ -1043,12 +1044,13 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
         Some(ReviewChoice::Pending)
     );
     assert!(app.history.is_empty());
-    app.pages[0].regions[0].text = "12.5".into();
+    app.workspace.draft.as_mut().unwrap().value.text = "12.5".into();
+    app.draft_changed();
     let mut shapes = Vec::new();
     for _ in 0..3 {
         shapes = frame(&ctx, &mut app, vec![]);
     }
-    let position = ux_text_centers(&shapes, "Confirmar análise corrigida")[0];
+    let position = ux_text_centers(&shapes, "Aplicar")[0];
     frame(&ctx, &mut app, ux_pointer_events(position, true));
     frame(&ctx, &mut app, ux_pointer_events(position, false));
     assert_eq!(

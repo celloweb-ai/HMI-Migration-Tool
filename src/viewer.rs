@@ -2,7 +2,7 @@ use crate::ui_kit::{FrameExt, HoverHelp, NeumorphicUi};
 use crate::{localization::tr, preferences::palette};
 use eframe::egui::{self, Color32, Pos2, Rect, Response, RichText, TextureHandle, Vec2};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ViewState {
     /// None keeps the whole image fitted even when the window is resized.
     pub scale: Option<f32>,
