@@ -4710,7 +4710,7 @@ mod tests {
     }
 
     #[test]
-    fn removes_pill_alarm_triangle_and_dark_status_off_preserving_borders_and_gray_badge() {
+    fn removes_pill_alarm_triangle_and_status_off_preserving_borders_and_lightening_gray_fill() {
         let mut img = RgbImage::from_pixel(300, 140, Rgb([192, 192, 192]));
         // White pill at y=16..42, x=20..220 with cyan border and cyan `[v]` triangle at x=26..38
         for y in 16..42 {
@@ -4737,7 +4737,7 @@ mod tests {
                 img.put_pixel(x, y, Rgb([20, 20, 20]));
             }
         }
-        // Neutral gray `[D]` badge inside white pill at y=58..82, x=20..220 -> must NOT be removed
+        // Gray badge fill inside a white pill: it becomes light while the pill border remains.
         for y in 58..82 {
             for x in 20..220 {
                 img.put_pixel(x, y, Rgb([236, 236, 236]));
@@ -4862,15 +4862,23 @@ mod tests {
         assert_eq!(out_keep_borders.get_pixel(100, 16).0, [0, 165, 185]);
 
         // With default settings (`remove_colored_borders: true`), cyan border is ALSO removed
-        // back to neutral canvas while neutral borders and [D] badge remain intact.
+        // back to neutral canvas while neutral borders remain intact.
         let out = clean(&DynamicImage::ImageRgb8(img), &page, &heuristic_settings());
         assert!(
             out.get_pixel(31, 28).0[0] > 215,
             "cyan alarm triangle must be erased"
         );
         assert_eq!(out.get_pixel(100, 16).0, [192, 192, 192]);
-        // Neutral gray [D] badge intact
-        assert_eq!(out.get_pixel(31, 70).0, [95, 95, 95]);
+        assert_eq!(
+            out.get_pixel(31, 70).0,
+            [192; 3],
+            "Proven dark badge fill becomes light"
+        );
+        assert_eq!(
+            out.get_pixel(100, 58).0,
+            [130; 3],
+            "Neutral pill border remains intact"
+        );
         // Dark gray OFF status erased, cell border intact
         assert!(out.get_pixel(56, 111).0[0] > 100, "OFF text must be erased");
         assert!(out.get_pixel(68, 111).0[0] > 100, "OFF F1 must be erased");
