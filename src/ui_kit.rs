@@ -11,9 +11,82 @@ pub trait HoverHelp {
 impl HoverHelp for Response {
     fn help_on_hover(self, text: impl Into<egui::WidgetText>) -> Self {
         let text = text.into();
-        self.on_hover_text(text.clone())
-            .on_disabled_hover_text(text)
+        show_help(&self, |ui| {
+            ui.label(text);
+        });
+        self
     }
+}
+
+/// Count uninterrupted hover over a control, rather than resetting the delay
+/// for every small pointer movement. Native popup placement keeps help visible.
+fn show_help(response: &Response, contents: impl FnOnce(&mut egui::Ui)) {
+    let ctx = &response.ctx;
+    let key = response.id.with("help-entered");
+    let (now, interacting, pointer) = ctx.input(|i| {
+        (
+            i.time,
+            i.pointer.any_down() || i.pointer.any_click() || i.smooth_scroll_delta != Vec2::ZERO,
+            i.pointer.hover_pos(),
+        )
+    });
+    let hovering =
+        response.contains_pointer() && pointer.is_some_and(|p| response.interact_rect.contains(p));
+    let other_popup =
+        egui::Popup::is_any_open(ctx) && response.layer_id.order != egui::Order::Foreground;
+    if !hovering || interacting || other_popup {
+        ctx.data_mut(|d| d.remove::<(f64, u64)>(key));
+        return;
+    }
+    // contains_pointer includes overlapping widgets on the same layer. The
+    // native hover set can retain two independent enabled targets: e.g. a
+    // covered TextEdit for dragging and the button
+    // above it for clicking. Help follows the click target in that case.
+    let hovered: Vec<_> = ctx.interaction_snapshot(|s| s.hovered.iter().copied().collect());
+    let area_rect = egui::AreaState::load(ctx, response.layer_id.id).map(|area| area.rect());
+    let covered_drag_target = response.sense.senses_drag()
+        && hovered.iter().filter(|&&id| id != response.id).any(|&id| {
+            ctx.read_response(id).is_some_and(|other| {
+                other.layer_id == response.layer_id
+                    // A popup's background receives clicks over disabled children;
+                    // that container does not cover the child drawn inside it.
+                    && area_rect.is_none_or(|rect| {
+                        // Area placement snaps after its hit widget is created.
+                        // Submenus can differ by less than one physical pixel.
+                        let pixel = ctx.pixels_per_point().recip();
+                        !(rect.expand(pixel).contains_rect(other.rect)
+                            && other.rect.expand(pixel).contains_rect(rect))
+                    })
+                    && other.enabled()
+                    && other.sense.senses_click()
+                    && !other.sense.senses_drag()
+                    && pointer.is_some_and(|p| other.interact_rect.contains(p))
+            })
+        });
+    if (response.enabled() && !hovered.contains(&response.id)) || covered_drag_target {
+        ctx.data_mut(|d| d.remove::<(f64, u64)>(key));
+        return;
+    }
+    let frame = ctx.cumulative_frame_nr();
+    let entered = ctx.data_mut(|d| {
+        let entered = d
+            .get_temp::<(f64, u64)>(key)
+            .filter(|(start, last)| *start <= now && last.saturating_add(1) >= frame)
+            .map_or(now, |(start, _)| start);
+        d.insert_temp(key, (entered, frame));
+        entered
+    });
+    let remaining = f64::from(ctx.style().interaction.tooltip_delay) - (now - entered);
+    if remaining > 0. {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        return;
+    }
+    egui::Tooltip::for_widget(response)
+        .width(360.0_f32.min((ctx.content_rect().width() - 32.).max(120.)))
+        .show(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            contents(ui);
+        });
 }
 
 pub fn embedded_fonts() -> egui::FontDefinitions {
@@ -178,7 +251,8 @@ pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.label(egui::RichText::new(tr(tooltip)).size(14.));
     };
-    resp.on_hover_ui(contents).on_disabled_hover_ui(contents)
+    show_help(&resp, contents);
+    resp
 }
 
 pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &str) -> Response {
@@ -206,9 +280,9 @@ pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &
 pub fn ocr_activity(ui: &mut egui::Ui, label: &str, completed: usize, total: usize) {
     let bright = ui.input(|i| (i.time * 2.).floor() as i64 % 2 == 0);
     let color = if bright {
-        Color32::from_rgb(230, 35, 45)
+        palette().danger
     } else {
-        Color32::from_rgb(175, 35, 45)
+        lerp_color(palette().danger, Color32::BLACK, 0.12)
     };
     ui.vertical(|ui| {
         ui.set_max_width(ui.available_width().min(600.));
@@ -471,8 +545,267 @@ mod tests {
                         .contains(centers[0]),
                     "Tooltip outside window"
                 );
+                let left =
+                    hover_frame(&ctx, 0.7, Some(egui::pos2(430., 10.)), enabled, field, true).0;
+                assert!(
+                    help_centers(&left.shapes, label).is_empty(),
+                    "Help must close on leaving the control"
+                );
+                let returned = hover_frame(&ctx, 0.8, Some(pointer), enabled, field, true).0;
+                assert!(
+                    help_centers(&returned.shapes, label).is_empty(),
+                    "Returning starts a fresh hover delay"
+                );
             }
         }
+    }
+
+    #[test]
+    fn tooltip_help_respects_disabled_scroll_clipping_and_restarts_after_scrolling() {
+        struct Hit {
+            rect: egui::Rect,
+            visible: egui::Rect,
+            offset: f32,
+        }
+        fn frame(
+            ctx: &egui::Context,
+            time: f64,
+            pointer: Option<egui::Pos2>,
+            enabled: bool,
+            offset: f32,
+            wheel: bool,
+        ) -> (egui::FullOutput, Hit) {
+            let mut hit = Hit {
+                rect: egui::Rect::NOTHING,
+                visible: egui::Rect::NOTHING,
+                offset: 0.,
+            };
+            let mut events: Vec<_> = pointer.into_iter().map(egui::Event::PointerMoved).collect();
+            if wheel {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -160.),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(440., 240.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let scroll = egui::ScrollArea::vertical()
+                            .id_salt("clipped-help")
+                            .max_height(80.)
+                            .max_width(260.)
+                            .auto_shrink([false, false])
+                            .vertical_scroll_offset(offset)
+                            .show(ui, |ui| {
+                                ui.add_space(54.);
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    let response = ui
+                                        .add_sized(
+                                            [210., 48.],
+                                            egui::Button::new("Clipped control"),
+                                        )
+                                        .help_on_hover("Clipped control help");
+                                    hit.rect = response.rect;
+                                    hit.visible = response.interact_rect;
+                                });
+                                ui.add_space(400.);
+                            });
+                        hit.offset = scroll.state.offset.y;
+                    });
+                },
+            );
+            (output, hit)
+        }
+        for enabled in [true, false] {
+            let ctx = egui::Context::default();
+            crate::preferences::Preferences::default().apply(&ctx);
+            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.25);
+            frame(&ctx, 0., None, enabled, 0., false);
+            let (_, hit) = frame(&ctx, 0.01, None, enabled, 0., false);
+            assert!(hit.visible.height() > 0. && hit.visible.bottom() < hit.rect.bottom());
+            let clipped = egui::pos2(hit.rect.center().x, hit.rect.bottom() - 2.);
+            assert!(hit.rect.contains(clipped) && !hit.visible.contains(clipped));
+            for time in [0.1, 0.5, 0.6] {
+                let out = frame(&ctx, time, Some(clipped), enabled, 0., false).0;
+                assert!(
+                    help_centers(&out.shapes, "Clipped control help").is_empty(),
+                    "The clipped portion cannot start a hover timer: enabled={enabled}"
+                );
+            }
+            let visible = hit.visible.center();
+            frame(&ctx, 0.7, Some(visible), enabled, 0., false);
+            frame(&ctx, 0.8, Some(visible), enabled, 0., false);
+            frame(&ctx, 1.1, Some(visible), enabled, 0., false);
+            let out = frame(&ctx, 1.2, Some(visible), enabled, 0., false).0;
+            assert_eq!(help_centers(&out.shapes, "Clipped control help").len(), 1);
+            let (out, moved) = frame(&ctx, 1.3, Some(visible), enabled, 0., true);
+            assert!(
+                moved.offset > 0.,
+                "The fixture must perform a real wheel scroll"
+            );
+            assert!(help_centers(&out.shapes, "Clipped control help").is_empty());
+            for time in [1.6, 1.7, 2.0] {
+                let out = frame(&ctx, time, Some(visible), enabled, 200., false).0;
+                assert!(help_centers(&out.shapes, "Clipped control help").is_empty());
+            }
+            frame(&ctx, 2.1, Some(visible), enabled, 0., false);
+            let out = frame(&ctx, 2.2, Some(visible), enabled, 0., false).0;
+            assert!(
+                help_centers(&out.shapes, "Clipped control help").is_empty(),
+                "Scrolling back starts a fresh hover delay"
+            );
+            frame(&ctx, 2.6, Some(visible), enabled, 0., false);
+            let out = frame(&ctx, 2.7, Some(visible), enabled, 0., false).0;
+            assert_eq!(help_centers(&out.shapes, "Clipped control help").len(), 1);
+        }
+    }
+
+    #[test]
+    fn tooltip_help_does_not_leak_through_a_widget_covering_the_same_layer() {
+        fn frame(
+            ctx: &egui::Context,
+            time: f64,
+            pointer: Option<egui::Pos2>,
+            enabled: bool,
+            covered: bool,
+        ) -> (egui::FullOutput, egui::Rect) {
+            let mut field = egui::Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(440., 240.),
+                    )),
+                    events: pointer.into_iter().map(egui::Event::PointerMoved).collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let response = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                let mut value = String::new();
+                                ui.text_edit_singleline(&mut value)
+                                    .help_on_hover("Underlying field help")
+                            })
+                            .inner;
+                        field = response.rect;
+                        if covered {
+                            let cover = ui
+                                .put(
+                                    field,
+                                    egui::Button::new("Covering control").min_size(field.size()),
+                                )
+                                .help_on_hover("Covering control help");
+                            assert_eq!(response.layer_id, cover.layer_id);
+                            assert_ne!(response.id, cover.id);
+                            if let Some(pointer) = pointer {
+                                assert!(cover.rect.contains(pointer));
+                                assert!(cover.interact_rect.contains(pointer));
+                                assert!(
+                                    cover.contains_pointer() && cover.hovered(),
+                                    "The covering button must be the real native click/hover hit"
+                                );
+                            }
+                        }
+                    });
+                },
+            );
+            (output, field)
+        }
+        for enabled in [true, false] {
+            let ctx = egui::Context::default();
+            crate::preferences::Preferences::default().apply(&ctx);
+            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.25);
+            frame(&ctx, 0., None, enabled, true);
+            let (_, field) = frame(&ctx, 0.01, None, enabled, true);
+            frame(&ctx, 0.1, Some(field.center()), enabled, true);
+            frame(&ctx, 0.2, Some(field.center()), enabled, true);
+            frame(&ctx, 0.6, Some(field.center()), enabled, true);
+            let out = frame(&ctx, 0.7, Some(field.center()), enabled, true).0;
+            assert!(help_centers(&out.shapes, "Underlying field help").is_empty());
+            assert_eq!(help_centers(&out.shapes, "Covering control help").len(), 1);
+            frame(&ctx, 0.8, Some(field.center()), enabled, false);
+            let out = frame(&ctx, 0.9, Some(field.center()), enabled, false).0;
+            assert!(help_centers(&out.shapes, "Underlying field help").is_empty());
+            frame(&ctx, 1.3, Some(field.center()), enabled, false);
+            let out = frame(&ctx, 1.4, Some(field.center()), enabled, false).0;
+            assert_eq!(help_centers(&out.shapes, "Underlying field help").len(), 1);
+            assert!(help_centers(&out.shapes, "Covering control help").is_empty());
+        }
+    }
+
+    #[test]
+    fn tooltip_help_prefers_a_text_edit_above_a_button_when_it_owns_click_and_drag() {
+        fn frame(
+            ctx: &egui::Context,
+            time: f64,
+            pointer: Option<egui::Pos2>,
+        ) -> (egui::FullOutput, egui::Rect) {
+            let mut field = egui::Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(440., 240.),
+                    )),
+                    events: pointer.into_iter().map(egui::Event::PointerMoved).collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let area =
+                            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(288., 32.));
+                        let button = ui
+                            .put(
+                                area,
+                                egui::Button::new("Button below text edit").min_size(area.size()),
+                            )
+                            .help_on_hover("Lower button help");
+                        let mut value = String::new();
+                        let response = ui
+                            .put(area, egui::TextEdit::singleline(&mut value))
+                            .help_on_hover("Upper text edit help");
+                        field = response.rect;
+                        assert_eq!(button.layer_id, response.layer_id);
+                        assert_ne!(button.id, response.id);
+                        if let Some(pointer) = pointer {
+                            assert!(button.interact_rect.contains(pointer));
+                            assert!(response.interact_rect.contains(pointer));
+                            assert!(response.contains_pointer() && response.hovered());
+                            assert!(
+                                ctx.interaction_snapshot(|s| s.hovered.contains(&response.id)
+                                    && !s.hovered.contains(&button.id)),
+                                "The upper text edit must own both native click and drag hits"
+                            );
+                        }
+                    });
+                },
+            );
+            (output, field)
+        }
+        let ctx = egui::Context::default();
+        crate::preferences::Preferences::default().apply(&ctx);
+        ctx.style_mut(|s| s.interaction.tooltip_delay = 0.25);
+        frame(&ctx, 0., None);
+        let (_, field) = frame(&ctx, 0.01, None);
+        frame(&ctx, 0.1, Some(field.center()));
+        frame(&ctx, 0.2, Some(field.center()));
+        frame(&ctx, 0.6, Some(field.center()));
+        let out = frame(&ctx, 0.7, Some(field.center())).0;
+        assert!(help_centers(&out.shapes, "Lower button help").is_empty());
+        assert_eq!(help_centers(&out.shapes, "Upper text edit help").len(), 1);
     }
 
     #[test]
@@ -501,6 +834,162 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn tooltip_help_remains_available_inside_an_open_preferences_popup() {
+        fn popup_frame(
+            ctx: &egui::Context,
+            time: f64,
+            pointer: Option<egui::Pos2>,
+            enabled: bool,
+        ) -> (egui::FullOutput, egui::Rect) {
+            let mut field = egui::Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600., 400.),
+                    )),
+                    events: pointer
+                        .map(|p| vec![egui::Event::PointerMoved(p)])
+                        .unwrap_or_default(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.button("Preferências");
+                        egui::Popup::open_id(ctx, egui::Popup::default_response_id(&anchor));
+                        egui::Popup::from_response(&anchor)
+                            .open_memory(None)
+                            .show(|ui| {
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    let mut value = String::new();
+                                    field = ui
+                                        .text_edit_singleline(&mut value)
+                                        .help_on_hover("Ajuda dentro do menu")
+                                        .rect;
+                                });
+                            });
+                    });
+                },
+            );
+            (output, field)
+        }
+        for enabled in [true, false] {
+            let ctx = egui::Context::default();
+            crate::preferences::Preferences::default().apply(&ctx);
+            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.25);
+            popup_frame(&ctx, 0., None, enabled);
+            let (_, field) = popup_frame(&ctx, 0.01, None, enabled);
+            let mut output = None;
+            for time in [0.1, 0.5, 0.6] {
+                output = Some(popup_frame(&ctx, time, Some(field.center()), enabled).0);
+            }
+            assert_eq!(
+                help_centers(&output.unwrap().shapes, "Ajuda dentro do menu").len(),
+                1,
+                "Help hidden inside popup: enabled={enabled}"
+            );
+            let out = popup_frame(&ctx, 0.7, Some(egui::pos2(590., 390.)), enabled).0;
+            assert!(help_centers(&out.shapes, "Ajuda dentro do menu").is_empty());
+            popup_frame(&ctx, 0.8, Some(field.center()), enabled);
+            let out = popup_frame(&ctx, 0.9, Some(field.center()), enabled).0;
+            assert!(
+                help_centers(&out.shapes, "Ajuda dentro do menu").is_empty(),
+                "Reentering the popup field starts a fresh delay"
+            );
+            popup_frame(&ctx, 1.3, Some(field.center()), enabled);
+            let out = popup_frame(&ctx, 1.4, Some(field.center()), enabled).0;
+            assert_eq!(help_centers(&out.shapes, "Ajuda dentro do menu").len(), 1);
+        }
+    }
+
+    #[test]
+    fn tooltip_help_survives_a_real_privacy_submenu_and_leave_reenter_cycle() {
+        fn frame(
+            ctx: &egui::Context,
+            time: f64,
+            pointer: Option<egui::Pos2>,
+            enabled: bool,
+        ) -> (egui::FullOutput, egui::Rect, egui::Rect) {
+            let (mut submenu, mut field) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(600., 400.),
+                    )),
+                    events: pointer.into_iter().map(egui::Event::PointerMoved).collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.button("Preferences menu");
+                        egui::Popup::open_id(ctx, egui::Popup::default_response_id(&anchor));
+                        egui::Popup::menu(&anchor).open_memory(None).show(|ui| {
+                            let menu = ui.menu_button("Privacy submenu", |ui| {
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    let mut value = String::new();
+                                    let response = ui
+                                        .text_edit_singleline(&mut value)
+                                        .help_on_hover("Privacy submenu field help");
+                                    assert_eq!(response.layer_id.order, egui::Order::Foreground);
+                                    field = response.rect;
+                                });
+                            });
+                            submenu = menu.response.rect;
+                        });
+                    });
+                },
+            );
+            (output, submenu, field)
+        }
+        for enabled in [true, false] {
+            let ctx = egui::Context::default();
+            crate::preferences::Preferences::default().apply(&ctx);
+            ctx.style_mut(|s| s.interaction.tooltip_delay = 0.25);
+            frame(&ctx, 0., None, enabled);
+            let (_, submenu, _) = frame(&ctx, 0.01, None, enabled);
+            assert!(submenu.is_positive());
+            frame(&ctx, 0.1, Some(submenu.center()), enabled);
+            let (_, _, field) = frame(&ctx, 0.2, Some(submenu.center()), enabled);
+            assert!(
+                field.is_positive(),
+                "The real submenu must open before testing its help"
+            );
+            assert!(egui::Popup::is_any_open(&ctx));
+            frame(&ctx, 0.3, Some(field.center()), enabled);
+            let out = frame(&ctx, 0.4, Some(field.center()), enabled).0;
+            assert!(help_centers(&out.shapes, "Privacy submenu field help").is_empty());
+            frame(&ctx, 0.8, Some(field.center()), enabled);
+            let out = frame(&ctx, 0.9, Some(field.center()), enabled).0;
+            assert_eq!(
+                help_centers(&out.shapes, "Privacy submenu field help").len(),
+                1,
+                "Submenu help hidden: enabled={enabled}"
+            );
+            let out = frame(&ctx, 1.0, Some(egui::pos2(590., 390.)), enabled).0;
+            assert!(help_centers(&out.shapes, "Privacy submenu field help").is_empty());
+            frame(&ctx, 1.1, Some(submenu.center()), enabled);
+            let (_, _, returned) = frame(&ctx, 1.2, Some(submenu.center()), enabled);
+            assert!(returned.is_positive());
+            frame(&ctx, 1.3, Some(returned.center()), enabled);
+            let out = frame(&ctx, 1.4, Some(returned.center()), enabled).0;
+            assert!(
+                help_centers(&out.shapes, "Privacy submenu field help").is_empty(),
+                "Returning to the submenu starts a fresh delay"
+            );
+            frame(&ctx, 1.8, Some(returned.center()), enabled);
+            let out = frame(&ctx, 1.9, Some(returned.center()), enabled).0;
+            assert_eq!(
+                help_centers(&out.shapes, "Privacy submenu field help").len(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn bundled_proportional_fallback_covers_navigation_and_status_symbols() {
         use ab_glyph::Font;
