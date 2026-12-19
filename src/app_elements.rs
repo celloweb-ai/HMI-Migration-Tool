@@ -27,217 +27,6 @@ impl ElementReview {
     }
 }
 
-#[cfg(test)]
-mod review_tests {
-    use super::*;
-    fn fixture() -> App {
-        let ctx = egui::Context::default();
-        let (mut app, _, _) = super::super::regression::app(&ctx);
-        for page in 0..2 {
-            let mut p = Page::new(page, "batch".into(), Source::Image("unused.png".into()));
-            p.selected = true;
-            for (i, (kind, text)) in [
-                (Kind::Value, "42"),
-                (Kind::Status, "MOS"),
-                (Kind::Alarm, "HH"),
-                (Kind::Unit, "L"),
-                (Kind::Interlock, "PSD"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                p.regions.push(Region {
-                    uid: new_region_id(),
-                    kind,
-                    text: text.into(),
-                    rect: BoxN {
-                        x: 0.02 + i as f32 * 0.18,
-                        y: 0.4,
-                        w: 0.1,
-                        h: 0.04,
-                    },
-                    manual: false,
-                    remove: kind == Kind::Value,
-                    numeric_only: kind == Kind::Value,
-                    number_bbox: None,
-                    confidence: Some(0.99),
-                    independently_confirmed: true,
-                    removal_requested: false,
-                    review_choice: None,
-                });
-            }
-            app.pages.push(p);
-        }
-        app.focus = Some(0);
-        app
-    }
-    fn pending_pages() -> App {
-        let mut app = fixture();
-        for page in &mut app.pages {
-            page.regions[0].numeric_only = false;
-            page.regions[0].independently_confirmed = false;
-            page.regions[0].choose(ReviewChoice::Pending);
-        }
-        app.selected_region = Some(0);
-        app.elements.selected.insert(0);
-        app.elements.all = true;
-        app.elements.continue_batch = true;
-        app
-    }
-
-    #[test]
-    fn next_pending_crosses_pages_without_editing_and_preserves_navigation_scope() {
-        let mut app = pending_pages();
-        let before = app.pages[0].regions.clone();
-        let target = app.pages[1].regions[0].uid;
-        app.element_states();
-        app.preview_geometry = Some(crate::processing::ImageGeometry::new(
-            (2400, 1800),
-            (200, 300, 2000, 1000),
-            0.,
-            (3072, 1806),
-        ));
-        app.original_view.scale = Some(1.5);
-        app.normalized_view.scale = Some(0.9);
-        app.next_element_issue(true);
-        assert_eq!(app.focus, Some(1));
-        assert_eq!(app.selected_region, Some(0));
-        assert_eq!(app.pages[1].regions[0].uid, target);
-        assert!(
-            app.preview_geometry.is_none(),
-            "Previous page geometry must not be reused"
-        );
-        assert_eq!(app.elements.pending_focus, Some(target));
-        assert!(app.elements.all && app.elements.continue_batch);
-        assert_eq!(
-            app.pages[0].regions, before,
-            "Cross-page navigation edited the previous screen"
-        );
-        assert_eq!(
-            app.pages[1].regions[0].review_choice,
-            Some(ReviewChoice::Pending)
-        );
-        app.next_element_issue(true);
-        assert_eq!(
-            app.focus,
-            Some(0),
-            "The retained batch scope must allow wrapping back"
-        );
-        assert!(app.elements.all && app.elements.continue_batch);
-        assert_eq!(app.selected_region, Some(0));
-        assert_eq!(
-            app.pages[1].regions[0].review_choice,
-            Some(ReviewChoice::Pending)
-        );
-    }
-
-    fn pending_panel_frame(
-        ctx: &egui::Context,
-        app: &mut App,
-        events: Vec<egui::Event>,
-    ) -> Vec<egui::epaint::ClippedShape> {
-        ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420., 1400.))),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| app.elements_panel(ui));
-            },
-        )
-        .shapes
-    }
-
-    fn pending_panel_click(ctx: &egui::Context, app: &mut App, position: Pos2) {
-        for pressed in [true, false] {
-            let _ = pending_panel_frame(
-                ctx,
-                app,
-                super::super::regression::ux_pointer_events(position, pressed),
-            );
-        }
-    }
-
-    #[test]
-    fn next_pending_panel_click_does_not_use_the_previous_pages_cleared_cache() {
-        crate::localization::set_language(Language::Portuguese);
-        let ctx = egui::Context::default();
-        let mut app = pending_pages();
-        let before = app.pages[0].regions.clone();
-        let mut shapes = Vec::new();
-        for _ in 0..3 {
-            shapes = pending_panel_frame(&ctx, &mut app, vec![]);
-        }
-        let next = super::super::regression::ux_text_centers(&shapes, "Próxima pendência");
-        assert_eq!(next.len(), 1);
-        // The release frame changes focus from inside elements_panel. It must
-        // not continue indexing the old page's now-cleared states/groups.
-        pending_panel_click(&ctx, &mut app, next[0]);
-        assert_eq!(app.focus, Some(1));
-        assert!(app.elements.all && app.elements.continue_batch);
-        for _ in 0..3 {
-            shapes = pending_panel_frame(&ctx, &mut app, vec![]);
-        }
-        assert!(super::super::regression::ux_text_centers(&shapes, "Manter").is_empty());
-        assert!(super::super::regression::ux_text_centers(&shapes, "Retirar").is_empty());
-        let correction =
-            super::super::regression::ux_text_centers(&shapes, "Corrigir área destacada");
-        assert_eq!(correction.len(), 1);
-        pending_panel_click(&ctx, &mut app, correction[0]);
-        assert!(app.scroll_to_region_editor);
-        assert_eq!(app.pages[0].regions, before);
-        assert_eq!(
-            app.pages[1].regions[0].review_choice,
-            Some(ReviewChoice::Pending)
-        );
-        assert_eq!(app.element_states()[0], ReviewChoice::Pending);
-    }
-
-    #[test]
-    fn static_pending_label_is_preserved_without_operator_choices() {
-        let mut app = fixture();
-        app.pages[0].regions[0].kind = Kind::Label;
-        app.pages[0].regions[0].text = "MSU".into();
-        app.pages[0].regions[0].numeric_only = false;
-        app.pages[0].regions[0].choose(ReviewChoice::Pending);
-        let before = app.pages.clone();
-        assert_eq!(app.element_states()[0], ReviewChoice::Keep);
-        assert_eq!(app.pages[0].regions, before[0].regions);
-        assert_eq!(app.pages[1].regions, before[1].regions);
-    }
-
-    #[test]
-    fn simplified_pending_panel_fits_narrow_sidebar_in_both_languages() {
-        for language in [Language::Portuguese, Language::English] {
-            crate::localization::set_language(language);
-            let ctx = egui::Context::default();
-            let mut app = fixture();
-            app.selected_region = Some(1);
-            crate::localization::set_language(language);
-            for width in [280., 340.] {
-                let mut bounds = None;
-                let _ = ctx.run(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1100.))),
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
-                            app.elements_panel(ui);
-                            bounds = Some(ui.min_rect());
-                        });
-                    },
-                );
-                assert!(
-                    bounds.unwrap().right() <= width + 1.,
-                    "sidebar overflow: {language:?}, {width}, {bounds:?}"
-                );
-            }
-        }
-        crate::localization::set_language(Language::Portuguese);
-    }
-}
 impl App {
     pub(super) fn element_states(&mut self) -> Arc<Vec<ReviewChoice>> {
         self.element_links();
@@ -738,5 +527,217 @@ impl App {
             self.pages[page].readout_links.push(link);
             self.invalidate();
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    fn fixture() -> App {
+        let ctx = egui::Context::default();
+        let (mut app, _, _) = super::super::regression::app(&ctx);
+        for page in 0..2 {
+            let mut p = Page::new(page, "batch".into(), Source::Image("unused.png".into()));
+            p.selected = true;
+            for (i, (kind, text)) in [
+                (Kind::Value, "42"),
+                (Kind::Status, "MOS"),
+                (Kind::Alarm, "HH"),
+                (Kind::Unit, "L"),
+                (Kind::Interlock, "PSD"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                p.regions.push(Region {
+                    uid: new_region_id(),
+                    kind,
+                    text: text.into(),
+                    rect: BoxN {
+                        x: 0.02 + i as f32 * 0.18,
+                        y: 0.4,
+                        w: 0.1,
+                        h: 0.04,
+                    },
+                    manual: false,
+                    remove: kind == Kind::Value,
+                    numeric_only: kind == Kind::Value,
+                    number_bbox: None,
+                    confidence: Some(0.99),
+                    independently_confirmed: true,
+                    removal_requested: false,
+                    review_choice: None,
+                });
+            }
+            app.pages.push(p);
+        }
+        app.focus = Some(0);
+        app
+    }
+    fn pending_pages() -> App {
+        let mut app = fixture();
+        for page in &mut app.pages {
+            page.regions[0].numeric_only = false;
+            page.regions[0].independently_confirmed = false;
+            page.regions[0].choose(ReviewChoice::Pending);
+        }
+        app.selected_region = Some(0);
+        app.elements.selected.insert(0);
+        app.elements.all = true;
+        app.elements.continue_batch = true;
+        app
+    }
+
+    #[test]
+    fn next_pending_crosses_pages_without_editing_and_preserves_navigation_scope() {
+        let mut app = pending_pages();
+        let before = app.pages[0].regions.clone();
+        let target = app.pages[1].regions[0].uid;
+        app.element_states();
+        app.preview_geometry = Some(crate::processing::ImageGeometry::new(
+            (2400, 1800),
+            (200, 300, 2000, 1000),
+            0.,
+            (3072, 1806),
+        ));
+        app.original_view.scale = Some(1.5);
+        app.normalized_view.scale = Some(0.9);
+        app.next_element_issue(true);
+        assert_eq!(app.focus, Some(1));
+        assert_eq!(app.selected_region, Some(0));
+        assert_eq!(app.pages[1].regions[0].uid, target);
+        assert!(
+            app.preview_geometry.is_none(),
+            "Previous page geometry must not be reused"
+        );
+        assert_eq!(app.elements.pending_focus, Some(target));
+        assert!(app.elements.all && app.elements.continue_batch);
+        assert_eq!(
+            app.pages[0].regions, before,
+            "Cross-page navigation edited the previous screen"
+        );
+        assert_eq!(
+            app.pages[1].regions[0].review_choice,
+            Some(ReviewChoice::Pending)
+        );
+        app.next_element_issue(true);
+        assert_eq!(
+            app.focus,
+            Some(0),
+            "The retained batch scope must allow wrapping back"
+        );
+        assert!(app.elements.all && app.elements.continue_batch);
+        assert_eq!(app.selected_region, Some(0));
+        assert_eq!(
+            app.pages[1].regions[0].review_choice,
+            Some(ReviewChoice::Pending)
+        );
+    }
+
+    fn pending_panel_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420., 1400.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.elements_panel(ui));
+            },
+        )
+        .shapes
+    }
+
+    fn pending_panel_click(ctx: &egui::Context, app: &mut App, position: Pos2) {
+        for pressed in [true, false] {
+            let _ = pending_panel_frame(
+                ctx,
+                app,
+                super::super::regression::ux_pointer_events(position, pressed),
+            );
+        }
+    }
+
+    #[test]
+    fn next_pending_panel_click_does_not_use_the_previous_pages_cleared_cache() {
+        crate::localization::set_language(Language::Portuguese);
+        let ctx = egui::Context::default();
+        let mut app = pending_pages();
+        let before = app.pages[0].regions.clone();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = pending_panel_frame(&ctx, &mut app, vec![]);
+        }
+        let next = super::super::regression::ux_text_centers(&shapes, "Próxima pendência");
+        assert_eq!(next.len(), 1);
+        // The release frame changes focus from inside elements_panel. It must
+        // not continue indexing the old page's now-cleared states/groups.
+        pending_panel_click(&ctx, &mut app, next[0]);
+        assert_eq!(app.focus, Some(1));
+        assert!(app.elements.all && app.elements.continue_batch);
+        for _ in 0..3 {
+            shapes = pending_panel_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(super::super::regression::ux_text_centers(&shapes, "Manter").is_empty());
+        assert!(super::super::regression::ux_text_centers(&shapes, "Retirar").is_empty());
+        let correction =
+            super::super::regression::ux_text_centers(&shapes, "Corrigir área destacada");
+        assert_eq!(correction.len(), 1);
+        pending_panel_click(&ctx, &mut app, correction[0]);
+        assert!(app.scroll_to_region_editor);
+        assert_eq!(app.pages[0].regions, before);
+        assert_eq!(
+            app.pages[1].regions[0].review_choice,
+            Some(ReviewChoice::Pending)
+        );
+        assert_eq!(app.element_states()[0], ReviewChoice::Pending);
+    }
+
+    #[test]
+    fn static_pending_label_is_preserved_without_operator_choices() {
+        let mut app = fixture();
+        app.pages[0].regions[0].kind = Kind::Label;
+        app.pages[0].regions[0].text = "MSU".into();
+        app.pages[0].regions[0].numeric_only = false;
+        app.pages[0].regions[0].choose(ReviewChoice::Pending);
+        let before = app.pages.clone();
+        assert_eq!(app.element_states()[0], ReviewChoice::Keep);
+        assert_eq!(app.pages[0].regions, before[0].regions);
+        assert_eq!(app.pages[1].regions, before[1].regions);
+    }
+
+    #[test]
+    fn simplified_pending_panel_fits_narrow_sidebar_in_both_languages() {
+        for language in [Language::Portuguese, Language::English] {
+            crate::localization::set_language(language);
+            let ctx = egui::Context::default();
+            let mut app = fixture();
+            app.selected_region = Some(1);
+            crate::localization::set_language(language);
+            for width in [280., 340.] {
+                let mut bounds = None;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1100.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.elements_panel(ui);
+                            bounds = Some(ui.min_rect());
+                        });
+                    },
+                );
+                assert!(
+                    bounds.unwrap().right() <= width + 1.,
+                    "sidebar overflow: {language:?}, {width}, {bounds:?}"
+                );
+            }
+        }
+        crate::localization::set_language(Language::Portuguese);
     }
 }

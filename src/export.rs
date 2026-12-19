@@ -55,10 +55,10 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .iter()
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Tag)
-        .filter_map(|(region_id, r)| {
+        .map(|(region_id, r)| {
             let tag = ocr::normalize_tag(&r.text).unwrap_or_else(|| r.text.trim().to_owned());
             let link = links.get(&region_id).copied().flatten();
-            Some(TagRow {
+            TagRow {
                 region_id,
                 screen: page.label.clone(),
                 tag,
@@ -73,7 +73,7 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
                 y: r.rect.y,
                 w: r.rect.w,
                 h: r.rect.h,
-            })
+            }
         })
         .collect()
 }
