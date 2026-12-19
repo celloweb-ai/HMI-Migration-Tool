@@ -4,6 +4,18 @@ use eframe::egui::{self, Color32, Response, RichText, Stroke, StrokeKind, Vec2};
 mod neumorphic;
 pub use neumorphic::{ComboExt, FrameExt, NeumorphicUi};
 
+/// The same explanation remains reachable while its control is disabled.
+pub trait HoverHelp {
+    fn help_on_hover(self, text: impl Into<egui::WidgetText>) -> Self;
+}
+impl HoverHelp for Response {
+    fn help_on_hover(self, text: impl Into<egui::WidgetText>) -> Self {
+        let text = text.into();
+        self.on_hover_text(text.clone())
+            .on_disabled_hover_text(text)
+    }
+}
+
 pub fn embedded_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     // Hack supplies UI arrows/bullets missing from the default proportional family.
@@ -82,7 +94,7 @@ pub fn anim_button(
     if tooltip.is_empty() {
         resp
     } else {
-        resp.on_hover_text(tr(tooltip))
+        resp.help_on_hover(tr(tooltip))
     }
 }
 
@@ -133,14 +145,14 @@ pub fn anim_toggle_pill(
     if tooltip.is_empty() {
         resp
     } else {
-        resp.on_hover_text(tr(tooltip))
+        resp.help_on_hover(tr(tooltip))
     }
 }
 
 /// Small circular `?` badge displaying a helpful tooltip on hover.
 pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
     let p = palette();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("tip_h"), resp.hovered(), 0.12);
@@ -161,15 +173,16 @@ pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
         egui::FontId::proportional(11.0),
         text_c,
     );
-    resp.on_hover_ui(|ui| {
-        ui.set_max_width(360.);
+    let contents = |ui: &mut egui::Ui| {
+        ui.set_max_width(360.0_f32.min((ui.ctx().content_rect().width() - 32.).max(120.)));
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.label(egui::RichText::new(tr(tooltip)).size(14.));
-    })
+    };
+    resp.on_hover_ui(contents).on_disabled_hover_ui(contents)
 }
 
 pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &str) -> Response {
-    let max_w = (ui.available_width() - 24.0).max(80.0);
+    let max_w = (ui.available_width() - 30.0).max(80.0);
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let r = ui
@@ -179,6 +192,7 @@ pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &
                 |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     ui.soft_checkbox(value, tr(label))
+                        .help_on_hover(tr(tooltip))
                 },
             )
             .inner;
@@ -186,6 +200,38 @@ pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &
         r
     })
     .inner
+}
+
+/// Called only while recognition is actually running; cached reuse is a different phase.
+pub fn ocr_activity(ui: &mut egui::Ui, label: &str, completed: usize, total: usize) {
+    let bright = ui.input(|i| (i.time * 2.).floor() as i64 % 2 == 0);
+    let color = if bright {
+        Color32::from_rgb(230, 35, 45)
+    } else {
+        Color32::from_rgb(175, 35, 45)
+    };
+    ui.vertical(|ui| {
+        ui.set_max_width(ui.available_width().min(600.));
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        ui.label(
+            RichText::new(tr(format!("OCR em andamento · {label}")))
+                .strong()
+                .color(color),
+        );
+        ui.add(
+            egui::ProgressBar::new(completed.min(total) as f32 / total.max(1) as f32)
+                .desired_width(ui.available_width().min(460.))
+                .desired_height(18.)
+                .animate(true)
+                .text(tr(format!(
+                    "{} de {} concluídas",
+                    completed.min(total),
+                    total
+                ))),
+        );
+    });
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(100));
 }
 
 /// Native slider interaction/accessibility with a visible gradient rail and circular thumb.
@@ -318,6 +364,117 @@ pub fn gradient_value_slider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn help_centers(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<egui::Pos2> {
+        fn collect(shape: &egui::epaint::Shape, label: &str, centers: &mut Vec<egui::Pos2>) {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                    centers.push(egui::Rect::from_min_size(text.pos, text.galley.size()).center());
+                }
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        collect(child, label, centers);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut centers = Vec::new();
+        for shape in shapes {
+            collect(&shape.shape, label, &mut centers);
+        }
+        centers
+    }
+    fn hover_frame(
+        ctx: &egui::Context,
+        time: f64,
+        pointer: Option<egui::Pos2>,
+        enabled: bool,
+        field: bool,
+        near_edge: bool,
+    ) -> (egui::FullOutput, egui::Rect) {
+        let mut hit = egui::Rect::NOTHING;
+        let out = ctx.run(egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440., 240.))),
+            events: pointer.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default(),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if near_edge { ui.add_space(178.); }
+                ui.add_enabled_ui(enabled, |ui| {
+                    if field {
+                        let mut text = String::new();
+                        hit = ui.text_edit_singleline(&mut text).help_on_hover("Ajuda do campo").rect;
+                    } else {
+                        hit = help_tip(ui, "Ajuda da interrogação com explicação extensa para verificar a quebra de linha e os limites da janela.").rect;
+                    }
+                });
+            });
+        });
+        (out, hit)
+    }
+
+    #[test]
+    fn tooltips_appear_for_enabled_disabled_fields_and_help_badges_while_pointer_moves() {
+        for enabled in [true, false] {
+            for field in [true, false] {
+                let ctx = egui::Context::default();
+                crate::preferences::Preferences::default().apply(&ctx);
+                let (_, rect) = hover_frame(&ctx, 0., None, enabled, field, true);
+                let pointer = rect.center() + egui::vec2(if field { 0. } else { 10. }, 0.);
+                hover_frame(&ctx, 0.01, Some(pointer), enabled, field, true);
+                let early = hover_frame(
+                    &ctx,
+                    0.1,
+                    Some(pointer + egui::vec2(0.1, 0.)),
+                    enabled,
+                    field,
+                    true,
+                )
+                .0;
+                let label = if field {
+                    "Ajuda do campo"
+                } else {
+                    "Ajuda da interrogação com explicação extensa para verificar a quebra de linha e os limites da janela."
+                };
+                assert!(help_centers(&early.shapes, label).is_empty());
+                let late = hover_frame(
+                    &ctx,
+                    0.5,
+                    Some(pointer + egui::vec2(0.2, 0.)),
+                    enabled,
+                    field,
+                    true,
+                )
+                .0;
+                let late = if help_centers(&late.shapes, label).is_empty() {
+                    hover_frame(
+                        &ctx,
+                        0.6,
+                        Some(pointer + egui::vec2(0.3, 0.)),
+                        enabled,
+                        field,
+                        true,
+                    )
+                    .0
+                } else {
+                    late
+                };
+                let centers = help_centers(&late.shapes, label);
+                assert_eq!(
+                    centers.len(),
+                    1,
+                    "No hover help: enabled={enabled}, field={field}"
+                );
+                assert!(
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(440., 240.))
+                        .contains(centers[0]),
+                    "Tooltip outside window"
+                );
+            }
+        }
+    }
+
     #[test]
     fn sliders_follow_their_labels_inside_enabled_scopes() {
         let ctx = egui::Context::default();

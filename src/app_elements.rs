@@ -8,10 +8,6 @@ pub(super) struct ElementReview {
     pub rectangle: bool,
     pub candidates: Option<(Pos2, Vec<usize>)>,
     all: bool,
-    batch: bool,
-    batch_kind: BatchCategory,
-    batch_keep: bool,
-    proposal: Option<BatchProposal>,
     continue_batch: bool,
     pub keyboard: bool,
     pub(super) pending_focus: Option<u64>,
@@ -32,7 +28,7 @@ impl ElementReview {
 }
 
 #[cfg(test)]
-mod batch_tests {
+mod review_tests {
     use super::*;
     fn fixture() -> App {
         let ctx = egui::Context::default();
@@ -75,61 +71,11 @@ mod batch_tests {
         app.focus = Some(0);
         app
     }
-    #[test]
-    fn batch_proposal_is_non_mutating_and_confirmed_optional_removal_is_scoped_and_undoable() {
-        let mut app = fixture();
-        let before = app.pages.clone();
-        app.propose_element_batch(BatchCategory::Modes, ReviewChoice::Remove);
-        assert_eq!(app.pages[0].regions, before[0].regions);
-        assert_eq!(app.elements.proposal.as_ref().unwrap().items, [(0, 1)]);
-        app.apply_element_batch();
-        assert_eq!(
-            app.pages[0].regions[1].review_choice,
-            Some(ReviewChoice::Remove)
-        );
-        assert_eq!(app.pages[0].regions[2..], before[0].regions[2..]);
-        assert_eq!(app.pages[1].regions, before[1].regions);
-        app.undo();
-        assert_eq!(app.pages[0].regions, before[0].regions);
-        app.elements.batch = true;
-        app.propose_element_batch(BatchCategory::Alarms, ReviewChoice::Remove);
-        assert_eq!(app.elements.proposal.as_ref().unwrap().pages, 2);
-        app.apply_element_batch();
-        assert!(app
-            .pages
-            .iter()
-            .all(|p| p.regions[2].review_choice == Some(ReviewChoice::Remove)));
-        assert!(app
-            .pages
-            .iter()
-            .all(|p| p.regions[3].review_choice.is_none()));
-    }
-    #[test]
-    fn batch_preserves_manual_keeps_and_rejects_busy_changed_focus_or_revision() {
-        let mut app = fixture();
-        app.pages[0].regions[1].choose(ReviewChoice::Keep);
-        app.elements.batch = true;
-        app.propose_element_batch(BatchCategory::Modes, ReviewChoice::Remove);
-        assert_eq!(app.elements.proposal.as_ref().unwrap().kept, 1);
-        assert_eq!(app.elements.proposal.as_ref().unwrap().items, [(1, 1)]);
-        app.focus = Some(1);
-        app.apply_element_batch();
-        assert!(app.pages[1].regions[1].review_choice.is_none());
-        app.propose_element_batch(BatchCategory::Modes, ReviewChoice::Remove);
-        app.content_rev += 1;
-        app.apply_element_batch();
-        assert!(app.pages[1].regions[1].review_choice.is_none());
-        app.busy = true;
-        app.propose_element_batch(BatchCategory::Modes, ReviewChoice::Remove);
-        assert!(app.elements.proposal.is_none());
-        app.busy = false;
-        app.propose_element_batch(BatchCategory::Units, ReviewChoice::Remove);
-        assert!(app.elements.proposal.is_none());
-    }
-
     fn pending_pages() -> App {
         let mut app = fixture();
         for page in &mut app.pages {
+            page.regions[0].numeric_only = false;
+            page.regions[0].independently_confirmed = false;
             page.regions[0].choose(ReviewChoice::Pending);
         }
         app.selected_region = Some(0);
@@ -140,7 +86,7 @@ mod batch_tests {
     }
 
     #[test]
-    fn next_pending_crosses_pages_before_deciding_and_preserves_navigation_scope() {
+    fn next_pending_crosses_pages_without_editing_and_preserves_navigation_scope() {
         let mut app = pending_pages();
         let before = app.pages[0].regions.clone();
         let target = app.pages[1].regions[0].uid;
@@ -163,14 +109,13 @@ mod batch_tests {
         );
         assert_eq!(app.elements.pending_focus, Some(target));
         assert!(app.elements.all && app.elements.continue_batch);
-        app.decide_elements(ReviewChoice::Keep, false);
         assert_eq!(
             app.pages[0].regions, before,
-            "A cross-page decision edited the previous screen"
+            "Cross-page navigation edited the previous screen"
         );
         assert_eq!(
             app.pages[1].regions[0].review_choice,
-            Some(ReviewChoice::Keep)
+            Some(ReviewChoice::Pending)
         );
         app.next_element_issue(true);
         assert_eq!(
@@ -182,7 +127,7 @@ mod batch_tests {
         assert_eq!(app.selected_region, Some(0));
         assert_eq!(
             app.pages[1].regions[0].review_choice,
-            Some(ReviewChoice::Keep)
+            Some(ReviewChoice::Pending)
         );
     }
 
@@ -234,40 +179,32 @@ mod batch_tests {
         for _ in 0..3 {
             shapes = pending_panel_frame(&ctx, &mut app, vec![]);
         }
-        let keep = super::super::regression::ux_text_centers(&shapes, "Manter");
-        assert_eq!(keep.len(), 1);
-        pending_panel_click(&ctx, &mut app, keep[0]);
+        assert!(super::super::regression::ux_text_centers(&shapes, "Manter").is_empty());
+        assert!(super::super::regression::ux_text_centers(&shapes, "Retirar").is_empty());
+        let correction =
+            super::super::regression::ux_text_centers(&shapes, "Corrigir área destacada");
+        assert_eq!(correction.len(), 1);
+        pending_panel_click(&ctx, &mut app, correction[0]);
+        assert!(app.scroll_to_region_editor);
         assert_eq!(app.pages[0].regions, before);
         assert_eq!(
             app.pages[1].regions[0].review_choice,
-            Some(ReviewChoice::Keep)
+            Some(ReviewChoice::Pending)
         );
-        assert_eq!(app.element_states()[0], ReviewChoice::Keep);
+        assert_eq!(app.element_states()[0], ReviewChoice::Pending);
     }
 
     #[test]
-    fn keeping_a_pending_label_resolves_its_request_without_touching_neighbors() {
+    fn static_pending_label_is_preserved_without_operator_choices() {
         let mut app = fixture();
         app.pages[0].regions[0].kind = Kind::Label;
         app.pages[0].regions[0].text = "MSU".into();
         app.pages[0].regions[0].numeric_only = false;
         app.pages[0].regions[0].choose(ReviewChoice::Pending);
-        app.selected_region = Some(0);
-        app.elements.selected.insert(0);
-        let before = app.pages[0].regions.clone();
-        let other_page = app.pages[1].regions.clone();
-        assert_eq!(app.element_states()[0], ReviewChoice::Pending);
-        app.decide_elements(ReviewChoice::Keep, false);
-        let kept = &app.pages[0].regions[0];
-        assert_eq!(kept.uid, before[0].uid);
-        assert_eq!(kept.kind, Kind::Label);
-        assert_eq!(kept.review_choice, Some(ReviewChoice::Keep));
-        assert!(!kept.remove && !kept.removal_requested);
+        let before = app.pages.clone();
         assert_eq!(app.element_states()[0], ReviewChoice::Keep);
-        assert_eq!(app.pages[0].regions[1..], before[1..]);
-        assert_eq!(app.pages[1].regions, other_page);
-        app.undo();
-        assert_eq!(app.pages[0].regions, before);
+        assert_eq!(app.pages[0].regions, before[0].regions);
+        assert_eq!(app.pages[1].regions, before[1].regions);
     }
 
     #[test]
@@ -302,26 +239,6 @@ mod batch_tests {
     }
 }
 impl App {
-    pub(super) fn set_optional_indicator_removal(
-        &mut self,
-        page: usize,
-        index: usize,
-        remove: bool,
-    ) {
-        let Some(region) = self.pages.get(page).and_then(|p| p.regions.get(index)) else {
-            return;
-        };
-        if !crate::review::optional_indicator(region) || self.busy {
-            return;
-        }
-        self.snapshot();
-        self.pages[page].regions[index].choose(if remove {
-            ReviewChoice::Remove
-        } else {
-            ReviewChoice::Keep
-        });
-        self.invalidate();
-    }
     pub(super) fn element_states(&mut self) -> Arc<Vec<ReviewChoice>> {
         self.element_links();
         self.elements.states.clone()
@@ -470,54 +387,10 @@ impl App {
             self.select_element(page, index, false);
         }
     }
-    fn decide_elements(&mut self, decision: ReviewChoice, both: bool) {
+    fn split_element(&mut self) {
         if self.busy {
             return;
         }
-        let Some(page) = self.focus else {
-            return;
-        };
-        let links = self.element_links();
-        let mut indices = self.elements.selected.clone();
-        if let Some(index) = self.selected_region {
-            indices.insert(index);
-        }
-        if both {
-            for link in links
-                .iter()
-                .filter(|o| indices.contains(&o.value))
-                .cloned()
-                .collect::<Vec<_>>()
-            {
-                if let Some(unit) = link.unit {
-                    indices.insert(unit);
-                }
-            }
-        }
-        let multiple = self.elements.selected.len() > 1;
-        indices.retain(|&index| {
-            self.pages[page].regions.get(index).is_some_and(|region| {
-                (decision == ReviewChoice::Keep
-                    || matches!(region.kind, Kind::Value | Kind::Unit | Kind::Status)
-                    || crate::review::optional_indicator(region))
-                    && !(decision == ReviewChoice::Remove
-                        && multiple
-                        && region.manual
-                        && !region.remove)
-            })
-        });
-        if indices.is_empty() {
-            return;
-        }
-        self.snapshot();
-        for index in indices {
-            if let Some(region) = self.pages[page].regions.get_mut(index) {
-                region.choose(decision);
-            }
-        }
-        self.invalidate();
-    }
-    fn split_element(&mut self) {
         let (Some(page), Some(index), Some(pixels)) =
             (self.focus, self.selected_region, self.pixels.as_ref())
         else {
@@ -548,6 +421,7 @@ impl App {
         let engineering = number.split_reading(reading.numeric_text, unit, number_box, unit_box);
         self.pages[page].regions[index] = number;
         self.pages[page].regions.push(engineering);
+        self.pages[page].apply_operational_policy();
         self.invalidate();
     }
     pub(super) fn elements_panel(&mut self, ui: &mut egui::Ui) {
@@ -592,7 +466,7 @@ impl App {
             ui.label(tr(if pending == 0 {
                 "Nenhuma pendência nesta tela. Confira a imagem e prossiga com a exportação."
             } else {
-                "Selecione um item, confira o destaque na imagem e escolha Manter ou Retirar."
+                "A limpeza é automática. Confira apenas áreas com reconhecimento incerto."
             }));
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("review-list-filter")
@@ -600,9 +474,9 @@ impl App {
                     .soft_show_ui(ui, |ui| {
                         ui.soft_selectable_value(&mut self.elements.all, false, tr("Somente pendências"));
                         ui.soft_selectable_value(&mut self.elements.all, true, tr("Todos os elementos"));
-                    });
+                    }).response.help_on_hover(tr("Mostra apenas os itens que precisam de correção ou permite inspecionar todos os elementos. Este filtro não altera a limpeza nem o conteúdo exportado."));
                 if ui.soft_small_button(tr("Próxima pendência"))
-                    .on_hover_text(tr("Localiza e destaca o próximo item que precisa de decisão. O alcance pode ser alterado em Mais opções de revisão."))
+                    .help_on_hover(tr("Localiza o próximo reconhecimento que precisa de correção. O alcance pode ser alterado em Mais opções de revisão."))
                     .clicked() {
                     self.next_element_issue(true);
                 }
@@ -612,7 +486,7 @@ impl App {
             }
             if self.elements.rectangle {
                 ui.label(tr(
-                    "Arraste um retângulo na imagem original. Depois escolha manter ou retirar.",
+                    "Arraste um retângulo na imagem original para localizar as áreas da análise.",
                 ));
             }
             let rows: Vec<_> = (0..total)
@@ -666,111 +540,49 @@ impl App {
                     ui.colored_label(palette().warning, tr(reason));
                 } else if self.elements.states[index] == ReviewChoice::Pending {
                     ui.label(tr(
-                        "Reconhecimento incerto. Confira a região destacada e escolha manter ou confirmar a retirada.",
+                        "Reconhecimento incerto. Confira e corrija a área destacada antes de exportar.",
                     ));
                 }
-                ui.add_enabled_ui(!self.busy, |ui| { ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .soft_button(tr("Manter"))
-                        .on_hover_text(tr("Preserva o conteúdo selecionado na imagem e no ZIP. Ctrl+Z desfaz esta decisão."))
-                        .clicked()
-                    {
-                        self.decide_elements(ReviewChoice::Keep, false);
-                    }
-                    if (matches!(r.kind, Kind::Value | Kind::Unit | Kind::Status)
-                        || crate::review::optional_indicator(&r))
-                        && ui
-                            .soft_button(tr("Retirar"))
-                            .on_hover_text(tr(if r.kind == Kind::Unit {
-                                "Retira a unidade selecionada. A leitura associada não é retirada por esta ação."
-                            } else {
-                                "Confirma a retirada da seleção nesta tela. Confira os limites do destaque; as unidades associadas são mantidas. Decisões manuais de preservação não são removidas em grupo."
-                            }))
-                            .clicked()
-                    {
-                        self.decide_elements(ReviewChoice::Remove, false);
-                    }
-                }); });
+                if ui.soft_add_enabled(!self.busy, egui::Button::new(tr("Corrigir área destacada")))
+                    .help_on_hover(tr("Abre a área selecionada para corrigir a análise. O tratamento de leituras e unidades é automático."))
+                    .clicked() {
+                    self.scroll_to_region_editor = true;
+                    self.highlighted_bbox = Some(r.rect);
+                }
                 ui.label(tr(format!(
-                    "Decisão atual: {}",
+                    "Tratamento automático: {}",
                     tr(crate::review::label(self.elements.states[index]))
                 )));
                 ui.collapsing(tr("Corrigir região e associação"), |ui| {
-                    if r.kind == Kind::Value
-                        && links.iter().any(|o| o.value == index && o.unit.is_some())
-                        && ui.soft_button(tr("Retirar valor e unidade")).clicked()
-                    {
-                        self.decide_elements(ReviewChoice::Remove, true);
-                    }
                     if crate::numeric::parse_numeric_reading(&r.text)
                         .is_some_and(|p| p.has_unit_suffix)
-                        && ui.soft_button(tr("Separar valor e unidade")).clicked()
+                        && ui.soft_add_enabled(!self.busy, egui::Button::new(tr("Separar valor e unidade")))
+                            .help_on_hover(tr("Usa a separação de tinta para corrigir o campo composto e preservar a unidade."))
+                            .clicked()
                     {
                         self.split_element();
                     }
                     if r.kind == Kind::Value {
-                        self.element_association_controls(ui, index, &links);
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            self.element_association_controls(ui, index, &links);
+                        });
                     }
                 });
             }
             ui.separator();
-            self.optional_indicator_controls(ui, page);
-            self.element_batch_controls(ui);
             ui.collapsing(tr("Mais opções de revisão"), |ui| {
                 ui.label(tr(format!("{} valores a retirar · {} unidades mantidas", removed, units)));
                 ui.label(tr("Buscar a próxima pendência em:"));
                 ui.horizontal_wrapped(|ui| {
-                    ui.soft_selectable_value(&mut self.elements.continue_batch, false, tr("Esta tela"));
-                    ui.soft_selectable_value(&mut self.elements.continue_batch, true, tr("Telas selecionadas"));
+                    ui.soft_selectable_value(&mut self.elements.continue_batch, false, tr("Esta tela")).help_on_hover(tr("Limita a busca da próxima pendência à tela atual. Não altera a seleção do lote."));
+                    ui.soft_selectable_value(&mut self.elements.continue_batch, true, tr("Telas selecionadas")).help_on_hover(tr("Busca a próxima pendência nas telas selecionadas e abre a tela correspondente. Não altera as decisões da análise."));
                 });
                 if ui.soft_selectable_label(self.elements.rectangle, tr("Selecionar várias regiões na imagem"))
-                    .on_hover_text(tr("Arraste na imagem original para selecionar várias regiões. Ctrl ou Shift amplia a seleção; depois escolha Manter ou Retirar."))
+                    .help_on_hover(tr("Arraste na imagem original para localizar várias regiões. Ctrl ou Shift amplia a seleção para conferir a análise."))
                     .clicked() {
                     self.elements.rectangle = !self.elements.rectangle;
                 }
             });
-        });
-    }
-    fn optional_indicator_controls(&mut self, ui: &mut egui::Ui, page: usize) {
-        let optional: Vec<_> = self.pages[page]
-            .regions
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                crate::review::optional_indicator(r)
-                    && r.rect.clipped_local(self.pages[page].crop).is_some()
-            })
-            .map(|(i, r)| {
-                (
-                    i,
-                    r.text.clone(),
-                    self.elements.states[i] == ReviewChoice::Remove,
-                )
-            })
-            .collect();
-        if optional.is_empty() {
-            return;
-        }
-        ui.collapsing(tr(format!("MOS e alarmes (opcional) · {} itens", optional.len())), |ui| {
-            ui.label(tr("Marcado: retirar. Desmarcado: manter. Cada escolha afeta somente o item indicado."));
-            egui::ScrollArea::vertical().id_salt("optional-indicators").max_height(150.)
-                .show_rows(ui, 28., optional.len(), |ui, range| {
-                    for (index, text, selected) in &optional[range] {
-                        ui.push_id(index, |ui| { ui.horizontal(|ui| {
-                            let mut remove = *selected;
-                            ui.add_enabled_ui(!self.busy, |ui| {
-                                if ui.soft_checkbox(&mut remove, tr(format!("Retirar {} [#{}]", text, index + 1)))
-                                    .on_hover_text(tr("Esta escolha altera somente esta ocorrência. Desmarcar preserva o indicador na imagem e no ZIP; marcar confirma sua retirada."))
-                                    .changed() {
-                                    self.set_optional_indicator_removal(page, *index, remove);
-                                }
-                            });
-                            if ui.soft_small_button(tr("Localizar")).clicked() {
-                                self.select_element(page, *index, false);
-                            }
-                        }); });
-                    }
-                });
         });
     }
     pub(super) fn element_shortcuts(&mut self, ctx: &egui::Context) {
@@ -790,59 +602,9 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(alt, egui::Key::ArrowUp)) {
             self.next_element_issue(false);
         }
-        if ctx.input_mut(|i| i.consume_key(alt, egui::Key::K)) {
-            self.decide_elements(ReviewChoice::Keep, false);
-        }
-        if ctx.input_mut(|i| i.consume_key(alt, egui::Key::R)) {
-            self.decide_elements(ReviewChoice::Remove, false);
-        }
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum BatchCategory {
-    #[default]
-    Values,
-    Units,
-    Modes,
-    States,
-    Alarms,
-}
-impl BatchCategory {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Values => "Valores reconhecidos",
-            Self::Units => "Unidades de engenharia",
-            Self::Modes => "MOS e modos de operação",
-            Self::States => "Outros estados dinâmicos",
-            Self::Alarms => "Alarmes L / LL / H / HH",
-        }
-    }
-    fn matches(self, region: &Region) -> bool {
-        match self {
-            Self::Values => region.kind == Kind::Value,
-            Self::Units => region.kind == Kind::Unit,
-            Self::Modes => region.kind == Kind::Status && crate::review::optional_indicator(region),
-            Self::States => {
-                region.kind == Kind::Status
-                    && !crate::review::optional_indicator(region)
-                    && !crate::safety::is_safety(region)
-            }
-            Self::Alarms => region.kind == Kind::Alarm && crate::review::optional_indicator(region),
-        }
-    }
-}
-struct BatchProposal {
-    revision: u64,
-    items: Vec<(usize, usize)>,
-    decision: ReviewChoice,
-    category: BatchCategory,
-    batch: bool,
-    focus: Option<usize>,
-    pages: usize,
-    pending: usize,
-    kept: usize,
-}
 impl App {
     pub(super) fn element_candidates(&mut self, ctx: &egui::Context) {
         let Some((position, indices)) = self.elements.candidates.clone() else {
@@ -910,164 +672,6 @@ impl App {
             }
         }
     }
-    fn propose_element_batch(&mut self, category: BatchCategory, decision: ReviewChoice) {
-        if self.busy
-            || decision == ReviewChoice::Pending
-            || (category == BatchCategory::Units && decision == ReviewChoice::Remove)
-        {
-            return;
-        }
-        let mut items = Vec::new();
-        let mut pending = 0;
-        let mut kept = 0;
-        for (page, p) in self
-            .pages
-            .iter()
-            .enumerate()
-            .filter(|(i, p)| p.selected && (self.elements.batch || Some(*i) == self.focus))
-        {
-            let policy = crate::review::Policy::new(p);
-            for (index, r) in p
-                .regions
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| category.matches(r) && r.rect.clipped_local(p.crop).is_some())
-            {
-                if r.review_choice == Some(decision) {
-                    continue;
-                }
-                if decision == ReviewChoice::Remove && (r.manual && !r.remove) {
-                    kept += 1;
-                    continue;
-                }
-                let mut candidate = r.clone();
-                candidate.remove = true;
-                if decision == ReviewChoice::Remove
-                    && ((r.kind == Kind::Value && !candidate.authorized_for_removal())
-                        || policy.prospective_conflict(index).is_some())
-                {
-                    pending += 1;
-                    continue;
-                }
-                if decision == ReviewChoice::Remove
-                    && matches!(r.kind, Kind::Status | Kind::Alarm)
-                    && ((!r.remove && !crate::review::optional_indicator(r))
-                        || !crate::safety::confirmed(r))
-                {
-                    pending += 1;
-                    continue;
-                }
-                items.push((page, index));
-            }
-        }
-        let pages = items
-            .iter()
-            .map(|(page, _)| page)
-            .collect::<BTreeSet<_>>()
-            .len();
-        self.elements.proposal = Some(BatchProposal {
-            revision: self.content_rev,
-            items,
-            decision,
-            category,
-            batch: self.elements.batch,
-            focus: self.focus,
-            pages,
-            pending,
-            kept,
-        });
-    }
-    fn element_batch_controls(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing(tr("Aplicar a vários itens"), |ui| {
-            ui.label(tr("Escolha o grupo, a ação e o alcance. Nada será alterado antes da confirmação."));
-            let before = (self.elements.batch_kind, self.elements.batch_keep, self.elements.batch);
-            ui.label(tr("Grupo de elementos"));
-            egui::ComboBox::from_id_salt("batch-category")
-                .selected_text(tr(self.elements.batch_kind.label()))
-                .soft_show_ui(ui, |ui| {
-                    for category in [BatchCategory::Values, BatchCategory::Units, BatchCategory::Modes,
-                        BatchCategory::States, BatchCategory::Alarms] {
-                        ui.soft_selectable_value(&mut self.elements.batch_kind, category, tr(category.label()));
-                    }
-                });
-            if self.elements.batch_kind == BatchCategory::Units { self.elements.batch_keep = true; }
-            ui.label(tr("Ação"));
-            ui.horizontal_wrapped(|ui| {
-                ui.soft_selectable_value(&mut self.elements.batch_keep, true, tr("Manter"));
-                if self.elements.batch_kind != BatchCategory::Units {
-                    ui.soft_selectable_value(&mut self.elements.batch_keep, false, tr("Retirar"));
-                }
-            });
-            ui.label(tr("Aplicar em"));
-            egui::ComboBox::from_id_salt("batch-scope")
-                .selected_text(tr(if self.elements.batch { "Telas selecionadas" } else { "Somente esta tela" }))
-                .soft_show_ui(ui, |ui| {
-                    ui.soft_selectable_value(&mut self.elements.batch, false, tr("Somente esta tela"));
-                    ui.soft_selectable_value(&mut self.elements.batch, true, tr("Telas selecionadas"));
-                });
-            if before != (self.elements.batch_kind, self.elements.batch_keep, self.elements.batch)
-                || self.elements.proposal.as_ref().is_some_and(|p| p.focus != self.focus) {
-                self.elements.proposal = None;
-            }
-            let decision = if self.elements.batch_keep { ReviewChoice::Keep } else { ReviewChoice::Remove };
-            if ui.soft_add_enabled(!self.busy, egui::Button::new(tr("Conferir alterações")))
-                .on_hover_text(tr("Mostra quantos itens serão alterados. Itens duvidosos e decisões manuais de preservação não são removidos em lote."))
-                .clicked() {
-                self.propose_element_batch(self.elements.batch_kind, decision);
-            }
-            if let Some(proposal) = &self.elements.proposal {
-                ui.label(format!(
-                    "{} · {}",
-                    tr(proposal.category.label()),
-                    tr(if proposal.decision == ReviewChoice::Keep { "Manter" } else { "Retirar" }),
-                ));
-                ui.label(tr(format!("{} itens serão alterados em {} telas", proposal.items.len(), proposal.pages)));
-                ui.label(
-                    tr(format!(
-                        "Sem alteração: {} itens para revisar · {} decisões manuais preservadas",
-                        proposal.pending,
-                        proposal.kept
-                    ))
-                );
-                let apply = ui
-                    .soft_add_enabled(
-                        !proposal.items.is_empty() && !self.busy,
-                        egui::Button::new(tr("Confirmar alterações")),
-                    )
-                    .clicked();
-                if apply {
-                    self.apply_element_batch();
-                }
-                if ui.soft_small_button(tr("Cancelar")).clicked() {
-                    self.elements.proposal = None;
-                }
-            }
-        });
-    }
-    fn apply_element_batch(&mut self) {
-        let Some(proposal) = self.elements.proposal.take() else {
-            return;
-        };
-        if self.busy
-            || proposal.revision != self.content_rev
-            || proposal.focus != self.focus
-            || proposal.batch != self.elements.batch
-        {
-            self.set_notice(
-                tr("A revisão mudou. Confira novamente o alcance da ação."),
-                NoticeKind::Warning,
-            );
-            return;
-        }
-        if proposal.items.is_empty() {
-            return;
-        }
-        self.snapshot();
-        for (page, index) in proposal.items {
-            self.pages[page].regions[index].choose(proposal.decision);
-        }
-        self.invalidate();
-    }
     fn element_association_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -1113,7 +717,7 @@ impl App {
                                 ),
                             );
                         }
-                    });
+                    }).response.help_on_hover(tr("Relaciona a leitura ao tag ou à unidade na planilha. Sem associação deixa o vínculo em branco; não muda a limpeza dos pixels nem a preservação das unidades."));
             }
         });
         if before != (tag, unit) {

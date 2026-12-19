@@ -34,13 +34,18 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 
 ## Uso do aplicativo
 
-1. Em **Selecionar telas**, use Adicionar arquivos e marque o lote. A abertura mostra todos os formatos aceitos. TIFF multipágina precisa ser separado em arquivos individuais.
-2. Em **Delimitar**, confira o recorte, incluindo o título, e use Confirmar recortes. A preparação começa automaticamente, com a tela em foco primeiro.
-3. Em **Revisar e exportar**, acompanhe OCR/reaproveitamento e telas prontas, confira a comparação e resolva as pendências. **Exportar ZIP** valida o lote e pede o destino na mesma etapa.
+1. **Selecionar telas**: adicione as origens e marque o lote. TIFF multipágina deve ser separado em arquivos individuais.
+2. **Delimitar**: confira o recorte e o título; Confirmar recortes inicia a preparação automática.
+3. **Revisar**: compare origem e resultado. O OCR ativo tem indicador vermelho pulsante e barra de progresso do trabalho real. Pendências permite corrigir somente exceções de análise, regiões e associações.
+4. **Exportar**: confira o lote e use Exportar ZIP. Origem, recortes, preparação e QA são revalidados antes da escolha do destino.
 
-   Em **MOS e alarmes**, marque uma ocorrência para retirá-la ou desmarque para mantê-la no sinótico. **Ver na imagem** destaca a região. As decisões permitem desfazer/refazer e são salvas na sessão; as imagens exportadas respeitam a mesma seleção. As unidades L (litros) e h (horas) permanecem separadas dos alarmes L/LL/H/HH.
+Leituras confirmadas, MOS/M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados são retirados automaticamente. Unidades são sempre mantidas, inclusive `%`, `L` e `h`. Campos compostos exigem separação comprovada entre número e unidade. Tags, números estáticos e áreas Proteger permanecem protegidos. Sessões antigas migram escolhas conflitantes para essa política.
 
-O ZIP contém um PNG sem perdas e um JPG de qualidade 100 por tela, além de Tags.xlsx consolidado. O perfil fixo é 3072 × 1806 px, com proporções preservadas. PNG é a referência de pixels; JPG ainda usa compressão com perdas.
+Preenchimentos escuros comprovados em níveis, válvulas, atuadores e campos circulares passam a claros, mantendo contornos, textos e unidades. A identificação de ESD/PSD/HIPPS é preservada; PSD com preenchimento comprovado usa letras pretas sobre cinza claro.
+
+Passe o cursor sobre botões, ícones e campos para obter ajuda, inclusive quando desabilitados. F1 abre o guia completo.
+
+O ZIP obrigatório contém um PNG sem perdas e um JPG de qualidade 100 por tela, além de Tags.xlsx consolidado. A planilha conserva todas as ocorrências de tags OCR, leituras originais e unidades associadas, coordenadas normalizadas/em pixels e nomes das imagens. Associações ambíguas ficam vazias para correção. O perfil fixo é 3072 × 1806 px, com proporções preservadas. PNG é a referência de pixels; JPG usa compressão com perdas.
 
 O inventário de edição CSV/XLSX/JSON é secundário. A planilha de tags acompanha automaticamente o ZIP. Preserve identidades e geometria ao reimportar inventários; arquivos schema 1 precisam ser reexportados como schema 2 antes da edição.
 

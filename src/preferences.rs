@@ -74,6 +74,8 @@ impl Preferences {
         THEME.with(|theme| theme.set(self.theme));
         let colors = palette();
         let mut style = (*ctx.style()).clone();
+        style.interaction.show_tooltips_only_when_still = false;
+        style.interaction.tooltip_delay = 0.25;
         style.visuals = if self.theme == Theme::Dark {
             egui::Visuals::dark()
         } else {

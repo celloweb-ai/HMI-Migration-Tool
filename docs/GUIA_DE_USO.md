@@ -2,19 +2,19 @@
 
 ## Comece aqui
 
-O HMI Migration Tool prepara fundos de sinóticos para a montagem de objetos no PI Vision. O fluxo tem três etapas: Selecionar telas → Delimitar display → Revisar e exportar.
+O HMI Migration Tool prepara fundos de sinóticos para a montagem de objetos no PI Vision. O fluxo tem quatro etapas: Selecionar telas → Delimitar display → Revisar → Exportar.
 
-A configuração inicial conserva a aparência da origem. O perfil de saída é fixo em 3072 × 1806 px, com proporções preservadas. Cada tela recebe PNG sem perdas e JPG de qualidade 100; o mesmo ZIP inclui Tags.xlsx.
+A limpeza padrão é automática, preservando geometria, identificadores estáticos, contornos e unidades. O perfil de saída é fixo em 3072 × 1806 px, com proporções preservadas. Cada tela recebe PNG sem perdas e JPG de qualidade 100; o mesmo ZIP inclui Tags.xlsx.
 
 ### Seu primeiro pacote
 
 1. Use Adicionar arquivos e marque somente as telas que pretende migrar.
 2. Avance para Delimitar display, confira o recorte de cada tela e inclua o título do sinótico.
 3. Clique em Confirmar recortes. A preparação começa automaticamente; acompanhe o OCR e as comparações prontas.
-4. Confira a normalizada, decida o que manter ou retirar e resolva os bloqueios indicados.
-5. Clique em Exportar ZIP, escolha o destino e confira o relatório e o pacote.
+4. Em Revisar, confira a normalizada e corrija exceções de análise ou associações indicadas.
+5. Avance para Exportar, clique em Exportar ZIP, escolha o destino e confira o relatório e o pacote.
 
-Os arquivos de origem são preservados. Salve uma sessão antes de encerrar ou iniciar outro trabalho para retomar recortes e decisões.
+Os arquivos de origem são preservados. Salve uma sessão antes de encerrar ou iniciar outro trabalho para retomar recortes e correções de análise.
 
 ## Instalar e preparar
 
@@ -58,7 +58,7 @@ O recorte deve conter o sinótico e seu título, deixando de fora logotipos do d
 - Usar página inteira restaura o enquadramento quando a origem já está pronta ou você precisa recomeçar.
 - Copiar recorte para selecionadas aplica a mesma posição proporcional. Confira páginas com tamanhos ou disposições diferentes.
 - Precisão e inclinação oferece X, Y, largura e altura em px ou %. Corrija a inclinação manual somente quando necessário.
-- Retirar interface da estação controla a retirada de barras e bordas do supervisório, preservando o título. Confira seu efeito na comparação.
+- A limpeza da interface da estação retira barras e bordas comprovadas, preservando o título. Confira o enquadramento na comparação.
 
 O recorte é livre. O app encaixa o conteúdo proporcionalmente no perfil fixo; não é necessário forçar 16:9 ou escolher resolução.
 
@@ -72,35 +72,29 @@ A tela em foco recebe prioridade. Revise cada comparação pronta enquanto o res
 - Reutilizando OCR: há um reconhecimento compatível disponível.
 - Preparando comparação: a imagem normalizada e suas proteções estão sendo calculadas.
 
-Voltar e avançar com os mesmos recortes reaproveita análises válidas. Alterar uma decisão ou ajuste visual atualiza a prévia; mudar origem ou recorte pode exigir nova análise da tela afetada.
+Durante o OCR ativo, o indicador vermelho pulsa e a barra acompanha o trabalho concluído e a fase real. Voltar e avançar com os mesmos recortes reaproveita análises válidas. Corrigir uma região atualiza a prévia; mudar origem ou recorte pode exigir nova análise da tela afetada.
 
 Cancelar preserva o concluído. Use Retomar preparação ou Tentar novamente quando aparecerem. O cancelamento ocorre entre chamadas de processamento; uma chamada em execução pode precisar terminar.
 
 Se uma tela falhar, leia o erro antes de repetir. Reanalisar recupera uma análise ausente, desatualizada ou com falha; não é necessário iniciar OCR manualmente após Confirmar recortes.
 
-## 3. Revisar e decidir
+## 3. Revisar
 
-Confira cada selecionada. O OCR sugere regiões e associações, mas pode perder caracteres ou confundir leituras, unidades e rótulos. Compare com a origem antes de autorizar uma retirada.
+Confira cada selecionada na comparação. A limpeza retira automaticamente leituras confirmadas ou já solicitadas com prova numérica, modos MOS/M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados. Unidades são sempre mantidas, inclusive `%`, L e h. Texto ou caixa genérica sem prova não autoriza apagar números estáticos.
 
-### Pendências
+Campos compostos são separados por geometria numérica comprovada ou pela tinta da origem. Se não houver separação segura, a retirada fica bloqueada para corrigir a análise. Tags, identificadores estáticos e áreas Proteger conservam prioridade.
 
-- Revisar pendências mostra quantos itens precisam de conferência na tela atual. Somente pendências filtra a lista; Todos os elementos permite conferir decisões já tomadas.
-- Próxima pendência destaca outro item. Em Mais opções de revisão, escolha se a navegação percorre esta tela ou as telas selecionadas.
-- Clique na linha de um elemento para destacá-lo. Se houver caixas sobrepostas, escolha o elemento correto na lista.
-- Manter conserva a ocorrência selecionada. Retirar confirma sua retirada; a unidade associada fica preservada. A decisão atual aparece abaixo dos botões.
-- Corrigir região e associação reúne a separação entre número e unidade e a correção dos vínculos de tag e unidade.
-- Mais opções de revisão → Selecionar várias regiões na imagem seleciona caixas por retângulo. Ctrl ou Shift amplia a seleção; selecionar não altera a imagem.
-- Aplicar a vários itens fica recolhido. Escolha o grupo, Manter ou Retirar e o alcance. Conferir alterações mostra quantos itens serão alterados em quantas telas; Confirmar alterações aplica a proposta. Itens duvidosos e decisões manuais de preservação não são removidos em lote. Ctrl+Z desfaz a aplicação.
+### Pendências: exceções da análise
 
-Um candidato conservado por dúvida não é automaticamente uma remoção solicitada. A validação diferencia avisos de bloqueios. Não confirme conteúdo duvidoso apenas para esvaziar a lista.
+- Revisar pendências mostra exceções de reconhecimento ou geometria. Somente pendências filtra a lista; Todos os elementos permite conferir os demais.
+- Próxima pendência localiza outro item. Mais opções de revisão define o alcance da navegação: esta tela ou telas selecionadas.
+- Clique numa linha para destacar a área. Se houver sobreposição, escolha o elemento correto na lista.
+- Corrigir área destacada abre a análise da região. Corrigir região e associação permite separar número/unidade por tinta e ajustar vínculos de tag/unidade.
+- A seleção por retângulo e Ctrl/Shift ajudam a localizar várias regiões; selecionar não modifica pixels.
 
-### MOS e alarmes opcionais
+Não há escolhas rotineiras de Manter/Retirar nem retirada em lote por categoria. O tratamento de leituras, modos, alarmes e unidades segue a política automática. Uma exceção não se resolve autorizando uma máscara sem confirmação: corrija a análise ou proteja conteúdo estático.
 
-Abra MOS e alarmes (opcional). Cada ocorrência tem sua própria opção Retirar: marcar confirma a retirada; desmarcar mantém no sinótico. Localizar destaca aquela ocorrência. As escolhas são salvas na sessão e respeitadas pelo PNG/JPG.
-
-A lista inclui modos reconhecidos M, M*, MOS, MSUO e ASUO e limites de alarme L, LL, H e HH. L ou h usados como unidade de engenharia permanecem separados dessas decisões.
-
-Tags, unidades, título e selos são protegidos. A limpeza pode neutralizar a indicação acionada de PSD/ESD/HIPPS e estados de bombas, preservando sua identificação. Confira válvulas, tubulações, níveis, contornos e graduações na normalizada.
+Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros. Textos, contornos, graduações e unidades permanecem. PSD com preenchimento comprovado usa letras pretas sobre cinza claro; ESD/PSD/HIPPS conservam sua identificação.
 
 ## Comparar e editar regiões
 
@@ -114,24 +108,24 @@ As caixas coloridas de seleção aparecem na original. A normalizada mostra os p
 
 - Use Preservar área e desenhe sobre o símbolo ou texto na original. O tipo Proteger tem prioridade sobre a limpeza.
 - Para uma leitura ausente, use Marcar valor, enquadre apenas a leitura e abra sua edição. Informe o número correto ou use Reconhecer texto (OCR) na caixa vazia quando disponível.
-- Uma caixa genérica sem confirmação numérica não autoriza apagar conteúdo. Confira texto e limites antes de marcar a retirada.
-- Separar valor e unidade, ou Separar número e unidade na edição, permite conservar a unidade. Retirar valor e unidade é uma decisão explícita diferente.
+- Uma caixa genérica sem confirmação numérica não autoriza apagar conteúdo. Corrija texto, reconhecimento e limites da região.
+- Separar valor e unidade, ou Separar número e unidade na edição, corrige campos compostos. A unidade continua sempre preservada.
 - Tag e unidade desta leitura corrige a associação da ocorrência, também usada no inventário e na planilha.
-- Delete exclui a caixa da revisão; não é uma borracha. Use Manter ou Confirmar retirada para decidir a saída e Ctrl+Z para corrigir uma exclusão.
+- Delete exclui uma caixa incorreta da análise; não funciona como borracha. Ctrl+Z desfaz a exclusão.
 
-## Ajustes da imagem
+## Tratamento automático da imagem
 
-A aparência original é o ponto de partida. Em Ajustes da imagem → Ajustes Avançados, Tratar imagem degradada aplica redução conservadora de ruído. Deixe desligado em fontes limpas e confira traços finos e texto.
+A preparação não exige escolher modos, alarmes ou unidades. Preenchimentos escuros só passam a claros quando o formato e o contexto comprovam o componente; a proximidade de uma tag não autoriza apagar outro símbolo. Contornos, textos, tubulações, unidades e áreas Proteger continuam preservados.
 
-Personalizar cor do fundo permite combinar o canvas com o destino. Confira contraste de textos, linhas e selos ao mudar a cor. A alteração não substitui revisar as proteções.
+Sessões antigas revalidam a análise no pipeline 17. Preferências ou escolhas conflitantes com a política automática são migradas; uma opção antiga de retirada de unidades não permite apagá-las.
 
-Sessões antigas podem trazer ajustes legados ativos. O app os identifica; Restaurar ajustes volta ao padrão de imagem em um passo reversível. Esse comando não substitui conferir seleção e recortes.
+Passe o cursor sobre botões, ícones e campos para obter ajuda contextual. Controles desabilitados também explicam sua função e os pré-requisitos. F1 abre o guia com índice e busca.
 
-Ampliar ou tratar uma imagem não recupera detalhes ausentes na origem. Prefira uma origem nítida e evite comprimi-la novamente antes de importar.
+Prefira uma origem nítida: ampliar ou tratar a imagem não recupera detalhes ausentes no documento.
 
-## Exportar e conferir o pacote
+## 4. Exportar e conferir o pacote
 
-Na própria etapa Revisar e exportar, clique em Exportar ZIP. O app acompanha a fila e verifica origem, recorte, análise, decisões obrigatórias e QA. Se houver bloqueio, use Revisar pendência e confira a tela ou região indicada.
+Na quarta etapa, Exportar, confira o resumo do lote e clique em Exportar ZIP. O app acompanha a fila e verifica origem, recorte, análise, política automática e QA. Se houver bloqueio, use Revisar pendência e confira a tela ou região indicada.
 
 QA é a verificação automática de qualidade: confere dimensão final, proteções, contornos e resíduos detectados. Ela ajuda a localizar problemas e complementa a sua conferência visual.
 
@@ -147,23 +141,23 @@ O PNG preserva os pixels da prévia normalizada. JPG continua com perdas mesmo e
 
 Confira quantidade e caminho no relatório. Em Exportação parcial, examine as falhas: o ZIP não representa todas as selecionadas. Corrija e exporte novamente para outro nome. Abrir pasta de destino mostra onde foi salvo.
 
-Depois de mudar a revisão, o resultado anterior fica identificado como histórico. Exporte novamente para obter um pacote com as decisões atuais.
+Depois de mudar a revisão, o resultado anterior fica identificado como histórico. Exporte novamente para obter um pacote com a análise atual.
 
 ## Tags e inventário
 
-Tags.xlsx acompanha o ZIP automaticamente. A aba Tags traz tela, tag, valor original, unidade, posição e tamanho normalizados e em pixels, e nomes de PNG/JPG. Coordenadas normalizadas usam 0 a 1 e se referem ao canvas final.
+Tags.xlsx acompanha obrigatoriamente o ZIP. A aba Tags traz todas as ocorrências de tags reconhecidas, tela, valor original e unidade associados, posição e tamanho normalizados e em pixels, e nomes de PNG/JPG. As leituras originais são conservadas na planilha mesmo quando retiradas da imagem. Coordenadas normalizadas usam 0 a 1 e se referem ao canvas final.
 
 Uma tag pode ter várias ocorrências. Valor ou unidade podem ficar vazios sem uma associação única comprovada. Confira Tag e unidade desta leitura para corrigir o vínculo.
 
 Para editar regiões em planilha ou integrar outro fluxo, use Análise e tags → Inventário → Exportar inventário… em CSV UTF-8, XLSX ou JSON. Esse inventário de edição é diferente de Tags.xlsx.
 
-Reimporte por Importar inventário… na mesma revisão. É possível editar texto, tipo, decisão e coordenadas finais, normalizadas ou em pixels; se alterar as duas representações, elas precisam concordar. Preserve identidades, revisão, assinatura da origem, campos source_* e o campo geometry. Não reaproveite linhas de regiões excluídas. Inventários antigos incompatíveis devem ser reexportados. Uma importação rejeitada não aplica parte das alterações.
+Reimporte por Importar inventário… na mesma revisão. Use o inventário para corrigir análises e coordenadas finais, normalizadas ou em pixels; se alterar as duas representações, elas precisam concordar. Unidades e identificadores estáticos não podem ser reclassificados para retirada. Campos de decisão obedecem à política automática. Preserve identidades, revisão, assinatura da origem, campos source_* e o campo geometry. Não reaproveite linhas de regiões excluídas. Inventários antigos incompatíveis devem ser reexportados. Uma importação rejeitada não aplica parte das alterações.
 
 Os campos unit, value e policy_action são derivados e servem somente para consulta: editá-los não muda a revisão. Corrija associações em Tag e unidade desta leitura. No CSV, preserve text_encoding; essa marca permite recuperar com segurança o texto escapado contra fórmulas. O XLSX conserva esses campos como texto.
 
 ## Sessões, privacidade e preferências
 
-Arquivo → Salvar sessão, ou Ctrl+S, grava .pivision com seleção, recortes, regiões, decisões e ajustes. O ponto ao lado de Salvar sessão indica alterações não salvas. Arquivo → Abrir sessão retoma o trabalho; Ctrl+O abre origens.
+Arquivo → Salvar sessão, ou Ctrl+S, grava .pivision com seleção, recortes, regiões, associações e correções. O ponto ao lado de Salvar sessão indica alterações não salvas. Arquivo → Abrir sessão retoma o trabalho; Ctrl+O abre origens.
 
 A sessão referencia as origens, sem incorporá-las. Mantenha os arquivos disponíveis nos caminhos usados. A retomada revalida o necessário; uma origem modificada pode exigir nova preparação e conferência.
 
@@ -185,11 +179,11 @@ Marque somente as telas necessárias e acompanhe a tela em foco. Leia o progress
 
 ### Sobrou valor, cor, triângulo ou houve corte
 
-Compare em 100% com a origem. Confira caixa, tipo, decisão e associações. Corrija ou reexecute o OCR local da leitura. Para conteúdo estático, use Preservar área abrangendo o que precisa ficar intacto. Desfaça uma decisão incorreta e confira a nova prévia.
+Compare em 100% com a origem. Confira caixa, tipo, confirmação e associações. Corrija ou reexecute o OCR local da leitura. Para conteúdo estático, use Preservar área abrangendo o que precisa ficar intacto. Desfaça uma correção incorreta e confira a nova prévia.
 
 ### Exportação bloqueada, Excel vazio ou resultado antigo
 
-Leia o bloqueio e use Revisar pendência; confirme apenas remoções verificadas. Para tags ausentes, confira se a análise terminou e os identificadores aparecem em Tags originais. Ajuste classificação ou associações. Confira o lote exportado e abra Tags.xlsx no ZIP novo, não em um resultado anterior.
+Leia o bloqueio e use Revisar pendência para corrigir a análise sem autorizar máscaras genéricas. Para tags ausentes, confira se a análise terminou e os identificadores aparecem em Tags originais. Ajuste classificação ou associações. Confira o lote exportado e abra Tags.xlsx no ZIP novo, não em um resultado anterior.
 
 ### O app não inicia no Windows
 
@@ -210,6 +204,5 @@ Os atalhos seguem o foco e a disponibilidade da operação. Enquanto digita, con
 - Space+arrastar ou botão do meio: mover a imagem.
 - Alt+← / Alt+→ ou PgUp / PgDn: percorrer selecionadas em Delimitar/Revisar.
 - Alt+↑ / Alt+↓ na revisão de elementos: percorrer pendências.
-- Alt+K / Alt+R na revisão de elementos: manter ou confirmar retirada permitida.
 - Ctrl ou Shift ao selecionar regiões: ampliar a seleção.
 - Delete: excluir região da revisão; Ctrl+Z desfaz.

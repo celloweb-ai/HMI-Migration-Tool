@@ -2,19 +2,19 @@
 
 ## Start here
 
-HMI Migration Tool prepares synoptic backgrounds for rebuilding objects in PI Vision. The workflow has three steps: Select screens → Crop display → Review and export.
+HMI Migration Tool prepares synoptic backgrounds for rebuilding objects in PI Vision. The workflow has four steps: Select screens → Crop display → Review → Export.
 
-The initial configuration keeps the source appearance. The fixed output profile is 3072 × 1806 px, preserving proportions. Each screen receives lossless PNG and quality-100 JPG; the same ZIP includes Tags.xlsx.
+Default cleanup is automatic and preserves geometry, static identifiers, outlines and units. The fixed output profile is 3072 × 1806 px, preserving proportions. Each screen receives lossless PNG and quality-100 JPG; the same ZIP includes Tags.xlsx.
 
 ### Your first package
 
 1. Choose Add files and select only the screens you intend to migrate.
 2. Open Crop display, check each crop and include the synoptic title.
 3. Click Confirm crops. Preparation starts automatically; follow OCR progress and the comparisons that become ready.
-4. Inspect the normalized image, decide what to keep or remove, and resolve the reported blockers.
-5. Click Export ZIP, choose a destination, and check the report and package.
+4. In Review, inspect the normalized image and correct reported analysis or association exceptions.
+5. Continue to Export, click Export ZIP, choose a destination, and check the report and package.
 
-Source files are preserved. Save a session before closing or starting another job to resume your crops and decisions.
+Source files are preserved. Save a session before closing or starting another job to resume your crops and analysis corrections.
 
 ## Install and prepare
 
@@ -58,7 +58,7 @@ Include the synoptic and its title while excluding document logos, stamps and ma
 - Use full page restores the source framing when it is already suitable or you need to start again.
 - Copy crop to selected applies the same proportional position. Check pages with different sizes or layouts.
 - Precision and skew provides X, Y, width and height in px or %. Apply manual skew correction only when needed.
-- Remove station interface controls removal of supervisory bars and borders while preserving the title. Check its effect in the comparison.
+- Automatic station cleanup removes confirmed supervisory bars and borders while preserving the title. Check the framing in the comparison.
 
 The crop is freeform. The app fits content proportionally into the fixed profile; you do not need to force 16:9 or choose a resolution.
 
@@ -72,35 +72,29 @@ The focused screen has priority. Review each ready comparison while the rest con
 - Reusing OCR: a compatible recognition result is available.
 - Preparing comparison: the normalized image and its protections are being calculated.
 
-Going back and forward with unchanged crops reuses valid analysis. Changing a decision or visual adjustment refreshes the preview; a changed source or crop may require analysis of the affected screen.
+During active OCR, the red indicator pulses and the progress bar follows completed work and the actual phase. Going back and forward with unchanged crops reuses valid analysis. Correcting a region refreshes the preview; a changed source or crop may require analysis of the affected screen.
 
 Cancel preserves completed results. Use Resume preparation or Try again when offered. Cancellation occurs between processing calls; an active call may need to finish.
 
 If a screen fails, read its error before retrying. Reanalyze recovers missing, stale or failed analysis; you do not need to start OCR manually after Confirm crops.
 
-## 3. Review and decide
+## 3. Review
 
-Check every selected screen. OCR suggests regions and associations but can miss characters or confuse readings, units and labels. Compare with the source before authorizing removal.
+Inspect every selected comparison. Cleanup automatically removes confirmed readings or previously requested readings with numeric proof, modes MOS/M/M*/MSUO/ASUO and confirmed exact alarms L/LL/H/HH. Units are always retained, including `%`, L and h. Unproved text or a generic box does not authorize erasing static numbers.
 
-### Review items
+Compound fields require proven numeric geometry or source-ink separation. When safe separation is unavailable, removal is blocked for analysis correction. Tags, static identifiers and Protect regions retain priority.
 
-- Review pending items shows how many items need checking on the current screen. Pending only filters the list; All elements also shows completed decisions.
-- Next pending item highlights another candidate. More review options sets navigation to this screen or the selected screens.
-- Click an item to highlight it. If boxes overlap, choose the correct element from the displayed list.
-- Keep preserves the selected occurrence. Remove confirms its removal while preserving the associated unit. The current decision appears below the buttons.
-- Correct region and association contains number/unit splitting and tag/unit association corrections.
-- More review options → Select multiple regions in image selects boxes by rectangle. Ctrl or Shift extends selection; selection alone does not alter the image.
-- Apply to multiple items is collapsed. Choose the group, Keep or Remove and the scope. Preview changes shows how many items and screens will change; Confirm changes applies the proposal. Uncertain items and manual preservation decisions are not removed in bulk. Ctrl+Z undoes the operation.
+### Pending items: analysis exceptions
 
-A candidate retained because of uncertainty is not automatically a requested removal. Validation distinguishes warnings from blockers. Do not confirm doubtful content merely to empty the list.
+- Review pending items lists recognition or geometry exceptions. Pending only filters the list; All elements shows the others.
+- Next pending item locates another exception. More review options sets navigation to this screen or selected screens.
+- Click a row to highlight the region. For overlapping boxes, choose the correct element from the list.
+- Correct highlighted area opens region analysis. Correct region and association provides ink-based number/unit splitting and tag/unit association corrections.
+- Rectangle selection and Ctrl/Shift help locate multiple regions; selection does not edit pixels.
 
-### Optional MOS and alarms
+There are no routine Keep/Remove choices or category removal batches. Readings, modes, alarms and units follow the automatic policy. Correct analysis or protect static content instead of authorizing an unconfirmed generic mask.
 
-Open MOS and alarms (optional). Each occurrence has its own Remove choice: checking confirms removal; unchecking keeps it in the synoptic. Locate highlights that occurrence. Choices are saved in the session and respected in PNG/JPG.
-
-The list includes recognized modes M, M*, MOS, MSUO and ASUO, plus alarm limits L, LL, H and HH. L or h used as engineering units remain separate from these decisions.
-
-Tags, units, the title and identification seals are protected. Cleanup can neutralize an activated PSD/ESD/HIPPS indication and pump states while preserving identification. Also inspect valves, pipes, levels, outlines and graduations in the normalized image.
+Proven dark fills in levels, valves, actuators and circular fields become light. Text, outlines, graduations and units remain. A PSD with a proven fill uses black lettering on light gray; ESD/PSD/HIPPS identification is retained.
 
 ## Compare and edit regions
 
@@ -114,24 +108,24 @@ Colored selection boxes appear on the original. The normalized image shows the o
 
 - Use Preserve region and draw over the source symbol or text. Protect has priority over cleanup.
 - For a missing reading, use Mark value, frame only the reading and open its editor. Enter the correct number or use Recognize text (OCR) on an empty box when available.
-- A generic box without numeric confirmation does not authorize erasure. Check its text and boundaries before requesting removal.
-- Split value and unit, or Split number and unit in the editor, lets you retain the unit. Remove value and unit is a different explicit decision.
+- A generic box without numeric confirmation does not authorize erasure. Correct its text, recognition and boundaries.
+- Split value and unit, or Split number and unit in the editor, corrects compound fields. The unit is always retained.
 - Tag and unit for this reading corrects that occurrence's association, also used in inventory and the workbook.
-- Delete removes a review box; it is not an eraser. Use Keep or Confirm removal to decide the output, and Ctrl+Z to undo a deletion.
+- Delete removes an incorrect analysis box; it is not an eraser. Ctrl+Z undoes deletion.
 
-## Image adjustments
+## Automatic image treatment
 
-Original appearance is the starting point. Under Image adjustments → Advanced settings, Treat degraded image applies conservative noise reduction. Leave it off for clean sources and inspect fine lines and text.
+Preparation does not require choosing modes, alarms or units. Dark fills become light only when shape and context prove the component; proximity to a tag does not authorize erasing another symbol. Outlines, text, pipes, units and Protect regions remain preserved.
 
-Customize background color matches the canvas to the destination. Check text, line and seal contrast after changing color. This does not replace reviewing protected regions.
+Older sessions revalidate analysis under pipeline 17. Preferences or choices conflicting with automatic policy are migrated; legacy unit-removal settings cannot erase units.
 
-Older sessions may contain active legacy adjustments. The app identifies them; Restore adjustments returns to the image defaults in one reversible step. It does not replace checking selection and crops.
+Hover over buttons, icons and fields for contextual help. Disabled controls also explain their function and prerequisites. F1 opens the guide with its index and search.
 
-Enlarging or treating an image cannot recover missing source details. Prefer a sharp source and avoid recompressing it before import.
+Prefer a sharp source: enlargement or treatment cannot recover details absent from the document.
 
-## Export and check the package
+## 4. Export and check the package
 
-Click Export ZIP in Review and export. The app follows queued work and checks source, crop, analysis, mandatory decisions and QA. If blocked, use Review issue and inspect the indicated screen or region.
+In the fourth step, Export, check the batch summary and click Export ZIP. The app follows queued work and checks source, crop, analysis, automatic policy and QA. If blocked, use Review issue and inspect the indicated screen or region.
 
 QA is the automatic quality check: it checks final dimensions, protections, outlines and detected residue. It helps locate problems and complements your visual inspection.
 
@@ -147,25 +141,25 @@ PNG preserves the normalized preview's pixels. JPG remains lossy even at quality
 
 Check the count and destination in the report. For Partial export, inspect failures: the ZIP does not represent every selected screen. Correct the issues and export under another name. Open destination folder shows where it was saved.
 
-After a review change, an earlier result is marked as historical. Export again to obtain a package reflecting current decisions.
+After a review change, an earlier result is marked as historical. Export again to obtain a package reflecting the current analysis.
 
 ## Tags and inventory
 
-Tags.xlsx is included automatically. Its Tags sheet provides screen, tag, original reading, unit, normalized and pixel position/size, and PNG/JPG filenames. Normalized coordinates use 0 to 1 and refer to the final canvas.
+Tags.xlsx is mandatory in the ZIP. Its Tags sheet provides every recognized tag occurrence, screen, associated original reading and unit, normalized and pixel position/size, and PNG/JPG filenames. Original readings remain in the workbook after removal from the image. Normalized coordinates use 0 to 1 and refer to the final canvas.
 
 A tag can have several occurrences. Reading or unit fields may be empty without a unique confirmed association. Check Tag and unit for this reading to correct the link.
 
 For spreadsheet editing of regions or integration, use Analysis and tags → Inventory → Export inventory… as UTF-8 CSV, XLSX or JSON. This editable inventory differs from Tags.xlsx.
 
-Use Import inventory… within the same review. You can edit text, type, decision and final coordinates, either normalized or in pixels; when changing both representations, they must agree. Preserve identities, revision, source signature, source_* fields and the geometry field. Do not reuse rows from deleted regions. Re-export incompatible older inventories. A rejected import does not partially apply changes.
+Use Import inventory… within the same review. Use the inventory to correct analysis and final coordinates, either normalized or in pixels; when changing both representations, they must agree. Units and static identifiers cannot be reclassified for removal. Decision fields obey automatic policy. Preserve identities, revision, source signature, source_* fields and the geometry field. Do not reuse rows from deleted regions. Re-export incompatible older inventories. A rejected import does not partially apply changes.
 
 The unit, value and policy_action fields are derived and for reference only: editing them does not change the review. Correct associations in Tag and unit for this reading. In CSV, preserve text_encoding; this marker safely restores text escaped against formulas. XLSX preserves these fields as text.
 
 ## Sessions, privacy and preferences
 
-File → Save session, or Ctrl+S, writes .pivision with selection, crops, regions, decisions and adjustments. A dot beside Save session indicates unsaved changes. File → Open session resumes the work; Ctrl+O opens sources.
+File → Save session, or Ctrl+S, writes .pivision with selection, crops, regions, associations and corrections. A dot beside Save session indicates unsaved changes. File → Open session resumes the work; Ctrl+O opens sources.
 
-A session references sources without embedding them. Keep files available at their saved paths. Resuming revalidates required work; a changed source may require preparation and decision review.
+A session references sources without embedding them. Keep files available at their saved paths. Resuming revalidates required work; a changed source may require preparation and analysis review.
 
 File → New session starts another job after a discard confirmation when required. Undo and Redo correct changes. Saving a session does not create the ZIP; exporting does not replace saving the session.
 
@@ -185,11 +179,11 @@ Select only necessary screens and follow the focused screen. Read progress befor
 
 ### A reading, color or triangle remains, or a symbol was cut
 
-Compare with the source at 100%. Check box, type, decision and associations. Correct or rerun local OCR for the reading. For static content, use Preserve region over everything that must remain intact. Undo an incorrect decision and check the new preview.
+Compare with the source at 100%. Check box, type, confirmation and associations. Correct or rerun local OCR for the reading. For static content, use Preserve region over everything that must remain intact. Undo an incorrect correction and check the new preview.
 
 ### Blocked export, empty workbook or old result
 
-Read the blocker and use Review issue; confirm only verified removals. For missing tags, check that analysis finished and identifiers appear in Original tags. Correct classification or associations. Check the exported batch and open Tags.xlsx from the new ZIP rather than an earlier result.
+Read the blocker and use Review issue to correct analysis without authorizing generic masks. For missing tags, check that analysis finished and identifiers appear in Original tags. Correct classification or associations. Check the exported batch and open Tags.xlsx from the new ZIP rather than an earlier result.
 
 ### The app does not start on Windows
 
@@ -210,6 +204,5 @@ Shortcuts follow focus and operation availability. While typing, check focus bef
 - Space+drag or middle button: pan.
 - Alt+← / Alt+→ or PgUp / PgDn: navigate selected screens in Crop/Review.
 - Alt+↑ / Alt+↓ in element review: navigate review items.
-- Alt+K / Alt+R in element review: keep or confirm permitted removal.
 - Ctrl or Shift when selecting regions: extend selection.
 - Delete: remove a review region; Ctrl+Z undoes it.

@@ -1,4 +1,4 @@
-use crate::ui_kit::{FrameExt, NeumorphicUi};
+use crate::ui_kit::{FrameExt, HoverHelp, NeumorphicUi};
 use crate::{localization::tr, preferences::palette};
 use eframe::egui::{self, Color32, Pos2, Rect, Response, RichText, TextureHandle, Vec2};
 
@@ -209,26 +209,26 @@ fn show_layers(
                         if expandable {
                             expand = ui
                                 .soft_small_button("⛶")
-                                .on_hover_text(tr("Ampliar imagem"))
+                                .help_on_hover(tr("Ampliar imagem"))
                                 .clicked();
                         }
                         if ui
                             .soft_small_button(tr("Ajustar"))
-                            .on_hover_text(tr("Ajustar à janela (Ctrl+0)"))
+                            .help_on_hover(tr("Ajustar à janela (Ctrl+0)"))
                             .clicked()
                         {
                             state.fit();
                         }
                         if ui
                             .soft_small_button("100%")
-                            .on_hover_text(tr("Tamanho real (100%)"))
+                            .help_on_hover(tr("Tamanho real (100%)"))
                             .clicked()
                         {
                             state.set_100();
                         }
                         if ui
                             .soft_small_button("+")
-                            .on_hover_text(tr("Aumentar zoom"))
+                            .help_on_hover(tr("Aumentar zoom"))
                             .clicked()
                         {
                             state.zoom_by(1.25);
@@ -240,7 +240,7 @@ fn show_layers(
                         );
                         if ui
                             .soft_small_button("−")
-                            .on_hover_text(tr("Diminuir zoom"))
+                            .help_on_hover(tr("Diminuir zoom"))
                             .clicked()
                         {
                             state.zoom_by(1.0 / 1.25);

@@ -226,7 +226,8 @@ fn show_guide(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) -> Re
                     egui::TextEdit::singleline(&mut state.query)
                         .id_salt("guide-search")
                         .hint_text(wording("OCR, recorte, MOS, Excel…", "OCR, crop, MOS, Excel…"))
-                        .char_limit(96).desired_width(search_width)).labelled_by(label.id);
+                        .char_limit(96).desired_width(search_width)).labelled_by(label.id)
+                    .help_on_hover(wording("Busca palavras nos capítulos do guia. Não altera a sessão nem pesquisa no documento de origem.", "Searches the guide chapters. Does not change the session or search the source document."));
                 query_changed = input.changed();
                 if focus_search { input.request_focus(); }
                 if !state.query.is_empty() && ui.soft_small_button(wording("Limpar", "Clear")).clicked() {
@@ -272,7 +273,7 @@ fn show_guide(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) -> Re
                                     query_changed = true;
                                 }
                             }
-                        });
+                        }).response.help_on_hover(wording("Escolhe um capítulo entre os resultados da busca no guia.", "Selects a chapter among the guide search results."));
                 }
                 guide_body(ui, guide, &hits, state, height, query_changed);
             }

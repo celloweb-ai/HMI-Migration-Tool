@@ -19,14 +19,15 @@ impl App {
                         .color(palette().muted),
                 );
                 ui.soft_selectable_value(&mut self.review_comparison, false, tr("Dois painéis"))
-                    .on_hover_text(tr("Mostra ORIGINAL e NORMALIZADA lado a lado"));
+                    .help_on_hover(tr("Mostra ORIGINAL e NORMALIZADA lado a lado"));
                 ui.soft_selectable_value(&mut self.review_comparison, true, tr("Comparação"))
-                    .on_hover_text(tr(
+                    .help_on_hover(tr(
                         "Sobrepõe ORIGINAL e NORMALIZADA com divisória arrastável",
                     ));
                 if !self.review_comparison {
                     ui.separator();
                     sync_activated = ui.soft_checkbox(&mut self.sync_views, tr("Sincronizar zoom"))
+                        .help_on_hover(tr("Alinha a mesma região do processo nos dois painéis. Use os controles de qualquer imagem para ampliar ou mover as duas; os percentuais podem diferir conforme as dimensões."))
                         .changed() && self.sync_views;
                     ui_kit::help_tip(
                         ui,
@@ -497,8 +498,6 @@ impl App {
         if let Some(j) = hovered_region {
             if !image.panning && self.drag.is_none() && self.crop_drag.is_none() {
                 let region = self.pages[i].regions[j].clone();
-                let remove_status = self.settings.remove_dynamic_status;
-                let remove_units = self.settings.remove_units;
                 response.clone().on_hover_ui(|ui| {
                     ui.label(RichText::new(tr(region.kind.name())).strong());
                     if !region.text.is_empty() {
@@ -522,18 +521,14 @@ impl App {
                             },
                         ));
                     } else if region.kind == Kind::Status {
-                        let status = if region.remove && remove_status {
-                            "Status dinâmico (removido)"
+                        let status = if region.remove {
+                            "Retirada automática do indicador operacional"
                         } else {
                             "Status preservado"
                         };
                         ui.label(RichText::new(tr(status)).small().color(palette().muted));
                     } else if region.kind == Kind::Unit {
-                        let status = if remove_units {
-                            "Unidade (removida)"
-                        } else {
-                            "Unidade (preservada)"
-                        };
+                        let status = "Unidade sempre preservada";
                         ui.label(RichText::new(tr(status)).small().color(palette().muted));
                     }
                 });

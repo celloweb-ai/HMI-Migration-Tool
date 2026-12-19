@@ -1,5 +1,5 @@
 use crate::localization::tr;
-use crate::ui_kit::{ComboExt, FrameExt, NeumorphicUi};
+use crate::ui_kit::{ComboExt, FrameExt, HoverHelp, NeumorphicUi};
 #[path = "app_canvas.rs"]
 mod app_canvas;
 #[path = "app_elements.rs"]
@@ -65,7 +65,7 @@ pub(super) enum CropHandle {
     Se,
 }
 
-const STEPS: [&str; 3] = ["Selecionar telas", "Delimitar", "Revisar e exportar"];
+const STEPS: [&str; 4] = ["Selecionar telas", "Delimitar", "Revisar", "Exportar"];
 
 pub struct App {
     show_help: bool,
@@ -107,6 +107,7 @@ pub struct App {
     pending_import: Option<bool>,
     cancel: Arc<AtomicBool>,
     busy: bool,
+    foreground_ocr: bool,
     progress: (usize, usize, String),
     thumbs: HashMap<usize, Option<TextureHandle>>,
     lru: VecDeque<usize>,
@@ -260,6 +261,7 @@ impl App {
             pending_import: None,
             cancel,
             busy: false,
+            foreground_ocr: false,
             progress: (0, 0, String::new()),
             thumbs: HashMap::new(),
             lru: VecDeque::new(),
@@ -364,7 +366,7 @@ impl App {
                 });
             combo
                 .response
-                .on_hover_text(tr("Alterar idioma da interface (pt-BR / en-US)"));
+                .help_on_hover(tr("Alterar idioma da interface (pt-BR / en-US)"));
         } else {
             ui.horizontal(|ui| {
                 ui.label(tr("Idioma"));
@@ -385,11 +387,15 @@ impl App {
                             Language::English,
                             "English (US) · en-US",
                         );
-                    });
+                    })
+                    .response
+                    .help_on_hover(tr("Alterar idioma da interface (pt-BR / en-US)"));
                 ui.separator();
                 ui.label(tr("Tema"));
-                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"));
-                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"));
+                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"))
+                    .help_on_hover(tr("Alternar para o tema claro"));
+                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"))
+                    .help_on_hover(tr("Alternar para o tema escuro"));
             });
         }
         self.privacy_controls(ui);
@@ -864,6 +870,7 @@ impl App {
             return;
         }
         self.cancel.store(false, Ordering::Relaxed);
+        self.foreground_ocr = matches!(&task, Task::RecognizeManualPatch { .. });
         self.busy = true;
         self.progress = (0, 1, tr("Preparando…"));
         self.send_task(task);
@@ -1540,7 +1547,8 @@ impl App {
                     let step_tips = [
                         "Etapa 1: abrir PDF, DOCX ou imagens e marcar páginas",
                         "Etapa 2: recortar somente a área do display e listar números",
-                        "Etapa 3: revisar as regiões e salvar o ZIP com PNG, JPG e tags em Excel",
+                        "Etapa 3: conferir a imagem e resolver somente as pendências de análise",
+                        "Etapa 4: conferir o pacote e salvar PNG, JPG e tags em Excel no ZIP",
                     ];
                     for (i, label) in STEPS.iter().enumerate() {
                         let active = self.step == i;
@@ -1599,7 +1607,18 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(22, 10)),
             )
             .show(ctx, |ui| {
-                if self.busy {
+                let ocr_active = self.ocr_activity();
+                if let Some((label, completed, total)) = &ocr_active {
+                    ui.horizontal(|ui| {
+                        ui_kit::ocr_activity(ui, label, *completed, *total);
+                        if ui.soft_button(tr("Cancelar análise"))
+                            .help_on_hover(tr("Interrompe o reconhecimento em andamento. Os resultados já concluídos são preservados para retomar depois."))
+                            .clicked() {
+                            self.cancel_analysis();
+                        }
+                    });
+                }
+                if self.busy && ocr_active.is_none() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(tr(&self.progress.2));
@@ -1653,6 +1672,18 @@ impl App {
                         .truncate(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let next_tip = if self.busy {
+                            "Aguarde o término do processamento ou cancele a tarefa em andamento."
+                        } else if self.count() == 0 {
+                            "Selecione pelo menos uma tela para continuar."
+                        } else {
+                            match self.step {
+                                0 => "Abre o enquadramento das telas selecionadas. A seleção pode ser alterada ao voltar.",
+                                1 => "Confirma os recortes e inicia automaticamente o OCR necessário. A tela em foco é preparada primeiro.",
+                                2 => "Verifica a revisão e abre o resumo da exportação. Se houver um bloqueio, localiza a tela e a região que precisam de correção.",
+                                _ => "Escolha onde salvar o ZIP com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx. A revisão precisa continuar válida.",
+                            }
+                        };
                         if ui
                             .soft_add_enabled(
                                 !self.busy && self.count() > 0,
@@ -1660,13 +1691,14 @@ impl App {
                                     RichText::new(tr(match self.step {
                                         0 => "Delimitar telas",
                                         1 => "Confirmar recortes",
-                                        2 => "Exportar ZIP",
+                                        2 => "Validar e continuar",
                                         _ => "Exportar ZIP",
                                     }))
                                     .color(ui_kit::contrast_text(palette().accent)),
                                 )
                                 .fill(palette().accent),
                             )
+                            .help_on_hover(tr(next_tip))
                             .clicked()
                         {
                             self.advance_workflow();
@@ -1674,6 +1706,7 @@ impl App {
                         if self.step > 0
                             && ui
                                 .soft_add_enabled(!self.busy, egui::Button::new(tr("←  Voltar")))
+                                .help_on_hover(tr("Retorna à etapa anterior preservando a seleção, os recortes e as análises válidas. Aguarde o processamento em andamento para navegar."))
                                 .clicked()
                         {
                             let target = if self.count() == 0 { 0 } else { self.step - 1 };
@@ -1851,7 +1884,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.range).margin(egui::Margin::symmetric(10, 6))
                     .hint_text("1, 3-5")
                     .desired_width(210.),
-            );
+            ).help_on_hover(tr("Selecione pelas posições exibidas: 1, 3-5 inclui a primeira tela e as telas 3 a 5. A lista mostra o resultado da seleção."));
             if r.changed() {
                 match parse_range(&self.range, self.pages.len()) {
                     Ok(ids) => {
@@ -1941,7 +1974,7 @@ impl App {
                 egui::TextEdit::singleline(&mut self.search_query).margin(egui::Margin::symmetric(10, 6))
                     .hint_text(tr("Buscar texto no PDF ou DOCX…"))
                     .desired_width(240.),
-            );
+            ).help_on_hover(tr("Digite um texto para localizar páginas do PDF ou figuras do DOCX. Pressione Enter ou Buscar; o filtro por nome é separado."));
             let enter_pressed =
                 search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui
@@ -1967,7 +2000,7 @@ impl App {
             }
             if ui
                 .soft_add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("← Anterior")))
-                .on_hover_text(tr("Ir para a página correspondente anterior"))
+                .help_on_hover(tr("Ir para a página correspondente anterior"))
                 .clicked()
             {
                 let len = self.search_matches.len();
@@ -1980,7 +2013,7 @@ impl App {
             }
             if ui
                 .soft_add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("Próximo →")))
-                .on_hover_text(tr("Ir para a próxima página correspondente"))
+                .help_on_hover(tr("Ir para a próxima página correspondente"))
                 .clicked()
             {
                 let next = self.search_pos + 1;
@@ -2010,7 +2043,7 @@ impl App {
             if (!self.search_query.is_empty() || !self.search_last_query.is_empty())
                 && ui
                     .soft_small_button("×")
-                    .on_hover_text(tr("Limpar busca"))
+                    .help_on_hover(tr("Limpar busca"))
                     .clicked()
             {
                 self.search_query.clear();
@@ -2040,13 +2073,13 @@ impl App {
                     .hint_text(tr("Filtrar pelo nome do arquivo ou página…"))
                     .desired_width(filter_w),
             )
-            .on_hover_text(tr(
+            .help_on_hover(tr(
                 "Filtra miniaturas pelo nome do arquivo ou número de página",
             ));
             if !self.filter.is_empty() {
                 if ui
                     .soft_small_button("×")
-                    .on_hover_text(tr("Limpar filtro"))
+                    .help_on_hover(tr("Limpar filtro"))
                     .clicked()
                 {
                     self.filter.clear();
@@ -2231,7 +2264,7 @@ impl App {
                                             self.pages[i].label,
                                             tr("Clique para ampliar em tela cheia · Duplo clique para abrir no enquadramento")
                                         );
-                                        response.on_hover_text(label_tip);
+                                        response.help_on_hover(label_tip);
                                         let mut selected = self.pages[i].selected;
                                         if ui
                                             .add_enabled(
@@ -2333,7 +2366,7 @@ impl App {
                                 !self.busy,
                                 egui::Checkbox::new(&mut sel, tr("Selecionar esta tela")),
                             )
-                            .on_hover_text(tr(
+                            .help_on_hover(tr(
                                 "Inclui ou remove esta página no lote de processamento",
                             ))
                             .changed()
@@ -2349,14 +2382,14 @@ impl App {
                                 id + 1 < self.pages.len(),
                                 egui::Button::new(tr("Próxima →")),
                             )
-                            .on_hover_text(tr("Visualizar próxima página"))
+                            .help_on_hover(tr("Visualizar próxima página"))
                             .clicked()
                         {
                             nav_target = Some(id + 1);
                         }
                         if ui
                             .soft_add_enabled(id > 0, egui::Button::new(tr("← Anterior")))
-                            .on_hover_text(tr("Visualizar página anterior"))
+                            .help_on_hover(tr("Visualizar página anterior"))
                             .clicked()
                         {
                             nav_target = Some(id - 1);
@@ -2462,7 +2495,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .soft_add_enabled(pos > 0 && !self.busy, egui::Button::new("←"))
-                        .on_hover_text("Alt+← / PgUp")
+                        .help_on_hover("Alt+← / PgUp")
                         .clicked()
                     {
                         self.set_focus(ids[pos - 1]);
@@ -2472,7 +2505,7 @@ impl App {
                     );
                     if ui
                         .soft_add_enabled(pos + 1 < ids.len() && !self.busy, egui::Button::new("→"))
-                        .on_hover_text("Alt+→ / PgDn")
+                        .help_on_hover("Alt+→ / PgDn")
                         .clicked()
                     {
                         self.set_focus(ids[pos + 1]);
@@ -2538,13 +2571,8 @@ impl App {
                 self.snapshot();
                 self.dispatch(Task::AutoCrop(self.selected()));
             }
-            let before_settings = self.settings.clone();
-            ui_kit::checkbox_tip(ui, &mut self.settings.trim_system_chrome,
-                "Retirar interface da estação", "Retira barras e bordas da estação preservando o título. Confira o enquadramento na prévia.");
-            if self.settings != before_settings {
-                self.snapshot_settings_discrete(&before_settings);
-                self.invalidate();
-            }
+            ui.label(tr("Barras da estação são retiradas automaticamente; o título do sinótico é preservado."))
+                .help_on_hover(tr("Delimite o display real. A preparação reconhece as faixas da estação e mantém o título; confira na comparação se os limites do processo foram preservados."));
             ui.collapsing(tr("Precisão e inclinação"), |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(tr("Unidade")).small().color(palette().muted));
@@ -2554,9 +2582,9 @@ impl App {
                         "Alterna a edição numérica entre pixels inteiros (px) e porcentagem (%)",
                     );
                         ui.soft_selectable_value(&mut self.crop_in_pixels, false, "%")
-                            .on_hover_text(tr("Coordenadas em porcentagem (%)"));
+                            .help_on_hover(tr("Coordenadas em porcentagem (%)"));
                         ui.soft_selectable_value(&mut self.crop_in_pixels, true, "px")
-                            .on_hover_text(tr("Coordenadas exatas em pixels (px)"));
+                            .help_on_hover(tr("Coordenadas exatas em pixels (px)"));
                     });
                 });
                 if let Some(i) = self.focus {
@@ -2591,6 +2619,7 @@ impl App {
                                                 .range(min_v..=max_v)
                                                 .suffix(" px"),
                                         )
+                                        .help_on_hover(tr("Posição ou tamanho do recorte em pixels da origem. Arraste o valor ou clique para digitar; o recorte deve permanecer dentro da página."))
                                         .changed()
                                     {
                                         edited_px = true;
@@ -2630,6 +2659,7 @@ impl App {
                                                 .fixed_decimals(2)
                                                 .range(0.0..=100.0),
                                         )
+                                        .help_on_hover(tr("Posição ou tamanho do recorte em porcentagem da página. X e Y indicam o canto superior esquerdo; largura e altura delimitam o conteúdo."))
                                         .changed()
                                     {
                                         *v = n / 100.;
@@ -2654,6 +2684,7 @@ impl App {
                     if ui
                         .add_enabled_ui(!self.busy, |ui| {
                             ui_kit::gradient_value_slider(ui, &mut angle, -5.0..=5.0, 0.1, "°")
+                                .help_on_hover(tr("Ajusta a inclinação da tela em graus. Use apenas se as linhas da origem estiverem inclinadas; a rotação reamostra a imagem e exige nova conferência do recorte."))
                         })
                         .inner
                         .changed()
@@ -2673,6 +2704,7 @@ impl App {
                             !self.busy && self.count() > 1,
                             egui::Button::new(tr("Copiar recorte para selecionadas")),
                         )
+                        .help_on_hover(tr("Aplica o enquadramento proporcional desta tela às telas selecionadas. Confira as páginas com formatos ou margens diferentes antes de confirmar os recortes."))
                         .clicked()
                     {
                         self.snapshot();
@@ -2691,6 +2723,7 @@ impl App {
                     }
                     if ui
                         .soft_add_enabled(!self.busy, egui::Button::new(tr("Usar página inteira")))
+                        .help_on_hover(tr("Substitui o recorte atual pela página completa. Use quando a origem já contém apenas o sinótico; Ctrl+Z restaura o recorte anterior."))
                         .clicked()
                     {
                         self.snapshot();
@@ -2711,6 +2744,11 @@ impl App {
                 ] {
                     if ui
                         .soft_selectable_label(self.draw == mode, tr(label))
+                        .help_on_hover(tr(match mode {
+                            None => "Arraste as alças para delimitar o display ou desenhe um novo recorte sobre a origem.",
+                            Some(Kind::Value) => "Desenhe uma caixa em torno de uma leitura. O número precisa ser reconhecido ou corrigido antes da retirada automática; a unidade é preservada.",
+                            _ => "Desenhe sobre a área que deve ser preservada. Essa proteção impede a limpeza dos pixels e pode ser desfeita com Ctrl+Z.",
+                        }))
                         .clicked()
                     {
                         self.draw = mode;
@@ -2756,7 +2794,7 @@ impl App {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui
                                     .soft_small_button("×")
-                                    .on_hover_text(tr("Fechar edição da região (Esc)"))
+                                    .help_on_hover(tr("Fechar edição da região (Esc)"))
                                     .clicked()
                                 {
                                     self.selected_region = None;
@@ -2768,7 +2806,7 @@ impl App {
                         let prev_kind = reg.kind;
                         let mut changed = false;
                         let mut close_after = false;
-                        let text_resp = ui.text_edit_singleline(&mut reg.text);
+                        let text_resp = ui.text_edit_singleline(&mut reg.text).help_on_hover(tr("Corrige o texto reconhecido nesta região. A planilha de tags usa o texto corrigido; a retirada da leitura exige confirmação numérica."));
                         if text_resp.has_focus() {self.elements.keyboard=false;}
                         let text_changed = text_resp.changed();
                         if text_resp.lost_focus() {
@@ -2792,7 +2830,7 @@ impl App {
                                         .soft_selectable_value(&mut reg.kind, k, tr(k.name()))
                                         .changed();
                                 }
-                            });
+                            }).response.help_on_hover(tr("Corrige a classificação da região. Tags, unidades, rótulos e áreas Proteger são preservados; leituras confirmadas e indicadores operacionais seguem a limpeza automática."));
                         if prev_kind != Kind::Value && reg.kind == Kind::Value {
                             reg.remove = true;
                         }
@@ -2800,12 +2838,9 @@ impl App {
                             reg.remove = true;
                         }
                         if reg.kind == Kind::Unit {
-                            changed |= ui.soft_checkbox(&mut reg.remove,tr("Remover unidade nesta região")).changed();
+                            ui.label(tr("Unidade sempre preservada no sinótico e na planilha."));
                         }
                         if reg.kind == Kind::Value {
-                            changed |= ui
-                                .soft_checkbox(&mut reg.remove, tr("Remover este valor"))
-                                .changed();
                             if reg.numeric_only {
                                 ui.label(
                                     RichText::new(tr("● Limites numéricos confirmados"))
@@ -2850,7 +2885,7 @@ impl App {
                                                     .count();
                                                 if ui
                                                     .soft_button(tr("Separar número e unidade"))
-                                                    .on_hover_text(tr(
+                                                    .help_on_hover(tr(
                                                         "Divide automaticamente número e unidade usando os pixels da imagem.",
                                                     ))
                                                     .clicked()
@@ -2883,12 +2918,14 @@ impl App {
                                             !self.busy,
                                             egui::Button::new(tr("Reconhecer texto (OCR)")),
                                         )
-                                        .on_hover_text(tr(
+                                        .help_on_hover(tr(
                                             "Executa OCR local na caixa selecionada para preencher e validar o valor.",
                                         ))
                                         .clicked()
                                 {
                                     self.busy = true;
+                                    self.foreground_ocr = true;
+                                    self.progress = (0, 1, tr("Reconhecendo região selecionada"));
                                     self.cancel.store(false, Ordering::Relaxed);
                                     let _ = self.send_task(Task::RecognizeManualPatch {
                                         page_id: self.pages[i].id,
@@ -2899,29 +2936,8 @@ impl App {
                                     });
                                 }
                             }
-                        } else if reg.kind == Kind::Status {
-                            changed |= ui
-                                .soft_checkbox(&mut reg.remove, tr("Remover este status"))
-                                .changed();
-                            let status_msg = if reg.remove && self.settings.remove_dynamic_status {
-                                "Status dinâmico será apagado preservando a caixa"
-                            } else {
-                                "Status preservado na imagem normalizada"
-                            };
-                            ui.label(
-                                RichText::new(tr(status_msg))
-                                    .small()
-                                    .color(palette().muted),
-                            );
-                        } else if reg.kind == Kind::Unit {
-                            let unit_msg = if (reg.manual && reg.remove) || (!reg.manual && self.settings.remove_units) {
-                                "Unidade será removida nesta região"
-                            } else {"Unidade preservada"};
-                            ui.label(
-                                RichText::new(tr(unit_msg))
-                                    .small()
-                                    .color(palette().muted),
-                            );
+                        } else if matches!(reg.kind, Kind::Status | Kind::Alarm) {
+                            ui.label(tr("Indicadores operacionais reconhecidos são retirados automaticamente."));
                         }
                         if changed {
                             if reg.remove != self.pages[i].regions[r].remove {
@@ -2929,6 +2945,7 @@ impl App {
                             }
                             reg.manual = true;
                             reg.refresh_numeric_confirmation();
+                            reg.apply_operational_policy();
                             let text_only = text_changed && reg.kind == prev_kind;
                             if text_only && self.text_edit_session == Some((i, r)) {
                                 self.dirty = true;
@@ -3109,7 +3126,7 @@ impl eframe::App for App {
         }
         self.top(ctx);
         self.footer(ctx);
-        if self.step > 0 {
+        if matches!(self.step, 1 | 2) {
             egui::SidePanel::left("controls")
                 .default_width(316.)
                 .min_width(280.)
@@ -3150,6 +3167,7 @@ impl eframe::App for App {
                 0 => self.selection(ui),
                 1 => self.canvas(ui, false),
                 2 => self.canvas(ui, true),
+                3 => self.export_page(ui),
                 _ => {}
             });
         if !self.busy && !modal_open && ctx.input(|i| !i.raw.hovered_files.is_empty()) {

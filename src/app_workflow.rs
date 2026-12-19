@@ -93,8 +93,14 @@ impl App {
                     self.go(1);
                     return;
                 }
-                self.validate_preparation();
+                if self.review_current() {
+                    self.workflow_reached = self.workflow_reached.max(3);
+                    self.go(3);
+                } else {
+                    self.validate_preparation();
+                }
             }
+            3 => self.choose_export(),
             _ => {}
         }
     }
@@ -145,12 +151,12 @@ impl App {
                     return;
                 }
                 if passed {
-                    self.workflow_reached = 2;
+                    self.workflow_reached = 3;
                     self.set_notice(
-                        tr("Revisão validada. Salve o ZIP com PNG, JPG e tags em Excel."),
+                        tr("Revisão validada. Confira o pacote na etapa Exportar."),
                         NoticeKind::Success,
                     );
-                    self.choose_export();
+                    self.go(3);
                 } else {
                     self.focus_review_issue();
                 }
@@ -181,8 +187,8 @@ impl App {
         self.validation_request = None;
         self.workflow_cache.set(None);
         let allowed = self.workflow_limit();
-        let requested = saved.as_ref().map_or(allowed.min(2), |w| w.step.min(2));
-        self.workflow_reached = saved.map_or(allowed.min(2), |w| w.reached.min(2));
+        let requested = saved.as_ref().map_or(allowed.min(2), |w| w.step.min(3));
+        self.workflow_reached = saved.map_or(allowed.min(2), |w| w.reached.min(3));
         self.step = requested.min(allowed).min(self.workflow_reached);
         if self.step == 2 {
             self.start_preparation(false);

@@ -4,7 +4,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 type Harness = (App, Sender<(u64, Message)>, Receiver<(u64, Task)>);
 
 #[test]
-fn optional_mos_and_alarm_selection_is_per_occurrence_reversible_and_persisted() {
+fn automatic_mos_and_alarm_policy_is_persisted_with_units_and_identifiers_preserved() {
     let ctx = egui::Context::default();
     let (mut a, _, _) = app(&ctx);
     let src = source("optional-indicators");
@@ -43,31 +43,26 @@ fn optional_mos_and_alarm_selection_is_per_occurrence_reversible_and_persisted()
     }
     a.pages = vec![p];
     a.focus = Some(0);
-    a.set_optional_indicator_removal(0, 0, false);
-    assert_eq!(a.element_states()[0], ReviewChoice::Keep);
-    assert_eq!(a.element_states()[1], ReviewChoice::Remove);
-    a.undo();
-    assert_eq!(a.element_states()[0], ReviewChoice::Remove);
-    a.redo();
-    assert_eq!(a.element_states()[0], ReviewChoice::Keep);
-    a.settings.remove_dynamic_status = false;
-    for index in 0..5 {
-        a.set_optional_indicator_removal(0, index, true);
-        assert_eq!(a.element_states()[index], ReviewChoice::Remove);
-        a.set_optional_indicator_removal(0, index, false);
-        assert_eq!(a.element_states()[index], ReviewChoice::Keep);
+    for region in &mut a.pages[0].regions[..5] {
+        region.choose(ReviewChoice::Keep);
     }
-    let guarded = a.pages[0].regions[5..].to_vec();
-    a.set_optional_indicator_removal(0, 5, false);
-    a.set_optional_indicator_removal(0, 6, false);
-    assert_eq!(a.pages[0].regions[5..], guarded);
-    let path = session("optional-indicators");
+    a.settings.remove_dynamic_status = false;
+    let states = a.element_states();
+    assert!(states[..5]
+        .iter()
+        .all(|state| *state == ReviewChoice::Remove));
+    assert_eq!(states[5], ReviewChoice::Keep);
+    assert_eq!(states[6], ReviewChoice::Keep);
+    let path = session("automatic-indicators");
     crate::session::write_session_file(&path, &a.pages, &a.settings).unwrap();
     let saved = crate::session::load_validated_session(&path).unwrap();
-    for r in &saved.pages[0].regions[..5] {
-        assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
-        assert!(r.manual);
+    assert!(saved.settings.remove_dynamic_status && !saved.settings.remove_units);
+    for region in &saved.pages[0].regions[..5] {
+        assert_eq!(region.review_choice, Some(ReviewChoice::Remove));
+        assert!(region.remove);
     }
+    assert!(!saved.pages[0].regions[5].remove);
+    assert!(!saved.pages[0].regions[6].remove);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(src.path()).unwrap();
 }
@@ -793,7 +788,8 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     .unwrap();
     app.receive(&ctx);
     assert!(!app.busy);
-    assert_eq!(app.step, 2);
+    assert_eq!(app.step, 3);
+    assert!(!work.try_iter().any(|(_, t)| matches!(t, Task::Export(..))));
     app.settings.output_format = OutputFormat::Jpeg;
     assert_eq!(
         app.workflow_limit(),
@@ -813,6 +809,8 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     assert!(app.pages[0].crop_confirmed());
     assert_eq!(app.workflow_limit(), 3);
     app.go(2);
+    app.review_validation = None;
+    app.preparation.dirty = true;
     app.advance_workflow();
     let revision = app.validation_request.unwrap();
     app.invalidate(); // edits made after the task snapshot
@@ -837,7 +835,7 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
     page.analyzed = true;
     page.confirm_crop();
     app.pages = vec![page];
-    app.step = 2;
+    app.step = 3;
     app.workflow_reached = 3;
     app.review_validation = Some(worker::ValidatedReview {
         pages: app.selected(),
@@ -906,7 +904,7 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
 }
 
 #[test]
-fn cleanup_choice_and_crop_approvals_survive_save_resume_undo_and_redo() {
+fn image_adjustments_and_crop_approvals_survive_save_resume_undo_and_redo() {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
     let source = source("resume-approvals");
@@ -918,14 +916,14 @@ fn cleanup_choice_and_crop_approvals_survive_save_resume_undo_and_redo() {
     app.step = 2;
     let original = app.settings.clone();
     app.snapshot_settings_discrete(&original);
-    app.settings.remove_values = false;
+    app.settings.denoise = true;
     app.invalidate();
     assert_eq!(app.history.len(), 1);
     app.undo();
-    assert!(app.settings.remove_values);
+    assert!(!app.settings.denoise);
     assert!(app.pages[0].crop_confirmed());
     app.redo();
-    assert!(!app.settings.remove_values);
+    assert!(app.settings.denoise);
     assert!(app.pages[0].crop_confirmed());
     let path = session("resume-approvals");
     crate::session::write_session_with_workflow(
@@ -936,7 +934,8 @@ fn cleanup_choice_and_crop_approvals_survive_save_resume_undo_and_redo() {
     )
     .unwrap();
     let loaded = crate::session::load_validated_session(&path).unwrap();
-    assert!(!loaded.settings.remove_values);
+    assert!(loaded.settings.denoise);
+    assert!(loaded.settings.remove_values); // mandatory operational policy
     assert!(loaded.pages[0].crop_confirmed());
     app.configure_start(None, Some(path.clone()));
     assert_eq!(app.step, 2);
