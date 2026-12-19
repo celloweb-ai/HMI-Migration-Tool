@@ -1,5 +1,7 @@
 use crate::model::{BoxN, Kind, Page, Settings};
 #[cfg(test)]
+mod model_benchmark;
+#[cfg(test)]
 mod operational_policy_tests {
     use super::*;
     #[test]
