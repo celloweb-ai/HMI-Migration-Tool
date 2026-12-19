@@ -255,27 +255,6 @@ pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
     resp
 }
 
-pub fn checkbox_tip(ui: &mut egui::Ui, value: &mut bool, label: &str, tooltip: &str) -> Response {
-    let max_w = (ui.available_width() - 30.0).max(80.0);
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let r = ui
-            .allocate_ui_with_layout(
-                Vec2::new(max_w, 0.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                    ui.soft_checkbox(value, tr(label))
-                        .help_on_hover(tr(tooltip))
-                },
-            )
-            .inner;
-        help_tip(ui, tooltip);
-        r
-    })
-    .inner
-}
-
 /// Called only while recognition is actually running; cached reuse is a different phase.
 pub fn ocr_activity(ui: &mut egui::Ui, label: &str, completed: usize, total: usize) {
     let bright = ui.input(|i| (i.time * 2.).floor() as i64 % 2 == 0);

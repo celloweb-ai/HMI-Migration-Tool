@@ -78,6 +78,27 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .collect()
 }
 
+/// The tag view and the mandatory workbook share this exact geometry filter.
+pub(crate) fn output_tags(page: &Page, geometry: &processing::ImageGeometry) -> Vec<TagRow> {
+    let mut rows = tags(page);
+    rows.retain_mut(|tag| {
+        let Some(rect) = geometry.map_rect(crate::model::BoxN {
+            x: tag.x,
+            y: tag.y,
+            w: tag.w,
+            h: tag.h,
+        }) else {
+            return false;
+        };
+        tag.x = rect.x;
+        tag.y = rect.y;
+        tag.w = rect.w;
+        tag.h = rect.h;
+        true
+    });
+    rows
+}
+
 fn tag_workbook(rows: &[(TagRow, String)], dimensions: (u32, u32)) -> Result<Vec<u8>> {
     anyhow::ensure!(
         rows.len() <= 100_000,
@@ -461,14 +482,10 @@ fn export_impl(
                 let blocked = validate_for_export(std::slice::from_ref(&p), settings_ref);
                 anyhow::ensure!(blocked.is_empty(),
                     "Exportação bloqueada: retirada sem confirmação numérica ou separação de unidade: {}", blocked.join("; "));
-                let mut final_tags = tags(&p);
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
                 let processed = processing::render_final(&original, &p, settings_ref);
-                final_tags.retain_mut(|tag| {
-                    let Some(rect)=processed.geometry.map_rect(crate::model::BoxN{x:tag.x,y:tag.y,w:tag.w,h:tag.h}) else{return false;};
-                    tag.x=rect.x;tag.y=rect.y;tag.w=rect.w;tag.h=rect.h;true
-                });
+                let final_tags=output_tags(&p,&processed.geometry);
                 let output = processed.image;
                 let post_report = processed.report;
                 let qa_gate = processed.qa;

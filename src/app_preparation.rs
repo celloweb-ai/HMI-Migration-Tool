@@ -46,6 +46,87 @@ impl Drop for Preparation {
     }
 }
 impl App {
+    #[cfg(test)]
+    pub(super) fn fixture_prepared(&mut self, id: usize, qa: crate::experion_theme::QaGateReport) {
+        self.workspace.problem_cache = None;
+        self.preparation.entries.insert(
+            id,
+            Entry {
+                input: worker::preparation_key(&self.pages[id], &self.settings).unwrap(),
+                ticket: 0,
+                token: Arc::new(AtomicBool::new(false)),
+                stage: Stage::Ready,
+                configuration: export::review_configuration(
+                    std::slice::from_ref(&self.pages[id]),
+                    &self.settings,
+                ),
+                qa: Some(qa),
+                message: "OCR concluído · comparação pronta".into(),
+                phase: None,
+            },
+        );
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_pending(&mut self, id: usize, phase: Option<worker::AnalysisPhase>) {
+        self.workspace.problem_cache = None;
+        let entry = self.preparation.entries.get_mut(&id).unwrap();
+        entry.stage = Stage::Queued;
+        entry.qa = None;
+        entry.phase = phase;
+        entry.message = "Na fila".into();
+    }
+    pub(super) fn invalidate_preparation_validation(&mut self) {
+        self.preparation.waiting_validation = false;
+    }
+    pub(super) fn prepared_quality(
+        &self,
+        id: usize,
+    ) -> Option<&crate::experion_theme::QaGateReport> {
+        self.preparation
+            .entries
+            .get(&id)
+            .filter(|_| self.preparation_ready(id))
+            .and_then(|e| e.qa.as_ref())
+    }
+    pub(super) fn preparation_label(&self, id: usize) -> String {
+        if self.preparation_ready(id) {
+            return tr("Imagem preparada");
+        }
+        self.preparation.entries.get(&id).map_or_else(
+            || tr("Aguardando preparação"),
+            |e| {
+                if e.stage == Stage::Ready {
+                    tr("Prévia desatualizada")
+                } else {
+                    e.phase.map_or_else(|| e.message.clone(), |p| tr(p.label()))
+                }
+            },
+        )
+    }
+    pub(super) fn preparation_failure(&self, id: usize) -> Option<String> {
+        self.preparation
+            .entries
+            .get(&id)
+            .filter(|e| e.stage == Stage::Failed)
+            .map(|e| e.message.clone())
+    }
+    pub(super) fn preparation_paused(&self) -> bool {
+        self.preparation.paused
+    }
+    pub(super) fn validation_waiting(&self) -> bool {
+        self.preparation.waiting_validation || self.validation_request.is_some()
+    }
+    pub(super) fn retry_preparation(&mut self, id: usize) {
+        if let Some(entry) = self
+            .preparation
+            .entries
+            .get_mut(&id)
+            .filter(|e| e.stage == Stage::Failed)
+        {
+            entry.stage = Stage::Waiting;
+        }
+        self.start_preparation(false);
+    }
     pub(super) fn ocr_activity(&self) -> Option<(String, usize, usize)> {
         if self.busy && self.foreground_ocr && !self.cancel.load(Ordering::Relaxed) {
             return Some((
@@ -298,7 +379,10 @@ impl App {
                     entry.configuration = configuration;
                     entry.qa = prepared.qa.clone();
                     entry.message = prepared.effective;
-                    if self.focus == Some(id) && self.step == 2 {
+                    if self.focus == Some(id)
+                        && self.step == 2
+                        && self.workspace.adjustment.is_none()
+                    {
                         if let Some(images) = prepared.images {
                             self.set_preview_geometry(images.geometry);
                             self.pixels = Some(images.original.to_rgb8());
@@ -339,6 +423,13 @@ impl App {
                 }
             }
         }
+        if self.focus == Some(id)
+            && self.step == 2
+            && self.workspace.adjustment.is_some()
+            && self.preparation_ready(id)
+        {
+            self.preview_only();
+        }
         self.finish_prepared_validation();
     }
     pub(super) fn preparation_pending(&self, id: usize) -> bool {
@@ -363,7 +454,7 @@ impl App {
         self.finish_prepared_validation();
     }
     fn finish_prepared_validation(&mut self) {
-        if !self.preparation.waiting_validation {
+        if self.review_draft_dirty() || !self.preparation.waiting_validation {
             return;
         }
         if let Some((id, message)) = self.pages.iter().filter(|p| p.selected).find_map(|p| {
@@ -406,65 +497,13 @@ impl App {
         self.preparation.waiting_validation = false;
         let revision = self.content_rev;
         self.validation_request = Some(revision);
+        self.workspace.validation_job = Some(revision);
         self.dispatch(Task::ValidateReview(
             pages,
             self.settings.clone(),
             revision,
             cached,
         ));
-    }
-    pub(super) fn preparation_panel(&mut self, ui: &mut egui::Ui) {
-        let total = self.count();
-        let ready = self
-            .pages
-            .iter()
-            .filter(|p| p.selected && self.preparation_ready(p.id))
-            .count();
-        ui.label(RichText::new(tr(format!("{} de {} telas prontas", ready, total))).strong());
-        if total > 0 {
-            ui.add(egui::ProgressBar::new(ready as f32 / total as f32).desired_height(5.));
-        }
-        if let Some((&id, entry)) = self
-            .preparation
-            .entries
-            .iter()
-            .find(|(_, e)| e.stage == Stage::Queued && e.phase.is_some())
-        {
-            ui.horizontal_wrapped(|ui| {
-                ui.spinner();
-                ui.label(format!(
-                    "{} · {}",
-                    tr(entry.phase.unwrap().label()),
-                    self.pages[id].label
-                ));
-            });
-        }
-        if let Some(id) = self.focus {
-            if let Some(entry) = self.preparation.entries.get(&id) {
-                ui.label(tr(&entry.message));
-            }
-        }
-        if self
-            .preparation
-            .entries
-            .values()
-            .any(|e| e.stage == Stage::Queued)
-            && ui.soft_button(tr("Cancelar preparação")).clicked()
-        {
-            self.cancel_preparation();
-        }
-        if self.preparation.paused && ui.soft_button(tr("Retomar preparação")).clicked() {
-            self.start_preparation(false);
-        }
-        if self
-            .preparation
-            .entries
-            .values()
-            .any(|e| e.stage == Stage::Failed)
-            && ui.soft_button(tr("Tentar novamente")).clicked()
-        {
-            self.start_preparation(true);
-        }
     }
 }
 

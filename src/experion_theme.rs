@@ -1240,8 +1240,15 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct QualityFinding {
+    pub reason: String,
+    pub region_uid: Option<u64>,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct QaGateReport {
+    pub station_candidates: Vec<u64>,
     pub passed: bool,
     pub dimensions: (u32, u32),
     pub expected_dimensions: (u32, u32),
@@ -1261,6 +1268,7 @@ pub struct QaGateReport {
     pub damaged_protected_pixels: usize,
     pub review_regions: Vec<usize>,
     pub reasons: Vec<String>,
+    pub findings: Vec<QualityFinding>,
 }
 
 /// Validate normalized output dimensions, residual saturated pixels (red/yellow/cyan), and
@@ -1352,7 +1360,7 @@ pub(crate) fn run_qa_gate_for_settings(
                 continue;
             };
             let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
-            let mut hits = 0;
+            let mut hits = [0usize; 3];
             for y in y0..y1 {
                 for x in x0..x1 {
                     if semantic_mask.is_some_and(|m| m.get_pixel(x, y)[0] > 8) {
@@ -1363,16 +1371,29 @@ pub(crate) fn run_qa_gate_for_settings(
                     if matches_canvas(p, bg) {
                         continue;
                     }
-                    if crate::cv::is_red(p)
-                        || (r > 160 && g > 130 && b < 95)
-                        || (g > 100 && b > 100 && r < 90 && g > r.saturating_add(25))
-                    {
-                        hits += 1;
+                    if crate::cv::is_red(p) {
+                        hits[0] += 1;
+                    } else if r > 160 && g > 130 && b < 95 {
+                        hits[1] += 1;
+                    } else if g > 100 && b > 100 && r < 90 && g > r.saturating_add(25) {
+                        hits[2] += 1;
                     }
                 }
             }
-            if hits >= 3 {
-                report.review_regions.push(index);
+            for (count, label) in hits.into_iter().zip([
+                "pixels vermelhos residuais",
+                "pixels amarelos residuais",
+                "pixels ciano residuais",
+            ]) {
+                if count >= 3 && report.reasons.iter().any(|r| r.starts_with(label)) {
+                    report.findings.push(QualityFinding {
+                        reason: label.into(),
+                        region_uid: Some(region.uid),
+                    });
+                    if !report.review_regions.contains(&index) {
+                        report.review_regions.push(index);
+                    }
+                }
             }
         }
     }
@@ -1466,6 +1487,7 @@ fn run_qa_gate_with_mask(
     }
 
     QaGateReport {
+        station_candidates: Vec::new(),
         passed: reasons.is_empty(),
         dimensions,
         expected_dimensions: expected_size,
@@ -1485,6 +1507,7 @@ fn run_qa_gate_with_mask(
         damaged_protected_pixels: 0,
         review_regions: Vec::new(),
         reasons,
+        findings: Vec::new(),
     }
 }
 
@@ -1558,12 +1581,43 @@ fn enclosing_control_frame(
         .max_by_key(|&(a, top, b, bottom)| (b - a) * (bottom - top))
 }
 
-pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patterns: &[String]) {
+/// Project rules are exact text or a nonempty prefix with one trailing `*`.
+/// Reject the entire list on failure: never execute a truncated subset.
+pub(crate) fn validate_control_rules(text: &str) -> Result<Vec<String>, &'static str> {
+    if text.chars().count() > 4096 {
+        return Err("Limite de 4.096 caracteres excedido.");
+    }
+    let rules: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if rules.len() > 64 {
+        return Err("Limite de 64 regras excedido.");
+    }
+    if rules
+        .iter()
+        .any(|r| r == "*" || r.strip_suffix('*').unwrap_or(r).contains('*'))
+    {
+        return Err("Use texto exato ou um prefixo seguido de um único asterisco final.");
+    }
+    Ok(rules)
+}
+
+pub(crate) fn station_control_candidates(
+    img: &RgbImage,
+    page: &Page,
+    patterns: &[String],
+) -> Vec<(usize, BoxN)> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let tone = crate::cv::Tone::new(img);
-    let scale = crate::cv::Scale::for_page(w, h, page);
     if w < 64 || h < 64 {
-        return;
+        return Vec::new();
+    }
+
+    if validate_control_rules(&patterns.join("\n")).is_err() {
+        return Vec::new();
     }
 
     // Station location buttons are identified by their paired frames and
@@ -1693,13 +1747,29 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
         })
         .collect();
 
+    candidates
+}
+
+#[cfg(test)]
+pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patterns: &[String]) {
+    let candidates = station_control_candidates(img, page, patterns);
+    apply_station_candidates(img, page, &candidates);
+}
+pub(crate) fn apply_station_candidates(
+    img: &mut RgbImage,
+    page: &Page,
+    candidates: &[(usize, BoxN)],
+) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let tone = crate::cv::Tone::new(img);
+    let scale = crate::cv::Scale::for_page(w, h, page);
     if candidates.is_empty() {
         return;
     }
 
     // Group horizontally adjacent control tokens on the same row (e.g. `CTRL:LOCAL` + `REMOTE`).
     let mut matched_indices = vec![false; page.regions.len()];
-    for &(idx, _) in &candidates {
+    for &(idx, _) in candidates {
         matched_indices[idx] = true;
     }
     let protect_boxes: Vec<(usize, usize, usize, usize)> = page

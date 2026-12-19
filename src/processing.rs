@@ -885,6 +885,7 @@ pub(crate) struct Cleaned {
     pub title_height: u32,
     pub safety_records: Vec<crate::safety::SafetyRecord>,
     cleanup_validation: validation::Report,
+    station_candidates: Vec<u64>,
     protected_mask: Option<image::GrayImage>,
 }
 
@@ -933,6 +934,14 @@ pub(crate) fn render_reference(
         report.protected_final_mask.as_ref(),
     );
     validation::apply(&mut qa, &cleaned.cleanup_validation);
+    qa.station_candidates = cleaned.station_candidates;
+    if let Err(error) =
+        crate::experion_theme::validate_control_rules(&settings.interactive_controls.join("\n"))
+    {
+        qa.reasons
+            .push(format!("Regras da estação inválidas: {error}"));
+        qa.passed = false;
+    }
     qa.protected_pixels_checked += report.protected_pixels_checked;
     qa.damaged_protected_pixels += report.damaged_protected_pixels;
     if report.damaged_protected_pixels > 0 {
@@ -947,6 +956,27 @@ pub(crate) fn render_reference(
         qa,
         safety_records: cleaned.safety_records,
     }
+}
+
+/// Both manual preview and automatic cleanup use this geometry contract.
+pub(crate) fn reading_geometry(
+    pixels: Option<&RgbImage>,
+    region: &crate::model::Region,
+    number: &str,
+    unit: &str,
+) -> Option<(BoxN, BoxN)> {
+    if region.numeric_unit_is_separated() {
+        let number = region.effective_numeric_rect();
+        let engineering = BoxN {
+            x: number.x + number.w,
+            y: region.rect.y,
+            w: region.rect.x + region.rect.w - number.x - number.w,
+            h: region.rect.h,
+        };
+        return (number.valid() && engineering.valid()).then_some((number, engineering));
+    }
+    let ink_count = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    split_number_unit_by_ink_projection(pixels?, region.rect, ink_count(number), ink_count(unit))
 }
 
 /// Resolve a compound field using existing numeric geometry or source-ink
@@ -978,27 +1008,10 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
         if !confirmed {
             continue;
         }
-        let whole = region.rect;
-        let geometry = if region.numeric_unit_is_separated() {
-            let number = region.effective_numeric_rect();
-            Some((
-                number,
-                BoxN {
-                    x: number.x + number.w,
-                    y: whole.y,
-                    w: whole.x + whole.w - number.x - number.w,
-                    h: whole.h,
-                },
-            ))
-        } else {
+        let geometry = reading_geometry(None, region, &parsed.numeric_text, &unit).or_else(|| {
             let image = rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3]));
-            split_number_unit_by_ink_projection(
-                image,
-                whole,
-                parsed.numeric_text.chars().count(),
-                unit.chars().count(),
-            )
-        };
+            reading_geometry(Some(image), region, &parsed.numeric_text, &unit)
+        });
         if let Some((number_box, unit_box)) = geometry {
             let manual = region.manual;
             let mut engineering =
@@ -1154,6 +1167,7 @@ pub(crate) fn clean_with_geometry(
             title_height: 0,
             safety_records: vec![],
             cleanup_validation: validation::Report::default(),
+            station_candidates: Vec::new(),
             protected_mask: None,
         };
     }
@@ -1411,13 +1425,20 @@ pub(crate) fn clean_with_geometry(
     }
 
     emit_trace(&mut trace, "area-filter", &img);
-    if settings.clean_experion_controls {
-        crate::experion_theme::clean_experion_top_right_controls(
-            &mut img,
+    let candidates = if settings.clean_experion_controls {
+        crate::experion_theme::station_control_candidates(
+            &img,
             page,
             &settings.interactive_controls,
-        );
-    }
+        )
+    } else {
+        Vec::new()
+    };
+    let station_candidates = candidates
+        .iter()
+        .map(|(i, _)| page.regions[*i].uid)
+        .collect();
+    crate::experion_theme::apply_station_candidates(&mut img, page, &candidates);
 
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     cleanup_audit.restore_explicit(&mut img);
@@ -1548,6 +1569,7 @@ pub(crate) fn clean_with_geometry(
         title_height,
         safety_records,
         cleanup_validation,
+        station_candidates,
         protected_mask: protected_mask
             .pixels()
             .any(|p| p[0] > 0)
@@ -3281,9 +3303,14 @@ pub fn split_number_unit_by_ink_projection(
                     .min()
                     .unwrap_or(255);
                 let is_faint_badge = gw >= 12 && tail_min_lum >= 95 && prev_min_lum <= 65;
-                if (is_big_chasm && clusters.len() > num_chars + unit_chars)
-                    || is_excess_badge
-                    || is_faint_badge
+                // A wide number/unit space is part of the reading, even when
+                // there is also a trailing mode badge. Only prune a tail once
+                // the recognized numeric and unit glyphs have been retained.
+                let reading_retained = k + 1 >= num_chars + unit_chars;
+                if reading_retained
+                    && ((is_big_chasm && clusters.len() > num_chars + unit_chars)
+                        || is_excess_badge
+                        || is_faint_badge)
                 {
                     clusters.truncate(k + 1);
                     break;

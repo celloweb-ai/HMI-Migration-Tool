@@ -8,7 +8,7 @@ pub(super) struct Audit {
     edges: Vec<(u32, u32, [u8; 3])>,
     readouts: Vec<Readout>,
     pending: usize,
-    position_ink: Vec<Vec<(u32, u32)>>,
+    position_ink: Vec<(u64, Vec<(u32, u32)>)>,
     pending_positions: usize,
     labels: usize,
     limited: bool,
@@ -16,6 +16,7 @@ pub(super) struct Audit {
     explicit: Option<protection::Reference>,
 }
 struct Readout {
+    uid: Option<u64>,
     status: bool,
     ink: Vec<(u32, u32)>,
     expected: Option<fringes::Glyphs>,
@@ -24,6 +25,7 @@ struct Readout {
 }
 #[derive(Default)]
 pub(super) struct Report {
+    pub residuals: Vec<(u64, bool)>,
     pub checked_edges: usize,
     pub damaged_edges: usize,
     pub remaining_values: usize,
@@ -320,6 +322,7 @@ impl Audit {
             };
             if !ink.is_empty() || expected.as_ref().is_some_and(|r| r.point_count() > 0) {
                 audit.readouts.push(Readout {
+                    uid: Some(r.uid),
                     status,
                     ink,
                     expected,
@@ -376,7 +379,7 @@ impl Audit {
             if detected == 0 {
                 self.pending_positions += 1;
             } else if !ink.is_empty() {
-                self.position_ink.push(ink);
+                self.position_ink.push((r.uid, ink));
             }
         }
     }
@@ -421,6 +424,7 @@ impl Audit {
             eprintln!("CHANGED EDGES {changed:?}");
         }
         for Readout {
+            uid,
             status,
             ink,
             expected,
@@ -429,7 +433,8 @@ impl Audit {
         } in self
             .readouts
             .into_iter()
-            .chain(self.position_ink.into_iter().map(|ink| Readout {
+            .chain(self.position_ink.into_iter().map(|(uid, ink)| Readout {
+                uid: Some(uid),
                 status: true,
                 ink,
                 expected: None,
@@ -470,6 +475,9 @@ impl Audit {
                 } else {
                     result.remaining_values += 1;
                 }
+                if let Some(uid) = uid {
+                    result.residuals.push((uid, status));
+                }
             }
         }
         result
@@ -477,6 +485,17 @@ impl Audit {
 }
 
 pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &Report) {
+    for &(uid, status) in &cleanup.residuals {
+        let label = if status {
+            "status com tinta residual"
+        } else {
+            "leituras numéricas com tinta residual"
+        };
+        report.findings.push(crate::experion_theme::QualityFinding {
+            reason: label.into(),
+            region_uid: Some(uid),
+        });
+    }
     report.protected_pixels_checked += cleanup.checked_protected;
     report.damaged_protected_pixels += cleanup.damaged_protected;
     report.static_edge_pixels_checked = cleanup.checked_edges;
@@ -518,6 +537,57 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+    #[test]
+    fn t29_real_sampling_exhaustion_blocks_globally_with_no_invented_region() {
+        let mut image = RgbImage::from_pixel(320, 80, image::Rgb([192; 3]));
+        // The neutral surrounding surface must prove a light polarity;
+        // an entirely black canvas represents a dark background, not ink.
+        for y in 8..72 {
+            for x in 32..288 {
+                image.put_pixel(x, y, image::Rgb([0; 3]));
+            }
+        }
+        let mut page = Page::new(
+            0,
+            "Sampling fixture".into(),
+            Source::Image("unused.bmp".into()),
+        );
+        let rect = BoxN {
+            x: 0.1,
+            y: 0.1,
+            w: 0.8,
+            h: 0.8,
+        };
+        page.regions = (0..64)
+            .map(|_| Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Value,
+                text: "12".into(),
+                rect,
+                manual: false,
+                remove: true,
+                numeric_only: true,
+                number_bbox: Some(rect),
+                confidence: Some(0.99),
+                independently_confirmed: true,
+                removal_requested: true,
+                review_choice: None,
+            })
+            .collect();
+        let audit = Audit::capture(&image, &page, &Settings::default().operational(), 0);
+        assert!(
+            audit.limited,
+            "Fixture must actually exhaust the sampling budget"
+        );
+        let cleanup = audit.finish(&image);
+        let mut qa = crate::experion_theme::run_qa_gate(&image, image.dimensions(), 0);
+        apply(&mut qa, &cleanup);
+        assert!(!qa.passed && qa.cleanup_audit_limited);
+        let issues = crate::worker::quality_issues(&page, &qa);
+        assert!(issues
+            .iter()
+            .any(|i| i.message.contains("amostragem") && i.region.is_none()));
+    }
     #[test]
     #[ignore = "Requires an explicitly supplied local review fixture"]
     fn local_cleanup_audit() {

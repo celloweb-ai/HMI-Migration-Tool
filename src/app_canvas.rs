@@ -35,62 +35,7 @@ impl App {
                     );
                 }
             });
-            if let Some(i) = self.focus {
-                let count = self.tag_count(i);
-                egui::CollapsingHeader::new(tr(format!("Tags originais · {} ocorrências", count)))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        let rows = self.tag_rows(i);
-                        egui::ScrollArea::both()
-                            .id_salt("tag-table")
-                            .max_height(112.)
-                            .show(ui, |ui| {
-                                egui::Grid::new("original-tags")
-                                    .striped(true)
-                                    .min_col_width(110.)
-                                    .show(ui, |ui| {
-                                        for label in
-                                            ["Tag", "Unidade", "Valor original", "X / Y original"]
-                                        {
-                                            ui.label(RichText::new(tr(label)).strong());
-                                        }
-                                        ui.end_row();
-                                        for row in rows.iter() {
-                                            if ui.soft_selectable_label(false, &row.tag).clicked() {
-                                                let bbox = BoxN {
-                                                    x: row.x,
-                                                    y: row.y,
-                                                    w: row.w,
-                                                    h: row.h,
-                                                };
-                                                self.highlighted_bbox = Some(bbox);
-                                                let tag_idx =
-                                                    self.pages[i].regions.iter().position(|r| {
-                                                        r.kind == Kind::Tag && r.rect == bbox
-                                                    });
-                                                self.selected_region = tag_idx.or_else(|| {
-                                                    let wanted =
-                                                        crate::ocr::normalize_tag(&row.tag);
-                                                    self.pages[i].regions.iter().position(|r| {
-                                                        wanted.is_some()
-                                                            && r.kind == Kind::Tag
-                                                            && crate::ocr::normalize_tag(&r.text)
-                                                                == wanted
-                                                    })
-                                                });
-                                                if let Some(region) = self.selected_region {
-                                                    self.focus_region(i, region);
-                                                }
-                                            }
-                                            ui.label(&row.unit);
-                                            ui.label(&row.value);
-                                            ui.label(format!("{:.3} / {:.3}", row.x, row.y));
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
-                    });
-            }
+            self.review_tools(ui);
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(tr("Somente a área do processo"));
@@ -108,18 +53,16 @@ impl App {
         }
         if self.preview_inflight {
             ui.label(
-                RichText::new(tr(
-                    if review && self.focus.is_some_and(|i| !self.pages[i].analyzed) {
-                        "Reconhecendo valores e tags para aplicar a remoção…"
-                    } else {
-                        "Atualizando prévia em alta definição…"
-                    },
-                ))
+                RichText::new(tr(if review && self.ocr_activity().is_some() {
+                    "Reconhecendo valores e tags para aplicar a remoção…"
+                } else {
+                    "Atualizando prévia em alta definição…"
+                }))
                 .small()
                 .color(palette().muted),
             );
         }
-        if !self.preview_error.is_empty() {
+        if !self.preview_error.is_empty() && (!review || self.original.is_none()) {
             ui.colored_label(palette().warning, tr(&self.preview_error));
         }
         let Some(original) = self.original.clone() else {
@@ -360,7 +303,9 @@ impl App {
                     ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.),
                 )
             });
-        let hovered_region = if self.show_boxes {
+        let hovered_region = if self.show_boxes
+            || review && self.workspace.tool == app_review_workspace::Tool::Select
+        {
             hover_norm.and_then(|(x, y)| {
                 self.pages[i]
                     .regions
@@ -378,8 +323,11 @@ impl App {
         } else {
             None
         };
-        if self.show_boxes {
+        if self.show_boxes || self.selected_region.is_some() {
             for (j, region) in self.pages[i].regions.iter().enumerate() {
+                if !self.show_boxes && self.selected_region != Some(j) {
+                    continue;
+                }
                 if !review && !matches!(region.kind, Kind::Value | Kind::Protect) {
                     continue;
                 }
@@ -448,6 +396,40 @@ impl App {
                 );
             }
         }
+        if let Some(d) = self.workspace.draft.as_ref().filter(|d| d.page == i) {
+            for (bounds, label, color) in d.split.as_ref().map_or_else(
+                || vec![(d.value.rect, "", palette().accent)],
+                |split| {
+                    vec![
+                        (split.number_box, "Valor", palette().warning),
+                        (split.unit_box, "Unidade", palette().accent),
+                    ]
+                },
+            ) {
+                let bounds = box_rect(bounds, rect);
+                painter.rect_stroke(
+                    bounds,
+                    0.,
+                    Stroke::new(2.0_f32, palette().text),
+                    StrokeKind::Outside,
+                );
+                painter.rect_stroke(
+                    bounds.shrink(1.),
+                    0.,
+                    Stroke::new(2.0_f32, color),
+                    StrokeKind::Inside,
+                );
+                if !label.is_empty() {
+                    painter.text(
+                        bounds.left_top(),
+                        egui::Align2::LEFT_BOTTOM,
+                        tr(label),
+                        egui::FontId::proportional(12.),
+                        palette().text,
+                    );
+                }
+            }
+        }
         let cropping_mode = !review && self.draw.is_none();
         let handles = crop_handles(crop);
         let hovered_handle = if cropping_mode && !self.busy {
@@ -489,7 +471,10 @@ impl App {
                 ui.ctx().set_cursor_icon(icon);
             } else if let Some((_, icon)) = hovered_handle {
                 ui.ctx().set_cursor_icon(icon);
-            } else if self.draw.is_some() || (!review && self.draw.is_none()) {
+            } else if self.draw.is_some()
+                || review && self.workspace.tool != app_review_workspace::Tool::Select
+                || !review && self.draw.is_none()
+            {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             } else if hovered_region.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -555,7 +540,9 @@ impl App {
                     } else {
                         self.drag = Some(pos);
                     }
-                } else if self.draw.is_some() || (review && self.elements.rectangle) {
+                } else if self.draw.is_some()
+                    || (review && self.workspace.tool != app_review_workspace::Tool::Select)
+                {
                     self.drag = Some(pos);
                 } else {
                     self.drag = None;
@@ -660,8 +647,14 @@ impl App {
                             self.selected_region = None;
                             self.highlighted_bbox = None;
                             self.invalidate();
-                        } else if review && self.elements.rectangle {
+                        } else if review
+                            && self.workspace.tool == app_review_workspace::Tool::Rectangle
+                        {
                             self.select_element_rectangle(i, b, ui.input(|i| i.modifiers.ctrl));
+                        } else if review {
+                            if let Some(kind) = self.workspace.tool.kind() {
+                                self.create_region_draft(i, kind, b);
+                            }
                         } else if let Some(kind) = self.draw {
                             self.snapshot();
                             let global_rect = b;
@@ -764,7 +757,9 @@ impl App {
             {
                 let x = ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
                 let y = ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
-                if self.show_boxes {
+                if (!review && self.show_boxes)
+                    || (review && self.workspace.tool == app_review_workspace::Tool::Select)
+                {
                     let candidates: Vec<_> = self.pages[i]
                         .regions
                         .iter()
