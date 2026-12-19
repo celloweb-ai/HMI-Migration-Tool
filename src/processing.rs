@@ -8,6 +8,7 @@ mod noise_regression;
 mod protection;
 pub(crate) use area::apply_area_filter;
 mod faceplate;
+mod framed_status;
 use faceplate::clean_status_badge_box;
 mod geometry;
 mod placeholders;
@@ -967,6 +968,22 @@ pub(crate) fn clean_with_geometry(
 
     let safety_snapshots = crate::safety::capture(&img, page);
     let mut cleanup_audit = validation::Audit::capture(&img, page, settings, title_height);
+    let mut source_static_points = cleanup_audit.static_points();
+    let source_status_frames: Vec<_> =
+        page.regions
+            .iter()
+            .map(|region| {
+                (region.kind == Kind::Status
+                    && region.independently_confirmed
+                    && region_is_removable(region, page, settings))
+                .then(|| {
+                    region.rect.clipped_local(page.crop).and_then(|rect| {
+                        framed_status::Reference::capture(&img, rect, &region.text)
+                    })
+                })
+                .flatten()
+            })
+            .collect();
     let valve_alarms = if settings.remove_dynamic_status {
         valve_alarms::detect(&img, page)
     } else {
@@ -1074,6 +1091,10 @@ pub(crate) fn clean_with_geometry(
 
     // Step 1: Pixel-accurate ink removal and local indicator background infill
     // BEFORE colored border cleanup, monochrome conversion, or global background transfer.
+    let border_reference = crate::experion_theme::BorderReference::capture(&img, page, settings);
+    source_static_points.extend(border_reference.coordinates());
+    source_static_points.sort_unstable();
+    source_static_points.dedup();
     let position_canvas = dominant(&img);
     let pinned_boxes: Vec<_> = page
         .regions
@@ -1094,6 +1115,15 @@ pub(crate) fn clean_with_geometry(
         let Some(target) = target else {
             continue;
         };
+        if let Some(frame) = &source_status_frames[idx] {
+            frame.erase(
+                &mut img,
+                &hard_protected_boxes,
+                &soft_unit_boxes,
+                &source_static_points,
+            );
+            continue;
+        }
         if region.kind == Kind::Status
             && crate::numeric::parse_numeric_reading(&region.text)
                 .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
@@ -1122,6 +1152,7 @@ pub(crate) fn clean_with_geometry(
                 &region.text,
                 &hard_protected_boxes,
                 &soft_unit_boxes,
+                &source_static_points,
             );
         }
         remove_ink_with_layout(
@@ -1129,9 +1160,12 @@ pub(crate) fn clean_with_geometry(
             target,
             &hard_protected_boxes,
             &soft_unit_boxes,
-            &line_text_boxes,
-            &pinned_boxes,
-            &numeric_text_boxes,
+            InkLayout {
+                line_text_boxes: &line_text_boxes,
+                pinned_boxes: &pinned_boxes,
+                numeric_text_boxes: &numeric_text_boxes,
+                source_static_points: &source_static_points,
+            },
         );
         if let Some(fringes) = fringes {
             if region.kind == Kind::Alarm {
@@ -1156,7 +1190,7 @@ pub(crate) fn clean_with_geometry(
 
     emit_trace(&mut trace, "numeric-masks", &img);
     if settings.remove_colored_borders {
-        crate::experion_theme::remove_colored_borders(&mut img, page, settings);
+        border_reference.apply(&mut img, page);
     }
 
     emit_trace(&mut trace, "colored-borders", &img);
@@ -1757,10 +1791,20 @@ fn remove_ink_with_protection(
         local_rect,
         hard_protected_boxes,
         soft_unit_boxes,
-        line_text_boxes,
-        hard_protected_boxes,
-        &[],
+        InkLayout {
+            line_text_boxes,
+            pinned_boxes: hard_protected_boxes,
+            numeric_text_boxes: &[],
+            source_static_points: &[],
+        },
     );
+}
+
+struct InkLayout<'a> {
+    line_text_boxes: &'a [BoxN],
+    pinned_boxes: &'a [BoxN],
+    numeric_text_boxes: &'a [BoxN],
+    source_static_points: &'a [(u32, u32)],
 }
 
 fn remove_ink_with_layout(
@@ -1768,10 +1812,14 @@ fn remove_ink_with_layout(
     local_rect: BoxN,
     hard_protected_boxes: &[BoxN],
     soft_unit_boxes: &[BoxN],
-    line_text_boxes: &[BoxN],
-    pinned_boxes: &[BoxN],
-    numeric_text_boxes: &[BoxN],
+    layout: InkLayout<'_>,
 ) {
+    let InkLayout {
+        line_text_boxes,
+        pinned_boxes,
+        numeric_text_boxes,
+        source_static_points,
+    } = layout;
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 || !local_rect.valid() {
         return;
@@ -1968,6 +2016,19 @@ fn remove_ink_with_layout(
             if lx < ch_x0 || lx >= ch_x1 || ly < ch_y0 || ly >= ch_y1 {
                 line_protected[ly * sw + lx] = true;
             }
+        }
+    }
+
+    // Source-proved structures also protect the padding. Chamber heuristics
+    // cannot revoke evidence captured before any cleanup pass.
+    let first_static = source_static_points.partition_point(|&(x, _)| x < sx0 as u32);
+    for &(x, y) in source_static_points[first_static..]
+        .iter()
+        .take_while(|&&(x, _)| x < sx1 as u32)
+    {
+        let (x, y) = (x as usize, y as usize);
+        if x >= sx0 && x < sx1 && y >= sy0 && y < sy1 {
+            line_protected[(y - sy0) * sw + x - sx0] = true;
         }
     }
 

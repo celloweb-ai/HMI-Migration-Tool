@@ -10,16 +10,48 @@ fn px_cleanup_protected(
     h: usize,
     hard: &[BoxN],
     soft: &[BoxN],
+    static_points: &[(u32, u32)],
 ) -> bool {
-    px_protected(x, y, w, h, hard, soft)
+    static_points.binary_search(&(x as u32, y as u32)).is_ok()
+        || px_protected(x, y, w, h, hard, soft)
 }
 
+/// Half-open paint footprint of boxed badges, including the same scaled five
+/// pixel padding used by cleanup. Source QA can inspect it before any mutation.
+pub(super) fn boxed_footprint(img: &RgbImage, rect: BoxN, text: &str) -> Option<BoxN> {
+    let up = text.trim().to_ascii_uppercase();
+    if !rect.valid() || !matches!(up.as_str(), "MOS" | "ASUO" | "MSUO" | "B" | "SI") {
+        return None;
+    }
+    let (w, h) = img.dimensions();
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let (a, b, c, d) = rect.to_pixel_rect(w, h);
+    let pad = crate::cv::Scale::for_glyph(rect.h * h as f32).pixels(5.) as u32;
+    let (left, top, right, bottom) = (
+        a.saturating_sub(pad),
+        b.saturating_sub(pad),
+        (c + pad).min(w),
+        (d + pad).min(h),
+    );
+    Some(BoxN {
+        x: left as f32 / w as f32,
+        y: top as f32 / h as f32,
+        w: (right - left) as f32 / w as f32,
+        h: (bottom - top) as f32 / h as f32,
+    })
+}
+
+/// `static_points` is the sorted source-reference geometry captured before any
+/// status pass, not geometry inferred from an already modified badge footprint.
 pub(super) fn clean_status_badge_box(
     img: &mut RgbImage,
     local_rect: BoxN,
     text: &str,
     hard_protected: &[BoxN],
     soft_units: &[BoxN],
+    static_points: &[(u32, u32)],
 ) {
     let up = text.trim().to_ascii_uppercase();
     let is_flag = matches!(
@@ -112,6 +144,7 @@ pub(super) fn clean_status_badge_box(
                                 h,
                                 hard_protected,
                                 soft_units,
+                                static_points,
                             )
                         {
                             img.put_pixel(x, y, Rgb(bg));
@@ -208,7 +241,15 @@ pub(super) fn clean_status_badge_box(
                         for gx in minx..=maxx {
                             if !rows[gy - miny]
                                 && !cols[gx - minx]
-                                && !px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units)
+                                && !px_cleanup_protected(
+                                    gx,
+                                    gy,
+                                    w,
+                                    h,
+                                    hard_protected,
+                                    soft_units,
+                                    static_points,
+                                )
                             {
                                 img.put_pixel(gx as u32, gy as u32, Rgb(faceplate_bg));
                             }
@@ -225,10 +266,11 @@ pub(super) fn clean_status_badge_box(
         return;
     }
     let tone = crate::cv::Tone::for_region(img, local_rect);
-    let rx0 = cx0.saturating_sub(scale.pixels(5.));
-    let ry0 = cy0.saturating_sub(scale.pixels(5.));
-    let rx1 = (cx1 + scale.pixels(5.)).min(w);
-    let ry1 = (cy1 + scale.pixels(5.)).min(h);
+    let Some(footprint) = boxed_footprint(img, local_rect, text) else {
+        return;
+    };
+    let (rx0, ry0, rx1, ry1) = footprint.to_pixel_rect(w as u32, h as u32);
+    let (rx0, ry0, rx1, ry1) = (rx0 as usize, ry0 as usize, rx1 as usize, ry1 as usize);
     let ox0 = cx0.saturating_sub(scale.pixels(11.));
     let oy0 = cy0.saturating_sub(scale.pixels(11.));
     let ox1 = (cx1 + scale.pixels(11.)).min(w);
@@ -271,7 +313,7 @@ pub(super) fn clean_status_badge_box(
     let mut to_clear = Vec::new();
     for gy in ry0..ry1 {
         for gx in rx0..rx1 {
-            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units)
+            if px_cleanup_protected(gx, gy, w, h, hard_protected, soft_units, static_points)
                 || !removable_ink(gx, gy)
             {
                 continue;
@@ -320,6 +362,101 @@ pub(super) fn clean_status_badge_box(
 mod tests {
     use super::*;
 
+    #[test]
+    fn source_static_reference_shields_dashes_in_msuos_padding_before_painting() {
+        use ab_glyph::FontRef;
+        use imageproc::drawing::draw_text_mut;
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        let rect = BoxN {
+            x: 65. / 480.,
+            y: 95. / 320.,
+            w: 130. / 480.,
+            h: 54. / 320.,
+        };
+        for timer in [false, true] {
+            let mut source = RgbImage::from_pixel(480, 320, Rgb([192; 3]));
+            draw_text_mut(&mut source, Rgb([182; 3]), 65, 95, 32., &font, "MSUO");
+            if timer {
+                draw_text_mut(&mut source, Rgb([20; 3]), 220, 100, 30., &font, "02:00:00");
+            }
+            for top in [16, 52, 88, 124, 160, 196] {
+                for y in top..top + 27 {
+                    for x in 202..206 {
+                        source.put_pixel(x, y, Rgb([95; 3]));
+                    }
+                }
+            }
+            let footprint = boxed_footprint(&source, rect, "MSUO").unwrap();
+            let (left, top, right, bottom) = footprint.to_pixel_rect(480, 320);
+            assert!(left < 65 && top < 95 && right >= 206 && bottom > 149);
+            let static_points = signals::dashed_vertical(&source, footprint, &[]);
+            assert_eq!(
+                static_points.len(),
+                6 * 27 * 4,
+                "source proof with timer={timer}"
+            );
+            // The old consumer, with no source geometry, really does cut the
+            // independent dash. This fixture is not a vacuous mask assertion.
+            let mut unguarded = source.clone();
+            clean_status_badge_box(&mut unguarded, rect, "MSUO", &[], &[], &[]);
+            let damaged = static_points
+                .iter()
+                .filter(|&&(x, y)| unguarded.get_pixel(x, y) != source.get_pixel(x, y))
+                .count();
+            assert!(
+                damaged >= 108,
+                "old footprint did not exercise the regression"
+            );
+            let mut image = source.clone();
+            clean_status_badge_box(&mut image, rect, "MSUO", &[], &[], &static_points);
+            for &(x, y) in &static_points {
+                assert_eq!(
+                    image.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "source dash at {x},{y}"
+                );
+            }
+            let mut removed = 0;
+            for y in 95..149 {
+                for x in 65..195 {
+                    if source.get_pixel(x, y).0 == [182; 3] {
+                        removed += 1;
+                        assert!(color_dist(image.get_pixel(x, y).0, [192; 3]) <= 8.);
+                    }
+                }
+            }
+            assert!(removed > 30);
+            for soft in [false, true] {
+                let mut kept = source.clone();
+                if soft {
+                    clean_status_badge_box(&mut kept, rect, "MSUO", &[], &[rect], &static_points);
+                } else {
+                    clean_status_badge_box(&mut kept, rect, "MSUO", &[rect], &[], &static_points);
+                }
+                for y in 95..149 {
+                    for x in 65..195 {
+                        assert_eq!(
+                            kept.get_pixel(x, y),
+                            source.get_pixel(x, y),
+                            "kept core {x},{y}"
+                        );
+                    }
+                }
+                for &(x, y) in &static_points {
+                    assert_eq!(kept.get_pixel(x, y), source.get_pixel(x, y));
+                }
+            }
+        }
+        let blank = RgbImage::from_pixel(480, 320, Rgb([192; 3]));
+        assert!(boxed_footprint(&blank, rect, "M").is_none());
+        assert!(boxed_footprint(&blank, rect, "TITLE").is_none());
+        for label in ["MOS", "ASUO", "MSUO", "B", "SI"] {
+            assert!(boxed_footprint(&blank, rect, label).is_some());
+        }
+    }
+
     fn faint_mos(canvas: u8, ink: u8) -> (RgbImage, BoxN) {
         use ab_glyph::FontRef;
         use imageproc::drawing::draw_text_mut;
@@ -344,7 +481,7 @@ mod tests {
             let original = image.clone();
             let original_core = original.pixels().filter(|p| p.0 == [ink; 3]).count();
             assert!(original_core > 30);
-            clean_status_badge_box(&mut image, rect, "MOS", &[], &[]);
+            clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
             for (x, y, before) in original.enumerate_pixels() {
                 if (80..160).contains(&x) && (60..100).contains(&y) {
                     assert!(
@@ -358,9 +495,9 @@ mod tests {
             for soft in [false, true] {
                 let mut protected = original.clone();
                 if soft {
-                    clean_status_badge_box(&mut protected, rect, "MOS", &[], &[rect]);
+                    clean_status_badge_box(&mut protected, rect, "MOS", &[], &[rect], &[]);
                 } else {
-                    clean_status_badge_box(&mut protected, rect, "MOS", &[rect], &[]);
+                    clean_status_badge_box(&mut protected, rect, "MOS", &[rect], &[], &[]);
                 }
                 assert_eq!(protected, original);
             }
@@ -382,7 +519,7 @@ mod tests {
                     }
                 }
                 let original = image.clone();
-                clean_status_badge_box(&mut image, rect, "MOS", &[], &[]);
+                clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
                 let mut erased_glyph = 0;
                 for (x, y, before) in original.enumerate_pixels() {
                     let pipe = if horizontal {
@@ -420,7 +557,7 @@ mod tests {
                 }
             }
             let original = image.clone();
-            clean_status_badge_box(&mut image, rect, "MOS", &[], &[]);
+            clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
             for (x, y, before) in original.enumerate_pixels() {
                 if (80..160).contains(&x) && (60..100).contains(&y) {
                     assert!(
@@ -459,6 +596,7 @@ mod tests {
                 h: 14. / 90.,
             },
             "M",
+            &[],
             &[],
             &[],
         );

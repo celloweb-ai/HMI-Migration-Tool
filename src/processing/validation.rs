@@ -36,6 +36,14 @@ pub(super) struct Report {
 }
 
 impl Audit {
+    /// Reuse the source-proved structures before any status pass can damage
+    /// them. The final audit still compares these pixels against the source.
+    pub(super) fn static_points(&self) -> Vec<(u32, u32)> {
+        let mut points: Vec<_> = self.edges.iter().map(|&(x, y, _)| (x, y)).collect();
+        points.sort_unstable();
+        points
+    }
+
     pub fn restore_explicit(&self, image: &mut RgbImage) {
         if let Some(reference) = &self.explicit {
             reference.restore(image);
@@ -196,7 +204,14 @@ impl Audit {
                         }),
                 )
                 .collect();
-            for (x, y) in signals::dashed_vertical(img, target, &line_exclusions) {
+            // A boxed status also paints a bounded halo. Prove structures in
+            // that same footprint even without a neighboring timer/readout.
+            let signal_target = if status {
+                faceplate::boxed_footprint(img, target, &r.text).unwrap_or(target)
+            } else {
+                target
+            };
+            for (x, y) in signals::dashed_vertical(img, signal_target, &line_exclusions) {
                 if seen.len() >= MAX_POINTS {
                     audit.limited = true;
                     break;

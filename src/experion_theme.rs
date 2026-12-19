@@ -7,6 +7,7 @@ mod gauges;
 mod palette;
 mod title_toolbar;
 pub use borders::remove_colored_borders;
+pub(crate) use borders::Reference as BorderReference;
 use image::{Rgb, RgbImage};
 pub use palette::apply_experion_monochrome;
 use std::collections::VecDeque;

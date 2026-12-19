@@ -391,3 +391,60 @@ fn source_dashed_signal_is_preserved_and_audited_separately_from_a_reading_or_ti
         );
     }
 }
+
+#[test]
+fn boxed_status_preserves_source_signal_in_its_halo_without_a_neighboring_timer() {
+    use ab_glyph::FontRef;
+    use imageproc::drawing::draw_text_mut;
+    let size = (360, 320);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    let font = FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+        .unwrap();
+    draw_text_mut(&mut source, Rgb([150; 3]), 65, 100, 30., &font, "MSUO");
+    for y in 95..149 {
+        for x in 60..190 {
+            if matches!(y, 95 | 148) || matches!(x, 60 | 189) {
+                source.put_pixel(x, y, Rgb([150; 3]));
+            }
+        }
+    }
+    for top in [40, 76, 112, 148, 184, 220] {
+        for y in top..top + 27 {
+            for x in 202..206 {
+                source.put_pixel(x, y, Rgb([95; 3]));
+            }
+        }
+    }
+    let mut page = Page::new(
+        0,
+        "neutral status".into(),
+        Source::Image("unused.png".into()),
+    );
+    let mut badge = region(Kind::Status, "MSUO", bounds(60, 95, 130, 54, size));
+    badge.remove = true;
+    page.regions.push(badge);
+    let mut s = settings();
+    s.remove_dynamic_status = true;
+    let reference = validation::Audit::capture(&source, &page, &s, 0);
+    assert!(reference.static_points().contains(&(202, 112)));
+    let after = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &s);
+    for top in [40, 76, 112, 148, 184, 220] {
+        for y in top..top + 27 {
+            for x in 202..206 {
+                assert_eq!(after.get_pixel(x, y), source.get_pixel(x, y));
+            }
+        }
+    }
+    for y in 95..149 {
+        for x in 60..190 {
+            assert_eq!(after.get_pixel(x, y).0, [192; 3], "status residue {x},{y}");
+        }
+    }
+    let report = reference.finish(&after);
+    assert_eq!(report.damaged_edges, 0);
+    assert_eq!(report.remaining_status, 0);
+    let reference = validation::Audit::capture(&source, &page, &s, 0);
+    let mut damaged = after;
+    damaged.put_pixel(202, 112, Rgb([192; 3]));
+    assert!(reference.finish(&damaged).damaged_edges > 0);
+}

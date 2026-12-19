@@ -1,5 +1,40 @@
 use super::*;
 
+/// Keep the border proof intact while text cleanup changes neighboring ink.
+/// Only pixels the existing classifier actually removes are recorded.
+pub(crate) struct Reference {
+    pixels: Vec<(u32, u32, [u8; 3])>,
+}
+
+impl Reference {
+    pub(crate) fn capture(source: &RgbImage, page: &Page, settings: &Settings) -> Self {
+        let mut cleaned = source.clone();
+        super::remove_colored_borders(&mut cleaned, page, settings);
+        let pixels = source
+            .enumerate_pixels()
+            .filter_map(|(x, y, before)| {
+                let after = cleaned.get_pixel(x, y).0;
+                (before.0 != after && sat(before.0) >= 10).then_some((x, y, after))
+            })
+            .collect();
+        Self { pixels }
+    }
+
+    pub(crate) fn coordinates(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.pixels.iter().map(|&(x, y, _)| (x, y))
+    }
+
+    pub(crate) fn apply(&self, image: &mut RgbImage, page: &Page) {
+        let protected = collect_protect_boxes(page);
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        for &(x, y, background) in &self.pixels {
+            if !is_protected_pixel(x as usize, y as usize, w, h, &protected) {
+                image.put_pixel(x, y, Rgb(background));
+            }
+        }
+    }
+}
+
 /// Remove colored SCADA alarm/status highlight borders (cyan/blue, yellow/amber, red, green,
 /// magenta) around indicator pills, valves, vessel level bars, and top navigation tabs, while
 /// preserving neutral gray borders, crossing pipes/signal lines, solid badges (`PSD`, `R U T O`),
@@ -534,6 +569,66 @@ mod tests {
         };
         region.choose(crate::model::ReviewChoice::Keep);
         region
+    }
+
+    #[test]
+    fn source_reference_removes_a_frame_even_if_text_cleanup_breaks_its_outline() {
+        let source = two_readout_frames();
+        let page = Page::new(
+            0,
+            "source border".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let reference = Reference::capture(&source, &page, &Settings::default());
+        let mut damaged = source.clone();
+        for x in 145..265 {
+            damaged.put_pixel(x, 150, Rgb([192; 3]));
+        }
+        let mut late_detection = damaged.clone();
+        remove_colored_borders(&mut late_detection, &page, &Settings::default());
+        assert!(
+            late_detection.pixels().any(|pixel| sat(pixel.0) >= 22),
+            "A broken outline must not gain an unproved generic classification"
+        );
+        reference.apply(&mut damaged, &page);
+        assert!(!damaged.pixels().any(|pixel| sat(pixel.0) >= 22));
+        for x in 103..298 {
+            assert_eq!(damaged.get_pixel(x, 103), source.get_pixel(x, 103));
+            assert_eq!(damaged.get_pixel(x, 147), source.get_pixel(x, 147));
+        }
+        assert_eq!(damaged.get_pixel(160, 120), source.get_pixel(160, 120));
+    }
+
+    #[test]
+    fn source_reference_rechecks_explicit_protection_before_applying() {
+        let source = two_readout_frames();
+        let mut page = Page::new(
+            0,
+            "protected border".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let reference = Reference::capture(&source, &page, &Settings::default());
+        page.regions.push(kept_region(
+            Kind::Protect,
+            BoxN {
+                x: 98. / 640.,
+                y: 98. / 320.,
+                w: 8. / 640.,
+                h: 8. / 320.,
+            },
+        ));
+        let mut after = source.clone();
+        reference.apply(&mut after, &page);
+        for y in 98..106 {
+            for x in 98..106 {
+                assert_eq!(after.get_pixel(x, y), source.get_pixel(x, y));
+            }
+        }
+        assert!(after
+            .get_pixel(350, 100)
+            .0
+            .iter()
+            .all(|&channel| channel >= 180));
     }
 
     #[test]
