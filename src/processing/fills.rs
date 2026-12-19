@@ -110,6 +110,125 @@ struct Surface {
     rectangular: bool,
 }
 
+// A completely filled level column has no bright seed. Its thin core is not
+// evidence by itself: require a closed dark frame, regular external graduations
+// and a nearby vessel identifier. This proof is independent of the generic
+// surface aspect limit, which also excludes pipes and thick letter stems.
+fn closed_level_surface(
+    source: &RgbImage,
+    cc: &Component,
+    color: [u8; 3],
+    minimum: u32,
+    page: &Page,
+) -> bool {
+    let (a, b, c, d) = cc.bounds;
+    let (bw, bh) = (c - a, d - b);
+    let (w, h) = source.dimensions();
+    if a == 0
+        || b == 0
+        || c >= w
+        || d >= h
+        || bw < minimum
+        || bh <= bw.saturating_mul(6)
+        || bh > bw.saturating_mul(40)
+        || cc.total > MAX_COMPONENT
+        || cc.total * 100 < (u64::from(bw) * u64::from(bh) * 98) as usize
+    {
+        return false;
+    }
+    let vessel = page.regions.iter().any(|r| {
+        if r.kind != Kind::Tag || r.confidence.unwrap_or(1.) < 0.75 {
+            return false;
+        }
+        let prefix = r.text.split('-').next().unwrap_or("").to_ascii_uppercase();
+        if !["MBD", "MBK", "VES"].contains(&prefix.as_str()) {
+            return false;
+        }
+        let Some(rect) = r.rect.clipped_local(page.crop) else {
+            return false;
+        };
+        let (x0, y0, x1, y1) = rect.to_pixel_rect(w, h);
+        ((x0 + x1) / 2).abs_diff((a + c) / 2) <= bh.saturating_mul(3)
+            && ((y0 + y1) / 2).abs_diff((b + d) / 2) <= bh
+    });
+    if !vessel {
+        return false;
+    }
+    let dark = |x, y| {
+        let p = source.get_pixel(x, y).0;
+        px_sat(p) <= 24 && luma(p) <= luma(color).saturating_sub(24).min(80)
+    };
+    // Open headers and uncapped process lines cannot supply both caps.
+    if !(a..c).all(|x| dark(x, b - 1) && dark(x, d)) {
+        return false;
+    }
+    let mut left = Vec::with_capacity(bh as usize);
+    let mut right = Vec::with_capacity(bh as usize);
+    for y in b..d {
+        let l = (a.saturating_sub(bw * 2)..a)
+            .rev()
+            .take_while(|&x| dark(x, y))
+            .count() as u32;
+        let r = (c..(c + bw * 2).min(w)).take_while(|&x| dark(x, y)).count() as u32;
+        if l == 0 || r == 0 {
+            return false;
+        }
+        left.push(l);
+        right.push(r);
+        // Do not turn white writing into white ink on a lightened column.
+        if (a..c).any(|x| luma(source.get_pixel(x, y).0) > luma(color).saturating_add(8)) {
+            return false;
+        }
+    }
+    let median = |values: &[u32]| {
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        sorted[sorted.len() / 2]
+    };
+    let (left_rail, right_rail) = (median(&left), median(&right));
+    if left_rail * 2 >= bw || right_rail * 2 >= bw {
+        return false;
+    }
+    let graduations = |runs: &[u32], rail: u32, other: &[u32], other_rail: u32| {
+        if other
+            .iter()
+            .filter(|&&v| v.abs_diff(other_rail) <= 1)
+            .count()
+            * 100
+            < other.len() * 95
+        {
+            return false;
+        }
+        let mut ticks = Vec::new();
+        let mut row = 0;
+        while row < runs.len() {
+            if runs[row] < rail + (bw / 3).max(3) {
+                row += 1;
+                continue;
+            }
+            let start = row;
+            while row < runs.len() && runs[row] >= rail + (bw / 3).max(3) {
+                row += 1;
+            }
+            if row - start > (bw / 3).max(3) as usize {
+                return false;
+            }
+            ticks.push((start + row - 1) / 2);
+        }
+        if !(3..=12).contains(&ticks.len()) || ticks[ticks.len() - 1] - ticks[0] < bh as usize / 3 {
+            return false;
+        }
+        let gaps: Vec<_> = ticks.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let shortest = *gaps.iter().min().unwrap();
+        shortest >= bw as usize
+            && gaps
+                .iter()
+                .all(|&gap| gap.abs_diff(shortest) <= (shortest / 4).max(2))
+    };
+    graduations(&left, left_rail, &right, right_rail)
+        || graduations(&right, right_rail, &left, left_rail)
+}
+
 fn surface(
     source: &RgbImage,
     cc: Component,
@@ -321,6 +440,16 @@ pub(super) fn neutralize(image: &mut RgbImage, page: &Page) -> usize {
                 w: (c - a) as f32 / w as f32,
                 h: (d - b) as f32 / h as f32,
             };
+            if closed_level_surface(&source, &cc, color, minimum, page) {
+                let light = light_surface(&source, (a, b, c, d), canvas);
+                for &(xx, yy) in &cc.points {
+                    if !protected(xx, yy) && image.get_pixel(xx, yy).0 != light {
+                        image.put_pixel(xx, yy, Rgb(light));
+                        changed += 1;
+                    }
+                }
+                continue;
+            }
             let Some(surface) = surface(&source, cc, color, minimum, canvas) else {
                 continue;
             };
@@ -755,6 +884,139 @@ mod tests {
                     "scale={scale}, canvas={canvas}"
                 );
             }
+        }
+    }
+
+    fn fully_filled_level_column() -> (RgbImage, Page) {
+        let mut image = RgbImage::from_pixel(1000, 680, Rgb([210; 3]));
+        // Native P113 geometry: core20x399, rails4/3, caps3/4,
+        // three3px ticks at offsets100,203,310, with lengths14/20/14.
+        for y in 157..563 {
+            for x in 596..623 {
+                image.put_pixel(
+                    x,
+                    y,
+                    Rgb([if (600..620).contains(&x) && (160..559).contains(&y) {
+                        128
+                    } else {
+                        0
+                    }; 3]),
+                );
+            }
+        }
+        for (left, top) in [(586, 260), (580, 363), (586, 470)] {
+            for y in top..top + 3 {
+                for x in left..600 {
+                    image.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        // Unrelated typography and a signal above the column must stay exact.
+        draw_text_mut(&mut image, Rgb([128; 3]), 330, 65, 88., &font(), "10");
+        for y in 80..150 {
+            if (y - 80) % 24 < 18 {
+                image.put_pixel(610, y, Rgb([95; 3]));
+            }
+        }
+        let mut p = page();
+        p.regions.push(region(
+            Kind::Tag,
+            "MBD-1001",
+            BoxN {
+                x: 150. / 1000.,
+                y: 170. / 680.,
+                w: 140. / 1000.,
+                h: 30. / 680.,
+            },
+        ));
+        p.regions.push(region(
+            Kind::Label,
+            "10",
+            BoxN {
+                x: 325. / 1000.,
+                y: 60. / 680.,
+                w: 120. / 1000.,
+                h: 110. / 680.,
+            },
+        ));
+        (image, p)
+    }
+
+    #[test]
+    fn full_twenty_by_399_level_fill_empties_without_changing_caps_rails_ticks_or_digits() {
+        let (source, p) = fully_filled_level_column();
+        let mut cleaned = source.clone();
+        assert_eq!(neutralize(&mut cleaned, &p), 20 * 399);
+        for (x, y, before) in source.enumerate_pixels() {
+            let expected = if (600..620).contains(&x) && (160..559).contains(&y) {
+                Rgb([210; 3])
+            } else {
+                *before
+            };
+            assert_eq!(
+                *cleaned.get_pixel(x, y),
+                expected,
+                "native column at{x},{y}"
+            );
+        }
+        for manual_keep in [false, true] {
+            let mut protected = p.clone();
+            let mut guard = region(
+                Kind::Protect,
+                "column",
+                BoxN {
+                    x: 594. / 1000.,
+                    y: 155. / 680.,
+                    w: 32. / 1000.,
+                    h: 410. / 680.,
+                },
+            );
+            if manual_keep {
+                guard.kind = Kind::Label;
+                guard.choose(ReviewChoice::Keep);
+            }
+            protected.regions.push(guard);
+            let mut kept = source.clone();
+            assert_eq!(neutralize(&mut kept, &protected), 0);
+            assert_eq!(kept, source);
+        }
+    }
+
+    #[test]
+    fn open_headers_plain_strokes_and_columns_without_graduations_are_not_level_fills() {
+        let (source, p) = fully_filled_level_column();
+        for variant in 0..4 {
+            let mut image = source.clone();
+            let mut p = p.clone();
+            match variant {
+                0 => {
+                    for y in 157..160 {
+                        for x in 596..623 {
+                            image.put_pixel(x, y, Rgb([210; 3]));
+                        }
+                    }
+                }
+                1 => {
+                    for y in 157..563 {
+                        for x in 570..624 {
+                            if !(600..620).contains(&x) || !(160..559).contains(&y) {
+                                image.put_pixel(x, y, Rgb([210; 3]));
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    for y in 160..559 {
+                        for x in 570..596 {
+                            image.put_pixel(x, y, Rgb([210; 3]));
+                        }
+                    }
+                }
+                _ => p.regions[0].text = "PI-1001".into(),
+            }
+            let original = image.clone();
+            assert_eq!(neutralize(&mut image, &p), 0, "variant{variant}");
+            assert_eq!(image, original, "variant{variant}");
         }
     }
 }

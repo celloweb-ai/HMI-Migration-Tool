@@ -23,6 +23,8 @@ A versão atual é **4.1.4**. O histórico abaixo registra o comportamento de ca
 - A captura das bordas confirmadas na fonte preserva a prova antes de limpar valores; a remoção posterior respeita unidades e áreas Proteger sem aceitar molduras abertas por critérios mais permissivos.
 - Ajuda substituída por guia completo em português e inglês, com 13 assuntos, índice adaptável, busca sem distinção de acentos e atalhos F1/Esc/Ctrl+F. O app incorpora os mesmos arquivos Markdown do pacote para manter as instruções sincronizadas.
 - Preenchimentos cinza escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros sem apagar texto, unidades, contornos ou graduações.
+- Colunas de nível completamente preenchidas são reconhecidas por trilhos, tampas, graduações e contexto do vaso, preservando esses elementos ao clarear o interior. A prova específica não libera a limpeza de headers abertos ou traços alongados.
+- O QA usa a mesma margem de proteção do antialias das unidades aplicada pela limpeza, evitando contar uma borda de `%` preservada como resíduo do número adjacente. Dígitos efetivamente restantes continuam bloqueando a exportação.
 - Indicador vermelho pulsante durante OCR ativo e barra ligada ao progresso real da preparação; ajuda contextual em botões, ícones e campos, inclusive desabilitados.
 - ZIP obrigatório com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx consolidado; a planilha conserva tags OCR, leituras originais associadas, unidades e coordenadas mesmo após a limpeza da imagem.
 
