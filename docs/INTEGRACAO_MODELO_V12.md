@@ -75,8 +75,8 @@ substitui o reconhecimento de texto.
   verificou dimensões e todos os canais RGB das 80 imagens.
 - Sete telas conservaram o ganho adicional do modelo, somando 1.185 pixels
   nativos clareados. Renderizar novamente não repetiu inferências. As 21 telas
-  antes prontas continuaram prontas; as 19 pendências anteriores de OCR/QA
-  permaneceram bloqueantes, sem regressões de aprovação.
+  antes prontas continuaram prontas; as outras 19 telas conservaram suas
+  pendências anteriores de OCR/QA, sem regressões de aprovação.
 - As duas referências com ganho do modelo e QA aprovado geraram ZIPs válidos:
   PNG idêntico à prévia, JPG 3072 × 1806 e Excel com 44 e 22 tags. Texto original,
   unidades, coordenadas e referências às imagens conferiram.
@@ -88,6 +88,12 @@ substitui o reconhecimento de texto.
 - O autoteste do executável 4.1.5 passou com OCR de imagem/PDF, exportação de
   duas telas, sete tags, proteções, geometria, cancelamento e preservação de
   arquivos existentes. O asset incorporado foi confirmado nos bytes do EXE.
+- Os três casos de importação direta dos PDFs fornecidos concluíram OCR e v12.
+  Dois passaram no QA e exportaram PNG exato, JPG e Excel com 23 e 44 tags;
+  nessas telas o modelo clareou mais 293 e 3.911 pixels nativos. O terceiro
+  permaneceu bloqueado por uma leitura e um status com tinta residual. O v12
+  não modificou pixels nesse terceiro caso e a exportação não foi liberada.
+  Os três reutilizaram os escores sem repetir inferências no render seguinte.
 
 Os casos adicionais de importação direta dos documentos privados registram
 recorte, OCR, estágio v12, QA e exportação em `pdf-acceptance.json` na entrega

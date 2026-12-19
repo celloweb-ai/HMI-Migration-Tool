@@ -15,9 +15,14 @@ As 40 referências conferiram pixel a pixel nas imagens nativas e finais; uma
 verificação independente confirmou os 80 arquivos RGB completos. As duas
 referências com ganho do modelo e QA aprovado exportaram PNG/JPG e Excel com
 44 e 22 tags, preservando leituras originais, unidades e geometria. Não houve
-regressões nas aprovações: 21 telas prontas e 19 pendências preexistentes.
+regressões nas aprovações: 21 telas prontas e 19 telas com pendências preexistentes.
 O autoteste do executável e o contrato de reaproveitamento de OCR também
 passaram. Consulte os [resultados e limites](INTEGRACAO_MODELO_V12.md).
+
+Na importação direta de três PDFs locais, dois casos passaram no QA e
+exportaram PNG/JPG/Excel com 23 e 44 tags. O terceiro manteve bloqueios por tinta
+residual numérica e de status; o modelo não alterou pixels nessa tela. A
+validação conserva esse impedimento, sem liberar automaticamente a exportação.
 
 **Selecionar telas → Delimitar → Revisar → Exportar.** Confirmar recortes inicia a preparação automática, priorizando o foco. Comparações prontas são liberadas por tela. O OCR ativo usa indicador vermelho pulsante e barra de progresso do trabalho real; reaproveitamento e preparação da comparação têm fases próprias. A quarta etapa Exportar mostra o resumo do lote, revalida a revisão e pede o destino do ZIP.
 
