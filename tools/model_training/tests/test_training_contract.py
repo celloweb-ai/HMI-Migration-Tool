@@ -1,0 +1,130 @@
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from annotate import compile_labels, neutral_components
+from compare import apply_prediction, candidates, protect_recognized_text
+from train import cache_split, patch
+
+
+class TrainingContract(unittest.TestCase):
+    def fixture(self, root):
+        (root / "images").mkdir()
+        (root / "proposals-v2").mkdir()
+        rgb = np.full((128,128,3),192,np.uint8)
+        rgb[30:48,40:60] = 128
+        Image.fromarray(rgb).save(root / "images/sample.png")
+        _,labels,stats,_ = neutral_components(rgb)
+        index = int(labels[35,45])
+        x,y,w,h,area = map(int,stats[index])
+        proposal = {"id":"sample-c1","sample":"sample","split":"train",
+                    "bbox":[x,y,w,h],"area":area,"component_id":index}
+        manifest = {"samples":[{"id":"sample","split":"train","image":"images/sample.png",
+                                "rgb_sha256":hashlib.sha256(rgb.tobytes()).hexdigest()}]}
+        (root / "manifest.json").write_text(json.dumps(manifest))
+        proposals = root / "proposals-v2/components.json"
+        proposals.write_text(json.dumps([proposal]))
+        review = {"reviewer":"synthetic-test","source_only_review":True,
+                  "proposal_sha256":hashlib.sha256(proposals.read_bytes()).hexdigest(),
+                  "decisions":{"sample-c1":{"action":"fill","reason":"Reviewed synthetic surface","preserve_component_rim":True}}}
+        (root / "review.json").write_text(json.dumps(review))
+        return review
+
+    def test_partial_annotations_do_not_treat_unreviewed_background_as_negative(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.fixture(root)
+            result = compile_labels(root,root / "review.json")
+            target = np.asarray(Image.open(root / "labels/sample.png"))
+            self.assertEqual(int(target[35,45]),1)
+            self.assertEqual(int(target[29,39]),0)
+            self.assertEqual(int(target[30,40]),0)
+            self.assertEqual(int(target[5,5]),255)
+            self.assertEqual(set(np.unique(target)),{0,1,255})
+            self.assertIn("sample",result["label_sha256"])
+
+    def test_missing_review_and_changed_source_are_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            review = self.fixture(root)
+            review["decisions"] = {}
+            (root / "review.json").write_text(json.dumps(review))
+            with self.assertRaisesRegex(ValueError,"explicit"):
+                compile_labels(root,root / "review.json")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.fixture(root)
+            Image.new("RGB",(128,128),"white").save(root / "images/sample.png")
+            with self.assertRaisesRegex(ValueError,"Source changed"):
+                compile_labels(root,root / "review.json")
+
+    def test_changed_proposals_cannot_reuse_a_review(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.fixture(root)
+            path = root / "proposals-v2/components.json"
+            path.write_text(path.read_text()+" ")
+            with self.assertRaisesRegex(ValueError,"Proposals changed"):
+                compile_labels(root,root / "review.json")
+
+    def test_fill_label_cannot_silently_include_its_structural_rim(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            review = self.fixture(root)
+            del review["decisions"]["sample-c1"]["preserve_component_rim"]
+            (root / "review.json").write_text(json.dumps(review))
+            with self.assertRaisesRegex(ValueError,"preserve the component rim"):
+                compile_labels(root,root / "review.json")
+
+    def test_trainer_cannot_open_test_split(self):
+        with self.assertRaisesRegex(ValueError,"cannot access test"):
+            cache_split(Path("unused"),"test",None,{}, {})
+
+    def test_patch_padding_preserves_source_pixel_coordinates(self):
+        image = Image.new("L",(20,20),100)
+        image.putpixel((0,0),7)
+        result = np.asarray(patch(image,[0,0,4,4],size=16,fill=255))
+        self.assertEqual(int(result[6,6]),7)
+        self.assertEqual(int(result[0,0]),255)
+
+    def test_model_changes_only_neutral_component_and_preserves_black_contour(self):
+        source = np.full((128,128,3),192,np.uint8)
+        source[29:50,39:62] = 0
+        source[30:49,40:61] = 128
+        labels, found = candidates(source)
+        self.assertEqual(len(found),1)
+        output = source.copy()
+        score,count = apply_prediction(source,output,np.zeros((128,128),bool),labels,found[0],np.ones((192,192),np.float32))
+        self.assertEqual(score,1.)
+        self.assertEqual(count,17*19)
+        self.assertTrue(np.array_equal(output[source.max(2)==0],source[source.max(2)==0]))
+        self.assertTrue((output[31:48,41:60] == 192).all())
+        self.assertTrue((output[30,40:61] == 128).all())
+
+    def test_protection_veto_and_low_confidence_do_not_modify_pixels(self):
+        source = np.full((128,128,3),192,np.uint8)
+        source[30:50,40:60] = 128
+        labels, found = candidates(source)
+        for protected,probability in [(np.ones((128,128),bool),1.),(np.zeros((128,128),bool),.94)]:
+            output = source.copy()
+            _,count = apply_prediction(source,output,protected,labels,found[0],np.full((192,192),probability,np.float32))
+            self.assertEqual(count,0)
+            self.assertTrue(np.array_equal(source,output))
+
+    def test_ocr_text_veto_uses_source_crop_and_includes_pending_values(self):
+        geometry = {"source_size":[256,128],"crop":[12,8,128,96]}
+        region = {"kind":"Value","text":"12", "rect":{"x":44/256,"y":38/128,"w":20/256,"h":20/128}}
+        mask = protect_recognized_text(np.zeros((96,128),bool),[region],geometry)
+        self.assertTrue(mask[30:50,32:52].all())
+        self.assertFalse(mask[5,5])
+
+
+if __name__ == "__main__":
+    unittest.main()
