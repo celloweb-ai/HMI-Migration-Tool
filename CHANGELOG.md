@@ -12,6 +12,11 @@ A versão atual dos fontes é **4.1.4 em desenvolvimento**. O histórico abaixo 
 - MOS e alarmes L/LL/H/HH têm seleção por ocorrência na revisão: marcar retira, desmarcar mantém. As decisões são persistentes, reversíveis e respeitadas pela prévia e pelo ZIP, inclusive com a limpeza geral de status desligada.
 - Seleções na imagem normalizada aparecem durante a interação com a imagem, evitando confundir contornos de revisão com resíduos da conversão.
 - Identidade do reconhecimento atualizada para revalidar classificações antigas, preservando decisões manuais compatíveis.
+- Auditoria de ruídos com dois auditores e um verificador: proteção contra a fonte original, recuperação local de leituras e M*, QA de tinta fraca, preservação de trilhos e tubulações e limpeza completa da base de bombas. Veja os [achados e controles de regressão](docs/AUDITORIA_RUIDOS_4.1.4.md).
+- Recuperação local comprovada de MSUO com a moldura completa, sem converter globalmente a palavra MSU; decisões manuais compatíveis são migradas e o reconhecimento passa a v10.
+- QA da barra de ferramentas distingue branco de ícones azuis sem retocar o antialias legítimo do título.
+- A captura das bordas confirmadas na fonte preserva a prova antes de limpar valores; a remoção posterior respeita Manter/Proteger sem aceitar molduras abertas por critérios mais permissivos.
+- Ajuda substituída por guia completo em português e inglês, com 13 assuntos, índice adaptável, busca sem distinção de acentos e atalhos F1/Esc/Ctrl+F. O app incorpora os mesmos arquivos Markdown do pacote para manter as instruções sincronizadas.
 
 ## 4.1.3 — correções da auditoria e revisão integrada
 

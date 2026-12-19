@@ -14,13 +14,15 @@ Em Revisar, a lista de pendências destaca a região e oferece decisões explíc
 
 Em **MOS e alarmes**, cada ocorrência de M/MOS e dos limites L/LL/H/HH pode ser marcada para retirada ou desmarcada para manutenção no sinótico. **Ver na imagem** localiza o elemento. As escolhas ficam salvas na sessão, permitem desfazer/refazer e valem para a prévia e para as imagens exportadas. Unidades L (litros) e h (horas) não entram nessa lista.
 
+**Ajuda → Guia de uso**, ou **F1**, abre o manual completo com índice e busca sem distinção de acentos. Os 13 assuntos cobrem instalação, seleção, recorte, OCR, revisão, comparação, ajustes, exportação, inventário, sessões, solução de problemas e atalhos. O conteúdo acompanha o idioma escolhido e é incorporado dos mesmos guias entregues no pacote.
+
 ## Saída e fidelidade
 
 Um ZIP contém **PNG sem perdas + JPG de qualidade 100 por tela**, na pasta `displays/`, e **Tags.xlsx** consolidado na raiz. Os dois formatos são codificados diretamente da mesma imagem RGB final. PNG preserva exatamente os pixels; JPG continua sendo compressão com perdas. Não há limite artificial de 2 MB.
 
 O perfil fixo é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham geometria. O título permanece centralizado; faixas superiores comprovadamente vazias são aproveitadas sem esticar símbolos. Leituras confirmadas são retiradas preservando unidades, contornos e regiões protegidas. A limpeza de status retira BAD e os limites de alarme confirmados L/LL/H/HH; unidades L (litros) e h (horas) continuam protegidas. PSD vermelho acionado e preenchimentos comprovados de bombas e válvulas são neutralizados. R/U/T/O ficam em quatro quadrados vazados com letras e contornos cinza. Indicadores de nível ficam vazios, preservando paredes e graduações. ESD/HIPPS mantêm sua identificação; escolhas manuais prevalecem.
 
-Esta branch prepara a versão 4.1.4. A versão distribuída é a [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3); as correções desta rodada não substituem seus pacotes. Consulte a validação no estado atual.
+Esta branch prepara a versão 4.1.4. A versão distribuída é a [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3); as correções desta rodada não substituem seus pacotes. Consulte a validação no estado atual e a [auditoria de ruídos de remoção](docs/AUDITORIA_RUIDOS_4.1.4.md).
 
 `Tags.xlsx` contém ocorrências de tags, valor original e unidade quando a associação é inequívoca, coordenadas normalizadas e em pixels e os nomes das duas imagens. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 
@@ -48,6 +50,7 @@ O CI também gera MSI e Setup EXE por usuário, com verificação do payload e t
 Windows 10/11 x64, Rust 1.99.1 e Python 3.11+. `python tools/fetch_assets.py` provisiona os assets; `tools/build.ps1` valida; `python tools/package.py` compila e empacota. O CI mantém fmt, Clippy, testes Rust/Python, aceitação OCR real, audit, deny, neutralidade, portátil e instalação/desinstalação MSI/Setup. Não foram adicionadas dependências Rust/Python.
 
 - [Guia de uso](docs/GUIA_DE_USO.md)
+- [User guide — English](docs/USER_GUIDE.md)
 - [Manual do portátil](LEIA-ME.md)
 - [Estado atual e limites](docs/ESTADO_ATUAL.md)
 - [Correções A01–A21](docs/CORRECOES_AUDITORIA_4.1.3.md)

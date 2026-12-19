@@ -19,15 +19,16 @@ A escolha explícita por ocorrência vale mesmo com a limpeza geral de status de
 
 Letras de alarme podem ter caixas OCR recortadas. Sua recuperação usa componentes pequenos e limitados; uma linha de processo ligada ao componente não é apagada automaticamente. A análise não é infalível: quando faltar uma detecção, a revisão manual de regiões continua disponível.
 
-O reconhecimento tem identidade v8, para revalidar classificações e geometrias antigas sem descartar decisões manuais compatíveis. O pipeline interno permanece em 15. Não há novos modelos ou dependências.
+O reconhecimento tem identidade v10, para revalidar classificações e geometrias antigas sem descartar decisões manuais compatíveis. MSUO exige prova local concordante e moldura da fonte; a limpeza da moldura completa não usa o padding de uma caixa de texto. Provas estáticas da fonte protegem linhas nos demais subpasses. O QA do título distingue branco de ícones azuis sem retocar o antialiasing. O pipeline interno permanece em 15. Não há novos modelos ou dependências. A [auditoria de ruídos](AUDITORIA_RUIDOS_4.1.4.md) detalha as novas correções de proteção, tinta fraca e geometrias incompletas.
 
 ## Validação
 
-- 262 testes Rust, 1 teste CLI e 17 testes Python passaram. Os 13 testes ignorados na execução padrão não são contados como aprovados.
+- 322 testes Rust, 1 teste CLI e 17 testes Python passaram. Os 14 testes ignorados na execução padrão não são contados como aprovados.
 - Preparação com OCR real executada separadamente, incluindo reaproveitamento e equivalência da prévia com o PNG exportado.
 - Formatação, Clippy com `-D warnings` e verificação de neutralidade aprovados.
 - Pacote portátil compilado dos fontes e aprovado pelo `--self-test`, incluindo OCR, PNG/JPG, Excel, geometria e fidelidade.
-- Duas referências documentais locais passaram no QA final: zero remoções residuais detectadas e zero danos nas bordas estáticas ou regiões protegidas verificadas. Os casos visuais relatados foram conferidos também por pixels e recortes ampliados.
+- Cinco referências documentais locais passaram no QA final: zero regiões residuais detectadas e zero danos nas bordas estáticas ou regiões protegidas verificadas. A conferência independente passou em 48 verificações de pixels, incluindo unidades, selos, MSUO, o quadro vizinho e a linha tracejada antes atingida pela remoção do horário.
+- Seis migrações de decisões Manter/Pendente passaram com QA aprovado, UID e pixels preservados: leitura recuperada, modo M* e MSUO. A limpeza da moldura não foi bloqueada pelas regiões internas mantidas.
 - 20 cenários de interface concluídos sem erros nem gravação de preferências; integridade do ZIP e scripts de desbloqueio conferidos.
 
 Os documentos de referência e as imagens privadas não integram o repositório. GPU/DirectML, outras máquinas e documentos não examinados não foram certificados por esses ensaios. O CI remoto mantém seus próprios checks, incluindo segurança de dependências, portátil e instaladores; a validação local não substitui esse resultado.
