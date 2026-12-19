@@ -1132,7 +1132,9 @@ pub(crate) fn clean_with_geometry(
                 &mut img,
                 target,
                 &hard_protected_boxes,
+                &soft_unit_boxes,
                 position_canvas,
+                &source_static_points,
             );
             continue;
         }

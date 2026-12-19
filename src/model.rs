@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 15;
+pub const PIPELINE_VERSION: u32 = 16;
 /// Shared classification of canonical, uppercase valve tags.
 pub(crate) fn is_control_valve_tag(text: &str) -> bool {
     [

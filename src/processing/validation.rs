@@ -222,6 +222,7 @@ impl Audit {
             }
             let step = (((x1 - x0) as usize * (y1 - y0) as usize) / 4096).max(1);
             let mut ink = Vec::new();
+            let ink_threshold = tone.luma(tone.canvas()).saturating_sub(6).min(145);
             for (offset, (x, y)) in (y0..y1)
                 .flat_map(|y| (x0..x1).map(move |x| (x, y)))
                 .enumerate()
@@ -234,7 +235,7 @@ impl Audit {
                     break;
                 }
                 let p = img.get_pixel(x, y).0;
-                if tone.luma(p) <= 145
+                if tone.luma(p) <= ink_threshold
                     && px_sat(p) <= 32
                     && !seen.contains(&(x, y))
                     && !px_protected(
@@ -385,14 +386,15 @@ impl Audit {
                 tone,
             }))
         {
+            let ink_threshold = tone.luma(tone.canvas()).saturating_sub(6).min(155);
             let remaining = ink
                 .iter()
-                .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155)
+                .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= ink_threshold)
                 .count();
             let coherent = fringes::coherent(
                 ink.iter()
                     .copied()
-                    .filter(|&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155),
+                    .filter(|&(x, y)| tone.luma(img.get_pixel(x, y).0) <= ink_threshold),
                 min_span,
             );
             if expected.as_ref().is_some_and(|r| r.remaining(img))

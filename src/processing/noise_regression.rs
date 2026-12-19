@@ -2,6 +2,54 @@
 use super::*;
 use crate::model::{Region, ReviewChoice, Source};
 
+#[test]
+fn qa_medium_gray_fields_distinguish_a_clean_surface_from_strong_and_weak_readings() {
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    for surface in [110u8, 128, 150, 170] {
+        for ink in [20, if surface <= 150 { surface - 8 } else { 20 }] {
+            let mut original = RgbImage::from_pixel(240, 120, Rgb([192; 3]));
+            for y in 25..85 {
+                for x in 65..175 {
+                    original.put_pixel(x, y, Rgb([surface; 3]));
+                }
+            }
+            imageproc::drawing::draw_text_mut(
+                &mut original,
+                Rgb([ink; 3]),
+                90,
+                40,
+                30.,
+                &font,
+                "0.00",
+            );
+            let rect = bounds(85, 35, 85, 45, (240, 120));
+            let mut page = Page::new(0, "medium-field".into(), Source::Image("unused.png".into()));
+            page.regions.push(region(Kind::Value, "0.00", rect));
+            let audit = validation::Audit::capture(&original, &page, &settings(), 0);
+            assert!(
+                audit.finish(&original).remaining_values > 0,
+                "missed ink {ink} on {surface}"
+            );
+            let mut cleaned = original.clone();
+            for y in 35..80 {
+                for x in 85..170 {
+                    cleaned.put_pixel(x, y, Rgb([surface; 3]));
+                }
+            }
+            let result =
+                validation::Audit::capture(&original, &page, &settings(), 0).finish(&cleaned);
+            assert_eq!(
+                result.remaining_values, 0,
+                "blank surface {surface} became residual ink"
+            );
+            assert_eq!(result.damaged_edges, 0);
+        }
+    }
+}
+
 fn bounds(x: u32, y: u32, width: u32, height: u32, size: (u32, u32)) -> BoxN {
     BoxN {
         x: x as f32 / size.0 as f32,
