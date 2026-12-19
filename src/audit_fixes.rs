@@ -135,7 +135,7 @@ fn bundle_contains_lossless_preview_quality_100_jpg_and_literal_excel_tags_at_fi
     use image::ImageEncoder;
     use std::io::{Cursor, Read};
     let f = Fixture::new();
-    let image = RgbImage::from_fn(400, 200, |x, y| {
+    let mut image = RgbImage::from_fn(400, 200, |x, y| {
         let gray = if x % 17 == 0 || y % 19 == 0 {
             74
         } else {
@@ -143,6 +143,18 @@ fn bundle_contains_lossless_preview_quality_100_jpg_and_literal_excel_tags_at_fi
         };
         Rgb([gray; 3])
     });
+    // Cleanup is mandatory in product output. This readout must therefore have
+    // real removable glyphs, rather than declaring a value over the grid image.
+    for y in 58..92 {
+        for x in 90..215 {
+            image.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    let font =
+        ab_glyph::FontRef::try_from_slice(include_bytes!("../runtime/models/NotoSans-Regular.ttf"))
+            .unwrap();
+    imageproc::drawing::draw_text_mut(&mut image, Rgb([20; 3]), 100, 63, 18., &font, "12.5");
+    imageproc::drawing::draw_text_mut(&mut image, Rgb([20; 3]), 177, 63, 18., &font, "bar");
     let mut page = f.ready("bundle", &image);
     page.label = "=SUM(1,2)".into();
     page.set_crop(BoxN {
@@ -169,19 +181,19 @@ fn bundle_contains_lossless_preview_quality_100_jpg_and_literal_excel_tags_at_fi
             "12.5",
             BoxN {
                 x: 0.25,
-                y: 0.32,
-                w: 0.08,
-                h: 0.03,
+                y: 0.315,
+                w: 0.11,
+                h: 0.1,
             },
         ),
         region(
             Kind::Unit,
             "bar",
             BoxN {
-                x: 0.335,
-                y: 0.32,
+                x: 0.4425,
+                y: 0.315,
                 w: 0.08,
-                h: 0.03,
+                h: 0.1,
             },
         ),
     ];
@@ -191,6 +203,7 @@ fn bundle_contains_lossless_preview_quality_100_jpg_and_literal_excel_tags_at_fi
         ..settings()
     };
     let frame = processing::render_final(&image::DynamicImage::ImageRgb8(image), &page, &settings);
+    assert!(frame.qa.passed, "{:?}", frame.qa);
     let coordinate = frame.geometry.map_rect(page.regions[0].rect).unwrap();
     let approval = export::review_configuration(&[page.clone()], &settings);
     let path = f.0.join("bundle.zip");

@@ -109,6 +109,7 @@ As caixas coloridas de seleção aparecem na original. A normalizada mostra os p
 - Use Preservar área e desenhe sobre o símbolo ou texto na original. O tipo Proteger tem prioridade sobre a limpeza.
 - Para uma leitura ausente, use Marcar valor, enquadre apenas a leitura e abra sua edição. Informe o número correto ou use Reconhecer texto (OCR) na caixa vazia quando disponível.
 - Uma caixa genérica sem confirmação numérica não autoriza apagar conteúdo. Corrija texto, reconhecimento e limites da região.
+- Se a região continuar pendente após a correção, use Confirmar análise corrigida. O comando só fica disponível com texto e geometria válidos; não substitui a separação entre número e unidade.
 - Separar valor e unidade, ou Separar número e unidade na edição, corrige campos compostos. A unidade continua sempre preservada.
 - Tag e unidade desta leitura corrige a associação da ocorrência, também usada no inventário e na planilha.
 - Delete exclui uma caixa incorreta da análise; não funciona como borracha. Ctrl+Z desfaz a exclusão.

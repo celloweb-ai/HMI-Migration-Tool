@@ -109,6 +109,7 @@ Colored selection boxes appear on the original. The normalized image shows the o
 - Use Preserve region and draw over the source symbol or text. Protect has priority over cleanup.
 - For a missing reading, use Mark value, frame only the reading and open its editor. Enter the correct number or use Recognize text (OCR) on an empty box when available.
 - A generic box without numeric confirmation does not authorize erasure. Correct its text, recognition and boundaries.
+- If the region remains pending after correction, use Confirm corrected analysis. This action requires valid text and geometry and does not replace number/unit separation.
 - Split value and unit, or Split number and unit in the editor, corrects compound fields. The unit is always retained.
 - Tag and unit for this reading corrects that occurrence's association, also used in inventory and the workbook.
 - Delete removes an incorrect analysis box; it is not an eraser. Ctrl+Z undoes deletion.

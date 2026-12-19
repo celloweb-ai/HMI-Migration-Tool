@@ -698,14 +698,15 @@ mod review_tests {
     }
 
     #[test]
-    fn static_pending_label_is_preserved_without_operator_choices() {
+    fn a_static_analysis_exception_stays_visible_without_enabling_removal_choices() {
         let mut app = fixture();
         app.pages[0].regions[0].kind = Kind::Label;
         app.pages[0].regions[0].text = "MSU".into();
         app.pages[0].regions[0].numeric_only = false;
         app.pages[0].regions[0].choose(ReviewChoice::Pending);
         let before = app.pages.clone();
-        assert_eq!(app.element_states()[0], ReviewChoice::Keep);
+        assert_eq!(app.element_states()[0], ReviewChoice::Pending);
+        assert!(crate::review::Policy::new(&app.pages[0]).issue(0).is_some());
         assert_eq!(app.pages[0].regions, before[0].regions);
         assert_eq!(app.pages[1].regions, before[1].regions);
     }

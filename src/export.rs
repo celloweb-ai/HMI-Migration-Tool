@@ -460,7 +460,7 @@ fn export_impl(
                 p = processing::operational_page(&original, &p);
                 let blocked = validate_for_export(std::slice::from_ref(&p), settings_ref);
                 anyhow::ensure!(blocked.is_empty(),
-                    "Retirada sem confirmação numérica ou separação de unidade: {}", blocked.join("; "));
+                    "Exportação bloqueada: retirada sem confirmação numérica ou separação de unidade: {}", blocked.join("; "));
                 let mut final_tags = tags(&p);
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
@@ -656,7 +656,9 @@ mod tests {
             n ^= n << 13;
             n ^= n >> 17;
             n ^= n << 5;
-            image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
+            // High entropy still proves the absence of an artificial JPEG cap;
+            // random status colors would correctly fail the operational QA.
+            image::Rgb([n as u8; 3])
         })
         .save(&input)
         .unwrap();
@@ -783,11 +785,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut img = RgbImage::from_pixel(240, 120, Rgb([217, 217, 217]));
-        for y in 40..60 {
-            for x in 90..115 {
-                img.put_pixel(x, y, Rgb([20, 40, 120]));
-            }
-        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(&mut img, Rgb([20; 3]), 88, 38, 20., &font, "12.5");
+        imageproc::drawing::draw_text_mut(&mut img, Rgb([20; 3]), 140, 38, 20., &font, "bar");
         let img1 = dir.join("s1.png");
         let img2 = dir.join("s2.png");
         img.save(&img1).unwrap();
@@ -835,7 +838,7 @@ mod tests {
                     rect: BoxN {
                         x: 0.35,
                         y: 0.32,
-                        w: 0.16,
+                        w: 0.2,
                         h: 0.2,
                     },
                     kind: Kind::Value,
@@ -852,10 +855,10 @@ mod tests {
                     review_choice: None,
                     text: "Bar".into(),
                     rect: BoxN {
-                        x: 0.55,
+                        x: 0.58,
                         y: 0.35,
-                        w: 0.1,
-                        h: 0.1,
+                        w: 0.18,
+                        h: 0.2,
                     },
                     kind: Kind::Unit,
                 },
@@ -875,21 +878,22 @@ mod tests {
         assert!(format!("{err:#}").contains("Exportação bloqueada"));
         assert!(!blocked_zip.exists());
 
-        let preserved_generic = dir.join("preserved_generic.zip");
-        let preserved_report = export(
+        let legacy_disabled = dir.join("legacy_disabled.zip");
+        let err = export(
             vec![make_page(0, "Tela_Preservada", img1.clone(), false)],
             Settings {
                 remove_values: false,
                 ..Settings::default()
             },
-            &preserved_generic,
+            &legacy_disabled,
             Arc::new(AtomicBool::new(false)),
             |_, _, _| {},
         )
-        .unwrap();
-        assert_eq!(
-            preserved_report.exported, 1,
-            "Disabled numeric removal must not be blocked by inactive masks"
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Exportação bloqueada"));
+        assert!(
+            !legacy_disabled.exists(),
+            "A legacy flag cannot bypass confirmation"
         );
 
         let zip_a = dir.join("out_a.zip");

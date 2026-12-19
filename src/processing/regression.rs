@@ -487,7 +487,7 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
                     "An unprotected neutral stroke remains legible on the dark canvas"
                 );
             }
-            for region in &page.regions {
+            for region in page.regions.iter().filter(|r| r.kind != Kind::Alarm) {
                 let area = frame.geometry.map_rect(region.rect).unwrap();
                 let (x0, y0, x1, y1) =
                     area.to_pixel_rect(frame.image.width(), frame.image.height());
@@ -504,6 +504,10 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
                 }
             }
             assert!(frame.qa.protected_pixels_checked > 0);
+            assert_eq!(
+                frame.qa.remaining_dynamic_regions, 0,
+                "Confirmed HH and LL follow automatic cleanup"
+            );
             assert_eq!(frame.qa.damaged_protected_pixels, 0);
             assert_eq!(frame.image.get_pixel(0, 0).0, background, "Letterbox tone");
             let canvas = frame

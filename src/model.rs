@@ -96,6 +96,56 @@ mod operational_policy_tests {
         assert!(!operational.remove_units && operational.preserve_static_labels);
         assert!(!raw.remove_values && !raw.remove_dynamic_status && raw.remove_units);
     }
+    #[test]
+    fn operational_analysis_pending_survives_repeated_policy_and_session_normalization() {
+        for (kind, text) in [
+            (Kind::Value, "0"),
+            (Kind::Status, "M*"),
+            (Kind::Alarm, "HH"),
+            (Kind::Label, ") m3/hr"),
+        ] {
+            let mut r = region(kind, text);
+            r.choose(ReviewChoice::Remove);
+            r.choose(ReviewChoice::Pending);
+            let uid = r.uid;
+            let mut page = Page::new(0, "ambiguous".into(), Source::Image("unused.png".into()));
+            page.regions = vec![r];
+            for _ in 0..2 {
+                page.apply_operational_policy();
+                page.normalize_loaded_session();
+                assert_eq!(page.regions[0].uid, uid);
+                assert_eq!(page.regions[0].review_choice, Some(ReviewChoice::Pending));
+                assert!(!page.regions[0].remove);
+                assert!(crate::review::issue(&page, 0).is_some());
+            }
+        }
+    }
+    #[test]
+    fn operational_explicit_analysis_confirmation_requires_safe_current_evidence() {
+        let mut r = region(Kind::Value, "");
+        r.numeric_only = false;
+        r.choose(ReviewChoice::Remove);
+        r.choose(ReviewChoice::Pending);
+        assert!(!r.confirm_analysis());
+        assert_eq!(r.review_choice, Some(ReviewChoice::Pending));
+        r.text = "0 %".into();
+        r.numeric_only = true;
+        assert!(
+            !r.confirm_analysis(),
+            "A unit still needs separate geometry"
+        );
+        r.text = "0".into();
+        r.refresh_numeric_confirmation();
+        assert!(r.confirm_analysis());
+        assert!(r.remove && r.authorized_for_removal());
+        assert_eq!(r.review_choice, Some(ReviewChoice::Remove));
+        let mut label = region(Kind::Label, "STATIC");
+        label.choose(ReviewChoice::Remove);
+        label.choose(ReviewChoice::Pending);
+        assert!(label.confirm_analysis());
+        assert!(!label.remove && !label.removal_requested);
+        assert_eq!(label.review_choice, Some(ReviewChoice::Keep));
+    }
 }
 /// Shared classification of canonical, uppercase valve tags.
 pub(crate) fn is_control_valve_tag(text: &str) -> bool {
@@ -443,7 +493,16 @@ impl Region {
     /// a static Label/Tag or a generic numeric rectangle into removable ink.
     pub fn apply_operational_policy(&mut self) -> bool {
         let before = (self.remove, self.review_choice, self.removal_requested);
-        if self.kind == Kind::Unit
+        if self.review_choice == Some(ReviewChoice::Pending)
+            && matches!(
+                self.kind,
+                Kind::Value | Kind::Status | Kind::Alarm | Kind::Label
+            )
+        {
+            // Pending is an unresolved analysis, not an optional cleanup switch.
+            // Only a new unique recognition or an explicit correction may clear it.
+            self.remove = false;
+        } else if self.kind == Kind::Unit
             || (matches!(
                 self.kind,
                 Kind::Label | Kind::Tag | Kind::Protect | Kind::Interlock
@@ -472,6 +531,29 @@ impl Region {
             self.removal_requested = true;
         }
         before != (self.remove, self.review_choice, self.removal_requested)
+    }
+    /// Finish an explicit analysis correction without offering a cleanup choice.
+    /// A generic rectangle or an unseparated engineering suffix is still unsafe.
+    pub fn confirm_analysis(&mut self) -> bool {
+        let valid = self.manual
+            && self.rect.valid()
+            && match self.kind {
+                Kind::Value => {
+                    self.numeric_only
+                        && crate::numeric::parse_numeric_reading(&self.text).is_some()
+                        && self.numeric_unit_is_separated()
+                }
+                Kind::Status | Kind::Alarm => self.automatic_indicator(),
+                Kind::Label | Kind::Tag | Kind::Unit | Kind::Interlock | Kind::Protect => true,
+            };
+        if !valid {
+            return false;
+        }
+        if self.review_choice == Some(ReviewChoice::Pending) {
+            self.review_choice = None;
+        }
+        self.apply_operational_policy();
+        true
     }
     pub fn blocks_export(&self) -> bool {
         self.kind == Kind::Value && self.remove && !self.authorized_for_removal()
@@ -545,6 +627,28 @@ fn unresolved_readout_unit(text: &str) -> Option<&str> {
 }
 
 fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBinding> {
+    if manual.kind == Kind::Value
+        && manual.numeric_only
+        && manual.review_choice == Some(ReviewChoice::Pending)
+    {
+        return detected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, region)| {
+                (region.kind == Kind::Value
+                    && region.numeric_only
+                    && crate::numeric::is_standalone_numeric(&region.text)
+                    && same_readout_row(manual.rect, region.rect)
+                    && (covered_fraction(manual.rect, region.rect) >= 0.8
+                        || covered_fraction(region.rect, manual.rect) >= 0.8)
+                    && region.rect.w <= manual.rect.w * 2.)
+                    .then_some(DecisionBinding {
+                        target: index,
+                        unit: None,
+                    })
+            })
+            .collect();
+    }
     if manual.kind == Kind::Status {
         let Some(family) = modal_family(&manual.text) else {
             return vec![];
@@ -673,6 +777,7 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
         let confirmed = |index: usize| {
             detected[index].independently_confirmed
                 && detected[index].confidence.unwrap_or(0.) >= 0.9
+                && detected[index].review_choice != Some(ReviewChoice::Pending)
                 && claims.get(&index) == Some(&1)
         };
         if let [binding] = candidates.as_slice() {
@@ -687,6 +792,15 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
                 recovered.remove = old.remove;
                 recovered.removal_requested = old.removal_requested;
                 recovered.review_choice = old.review_choice;
+                if recovered.automatic_indicator()
+                    || (recovered.kind == Kind::Value && recovered.numeric_only)
+                {
+                    // Current independent proof supersedes the old optional
+                    // Keep/Pending decision, while retaining the occurrence UID.
+                    recovered.remove = true;
+                    recovered.removal_requested = true;
+                    recovered.review_choice = Some(ReviewChoice::Remove);
+                }
                 *old = recovered;
                 if let Some(index) = binding.unit {
                     let mut unit = detected[index].clone();
@@ -703,7 +817,7 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
         if !candidates.is_empty() || !conflicting.is_empty() {
             // Ambiguity must not leave a newly widened automatic removal on
             // top of an older narrow Keep/Pending occurrence.
-            if old.remove {
+            if old.remove || matches!(old.kind, Kind::Value | Kind::Status | Kind::Alarm) {
                 old.choose(ReviewChoice::Pending);
             }
             for index in conflicting.into_iter().chain(
@@ -852,6 +966,11 @@ impl Page {
             .map(|link| link.value)
             .collect();
         for (index, region) in self.regions.iter_mut().enumerate() {
+            let before = (
+                region.remove,
+                region.review_choice,
+                region.removal_requested,
+            );
             let previous = region.review_choice;
             let removed_unit = region.kind == Kind::Unit && region.remove;
             if anchored.contains(&index)
@@ -862,7 +981,14 @@ impl Page {
             {
                 region.removal_requested = true;
             }
-            if region.apply_operational_policy() {
+            region.apply_operational_policy();
+            if before
+                != (
+                    region.remove,
+                    region.review_choice,
+                    region.removal_requested,
+                )
+            {
                 changed = true;
                 legacy |= removed_unit || previous.is_some();
             }
@@ -993,11 +1119,21 @@ impl Page {
                 let resolved_any = matches.len() == 1;
                 if let [index] = matches.as_slice() {
                     let r = &mut detected[*index];
+                    let resolved_pending = m.review_choice == Some(ReviewChoice::Pending)
+                        && r.review_choice != Some(ReviewChoice::Pending)
+                        && r.independently_confirmed
+                        && r.confidence.unwrap_or(0.) >= 0.9
+                        && crate::numeric::is_standalone_numeric(&r.text);
                     r.uid = m.uid;
                     r.removal_requested = m.removal_requested;
                     r.remove = m.remove;
                     r.manual = true;
                     r.review_choice = m.review_choice;
+                    if resolved_pending {
+                        r.remove = true;
+                        r.removal_requested = true;
+                        r.review_choice = Some(ReviewChoice::Remove);
+                    }
                 }
                 if !resolved_any {
                     let mut pending = m;
@@ -1431,7 +1567,7 @@ mod tests {
     }
 
     #[test]
-    fn recovered_readout_migrates_a_clipped_label_decision_to_the_value_and_keeps_its_unit() {
+    fn recovered_readout_migrates_a_clipped_label_identity_to_automatic_value_and_kept_unit() {
         for choice in [
             ReviewChoice::Keep,
             ReviewChoice::Pending,
@@ -1451,9 +1587,8 @@ mod tests {
                 assert_eq!(migrated.uid, old.uid);
                 assert_eq!(migrated.text, "0");
                 assert_eq!(migrated.rect, value.rect);
-                assert_eq!(migrated.review_choice, Some(choice));
-                assert_eq!(migrated.remove, choice == ReviewChoice::Remove);
-                assert_eq!(migrated.removal_requested, old.removal_requested);
+                assert_eq!(migrated.review_choice, Some(ReviewChoice::Remove));
+                assert!(migrated.remove && migrated.removal_requested);
                 assert!(migrated.manual && migrated.numeric_only);
                 let engineering = page.regions.iter().find(|r| r.kind == Kind::Unit).unwrap();
                 assert_eq!(engineering.review_choice, Some(ReviewChoice::Keep));
@@ -1477,7 +1612,8 @@ mod tests {
         page.replace_ocr_regions(vec![value, unit, neighbor.clone(), neighbor_unit]);
         let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
         assert!(untouched.remove && !untouched.manual);
-        assert_eq!(untouched.review_choice, None);
+        assert_eq!(untouched.review_choice, Some(ReviewChoice::Remove));
+        assert_eq!(untouched.rect, neighbor.rect);
     }
 
     #[test]
@@ -1512,6 +1648,9 @@ mod tests {
             assert_eq!(conserved.kind, Kind::Label);
             assert_eq!(conserved.rect, old.rect);
             assert_eq!(conserved.review_choice, Some(ReviewChoice::Pending));
+            page.apply_operational_policy();
+            assert!(page.regions.iter().all(|r| !r.remove));
+            assert!(crate::review::first_requested_issue(&page, &Settings::default()).is_some());
         }
     }
 
@@ -1569,6 +1708,94 @@ mod tests {
         }
     }
 
+    #[test]
+    fn recovered_pending_value_needs_unique_current_proof_before_automatic_removal() {
+        for scenario in 0..4 {
+            let mut old = audit_reading();
+            old.choose(ReviewChoice::Remove);
+            old.choose(ReviewChoice::Pending);
+            let mut current = old.clone();
+            current.uid = new_region_id();
+            current.manual = false;
+            current.text = "29".into();
+            current.remove = true;
+            current.review_choice = None;
+            current.confidence = Some(0.99);
+            if scenario == 1 {
+                current.independently_confirmed = false;
+            } else if scenario == 3 {
+                current.choose(ReviewChoice::Pending);
+                current.manual = false;
+            }
+            let mut neighbor = current.clone();
+            neighbor.uid = new_region_id();
+            neighbor.review_choice = None;
+            neighbor.remove = true;
+            neighbor.independently_confirmed = true;
+            neighbor.rect.x += 0.2;
+            neighbor.number_bbox = Some(neighbor.rect);
+            let mut detected = vec![current.clone(), neighbor.clone()];
+            if scenario == 2 {
+                let mut duplicate = current.clone();
+                duplicate.uid = new_region_id();
+                detected.push(duplicate);
+            }
+            let mut page = Page::new(0, "retry".into(), Source::Image("unused.png".into()));
+            page.regions = vec![old.clone()];
+            page.replace_ocr_regions(detected);
+            let migrated = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+            assert_eq!(migrated.rect, old.rect);
+            if scenario == 0 {
+                assert_eq!(migrated.text, "29");
+                assert!(migrated.authorized_for_removal());
+                assert_eq!(migrated.review_choice, Some(ReviewChoice::Remove));
+            } else {
+                assert_eq!(migrated.text, old.text);
+                assert!(!migrated.remove);
+                assert_eq!(migrated.review_choice, Some(ReviewChoice::Pending));
+                assert!(
+                    crate::review::first_requested_issue(&page, &Settings::default()).is_some()
+                );
+            }
+            let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
+            assert!(!untouched.manual && untouched.remove);
+            assert_eq!(untouched.text, neighbor.text);
+        }
+    }
+
+    #[test]
+    fn recovered_generic_pending_needs_independent_proof_and_keeps_unproved_analysis_pending() {
+        for proved in [false, true] {
+            let mut old = audit_reading();
+            old.text.clear();
+            old.numeric_only = false;
+            old.number_bbox = None;
+            old.choose(ReviewChoice::Remove);
+            old.choose(ReviewChoice::Pending);
+            let mut current = audit_reading();
+            current.manual = false;
+            current.confidence = Some(0.99);
+            current.independently_confirmed = proved;
+            let mut page = Page::new(0, "retry mask".into(), Source::Image("unused.png".into()));
+            page.regions = vec![old.clone()];
+            page.replace_ocr_regions(vec![current]);
+            assert_eq!(page.regions.len(), 1);
+            let migrated = &page.regions[0];
+            assert_eq!(migrated.uid, old.uid);
+            assert!(migrated.numeric_only);
+            assert_eq!(migrated.remove, proved);
+            assert_eq!(
+                migrated.review_choice,
+                Some(if proved {
+                    ReviewChoice::Remove
+                } else {
+                    ReviewChoice::Pending
+                })
+            );
+            assert_eq!(crate::review::issue(&page, 0).is_some(), !proved);
+        }
+    }
+
     fn recovered_mode_fixture(choice: ReviewChoice) -> (Region, Region) {
         let mut old = audit_reading();
         old.kind = Kind::Status;
@@ -1600,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn recovered_mode_expands_the_same_manual_occurrence_without_selecting_its_neighbor() {
+    fn recovered_mode_expands_the_same_identity_and_migrates_legacy_choices_to_automatic() {
         for choice in [
             ReviewChoice::Keep,
             ReviewChoice::Pending,
@@ -1619,9 +1846,8 @@ mod tests {
                 let migrated = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
                 assert_eq!(migrated.text, "M*");
                 assert_eq!(migrated.rect, mode.rect);
-                assert_eq!(migrated.review_choice, Some(choice));
-                assert_eq!(migrated.remove, choice == ReviewChoice::Remove);
-                assert_eq!(migrated.removal_requested, old.removal_requested);
+                assert_eq!(migrated.review_choice, Some(ReviewChoice::Remove));
+                assert!(migrated.remove && migrated.removal_requested);
                 let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
                 assert!(untouched.remove && !untouched.manual);
             }
@@ -1641,6 +1867,9 @@ mod tests {
         let conserved = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
         assert_eq!(conserved.rect, old.rect);
         assert_eq!(conserved.review_choice, Some(ReviewChoice::Pending));
+        page.apply_operational_policy();
+        assert!(page.regions.iter().all(|r| !r.remove));
+        assert!(crate::review::first_requested_issue(&page, &Settings::default()).is_some());
     }
 
     fn recovered_override_fixture(choice: ReviewChoice) -> (Region, Region) {
@@ -1675,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn recovered_canvas_override_inherits_only_the_same_occurrences_choice_and_full_frame() {
+    fn recovered_canvas_override_keeps_its_identity_and_full_frame_under_automatic_policy() {
         for choice in [
             ReviewChoice::Keep,
             ReviewChoice::Pending,
@@ -1694,9 +1923,8 @@ mod tests {
                 assert_eq!(migrated.kind, Kind::Status);
                 assert_eq!(migrated.text, "MSUO");
                 assert_eq!(migrated.rect, complete.rect);
-                assert_eq!(migrated.review_choice, Some(choice));
-                assert_eq!(migrated.remove, choice == ReviewChoice::Remove);
-                assert_eq!(migrated.removal_requested, old.removal_requested);
+                assert_eq!(migrated.review_choice, Some(ReviewChoice::Remove));
+                assert!(migrated.remove && migrated.removal_requested);
                 let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
                 assert!(untouched.remove && !untouched.manual);
             }
@@ -1725,6 +1953,9 @@ mod tests {
             assert_eq!(conserved.kind, Kind::Label);
             assert_eq!(conserved.rect, old.rect);
             assert_eq!(conserved.review_choice, Some(ReviewChoice::Pending));
+            page.apply_operational_policy();
+            assert!(page.regions.iter().all(|r| !r.remove));
+            assert!(crate::review::first_requested_issue(&page, &Settings::default()).is_some());
         }
     }
 

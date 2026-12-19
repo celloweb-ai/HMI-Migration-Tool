@@ -272,4 +272,65 @@ mod tests {
         fs::remove_file(source).unwrap();
         fs::remove_dir(directory).unwrap();
     }
+
+    #[test]
+    fn operational_session_keeps_analysis_pending_units_and_the_fourth_workflow_step() {
+        let project = std::env::temp_dir().join(format!(
+            "hmi-pending-policy-{}.pivision",
+            std::process::id()
+        ));
+        let mut page = Page::new(0, "analysis".into(), Source::Image("unused.png".into()));
+        let pending: Region = serde_json::from_value(serde_json::json!({
+            "text":"M*", "kind":"Status", "rect":{"x":0.2,"y":0.2,"w":0.1,"h":0.1},
+            "manual":true, "remove":false, "removal_requested":true,
+            "review_choice":"Pending", "independently_confirmed":true, "confidence":0.99
+        }))
+        .unwrap();
+        let mut unit = pending.clone();
+        unit.uid = crate::model::new_region_id();
+        unit.kind = Kind::Unit;
+        unit.text = "%".into();
+        unit.manual = false;
+        unit.remove = true;
+        unit.review_choice = Some(crate::model::ReviewChoice::Remove);
+        let pending_uid = pending.uid;
+        let unit_uid = unit.uid;
+        page.regions = vec![pending, unit];
+        let settings = Settings {
+            remove_units: true,
+            remove_values: false,
+            remove_dynamic_status: false,
+            ..Settings::default()
+        };
+        write_session_with_workflow(
+            &project,
+            &[page],
+            &settings,
+            Some(Workflow {
+                step: 3,
+                reached: 3,
+            }),
+        )
+        .unwrap();
+        let loaded = load_validated_session(&project).unwrap();
+        let regions = &loaded.pages[0].regions;
+        assert_eq!(regions[0].uid, pending_uid);
+        assert_eq!(
+            regions[0].review_choice,
+            Some(crate::model::ReviewChoice::Pending)
+        );
+        assert!(!regions[0].remove);
+        assert!(crate::review::issue(&loaded.pages[0], 0).is_some());
+        assert_eq!(regions[1].uid, unit_uid);
+        assert_eq!(
+            regions[1].review_choice,
+            Some(crate::model::ReviewChoice::Keep)
+        );
+        assert!(!regions[1].manual && !regions[1].remove && !regions[1].removal_requested);
+        assert!(!loaded.settings.remove_units);
+        assert!(loaded.settings.remove_values && loaded.settings.remove_dynamic_status);
+        assert_eq!(loaded.workflow.as_ref().unwrap().step, 3);
+        assert_eq!(loaded.workflow.as_ref().unwrap().reached, 3);
+        fs::remove_file(project).unwrap();
+    }
 }

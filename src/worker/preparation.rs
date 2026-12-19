@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(second.regions.len(), 1);
         assert!(second.regions[0].remove);
         assert!(!second.regions[0].manual);
-        assert_eq!(second.regions[0].review_choice, None);
+        assert_eq!(second.regions[0].review_choice, Some(ReviewChoice::Remove));
         assert_eq!(second.angle, -0.8);
         assert!(second
             .warnings

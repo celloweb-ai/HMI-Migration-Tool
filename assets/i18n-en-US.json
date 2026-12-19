@@ -904,5 +904,7 @@
   "Arraste as alças para delimitar o display ou desenhe um novo recorte sobre a origem.": "Drag the handles to define the display area or draw a new crop on the source image.",
   "Desenhe uma caixa em torno de uma leitura. O número precisa ser reconhecido ou corrigido antes da retirada automática; a unidade é preservada.": "Draw a box around a reading. The number must be recognized or corrected before automatic removal; the unit is preserved.",
   "Desenhe sobre a área que deve ser preservada. Essa proteção impede a limpeza dos pixels e pode ser desfeita com Ctrl+Z.": "Draw over the area to preserve. This protection prevents pixel cleanup and can be undone with Ctrl+Z.",
-  "Escolhe um capítulo entre os resultados da busca no guia.": "Chooses a chapter from the guide search results."
+  "Escolhe um capítulo entre os resultados da busca no guia.": "Chooses a chapter from the guide search results.",
+  "Confirmar análise corrigida": "Confirm corrected analysis",
+  "Conclui a correção desta pendência. Confira o texto e a caixa; leituras confirmadas seguem a limpeza automática e as unidades permanecem. Se indisponível, corrija o reconhecimento ou separe a unidade primeiro.": "Completes this analysis correction. Check the text and box; confirmed readings follow automatic cleanup and units stay. If unavailable, correct recognition or separate the unit first."
 }

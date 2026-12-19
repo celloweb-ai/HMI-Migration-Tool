@@ -555,22 +555,18 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             "Unidades e identificadores estáticos não podem ser reclassificados para retirada pelo inventário"
         );
         let changed = region.text != row.text || region.kind != row.kind || region.rect != rect;
-        if changed || region.remove != row.remove {
+        // The legacy remove column reports the operational result. Editing it
+        // cannot authorize a static number, dismiss analysis Pending, or turn an
+        // automatic Unit into a broad manual protection rectangle.
+        if changed {
             region.text = row.text.clone();
             region.kind = row.kind;
             region.rect = rect;
             region.manual = true;
-            region.remove = row.remove;
-            region.choose(if row.remove {
-                crate::model::ReviewChoice::Remove
-            } else {
-                crate::model::ReviewChoice::Keep
-            });
-            if changed {
-                region.independently_confirmed = false;
-                region.number_bbox = None;
-            }
+            region.independently_confirmed = false;
+            region.number_bbox = None;
             region.refresh_numeric_confirmation();
+            region.confirm_analysis();
         }
     }
     for page in &mut updated {
@@ -878,10 +874,63 @@ mod regression {
                 |_, _, _| {},
             )
             .unwrap();
+            assert_eq!(rows[0].policy_action, "preserved");
+            assert!(!rows[0].remove);
             assert_eq!(
-                rows[0].policy_action,
-                if remove { "remove_unit" } else { "preserved" }
+                crate::processing::removal_action(&page.regions[0], &page, &settings),
+                rows[0].policy_action
             );
+            let mut legacy_import = rows;
+            legacy_import[0].remove = true;
+            let updated = apply(&legacy_import, std::slice::from_ref(&page), &cancel).unwrap();
+            assert_eq!(updated[0].regions[0].uid, page.regions[0].uid);
+            assert!(!updated[0].regions[0].remove);
+            assert!(!updated[0].regions[0].manual);
+            assert_eq!(
+                updated[0].regions[0].review_choice,
+                Some(crate::model::ReviewChoice::Keep)
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn legacy_inventory_remove_flags_cannot_authorize_static_numbers_or_clear_analysis_pending() {
+        let (path, mut page) = fixture("legacy-remove", Kind::Value, "25");
+        page.regions[0].numeric_only = true;
+        page.regions[0].number_bbox = Some(page.regions[0].rect);
+        let cancel = AtomicBool::new(false);
+        for pending in [false, true] {
+            if pending {
+                page.regions[0].choose(crate::model::ReviewChoice::Remove);
+                page.regions[0].choose(crate::model::ReviewChoice::Pending);
+            }
+            let mut rows = collect(
+                std::slice::from_ref(&page),
+                &Settings::default(),
+                &cancel,
+                |_, _, _| {},
+            )
+            .unwrap();
+            rows[0].remove = true;
+            let updated = apply(&rows, std::slice::from_ref(&page), &cancel).unwrap();
+            let region = &updated[0].regions[0];
+            assert_eq!(region.uid, page.regions[0].uid);
+            assert!(!region.remove);
+            if pending {
+                assert_eq!(
+                    region.review_choice,
+                    Some(crate::model::ReviewChoice::Pending)
+                );
+                assert!(crate::review::issue(&updated[0], 0).is_some());
+                rows[0].text = "26".into();
+                let corrected = apply(&rows, std::slice::from_ref(&page), &cancel).unwrap();
+                assert_eq!(corrected[0].regions[0].uid, region.uid);
+                assert!(corrected[0].regions[0].authorized_for_removal());
+                assert!(crate::review::issue(&corrected[0], 0).is_none());
+            } else {
+                assert!(!region.manual);
+                assert_eq!(region.review_choice, None);
+            }
         }
         fs::remove_file(path).unwrap();
     }

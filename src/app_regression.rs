@@ -983,3 +983,88 @@ fn restoring_image_adjustments_is_one_reversible_edit_and_keeps_region_decisions
     app.redo();
     assert!(app.settings.legacy_effects().is_empty());
 }
+
+#[test]
+fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units() {
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120., 740.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.region_editor(ui));
+            },
+        )
+        .shapes
+    }
+    let ctx = egui::Context::default();
+    let (mut app, _, _) = app(&ctx);
+    let mut page = Page::new(0, "Exception".into(), Source::Image("unused.png".into()));
+    let value = Region {
+        uid: new_region_id(),
+        kind: Kind::Value,
+        text: String::new(),
+        rect: BoxN {
+            x: 0.1,
+            y: 0.2,
+            w: 0.05,
+            h: 0.04,
+        },
+        manual: true,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: None,
+        independently_confirmed: false,
+        removal_requested: true,
+        review_choice: Some(ReviewChoice::Pending),
+    };
+    let mut unit = value.clone();
+    unit.uid = new_region_id();
+    unit.kind = Kind::Unit;
+    unit.text = "bar".into();
+    unit.rect.x = 0.17;
+    unit.choose(ReviewChoice::Keep);
+    page.regions = vec![value, unit];
+    app.pages = vec![page];
+    app.focus = Some(0);
+    app.selected_region = Some(0);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        app.pages[0].regions[0].review_choice,
+        Some(ReviewChoice::Pending)
+    );
+    assert!(app.history.is_empty());
+    app.pages[0].regions[0].text = "12.5".into();
+    let mut shapes = Vec::new();
+    for _ in 0..3 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    let position = ux_text_centers(&shapes, "Confirmar análise corrigida")[0];
+    frame(&ctx, &mut app, ux_pointer_events(position, true));
+    frame(&ctx, &mut app, ux_pointer_events(position, false));
+    assert_eq!(
+        app.pages[0].regions[0].review_choice,
+        Some(ReviewChoice::Remove)
+    );
+    assert!(app.pages[0].regions[0].numeric_only);
+    assert_eq!(
+        app.pages[0].regions[1].review_choice,
+        Some(ReviewChoice::Keep)
+    );
+    assert_eq!(app.history.len(), 1);
+    app.undo();
+    assert_eq!(
+        app.pages[0].regions[0].review_choice,
+        Some(ReviewChoice::Pending)
+    );
+    assert!(!app.pages[0].regions[1].remove);
+}

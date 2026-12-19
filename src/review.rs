@@ -209,14 +209,14 @@ impl Policy {
     }
     pub fn issue(&self, index: usize) -> Option<&'static str> {
         let r = self.page.regions.get(index)?;
+        if r.review_choice == Some(ReviewChoice::Pending) {
+            return Some("A análise da ocorrência aguarda confirmação");
+        }
         if matches!(
             r.kind,
             Kind::Unit | Kind::Protect | Kind::Tag | Kind::Label | Kind::Interlock
         ) {
             return None;
-        }
-        if r.removal_requested && r.review_choice == Some(ReviewChoice::Pending) {
-            return Some("A remoção solicitada aguarda confirmação");
         }
         if !r.remove {
             return None;

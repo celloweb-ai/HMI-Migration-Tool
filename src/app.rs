@@ -2939,6 +2939,18 @@ impl App {
                         } else if matches!(reg.kind, Kind::Status | Kind::Alarm) {
                             ui.label(tr("Indicadores operacionais reconhecidos são retirados automaticamente."));
                         }
+                        if reg.review_choice == Some(ReviewChoice::Pending) || reg.blocks_export() {
+                            let mut confirmed = reg.clone();
+                            confirmed.manual = true;
+                            confirmed.refresh_numeric_confirmation();
+                            let valid = confirmed.confirm_analysis();
+                            if ui.soft_add_enabled(valid && !self.busy, egui::Button::new(tr("Confirmar análise corrigida")))
+                                .help_on_hover(tr("Conclui a correção desta pendência. Confira o texto e a caixa; leituras confirmadas seguem a limpeza automática e as unidades permanecem. Se indisponível, corrija o reconhecimento ou separe a unidade primeiro."))
+                                .clicked() {
+                                reg = confirmed;
+                                changed = true;
+                            }
+                        }
                         if changed {
                             if reg.remove != self.pages[i].regions[r].remove {
                                 reg.choose(if reg.remove {ReviewChoice::Remove}else{ReviewChoice::Keep});

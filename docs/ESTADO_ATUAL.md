@@ -1,6 +1,6 @@
 # Estado atual — HMI Migration Tool 4.1.4
 
-Versão **4.1.4**, pipeline interno **17**, reconhecimento **v10**. Esta versão acrescenta as correções gráficas, o guia completo e a [registro anterior de interface e proteção](REVISAO_FINAL_4.1.4.md) sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md). A aceitação da versão atual é registrada abaixo; aprovações anteriores não a substituem.
+Versão **4.1.4**, pipeline interno **17**, reconhecimento **v10**. Esta versão acrescenta as correções gráficas, o guia completo e o [registro anterior de interface e proteção](REVISAO_FINAL_4.1.4.md) sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md). A aceitação da versão atual é registrada abaixo; aprovações anteriores não a substituem.
 
 ## Fluxo e saída
 
@@ -18,7 +18,7 @@ Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos cir
 
 ## Validação local
 
-**A validação completa da política automática e da interface de quatro etapas do pipeline 17 está em andamento.** Os resultados abaixo pertencem às rodadas anteriores e não constituem aceite dessa mudança de produto. O renderer literal de referência continua disponível internamente para testes e comparações de fidelidade.
+O aceite da política automática e da interface de quatro etapas do pipeline 17 é identificado pela execução de CI que gera os pacotes. As notas da versão registram a fonte, os resultados e os hashes da distribuição. Os resultados históricos abaixo não substituem o aceite dessa mudança de produto. O renderer literal de referência continua disponível internamente para testes e comparações de fidelidade.
 
 O Help foi substituído por um guia completo em português e inglês, incorporado dos mesmos arquivos Markdown do pacote. São 13 assuntos com índice adaptável, busca sem distinção de acentos, comandos de exemplo, solução de problemas e atalhos F1/Esc/Ctrl+F. As instruções distinguem a planilha Tags.xlsx do inventário editável e explicam seus campos de consulta. Os testes cobrem os dois idiomas e os 13 assuntos em duas dimensões de janela; a inspeção visual usa o executável portátil.
 
