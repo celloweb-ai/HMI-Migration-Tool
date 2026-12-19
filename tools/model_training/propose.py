@@ -15,6 +15,8 @@ from PIL import Image, ImageDraw
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
+    parser.add_argument("--limit", type=int, default=12)
+    parser.add_argument("--min-y", type=int, default=80)
     args = parser.parse_args()
     root = args.root
     manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
@@ -27,7 +29,7 @@ def main():
         candidates = []
         for index in range(1, count):
             x, y, w, h, area = map(int, stats[index])
-            if y < 80 or area < 40 or w < 6 or h < 6 or w > 100 or h > 160 or area < w * h * .4:
+            if y < args.min_y or area < 40 or w < 6 or h < 6 or w > 100 or h > 160 or area < w * h * .4:
                 continue
             component = (labels[y:y+h, x:x+w] == index).astype(np.uint8)
             solid = int(cv2.erode(component, np.ones((5, 5), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0).sum())
@@ -42,7 +44,7 @@ def main():
                 "status": "unreviewed", "origin": "source_neutral_component_proposal",
             })
         candidates.sort(key=lambda r: (-r["solid_core"], r["bbox"][1], r["bbox"][0]))
-        records.extend(candidates[:12])
+        records.extend(candidates[:args.limit])
     folder = root / "proposals-v2"
     folder.mkdir(exist_ok=True)
     (folder / "components.json").write_text(json.dumps(records, indent=2), encoding="utf-8")

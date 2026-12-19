@@ -30,7 +30,7 @@ LAYERS = {
 
 
 class CanvasFCN(nn.Module):
-    def __init__(self, baseline: Path, add_fill: bool = True):
+    def __init__(self, baseline: Path, add_fill: bool = True, head_channels=(16,8)):
         super().__init__()
         self.baseline_path = str(baseline)
         self.add_fill = add_fill
@@ -56,10 +56,12 @@ class CanvasFCN(nn.Module):
                 layer.bias.copy_(torch.from_numpy(weights[name + "_b"]))
             self.layers[name] = layer
         if add_fill:
+            self.register_buffer("fill_mean",torch.zeros(1,23,1,1))
+            self.register_buffer("fill_scale",torch.ones(1,23,1,1))
             self.fill = nn.Sequential(
-                nn.Conv2d(23, 16, 3, padding=1), nn.ReLU(),
-                nn.Conv2d(16, 8, 3, padding=2, dilation=2), nn.ReLU(),
-                nn.Conv2d(8, 1, 1),
+                nn.Conv2d(23, head_channels[0], 3, padding=1), nn.ReLU(),
+                nn.Conv2d(head_channels[0], head_channels[1], 3, padding=2, dilation=2), nn.ReLU(),
+                nn.Conv2d(head_channels[1], 1, 1),
             )
             nn.init.constant_(self.fill[-1].bias, -3.)
 
@@ -83,7 +85,10 @@ class CanvasFCN(nn.Module):
 
     def forward(self, x):
         logits, features = self.backbone(x)
-        return (logits, self.fill(torch.cat((x, features), 1))) if self.add_fill else logits
+        return (logits, self.fill_logits(torch.cat((x, features), 1))) if self.add_fill else logits
+
+    def fill_logits(self, features):
+        return self.fill((features-self.fill_mean)/self.fill_scale)
 
     def freeze_backbone(self):
         for parameter in self.layers.parameters():
@@ -108,7 +113,15 @@ class CanvasFCN(nn.Module):
                 )
         if self.add_fill:
             model.graph.node.append(helper.make_node("Concat", ["input", "rres"], ["fill_in"], axis=1))
-            previous = "fill_in"
+            model.graph.initializer.extend([
+                numpy_helper.from_array(self.fill_mean.detach().cpu().numpy(),"fill_mean"),
+                numpy_helper.from_array(self.fill_scale.detach().cpu().numpy(),"fill_scale"),
+            ])
+            model.graph.node.extend([
+                helper.make_node("Sub",["fill_in","fill_mean"],["fill_centered"]),
+                helper.make_node("Div",["fill_centered","fill_scale"],["fill_normalized"]),
+            ])
+            previous = "fill_normalized"
             for index, module in enumerate([self.fill[0], self.fill[2], self.fill[4]]):
                 name = f"fill{index + 1}"
                 model.graph.initializer.extend([
@@ -139,3 +152,18 @@ class CanvasFCN(nn.Module):
 
 def rgb_tensor(image):
     return torch.from_numpy(np.asarray(image, dtype=np.float32).copy().transpose(2, 0, 1) / 255.)
+
+
+def from_checkpoint(baseline, checkpoint):
+    """Read both the original pilot and normalized/wider heads strictly."""
+    state=dict(checkpoint["state_dict"])
+    if ("fill_mean" in state)!=("fill_scale" in state):
+        raise ValueError("Incomplete feature normalization in checkpoint")
+    widths=(state["fill.0.weight"].shape[0],state["fill.2.weight"].shape[0])
+    model=CanvasFCN(baseline,head_channels=widths)
+    for name in ["fill_mean","fill_scale"]:
+        state.setdefault(name,getattr(model,name).clone())
+    model.load_state_dict(state)
+    if not torch.isfinite(model.fill_mean).all() or not torch.isfinite(model.fill_scale).all() or (model.fill_scale<=0).any():
+        raise ValueError("Invalid feature normalization in checkpoint")
+    return model

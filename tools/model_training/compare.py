@@ -24,6 +24,18 @@ from train import patch
 THRESHOLD = .95
 
 
+def dependency_hashes():
+    """Bind preprocessing and inference helpers as well as the pixel controller."""
+    folder=Path(__file__).parent
+    return {name:hashlib.sha256((folder/name).read_bytes()).hexdigest()
+            for name in ["compare.py","train.py","annotate.py","model.py","ort_infer.py"]}
+
+
+def require_frozen_dependencies(frozen):
+    if frozen.get("dependencies_sha256")!=dependency_hashes():
+        raise ValueError("Preprocessing/inference dependencies changed after evaluation freeze")
+
+
 def protect_recognized_text(mask, regions, geometry):
     """A fill model cannot authorize text removal, even if OCR kept it pending.
 
@@ -69,6 +81,8 @@ def apply_prediction(source, current, protected, labels, record, probability):
     Unit/tag/protection masks from the app have precedence over the model.
     The neutral source predicate does not include black outlines or colors.
     """
+    if probability.shape!=(192,192) or not np.isfinite(probability).all() or (probability<0).any() or (probability>1).any():
+        raise ValueError("Invalid fill probability map; refuse to modify pixels")
     x,y,w,h = record["bbox"]
     local_core = record["core"] > 0
     cx,cy = x+w//2,y+h//2
@@ -77,21 +91,32 @@ def apply_prediction(source, current, protected, labels, record, probability):
     score = float(view[local_core].mean())
     if score < THRESHOLD:
         return score, 0
-    component = labels[y:y+h,x:x+w] == record["component"]
-    # An overlapping explicit/text protection vetoes the whole component.
-    if np.any(protected[y:y+h,x:x+w][component]):
+    editable,reason=edit_support(current,protected,labels,record)
+    if reason!="eligible":
         return score, 0
     target = current[y:y+h,x:x+w]
-    lo,hi = target.min(2),target.max(2)
-    interior = cv2.erode(component.astype(np.uint8),np.ones((3,3),np.uint8),
-                         borderType=cv2.BORDER_CONSTANT,borderValue=0) > 0
-    editable = interior & (lo >= 75) & (hi <= 188) & (hi.astype(int)-lo <= 18)
     # Use a real light surface nearby; do not infer a color from dark ink.
     ring = source[max(0,y-20):y+h+20,max(0,x-20):x+w+20]
     samples = ring[(ring.min(2) >= 190) & (ring.max(2)-ring.min(2) <= 18)]
     fill = np.median(samples,axis=0).astype(np.uint8) if len(samples) >= 8 else np.full(3,192,np.uint8)
     target[editable] = fill
     return score, int(editable.sum())
+
+
+def edit_support(current,protected,labels,record):
+    """Resolve existing deterministic vetoes before spending neural inference.
+
+    This is the same mask used by application, never a model/label-based filter.
+    """
+    x,y,w,h=record["bbox"]
+    component=labels[y:y+h,x:x+w]==record["component"]
+    if np.any(protected[y:y+h,x:x+w][component]):return None,"protected"
+    interior=cv2.erode(component.astype(np.uint8),np.ones((3,3),np.uint8),
+                      borderType=cv2.BORDER_CONSTANT,borderValue=0)>0
+    target=current[y:y+h,x:x+w]
+    lo,hi=target.min(2),target.max(2)
+    editable=interior & (lo>=75) & (hi<=188) & (hi.astype(int)-lo<=18)
+    return editable,"eligible" if editable.any() else "already_clear_or_no_editable_pixels"
 
 
 def score_render(before, after, source, truth, records, crop):
@@ -130,12 +155,14 @@ def main():
     p.add_argument("run", type=Path)
     p.add_argument("ort_python", type=Path)
     p.add_argument("--split", choices=["validation","test"], default="validation")
+    p.add_argument("--reference-model",type=Path,help="Evaluate the previous candidate on exactly these same inputs")
     a = p.parse_args()
     root,run = a.root.resolve(),a.run.resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     annotations = json.loads((root / "annotations.json").read_text())
     run_info = json.loads((run / "run.json").read_text())
     model_hash = hashlib.sha256((run / "canvas_fill_candidate.onnx").read_bytes()).hexdigest()
+    reference_hash=hashlib.sha256(a.reference_model.read_bytes()).hexdigest() if a.reference_model else None
     if model_hash != run_info["onnx_sha256"] or hashlib.sha256((root / "annotations.json").read_bytes()).hexdigest() != run_info["annotations_sha256"]:
         raise ValueError("Model or annotations changed after training")
     if hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest() != annotations["manifest_sha256"]:
@@ -147,6 +174,11 @@ def main():
         frozen = json.loads(frozen_path.read_text())
         if frozen["model_sha256"] != model_hash or frozen["controller_sha256"] != hashlib.sha256(Path(__file__).read_bytes()).hexdigest():
             raise ValueError("Model/application policy changed after evaluation freeze")
+        if frozen.get("reference_model_sha256")!=reference_hash:
+            raise ValueError("Reference model changed after evaluation freeze")
+        require_frozen_dependencies(frozen)
+        if frozen.get("annotations_sha256")!=run_info["annotations_sha256"] or frozen.get("manifest_sha256")!=annotations["manifest_sha256"]:
+            raise ValueError("Evaluation sources/annotations changed after freeze")
     output = run / ("comparison-" + a.split)
     output.mkdir(exist_ok=False)
     all_results = []
@@ -166,27 +198,40 @@ def main():
         source = np.asarray(source_img)
         before = np.asarray(Image.open(baseline / "current-native.png").convert("RGB"))
         after = before.copy()
+        previous=before.copy()
         protected_path = baseline / "protected.png"
         protected = np.asarray(Image.open(protected_path)) > 0 if protected_path.exists() else np.zeros(source.shape[:2],bool)
         protected = protect_recognized_text(protected,complete["regions"],geometry)
         labels, found = candidates(source)
+        reasons={r["component"]:edit_support(before,protected,labels,r)[1] for r in found}
+        active=[r for r in found if reasons[r["component"]]=="eligible"]
         folder = output / sid
         folder.mkdir()
-        inputs = {f"c{r['component']}":np.asarray(patch(source_img,r["bbox"]),np.float32).transpose(2,0,1)[None]/255 for r in found}
+        inputs = {f"c{r['component']}":np.asarray(patch(source_img,r["bbox"]),np.float32).transpose(2,0,1)[None]/255 for r in active}
         np.savez(folder / "inputs.npz", **inputs)
         started = time.perf_counter()
-        if found:
+        decisions=[{"bbox":r["bbox"],"confidence":None,"changed_pixels":0,"reason":reasons[r["component"]]}
+                   for r in found if reasons[r["component"]]!="eligible"]
+        if active:
             subprocess.run([str(a.ort_python.resolve()), str(Path(__file__).with_name("ort_infer.py").resolve()),
                             str(run / "canvas_fill_candidate.onnx"),str(folder / "inputs.npz"),str(folder / "predictions.npz"),
                             "--output","fill_probs"],check=True)
             predictions = np.load(folder / "predictions.npz",allow_pickle=False)
-            decisions = []
-            for r in found:
+            for r in active:
                 probability = predictions[f"c{r['component']}__fill_probs"][0,0]
                 confidence,count = apply_prediction(source,after,protected,labels,r,probability)
-                decisions.append({"bbox":r["bbox"],"confidence":confidence,"changed_pixels":count})
-        else:
-            decisions = []
+                decisions.append({"bbox":r["bbox"],"confidence":confidence,"changed_pixels":count,
+                                  "reason":"applied" if count else "below_confidence"})
+        candidate_seconds=time.perf_counter()-started
+        reference_started=time.perf_counter()
+        if active and a.reference_model:
+            subprocess.run([str(a.ort_python.resolve()),str(Path(__file__).with_name("ort_infer.py").resolve()),
+                            str(a.reference_model.resolve()),str(folder/"inputs.npz"),str(folder/"reference-predictions.npz"),
+                            "--output","fill_probs"],check=True)
+            reference_predictions=np.load(folder/"reference-predictions.npz",allow_pickle=False)
+            for r in active:
+                apply_prediction(source,previous,protected,labels,r,reference_predictions[f"c{r['component']}__fill_probs"][0,0])
+        reference_seconds=time.perf_counter()-reference_started
         x,y,w,h = geometry["crop"]
         label_path = root / "labels" / (sid+".png")
         if hashlib.sha256(label_path.read_bytes()).hexdigest() != annotations["label_sha256"][sid]:
@@ -194,18 +239,27 @@ def main():
         truth = np.asarray(Image.open(label_path))[y:y+h,x:x+w]
         records = [r for r in annotations["records"] if r["sample"] == sid]
         report = score_render(before,after,source,truth,records,geometry["crop"])
+        if a.reference_model:
+            report["previous_candidate"]=score_render(before,previous,source,truth,records,geometry["crop"])
+            Image.fromarray(previous).save(folder/"previous-native.png")
         report.update({"sample":sid,"inference_plus_startup_seconds":time.perf_counter()-started,
+                       "candidate_plus_startup_seconds":candidate_seconds,
+                       "reference_plus_startup_seconds":reference_seconds,
                        "model_sha256":model_hash,
+                       "reference_model_sha256":reference_hash,
+                       "controller_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                       "dependencies_sha256":dependency_hashes(),
                        "prepared_sha256":hashlib.sha256((baseline / "prepared.png").read_bytes()).hexdigest(),
                        "baseline_native_sha256":hashlib.sha256((baseline / "current-native.png").read_bytes()).hexdigest(),
                        "candidate_components":len(found),"decisions":decisions,
+                       "inferred_components":len(active),"skipped_components":dict(Counter(reasons.values())),
                        "protected_pixels":int(protected.sum()),
                        "extra_changes_on_protected_pixels":int(((before != after).any(2)&protected).sum()),
                        "qa_current_passed":(complete.get("qa") or {}).get("passed")})
         Image.fromarray(after).save(folder / "candidate-native.png")
         (folder / "report.json").write_text(json.dumps(report,indent=2))
         all_results.append(report)
-        print(json.dumps({k:v for k,v in report.items() if k not in {"decisions","objects"}}),flush=True)
+        print(json.dumps({k:v for k,v in report.items() if k not in {"decisions","objects","previous_candidate"}}),flush=True)
     sums = {key:sum(r[key] for r in all_results) for key in ["target_pixels","current_cleared_pixels","candidate_cleared_pixels",
             "preserve_pixels","extra_changes_on_preserve_pixels","extra_changes_on_dark_ink","extra_changes_on_protected_pixels","extra_changes_total"]}
     objects = [o for r in all_results for o in r["objects"]]
@@ -216,6 +270,15 @@ def main():
               "candidate_pixel_clear_rate":sums["candidate_cleared_pixels"]/max(sums["target_pixels"],1),
               "scope":"Partially annotated neutral-fill regions, not exhaustive whole-screen fidelity certification.",
               "results":all_results}
+    residual_before=sums["target_pixels"]-sums["current_cleared_pixels"]
+    result["relative_residual_reduction"]=(sums["candidate_cleared_pixels"]-sums["current_cleared_pixels"])/max(residual_before,1)
+    result["improved_screens"]=sum(r["candidate_cleared_pixels"]>r["current_cleared_pixels"] for r in all_results)
+    if a.reference_model:
+        previous_cleared=sum(r["previous_candidate"]["candidate_cleared_pixels"] for r in all_results)
+        result["previous_candidate"]={"model_sha256":reference_hash,"cleared_pixels":previous_cleared,
+            "pixel_clear_rate":previous_cleared/max(sums["target_pixels"],1),
+            "objects_90pct":sum(o["after"]>=.9 for r in all_results for o in r["previous_candidate"]["objects"]),
+            "extra_preserve_changes":sum(r["previous_candidate"]["extra_changes_on_preserve_pixels"] for r in all_results)}
     (output / "summary.json").write_text(json.dumps(result,indent=2))
     print(json.dumps({k:v for k,v in result.items() if k!="results"},indent=2),flush=True)
 

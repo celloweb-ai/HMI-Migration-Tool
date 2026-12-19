@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image
 import torch
 
-from model import CanvasFCN, rgb_tensor
+from model import CanvasFCN, rgb_tensor, from_checkpoint
 
 
 def main():
@@ -22,8 +22,7 @@ def main():
     torch.manual_seed(20261219)
     baseline = a.root / "baseline/canvas_v10.onnx"
     checkpoint = torch.load(a.run / "best.pt", map_location="cpu", weights_only=True)
-    model = CanvasFCN(baseline).eval()
-    model.load_state_dict(checkpoint["state_dict"])
+    model = from_checkpoint(baseline,checkpoint).eval()
     original = CanvasFCN(baseline, add_fill=False).eval()
     unchanged = all(torch.equal(v, original.layers.state_dict()[k]) for k,v in model.layers.state_dict().items())
     if not unchanged:

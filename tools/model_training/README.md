@@ -4,8 +4,9 @@ Ferramentas para anotar telas de referência, treinar uma saída de preenchiment
 neutro e comparar a candidata com o render real do aplicativo. Este diretório não
 é carregado pelo app, pelo instalador ou pelo empacotador. Não treina o OCR.
 
-O modelo original mantém suas sete classes e seus pesos. Uma cabeça adicional de
-4.497 parâmetros recebe RGB e as características originais de refinamento. A
+O modelo original mantém suas sete classes e seus pesos. Uma cabeça adicional
+recebe RGB e as características originais de refinamento: 4.497 parâmetros na
+piloto, ou 11.297 com `--wide`. A
 saída `fill_probs` distingue superfícies cinza de equipamentos/seletores de
 contornos, textos, unidades, setas e símbolos estáticos. Um treinamento desta
 cabeça não demonstra melhoria das sete classes originais.
@@ -17,6 +18,10 @@ selecionadas e os nomes dos membros ONNX/JSON do ZIP original. `prepare.py` extr
 o raster dominante de cada página e registra hashes, dimensões, origem e split.
 O documento de teste não pode contribuir para treino/validação. Agrupe variações
 da mesma família no mesmo split e execute `split_audit.py` antes do treinamento.
+Em novas rodadas, execute também `novelty.py <dados> <dados-da-rodada-anterior>`.
+Ele compara as telas do teste final com todas as telas já avaliadas, por hash RGB
+e sobreposição dos contornos. Revise os pares e exclua layouts repetidos antes
+de treinar. Uma tela avaliada anteriormente deixa de ser um teste inédito.
 
 `propose.py` sugere componentes neutros **a partir da origem**. Cada sugestão
 precisa de uma decisão explícita e visualmente revisada: `fill`, `preserve` ou
@@ -53,11 +58,27 @@ as versões realmente usadas. Não altere dependências de execução do aplicat
 & $trainPython tools/model_training/verify_export.py .dev/experimento/data .dev/experimento/run-01 $ortPython
 ```
 
-O treino lê rótulos somente de treino/validação. Escolhe o checkpoint por F2 de
-validação com penalização de regiões negativas tocadas, em limiar fixo de 0,95.
+O treino lê rótulos somente de treino/validação. Escolhe o checkpoint por F2 da
+decisão por componente, com penalização de regiões negativas selecionadas e F2
+de pixels como desempate, em limiar fixo de 0,95.
 Preserva os pesos originais, registra a semente e exporta sem reescrever o grafo
 original. `verify_export.py` usa outro processo/ambiente para verificar paridade
 ONNX Runtime/PyTorch e ausência de mudança da saída semântica original.
+
+Para repetir o treino com maior capacidade e foco nos resíduos, use por exemplo:
+
+```powershell
+& $trainPython tools/model_training/train.py .dev/experimento/data .dev/experimento/run-02 --epochs 40 --wide --normalize --hard-reference .dev/rodada-anterior/best.pt --patience 12 --min-epochs 20
+```
+
+`--normalize` calcula média/escala somente nos exemplos de treino. A referência
+anterior aumenta o peso dos preenchimentos difíceis somente nesse conjunto.
+A perda combina pixels anotados e a decisão no núcleo sólido usada na aplicação.
+`--patience` interrompe após um platô da validação; o relatório distingue o máximo
+configurado, as épocas concluídas e o checkpoint escolhido. Patches em bordas
+recebem cinza RGB neutro; erosões locais equivalentes evitam alocações da imagem
+inteira por objeto. `snapshot.py` exporta um checkpoint concluído para sondagens
+imutáveis de validação enquanto uma rodada ainda está em execução.
 
 ## Comparação da conversão
 
@@ -84,10 +105,24 @@ exemplos de preservação desta cabeça; continuam sob responsabilidade da limpe
 existente de modos/estados.
 Somente o interior erodido do componente recebe preenchimento; seu contorno
 original permanece intacto, mesmo quando tem a mesma cor do preenchimento.
+Componentes já claros ou vetados pelas proteções são descartados antes da
+inferência. A máscara de aplicação é a mesma; isso reduz trabalho sem afrouxar
+as proteções. `--reference-model <candidata-anterior.onnx>` compara ambas as
+candidatas com a mesma entrada, geometria, máscaras e política corrigida.
 
-Depois de decidir a política **somente na validação**, grave no diretório da
-rodada `evaluation-frozen.json` com `model_sha256` e `controller_sha256` (hash do
-`compare.py`). Só então use `--split test`. O teste rejeita mudanças no modelo,
+Depois de decidir a política **somente na validação**, congele o protocolo e
+execute o comando abaixo. A exportação deve ter passado pela paridade, e a
+comparação de validação deve estar concluída e sem novos danos de preservação.
+
+```powershell
+& $trainPython tools/model_training/freeze_evaluation.py .dev/experimento/data .dev/experimento/run-01 .dev/experimento/PROTOCOL.md --reference-model .dev/rodada-anterior/canvas_fill_candidate.onnx
+& $trainPython tools/model_training/compare.py .dev/experimento/data .dev/experimento/run-01 $ortPython --split test --reference-model .dev/rodada-anterior/canvas_fill_candidate.onnx
+```
+
+Use a mesma referência também na comparação de validação. O arquivo
+`evaluation-frozen.json` registra hashes dos pesos, da referência, do protocolo,
+das anotações, das origens e dos auxiliares de pré-processamento/inferência.
+Só então use `--split test`. O teste rejeita mudanças no modelo,
 nas anotações, na origem ou na política congelada. A alteração do teste após
 consultar os resultados exige outro conjunto de teste para uma conclusão nova.
 
@@ -96,6 +131,15 @@ mudanças adicionais em pixels a preservar, contornos escuros e máscaras proteg
 Inclua tempo por tela, falhas/QA, exemplos visuais e limitações. Se houver dano,
 não promova a candidata para produção só porque a cobertura aumentou. Um novo
 artefato experimental não instala nem reintegra segmentação no aplicativo.
+
+`report.py` aceita `--model-version v12` e `--protocol <arquivo>`. Reporta redução
+relativa dos resíduos, delta absoluto, telas beneficiadas, comparação com a
+candidata anterior e intervalo exploratório por página. O critério de relevância
+é declarado antes do teste: redução residual de pelo menos 25%, benefício em pelo
+menos três telas inéditas, limite inferior positivo no intervalo por página e
+zero dano adicional nas proteções medidas. A decisão também exige inspeção
+visual de todas as alterações e paridade do PNG final pelo teste Rust
+`fit_model_comparison_candidates`. Não é uma certificação de toda a imagem.
 
 ## Regressões
 
