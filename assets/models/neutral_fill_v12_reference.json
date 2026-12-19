@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "model_sha256": "b55f5c408c16b1906ad6ba5b20bbcb1080ba80ed461961829efabcda685dab64",
+  "runtime": "ONNX Runtime 1.23.0 CPU; 4 intra threads",
+  "fixture": "128x128 RGB 192; black rectangle x39..60 y29..50; gray128 x40..59 y30..49; 192px centered patch",
+  "core_mean": 0.7089742973912507,
+  "positive_fixture": "Same fixture with interior gray140",
+  "positive_core_mean": 0.9805622473359108,
+  "tolerance": 0.0001
+}
