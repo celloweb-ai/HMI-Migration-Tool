@@ -60,6 +60,107 @@ fn triangle_surface(surface: &Surface, glyph: usize, points_right: bool) -> bool
     middle.1 > 0 && ends.1 > 0 && middle.0 * ends.1 * 10 >= ends.0 * middle.1 * 14
 }
 
+// A valve can have one filled half and one already empty half. Require the
+// mirrored diagonal and vertical outline, plus a canvas-colored interior, so
+// a lone triangle beside a tag is never enough evidence to modify pixels.
+fn hollow_partner(
+    source: &RgbImage,
+    surface: &Surface,
+    origin: (u32, u32),
+    glyph: usize,
+    center: u32,
+    points_right: bool,
+    canvas: [u8; 3],
+) -> bool {
+    let (a, b, c, d) = surface.bounds;
+    let mut rows = vec![(usize::MAX, 0); d - b + 1];
+    for &(x, y) in &surface.points {
+        rows[y - b].0 = rows[y - b].0.min(x);
+        rows[y - b].1 = rows[y - b].1.max(x);
+    }
+    let outline = |x: i64, y: i64| {
+        (-1..=1).any(|dy| {
+            (-1..=1).any(|dx| {
+                let (x, y) = (x + dx + i64::from(origin.0), y + dy + i64::from(origin.1));
+                if x < 0
+                    || y < 0
+                    || x >= i64::from(source.width())
+                    || y >= i64::from(source.height())
+                {
+                    return false;
+                }
+                let p = source.get_pixel(x as u32, y as u32).0;
+                px_sat(p) <= 20 && luma(p).saturating_add(16) < luma(surface.color)
+            })
+        })
+    };
+    (0..=glyph / 2 + 2).any(|delta| {
+        let axis = if points_right {
+            (c + delta) as i64
+        } else {
+            a as i64 - delta as i64
+        };
+        if (axis + i64::from(origin.0) - i64::from(center)).abs() > glyph as i64 {
+            return false;
+        }
+        let base = 2 * axis
+            - if points_right {
+                a as i64 - 1
+            } else {
+                c as i64 + 1
+            };
+        let (mut count, mut borders, mut empty, mut own_borders, mut filled) = (0, 0, 0, 0, 0);
+        for (row, &(left, right)) in rows.iter().enumerate() {
+            if left == usize::MAX || right - left < 4 {
+                continue;
+            }
+            let y = (b + row) as i64;
+            let diagonal = 2 * axis
+                - if points_right {
+                    right as i64 + 1
+                } else {
+                    left as i64 - 1
+                };
+            let x = (base + diagonal) / 2 + i64::from(origin.0);
+            let gy = y + i64::from(origin.1);
+            if x < 0 || x >= i64::from(source.width()) || gy < 0 || gy >= i64::from(source.height())
+            {
+                continue;
+            }
+            count += 1;
+            let own_base = if points_right {
+                a as i64 - 1
+            } else {
+                c as i64 + 1
+            };
+            let own_diagonal = if points_right {
+                right as i64 + 1
+            } else {
+                left as i64 - 1
+            };
+            if outline(own_base, y) && outline(own_diagonal, y) {
+                own_borders += 1;
+            }
+            let middle = origin.0 + ((left + right) / 2) as u32;
+            if color_dist(source.get_pixel(middle, gy as u32).0, surface.color) <= 8. {
+                filled += 1;
+            }
+            if outline(base, y) && outline(diagonal, y) {
+                borders += 1;
+            }
+            if color_dist(source.get_pixel(x as u32, gy as u32).0, canvas) <= 8. {
+                empty += 1;
+            }
+        }
+        count >= (d - b).div_ceil(2)
+            && count >= 4
+            && borders * 100 >= count * 75
+            && own_borders * 100 >= count * 75
+            && filled * 100 >= count * 80
+            && empty * 100 >= count * 70
+    })
+}
+
 pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
     let (w, h) = img.dimensions();
     let source = img.clone();
@@ -153,7 +254,30 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
                 })
                 .map(|(j, _)| (i, j))
         });
-        let Some((i, j)) = pair else { continue };
+        let Some((i, j)) = pair else {
+            for surface in &surfaces {
+                if [true, false].into_iter().any(|right| {
+                    triangle_surface(surface, g, right)
+                        && hollow_partner(&source, surface, (x0, y0), g, center, right, canvas)
+                }) {
+                    let (a, b, c, d) = surface.bounds;
+                    let light = fills::light_surface(
+                        &source,
+                        (
+                            x0 + a as u32,
+                            y0 + b as u32,
+                            x0 + c as u32 + 1,
+                            y0 + d as u32 + 1,
+                        ),
+                        canvas,
+                    );
+                    for &(x, y) in &surface.points {
+                        img.put_pixel(x0 + x as u32, y0 + y as u32, Rgb(light));
+                    }
+                }
+            }
+            continue;
+        };
         let (left, right) = (&surfaces[i], &surfaces[j]);
         let a = left.bounds.0.min(right.bounds.0);
         let c = left.bounds.2.max(right.bounds.2);
@@ -191,8 +315,18 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
             if edge < 4 {
                 continue;
             }
+            let light = fills::light_surface(
+                &source,
+                (
+                    x0 + l as u32,
+                    y0 + t as u32,
+                    x0 + rr as u32 + 1,
+                    y0 + bb as u32 + 1,
+                ),
+                canvas,
+            );
             for &(x, y) in &surface.points {
-                img.put_pixel(x0 + x as u32, y0 + y as u32, Rgb(canvas));
+                img.put_pixel(x0 + x as u32, y0 + y as u32, Rgb(light));
             }
         }
     }
@@ -201,6 +335,198 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn half_valve_page_for_audit() -> Page {
+        let mut page = Page::new(
+            0,
+            "half valve".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "SDV-100-01".into(),
+            rect: BoxN {
+                x: 210. / 480.,
+                y: 50. / 240.,
+                w: 60. / 480.,
+                h: 20. / 240.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        page
+    }
+
+    #[test]
+    fn hollow_gray_three_pixel_contour_is_not_a_filled_valve_half() {
+        let mut original = RgbImage::from_pixel(480, 240, Rgb([192; 3]));
+        for y in 101u32..140 {
+            let tip = 239 - y.abs_diff(120);
+            for x in 220..=tip {
+                let contour = x < 223 || x + 3 > tip;
+                original.put_pixel(x, y, Rgb([if contour { 128 } else { 192 }; 3]));
+                original.put_pixel(480 - x, y, Rgb([if contour { 40 } else { 192 }; 3]));
+            }
+        }
+        let gray_outline = original.pixels().filter(|p| p.0 == [128; 3]).count();
+        assert_eq!(
+            gray_outline, 204,
+            "The thick structural contour must exercise the old density gate"
+        );
+        let mut cleaned = original.clone();
+        neutralize(&mut cleaned, &half_valve_page_for_audit());
+        assert_eq!(
+            cleaned, original,
+            "Both hollow halves and every contour pixel are static"
+        );
+    }
+
+    #[test]
+    fn a_filled_right_half_is_emptied_without_changing_either_outline_or_pipes() {
+        let mut original = RgbImage::from_pixel(480, 240, Rgb([192; 3]));
+        for y in 100u32..=140 {
+            let tip = 240 - y.abs_diff(120);
+            for x in 220..=tip {
+                let contour = x == 220 || x == tip;
+                original.put_pixel(x, y, Rgb([if contour { 40 } else { 192 }; 3]));
+                original.put_pixel(480 - x, y, Rgb([if contour { 40 } else { 128 }; 3]));
+            }
+        }
+        for x in 0..220 {
+            original.put_pixel(x, 120, Rgb([40; 3]));
+        }
+        for x in 261..480 {
+            original.put_pixel(x, 120, Rgb([40; 3]));
+        }
+        let page = half_valve_page_for_audit();
+        let mut cleaned = original.clone();
+        neutralize(&mut cleaned, &page);
+        assert!(original.pixels().filter(|p| p.0 == [128; 3]).count() > 100);
+        for (x, y, source) in original.enumerate_pixels() {
+            let expected = if source.0 == [128; 3] {
+                Rgb([192; 3])
+            } else {
+                *source
+            };
+            assert_eq!(
+                *cleaned.get_pixel(x, y),
+                expected,
+                "right half or static contour at {x},{y}"
+            );
+        }
+        for protect in [false, true] {
+            let mut guarded = page.clone();
+            let mut keep = page.regions[0].clone();
+            keep.rect = BoxN {
+                x: 239. / 480.,
+                y: 95. / 240.,
+                w: 24. / 480.,
+                h: 50. / 240.,
+            };
+            if protect {
+                keep.kind = Kind::Protect;
+            } else {
+                keep.kind = Kind::Label;
+                keep.choose(crate::model::ReviewChoice::Keep);
+            }
+            guarded.regions.push(keep);
+            let mut kept = original.clone();
+            neutralize(&mut kept, &guarded);
+            assert_eq!(kept, original, "Keep/Protect wins over the right-half fill");
+        }
+    }
+
+    #[test]
+    fn a_single_filled_half_requires_an_intact_mirrored_valve_and_respects_protection() {
+        let mut original = RgbImage::from_pixel(480, 240, Rgb([192; 3]));
+        for y in 100u32..=140 {
+            let tip = 240 - y.abs_diff(120);
+            for x in 220..=tip {
+                original.put_pixel(
+                    x,
+                    y,
+                    Rgb(if x == 220 || x == tip {
+                        [40; 3]
+                    } else {
+                        [128; 3]
+                    }),
+                );
+                original.put_pixel(
+                    480 - x,
+                    y,
+                    Rgb(if x == 220 || x == tip {
+                        [40; 3]
+                    } else {
+                        [192; 3]
+                    }),
+                );
+            }
+        }
+        for x in 0..220 {
+            original.put_pixel(x, 120, Rgb([40; 3]));
+        }
+        for x in 261..480 {
+            original.put_pixel(x, 120, Rgb([40; 3]));
+        }
+        let mut page = Page::new(
+            0,
+            "one-half".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "SDV-100-01".into(),
+            rect: BoxN {
+                x: 210. / 480.,
+                y: 50. / 240.,
+                w: 60. / 480.,
+                h: 20. / 240.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        let mut cleaned = original.clone();
+        neutralize(&mut cleaned, &page);
+        assert!(original.pixels().any(|p| p.0 == [128; 3]));
+        for (a, b) in original.pixels().zip(cleaned.pixels()) {
+            assert_eq!(b.0, if a.0 == [128; 3] { [192; 3] } else { a.0 });
+        }
+        let mut isolated = original.clone();
+        for y in 100..=140 {
+            for x in 241..=261 {
+                isolated.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        let before = isolated.clone();
+        neutralize(&mut isolated, &page);
+        assert_eq!(isolated, before, "A lone triangle is insufficient evidence");
+        let mut protect = page.regions[0].clone();
+        protect.kind = Kind::Protect;
+        protect.rect = BoxN {
+            x: 0.44,
+            y: 0.4,
+            w: 0.15,
+            h: 0.2,
+        };
+        page.regions.push(protect);
+        let mut kept = original.clone();
+        neutralize(&mut kept, &page);
+        assert_eq!(kept, original);
+    }
     #[test]
     fn only_enclosed_valve_fills_are_emptied_while_gray_contours_and_pipes_survive() {
         let mut image = RgbImage::from_pixel(480, 240, Rgb([192; 3]));

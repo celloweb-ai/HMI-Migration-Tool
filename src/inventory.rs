@@ -74,8 +74,12 @@ pub fn collect(
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize, String),
 ) -> Result<Vec<Row>> {
+    let settings = settings.operational();
     let mut rows = Vec::new();
-    for (index, page) in pages.iter().enumerate() {
+    for (index, input_page) in pages.iter().enumerate() {
+        let mut normalized = input_page.clone();
+        normalized.apply_operational_policy();
+        let page = &normalized;
         cancelled(cancel)?;
         ensure!(
             !page.needs_ocr(),
@@ -87,10 +91,10 @@ pub fn collect(
         let original = ingest::load_native(&page.source)?;
         let hash = image_hash(&original);
         let (canvas, frame_geometry, _) =
-            crate::processing::prepare_canvas(&original, page, settings);
+            crate::processing::prepare_canvas(&original, page, &settings);
         let mut adjusted = page.clone();
         adjusted.crop = frame_geometry.source_crop();
-        let safety_records = crate::safety::describe(&canvas, &adjusted, settings);
+        let safety_records = crate::safety::describe(&canvas, &adjusted, &settings);
         let geometry = serde_json::to_string(&frame_geometry)?;
         let tags = export::tags(page);
         for (region_id, region) in page.regions.iter().enumerate() {
@@ -105,7 +109,7 @@ pub fn collect(
             let action = if let Some(record) = record {
                 record.action
             } else {
-                crate::processing::removal_action(region, page, settings)
+                crate::processing::removal_action(region, page, &settings)
             };
             rows.push(Row {
                 schema: 2,
@@ -114,7 +118,7 @@ pub fn collect(
                 page_id: page.id,
                 region_id,
                 screen: page.label.clone(),
-                kind: crate::safety::semantic_kind(&region.text).unwrap_or(region.kind),
+                kind: region.kind,
                 text: region.text.clone(),
                 unit: association.map(|r| r.unit.clone()).unwrap_or_default(),
                 value: association.map(|r| r.value.clone()).unwrap_or_default(),
@@ -424,6 +428,9 @@ pub fn read_file(path: &Path) -> Result<Vec<Row>> {
 
 pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Page>> {
     let mut updated = pages.to_vec();
+    for page in &mut updated {
+        page.apply_operational_policy();
+    }
     let indices: HashMap<_, _> = pages
         .iter()
         .enumerate()
@@ -542,24 +549,28 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             region.rect == original && region.revision() == row.region_revision,
             "A região foi alterada após a exportação do inventário"
         );
+        ensure!(
+            !matches!(region.kind, Kind::Unit | Kind::Protect | Kind::Tag | Kind::Label | Kind::Interlock)
+                || row.kind == region.kind,
+            "Unidades e identificadores estáticos não podem ser reclassificados para retirada pelo inventário"
+        );
         let changed = region.text != row.text || region.kind != row.kind || region.rect != rect;
-        if changed || region.remove != row.remove {
+        // The legacy remove column reports the operational result. Editing it
+        // cannot authorize a static number, dismiss analysis Pending, or turn an
+        // automatic Unit into a broad manual protection rectangle.
+        if changed {
             region.text = row.text.clone();
             region.kind = row.kind;
             region.rect = rect;
             region.manual = true;
-            region.remove = row.remove;
-            region.choose(if row.remove {
-                crate::model::ReviewChoice::Remove
-            } else {
-                crate::model::ReviewChoice::Keep
-            });
-            if changed {
-                region.independently_confirmed = false;
-                region.number_bbox = None;
-            }
+            region.independently_confirmed = false;
+            region.number_bbox = None;
             region.refresh_numeric_confirmation();
+            region.confirm_analysis();
         }
+    }
+    for page in &mut updated {
+        page.apply_operational_policy();
     }
     Ok(updated)
 }
@@ -863,10 +874,63 @@ mod regression {
                 |_, _, _| {},
             )
             .unwrap();
+            assert_eq!(rows[0].policy_action, "preserved");
+            assert!(!rows[0].remove);
             assert_eq!(
-                rows[0].policy_action,
-                if remove { "remove_unit" } else { "preserved" }
+                crate::processing::removal_action(&page.regions[0], &page, &settings),
+                rows[0].policy_action
             );
+            let mut legacy_import = rows;
+            legacy_import[0].remove = true;
+            let updated = apply(&legacy_import, std::slice::from_ref(&page), &cancel).unwrap();
+            assert_eq!(updated[0].regions[0].uid, page.regions[0].uid);
+            assert!(!updated[0].regions[0].remove);
+            assert!(!updated[0].regions[0].manual);
+            assert_eq!(
+                updated[0].regions[0].review_choice,
+                Some(crate::model::ReviewChoice::Keep)
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn legacy_inventory_remove_flags_cannot_authorize_static_numbers_or_clear_analysis_pending() {
+        let (path, mut page) = fixture("legacy-remove", Kind::Value, "25");
+        page.regions[0].numeric_only = true;
+        page.regions[0].number_bbox = Some(page.regions[0].rect);
+        let cancel = AtomicBool::new(false);
+        for pending in [false, true] {
+            if pending {
+                page.regions[0].choose(crate::model::ReviewChoice::Remove);
+                page.regions[0].choose(crate::model::ReviewChoice::Pending);
+            }
+            let mut rows = collect(
+                std::slice::from_ref(&page),
+                &Settings::default(),
+                &cancel,
+                |_, _, _| {},
+            )
+            .unwrap();
+            rows[0].remove = true;
+            let updated = apply(&rows, std::slice::from_ref(&page), &cancel).unwrap();
+            let region = &updated[0].regions[0];
+            assert_eq!(region.uid, page.regions[0].uid);
+            assert!(!region.remove);
+            if pending {
+                assert_eq!(
+                    region.review_choice,
+                    Some(crate::model::ReviewChoice::Pending)
+                );
+                assert!(crate::review::issue(&updated[0], 0).is_some());
+                rows[0].text = "26".into();
+                let corrected = apply(&rows, std::slice::from_ref(&page), &cancel).unwrap();
+                assert_eq!(corrected[0].regions[0].uid, region.uid);
+                assert!(corrected[0].regions[0].authorized_for_removal());
+                assert!(crate::review::issue(&corrected[0], 0).is_none());
+            } else {
+                assert!(!region.manual);
+                assert_eq!(region.review_choice, None);
+            }
         }
         fs::remove_file(path).unwrap();
     }

@@ -1,4 +1,4 @@
-use crate::ui_kit::{FrameExt, NeumorphicUi};
+use crate::ui_kit::{FrameExt, HoverHelp, NeumorphicUi};
 use crate::{localization::tr, preferences::palette};
 use eframe::egui::{self, Color32, Pos2, Rect, Response, RichText, TextureHandle, Vec2};
 
@@ -18,9 +18,11 @@ pub struct ViewState {
     last_size: Vec2,
     last_viewport: Vec2,
     pan_active: bool,
+    rendered: bool,
 }
 impl ViewState {
     pub fn fit(&mut self) {
+        self.rendered = false;
         self.scale = None;
         self.scroll_offset = Vec2::ZERO;
         self.reset_scroll = true;
@@ -29,8 +31,14 @@ impl ViewState {
         self.target_scroll_frac = None;
         self.just_synced = false;
     }
+    pub fn initialized(&self) -> bool {
+        self.rendered
+    }
     pub fn set_100(&mut self) {
         self.scale = Some(1.0);
+    }
+    pub fn invalidate_alignment(&mut self) {
+        self.rendered = false;
     }
     pub fn zoom_by(&mut self, factor: f32) {
         let base = self.scale.unwrap_or(self.last_fit.max(0.01));
@@ -89,10 +97,11 @@ impl ViewState {
             self.sync_from(other);
             return;
         };
-        let Some(scale) = other.scale else {
+        let scale = other.scale.unwrap_or(other.last_fit);
+        if scale <= 0. {
             self.sync_from(other);
             return;
-        };
+        }
         let factor = geometry.fitted.2 as f32 / geometry.rotated_size.0.max(1) as f32;
         self.scale = Some(
             (if to_output {
@@ -176,6 +185,7 @@ fn show_layers(
         let comparing = overlay.is_some();
         let available = ui.available_size();
         let prev_scale = state.scale;
+        let prev_fit = state.last_fit;
         let prev_scroll = state.scroll_offset;
         let fit = if state.last_fit > 0. {
             state.last_fit
@@ -199,26 +209,26 @@ fn show_layers(
                         if expandable {
                             expand = ui
                                 .soft_small_button("⛶")
-                                .on_hover_text(tr("Ampliar imagem"))
+                                .help_on_hover(tr("Ampliar imagem"))
                                 .clicked();
                         }
                         if ui
                             .soft_small_button(tr("Ajustar"))
-                            .on_hover_text(tr("Ajustar à janela (Ctrl+0)"))
+                            .help_on_hover(tr("Ajustar à janela (Ctrl+0)"))
                             .clicked()
                         {
                             state.fit();
                         }
                         if ui
                             .soft_small_button("100%")
-                            .on_hover_text(tr("Tamanho real (100%)"))
+                            .help_on_hover(tr("Tamanho real (100%)"))
                             .clicked()
                         {
                             state.set_100();
                         }
                         if ui
                             .soft_small_button("+")
-                            .on_hover_text(tr("Aumentar zoom"))
+                            .help_on_hover(tr("Aumentar zoom"))
                             .clicked()
                         {
                             state.zoom_by(1.25);
@@ -230,7 +240,7 @@ fn show_layers(
                         );
                         if ui
                             .soft_small_button("−")
-                            .on_hover_text(tr("Diminuir zoom"))
+                            .help_on_hover(tr("Diminuir zoom"))
                             .clicked()
                         {
                             state.zoom_by(1.0 / 1.25);
@@ -487,8 +497,13 @@ fn show_layers(
                 let (rect, response, clip, divider_dragging) = scroll_output.inner;
                 let suppressed = state.just_synced;
                 state.just_synced = false;
-                let changed = !suppressed
-                    && (state.scale != prev_scale || state.scroll_offset != prev_scroll);
+                state.rendered = true;
+                let user_scroll = panning
+                    || (ui.rect_contains_pointer(ui.max_rect())
+                        && ui.input(|i| i.raw_scroll_delta != Vec2::ZERO));
+                let changed = state.scale != prev_scale
+                    || (state.scale.is_none() && state.last_fit != prev_fit)
+                    || ((!suppressed || user_scroll) && state.scroll_offset != prev_scroll);
                 ImageView {
                     rect,
                     clip,
@@ -511,6 +526,34 @@ pub fn comparison_right(rect: Rect, split: f32) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn synchronization_from_fit_uses_crop_geometry_instead_of_fitting_each_image() {
+        use super::*;
+        let geometry = crate::processing::ImageGeometry::new(
+            (2400, 1800),
+            (200, 300, 2000, 1000),
+            0.,
+            (3072, 1806),
+        );
+        let source = ViewState {
+            scale: None,
+            last_fit: 0.25,
+            last_size: Vec2::new(600., 450.),
+            last_viewport: Vec2::new(800., 600.),
+            ..Default::default()
+        };
+        let mut normalized = ViewState::default();
+        normalized.sync_geometry(&source, Some(&geometry), true);
+        assert!((normalized.scale.unwrap() * 1.536 - 0.25).abs() < 0.00001);
+        assert!(normalized.requested_center().is_some());
+        normalized.fit();
+        normalized.last_fit = 0.2;
+        normalized.last_size = Vec2::new(3072., 1806.) * 0.2;
+        normalized.last_viewport = Vec2::new(800., 600.);
+        let mut reverse = ViewState::default();
+        reverse.sync_geometry(&normalized, Some(&geometry), false);
+        assert!((reverse.scale.unwrap() - 0.3072).abs() < 0.00001);
+    }
     #[test]
     fn synchronized_zoom_maps_the_same_source_point_through_letterbox() {
         use super::*;

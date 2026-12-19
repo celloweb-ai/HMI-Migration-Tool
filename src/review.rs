@@ -198,65 +198,25 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
         .collect()
 }
 
-pub struct Policy<'a> {
-    page: &'a Page,
-    protected: Spatial,
+pub struct Policy {
+    page: Page,
 }
-impl<'a> Policy<'a> {
-    pub fn new(page: &'a Page) -> Self {
-        Self {
-            page,
-            protected: Spatial::new(
-                page.regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        r.kind == Kind::Unit
-                            || r.kind == Kind::Protect
-                            || (r.manual && !r.remove)
-                            || crate::safety::is_safety(r)
-                    })
-                    .map(|(i, r)| (i, r.rect)),
-            ),
-        }
-    }
-    pub fn prospective_conflict(&self, index: usize) -> Option<&'static str> {
-        let r = self.page.regions.get(index)?;
-        if !matches!(
-            r.kind,
-            Kind::Value | Kind::Unit | Kind::Status | Kind::Alarm
-        ) {
-            return None;
-        }
-        let target = if r.kind == Kind::Value {
-            r.effective_numeric_rect()
-        } else {
-            r.rect
-        };
-        let Some(items) = self.protected.query(target) else {
-            return Some("Muitos elementos sobrepostos; refine a região antes de retirar");
-        };
-        items.into_iter().find_map(|i| {
-            let other = &self.page.regions[i];
-            if i == index || target.iou(other.rect) <= 0. {
-                return None;
-            }
-            if other.kind == Kind::Protect
-                || (other.manual && !other.remove)
-                || crate::safety::is_safety(other)
-            {
-                Some("A remoção sobrepõe um elemento protegido")
-            } else if r.kind == Kind::Value && other.kind == Kind::Unit {
-                Some("O valor e a unidade têm caixas sobrepostas")
-            } else {
-                None
-            }
-        })
+impl Policy {
+    pub fn new(page: &Page) -> Self {
+        let mut page = page.clone();
+        page.apply_operational_policy();
+        Self { page }
     }
     pub fn issue(&self, index: usize) -> Option<&'static str> {
         let r = self.page.regions.get(index)?;
-        if r.removal_requested && r.review_choice == Some(ReviewChoice::Pending) {
-            return Some("A remoção solicitada aguarda confirmação");
+        if r.review_choice == Some(ReviewChoice::Pending) {
+            return Some("A análise da ocorrência aguarda confirmação");
+        }
+        if matches!(
+            r.kind,
+            Kind::Unit | Kind::Protect | Kind::Tag | Kind::Label | Kind::Interlock
+        ) {
+            return None;
         }
         if !r.remove {
             return None;
@@ -264,29 +224,21 @@ impl<'a> Policy<'a> {
         if r.blocks_export() {
             return Some("A leitura solicitada não tem tinta numérica confirmada");
         }
-        self.prospective_conflict(index)
+        // Pixel guards own Unit/Protect/static overlaps; a coarse rectangle
+        // intersection must not create an impossible operator choice.
+        None
     }
-    pub fn requested_issue(&self, index: usize, settings: &Settings) -> Option<&'static str> {
-        let r = self.page.regions.get(index)?;
-        let explicit = r.removal_requested || r.review_choice == Some(ReviewChoice::Remove);
-        if (r.kind == Kind::Value && !settings.remove_values && !explicit)
-            || (matches!(r.kind, Kind::Status | Kind::Alarm)
-                && !settings.remove_dynamic_status
-                && !explicit)
-        {
-            return None;
-        }
+    pub fn requested_issue(&self, index: usize, _settings: &Settings) -> Option<&'static str> {
         self.issue(index)
     }
     pub fn choice(&self, index: usize, settings: &Settings) -> ReviewChoice {
         let r = &self.page.regions[index];
         if self.requested_issue(index, settings).is_some()
             || r.review_choice == Some(ReviewChoice::Pending)
-            || (r.kind == Kind::Value && !r.remove && !r.manual)
         {
             return ReviewChoice::Pending;
         }
-        if crate::processing::removal_action(r, self.page, settings) != "preserved" {
+        if crate::processing::removal_action(r, &self.page, settings) != "preserved" {
             ReviewChoice::Remove
         } else {
             ReviewChoice::Keep

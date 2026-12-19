@@ -39,7 +39,7 @@ pub(super) fn save_rgba_screenshot(
     Ok(())
 }
 
-const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 20] = [
+const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 21] = [
     (
         "01-about-pt-light",
         Language::Portuguese,
@@ -159,7 +159,7 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 20] = [
         Language::Portuguese,
         Theme::Dark,
         false,
-        2,
+        3,
     ),
     (
         "20-help-pt-light",
@@ -167,6 +167,13 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 20] = [
         Theme::Light,
         false,
         0,
+    ),
+    (
+        "21-export-pt-light",
+        Language::Portuguese,
+        Theme::Light,
+        false,
+        3,
     ),
 ];
 

@@ -2,21 +2,31 @@
 
 A versão atual é **4.1.4**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
 
-## 4.1.4 — fidelidade e guia completo
+## 4.1.4 — limpeza automática e quatro etapas
 
 - Limpeza localizada de alertas quadrados vermelhos junto a válvulas e de franjas de leituras confirmadas em campos claros.
 - Letras R/U/T/O em quatro quadrados vazados cinza, com correção contextual do reconhecimento de O como L/0.
 - Detecção dos espaçamentos reais entre as quatro células e recuperação da separação entre valor e unidade quando a confirmação OCR sobrepõe suas caixas.
 - Neutralização de preenchimentos cinza comprovados de válvulas e remoção de ponteiros de nível achatados na base.
-- BAD e limites de alarme confirmados L/LL/H/HH passam a seguir a limpeza de status, conforme a nova decisão de produto. Unidades L/h, identificadores e escolhas manuais continuam protegidos.
-- MOS e alarmes L/LL/H/HH têm seleção por ocorrência na revisão: marcar retira, desmarcar mantém. As decisões são persistentes, reversíveis e respeitadas pela prévia e pelo ZIP, inclusive com a limpeza geral de status desligada.
-- Seleções na imagem normalizada aparecem durante a interação com a imagem, evitando confundir contornos de revisão com resíduos da conversão.
-- Identidade do reconhecimento atualizada para revalidar classificações antigas, preservando decisões manuais compatíveis.
+- Leituras confirmadas ou solicitadas com prova numérica, BAD, modos MOS/M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados seguem a limpeza automática. Unidades são sempre preservadas, inclusive L/h e %, e áreas Proteger mantêm prioridade.
+- Política operacional central para GUI, prévia, revisão, inventário e exportação; decisões antigas conflitantes são migradas. Retirada de unidades por flag legado, inventário ou atalho fica impedida. Compostos exigem separação comprovada para manter o sufixo.
+- Seleções são destacadas na original; a normalizada permanece fiel aos pixels de saída, inclusive durante a interação, evitando marcas ciano de revisão sobre o sinótico.
+- Fluxo Selecionar → Delimitar → Revisar → Exportar, com quarta etapa dedicada ao resumo e à validação do ZIP. Pendências reúne apenas exceções e correções de análise; controles rotineiros Manter/Retirar, categorias em lote e seus atalhos foram retirados.
+- Sincronização de zoom alinha imediatamente a região do processo, inclusive em Ajustar. A comparação usa somente a divisória interna, sem slider duplicado.
+- PSD branco sobre cinza escuro é convertido em letras pretas sobre cinza claro, mantendo contornos, antialias, identificador e áreas Proteger.
+- A limpeza de navegação aceita caixas OCR que incluem o bisel; válvulas com apenas uma metade preenchida exigem prova do contorno espelhado antes da limpeza. Percentuais confirmados com caixa recortada não deixam tinta pela metade.
+- Mensagem de importação revisada para descrever a preparação de sinóticos e os formatos aceitos. Pipeline atualizado para 17, com revalidação das sessões e migração das decisões conflitantes para a política automática.
+- Identidade do reconhecimento atualizada para revalidar classificações antigas, mantendo identidades de ocorrência e proteções compatíveis.
 - Auditoria de ruídos com dois auditores e um verificador: proteção contra a fonte original, recuperação local de leituras e M*, QA de tinta fraca, preservação de trilhos e tubulações e limpeza completa da base de bombas. Veja os [achados e controles de regressão](docs/AUDITORIA_RUIDOS_4.1.4.md).
-- Recuperação local comprovada de MSUO com a moldura completa, sem converter globalmente a palavra MSU; decisões manuais compatíveis são migradas e o reconhecimento passa a v10.
+- Recuperação local comprovada de MSUO com a moldura completa, sem converter globalmente a palavra MSU; a identidade da ocorrência é conservada durante a migração de decisões e o reconhecimento passa a v10.
 - QA da barra de ferramentas distingue branco de ícones azuis sem retocar o antialias legítimo do título.
-- A captura das bordas confirmadas na fonte preserva a prova antes de limpar valores; a remoção posterior respeita Manter/Proteger sem aceitar molduras abertas por critérios mais permissivos.
+- A captura das bordas confirmadas na fonte preserva a prova antes de limpar valores; a remoção posterior respeita unidades e áreas Proteger sem aceitar molduras abertas por critérios mais permissivos.
 - Ajuda substituída por guia completo em português e inglês, com 13 assuntos, índice adaptável, busca sem distinção de acentos e atalhos F1/Esc/Ctrl+F. O app incorpora os mesmos arquivos Markdown do pacote para manter as instruções sincronizadas.
+- Preenchimentos cinza escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros sem apagar texto, unidades, contornos ou graduações.
+- Colunas de nível completamente preenchidas são reconhecidas por trilhos, tampas, graduações e contexto do vaso, preservando esses elementos ao clarear o interior. A prova específica não libera a limpeza de headers abertos ou traços alongados.
+- O QA usa a mesma margem de proteção do antialias das unidades aplicada pela limpeza, evitando contar uma borda de `%` preservada como resíduo do número adjacente. Dígitos efetivamente restantes continuam bloqueando a exportação.
+- Indicador vermelho pulsante durante OCR ativo e barra ligada ao progresso real da preparação; ajuda contextual em botões, ícones e campos, inclusive desabilitados.
+- ZIP obrigatório com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx consolidado; a planilha conserva tags OCR, leituras originais associadas, unidades e coordenadas mesmo após a limpeza da imagem.
 
 ## 4.1.3 — correções da auditoria e revisão integrada
 

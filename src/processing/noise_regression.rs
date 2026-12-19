@@ -2,6 +2,54 @@
 use super::*;
 use crate::model::{Region, ReviewChoice, Source};
 
+#[test]
+fn qa_medium_gray_fields_distinguish_a_clean_surface_from_strong_and_weak_readings() {
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    for surface in [110u8, 128, 150, 170] {
+        for ink in [20, if surface <= 150 { surface - 8 } else { 20 }] {
+            let mut original = RgbImage::from_pixel(240, 120, Rgb([192; 3]));
+            for y in 25..85 {
+                for x in 65..175 {
+                    original.put_pixel(x, y, Rgb([surface; 3]));
+                }
+            }
+            imageproc::drawing::draw_text_mut(
+                &mut original,
+                Rgb([ink; 3]),
+                90,
+                40,
+                30.,
+                &font,
+                "0.00",
+            );
+            let rect = bounds(85, 35, 85, 45, (240, 120));
+            let mut page = Page::new(0, "medium-field".into(), Source::Image("unused.png".into()));
+            page.regions.push(region(Kind::Value, "0.00", rect));
+            let audit = validation::Audit::capture(&original, &page, &settings(), 0);
+            assert!(
+                audit.finish(&original).remaining_values > 0,
+                "missed ink {ink} on {surface}"
+            );
+            let mut cleaned = original.clone();
+            for y in 35..80 {
+                for x in 85..170 {
+                    cleaned.put_pixel(x, y, Rgb([surface; 3]));
+                }
+            }
+            let result =
+                validation::Audit::capture(&original, &page, &settings(), 0).finish(&cleaned);
+            assert_eq!(
+                result.remaining_values, 0,
+                "blank surface {surface} became residual ink"
+            );
+            assert_eq!(result.damaged_edges, 0);
+        }
+    }
+}
+
 fn bounds(x: u32, y: u32, width: u32, height: u32, size: (u32, u32)) -> BoxN {
     BoxN {
         x: x as f32 / size.0 as f32,
@@ -389,6 +437,266 @@ fn source_dashed_signal_is_preserved_and_audited_separately_from_a_reading_or_ti
             reference.finish(&damaged).damaged_edges > 0,
             "Static signal damage must remain visible to QA"
         );
+    }
+}
+
+fn paused_numeric_signal() -> (RgbImage, Page, Vec<(u32, u32)>) {
+    let size = (360, 360);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    let mut pipe = Vec::new();
+    for (top, bottom) in [(88, 114), (121, 147), (155, 164), (231, 257)] {
+        for y in top..=bottom {
+            for x in 98..101 {
+                source.put_pixel(x, y, Rgb([95; 3]));
+                pipe.push((x, y));
+            }
+        }
+    }
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 112, 180, 30., &font, "28");
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 115, 113, 22., &font, "TI-1001");
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 164, 180, 22., &font, "DegC");
+    let mut page = Page::new(
+        0,
+        "paused signal".into(),
+        Source::Image("unused.png".into()),
+    );
+    let mut target = bounds(100, 160, 54, 82, size);
+    // This fixture deliberately has exactly five plus eleven pipe pixels in
+    // the readout; do not let f32 ceil add another boundary row.
+    target.h -= 0.00001;
+    page.regions = vec![
+        region(Kind::Value, "28", target),
+        region(Kind::Tag, "i TI-1001", bounds(96, 111, 214, 38, size)),
+        region(Kind::Unit, "DegC", bounds(160, 175, 75, 36, size)),
+    ];
+    (source, page, pipe)
+}
+
+#[test]
+fn readout_pause_keeps_sixteen_pipe_pixels_and_audits_source_damage_without_waiving_qa() {
+    let (source, page, pipe) = paused_numeric_signal();
+    let reference = validation::Audit::capture(&source, &page, &settings(), 0);
+    let points = reference.static_points();
+    for &point in &pipe {
+        assert!(
+            points.contains(&point),
+            "missing source pipe proof {point:?}"
+        );
+    }
+    let (x0, y0, x1, y1) = page.regions[0].rect.to_pixel_rect(360, 360);
+    assert_eq!(
+        pipe.iter()
+            .filter(|&&(x, y)| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+            .count(),
+        16
+    );
+    let after = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings());
+    for &(x, y) in &pipe {
+        assert_eq!(
+            after.get_pixel(x, y),
+            source.get_pixel(x, y),
+            "pipe {x},{y}"
+        );
+    }
+    assert_rect_equal(&after, &source, page.regions[2].rect);
+    let mut checked_ink = 0;
+    for y in 170..225 {
+        for x in 105..154 {
+            let before = source.get_pixel(x, y).0;
+            let actual = after.get_pixel(x, y).0;
+            if color_dist(before, [192; 3]) >= 6. {
+                checked_ink += 1;
+                assert_eq!(actual, [192; 3], "numeric residue {x},{y}");
+            } else {
+                // The font rasterizer also emits coverage of only 1–3 gray
+                // levels (for example 190 on 192). The established source-ink
+                // floor is RGB distance 6: those pixels may be unchanged or
+                // cleared, but cleanup must not create new weak ink here.
+                assert!(
+                    actual == before || actual == [192; 3],
+                    "new weak ink {x},{y}: {before:?} -> {actual:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        checked_ink > 100,
+        "The fixture must contain real numeric ink"
+    );
+    let report = reference.finish(&after);
+    assert_eq!(report.remaining_values, 0);
+    assert_eq!(report.damaged_edges, 0);
+    let mut qa = crate::experion_theme::run_qa_gate(&after, after.dimensions(), 0);
+    validation::apply(&mut qa, &report);
+    assert!(qa.passed, "{:?}", qa.reasons);
+    let mut damaged = after;
+    damaged.put_pixel(100, 160, Rgb([192; 3]));
+    let report = validation::Audit::capture(&source, &page, &settings(), 0).finish(&damaged);
+    assert_eq!(report.damaged_edges, 1);
+    validation::apply(&mut qa, &report);
+    assert!(!qa.passed);
+}
+
+#[test]
+fn a_real_digit_one_residue_inside_a_paused_signal_still_blocks_export_qa() {
+    for flanks in [false, true] {
+        let (mut source, mut page, pipe) = paused_numeric_signal();
+        if !flanks {
+            for &(x, y) in &pipe {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        // A genuine digit has its head and foot outside the clipped OCR edge.
+        // Its stem occupies the same one-column intersection as the pipe.
+        one(&mut source, 94, 181, 20);
+        page.regions[0].text = "128".into();
+        let reference = validation::Audit::capture(&source, &page, &settings(), 0);
+        let mut after = source.clone();
+        for y in 170..225 {
+            for x in 105..154 {
+                after.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        let report = reference.finish(&after);
+        assert!(
+            report.remaining_values > 0,
+            "real 1 was waived, flanks={flanks}"
+        );
+        let mut qa = crate::experion_theme::run_qa_gate(&after, after.dimensions(), 0);
+        validation::apply(&mut qa, &report);
+        assert!(!qa.passed);
+        assert!(qa.remaining_numeric_regions > 0);
+    }
+}
+
+#[test]
+fn numeric_qa_shares_the_existing_unit_aa_guard_without_waiving_a_real_zero_residue() {
+    let size = (240, 140);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    // A clipped numeric OCR box and the zero's complete source outline.
+    for y in 51..81 {
+        for x in 80..97 {
+            if !(54..78).contains(&y) || !(83..94).contains(&x) {
+                source.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+    }
+    for y in 58..75 {
+        for x in 77..80 {
+            source.put_pixel(x, y, Rgb([166; 3]));
+        }
+        for x in 97..100 {
+            source.put_pixel(x, y, Rgb([147; 3]));
+        }
+    }
+    // Like the native raster, adjacent AA connects the zero to the clipped
+    // left edge of the percent sign before Unit protection separates them.
+    for y in 55..65 {
+        for x in 100..103 {
+            source.put_pixel(x, y, Rgb([126; 3]));
+        }
+        for x in 103..106 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+        for x in 111..114 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    for y in [52, 53, 65, 66] {
+        for x in 104..114 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    for y in 52..81 {
+        let x = 129 - (y - 52) / 2;
+        for xx in x..x + 3 {
+            source.put_pixel(xx, y, Rgb([0; 3]));
+        }
+    }
+    let mut page = Page::new(
+        0,
+        "zero and percent".into(),
+        Source::Image("unused.png".into()),
+    );
+    let target = bounds(80, 50, 17, 32, size);
+    let unit = bounds(103, 50, 30, 32, size);
+    page.regions = vec![
+        region(Kind::Value, "0", target),
+        region(Kind::Unit, "%", unit),
+        // A nearby valve makes the legacy canvas-percent raster heuristic
+        // match. Keep must veto that heuristic before building the Unit guard,
+        // just as it does in the actual cleanup caller.
+        region(Kind::Tag, "PV-1001", bounds(108, 53, 22, 4, size)),
+    ];
+    page.apply_operational_policy();
+    assert!(!page.regions[1].manual && !page.regions[1].remove);
+    assert!(is_canvas_valve_percent_unit(
+        &page.regions[1],
+        &page,
+        &source
+    ));
+    let mut settings = settings();
+    settings.remove_dynamic_status = true;
+    assert!(!canvas_valve_percent_removal_enabled(
+        &page.regions[1],
+        &page,
+        &settings,
+        &source
+    ));
+    let mut legacy_unit = page.regions[1].clone();
+    legacy_unit.review_choice = None;
+    assert!(canvas_valve_percent_removal_enabled(
+        &legacy_unit,
+        &page,
+        &settings,
+        &source
+    ));
+    let old_hard_only_reference = fringes::capture(&source, target, &[unit], &[]);
+    let reference = validation::Audit::capture(&source, &page, &settings, 0);
+    let after = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings);
+    assert_rect_equal(&after, &source, unit);
+    for y in 55..65 {
+        assert_eq!(
+            after.get_pixel(102, y),
+            source.get_pixel(102, y),
+            "Existing Unit AA guard {y}"
+        );
+    }
+    for y in 51..81 {
+        for x in 80..97 {
+            assert_eq!(after.get_pixel(x, y).0, [192; 3], "Zero residue {x},{y}");
+        }
+    }
+    assert!(
+        old_hard_only_reference.remaining(&after),
+        "The fixture must reproduce the old false QA"
+    );
+    let report = reference.finish(&after);
+    assert_eq!(report.remaining_values, 0);
+    assert_eq!(report.damaged_edges + report.damaged_protected, 0);
+    let mut qa = crate::experion_theme::run_qa_gate(&after, size, 0);
+    validation::apply(&mut qa, &report);
+    assert!(qa.passed, "{:?}", qa.reasons);
+    for level in [0, 175] {
+        let mut residual = after.clone();
+        for y in 65..69 {
+            for x in 80..83 {
+                assert_eq!(source.get_pixel(x, y).0, [0; 3]);
+                residual.put_pixel(x, y, Rgb([level; 3]));
+            }
+        }
+        let report = validation::Audit::capture(&source, &page, &settings, 0).finish(&residual);
+        assert!(
+            report.remaining_values > 0,
+            "Real zero stem at level {level} must block QA"
+        );
+        let mut qa = crate::experion_theme::run_qa_gate(&residual, size, 0);
+        validation::apply(&mut qa, &report);
+        assert!(!qa.passed);
     }
 }
 

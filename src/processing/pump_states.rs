@@ -246,6 +246,7 @@ fn outline_ruto(img: &mut RgbImage, page: &Page) {
         pitch_y,
     } in blocks
     {
+        let canvas = fills::light_surface(img, (a, b, a + pitch_x + sw, b + pitch_y + sh), canvas);
         let inset = (sw / 14).max(1);
         let edge = sw.min(sh).saturating_sub(inset * 2);
         if edge < 5 {
@@ -381,6 +382,11 @@ fn neutralize_other_cells(img: &mut RgbImage, page: &Page) {
                     continue;
                 }
                 let surface = median_rgb_of(&samples, [192; 3]);
+                let surface = if luma(surface) >= 180 {
+                    surface
+                } else {
+                    [192; 3]
+                };
                 // The low red-fill channels encode the coverage of the white glyph.
                 let fill = img
                     .get_pixel(x0 + cc.points[0].0 as u32, y0 + cc.points[0].1 as u32)

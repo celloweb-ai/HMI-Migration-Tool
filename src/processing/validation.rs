@@ -60,6 +60,19 @@ impl Audit {
         };
         let mut seen = HashSet::new();
         let mut points = 0;
+        // Use the same soft Unit guard as numeric cleanup, including its one
+        // source-pixel AA margin. A hard-only reference can join a removed
+        // number to the preserved fringe of its adjacent engineering unit.
+        let soft_units: Vec<_> = page
+            .regions
+            .iter()
+            .filter(|unit| {
+                unit.kind == Kind::Unit
+                    && !region_is_removable(unit, page, s)
+                    && !canvas_valve_percent_removal_enabled(unit, page, s, img)
+            })
+            .filter_map(|unit| unit.rect.clipped_local(page.crop))
+            .collect();
         for (index, r) in page.regions.iter().enumerate() {
             let Some(local) = r.rect.clipped_local(page.crop) else {
                 continue;
@@ -182,6 +195,17 @@ impl Audit {
                 })
                 .filter_map(|(_, other)| other.rect.clipped_local(page.crop))
                 .collect();
+            let other_values: Vec<_> = page
+                .regions
+                .iter()
+                .filter(|r| r.kind == Kind::Value)
+                .filter_map(|r| r.effective_numeric_rect().clipped_local(page.crop))
+                .filter(|r| {
+                    r.iou(target) < 0.05
+                        && !r.contains_center(target)
+                        && !target.contains_center(*r)
+                })
+                .collect();
             let line_exclusions: Vec<_> = protect
                 .iter()
                 .copied()
@@ -192,17 +216,7 @@ impl Audit {
                         .filter_map(|r| r.rect.clipped_local(page.crop))
                         .filter(|r| r.iou(target) < 0.5),
                 )
-                .chain(
-                    page.regions
-                        .iter()
-                        .filter(|r| r.kind == Kind::Value)
-                        .filter_map(|r| r.effective_numeric_rect().clipped_local(page.crop))
-                        .filter(|r| {
-                            r.iou(target) < 0.05
-                                && !r.contains_center(target)
-                                && !target.contains_center(*r)
-                        }),
-                )
+                .chain(other_values.iter().copied())
                 .collect();
             // A boxed status also paints a bounded halo. Prove structures in
             // that same footprint even without a neighboring timer/readout.
@@ -211,7 +225,44 @@ impl Audit {
             } else {
                 target
             };
-            for (x, y) in signals::dashed_vertical(img, signal_target, &line_exclusions) {
+            let mut source_signals = signals::dashed_vertical(img, signal_target, &line_exclusions);
+            if numeric {
+                let hard_exclusions: Vec<_> = page
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, other)| {
+                        *i != index
+                            && (matches!(other.kind, Kind::Unit | Kind::Protect)
+                                || crate::safety::is_safety(other)
+                                || (other.manual && !other.remove)
+                                || other.review_choice == Some(crate::model::ReviewChoice::Keep))
+                    })
+                    .filter_map(|(_, other)| other.rect.clipped_local(page.crop))
+                    .chain(other_values.iter().copied())
+                    .collect();
+                let automatic_tags: Vec<_> = page
+                    .regions
+                    .iter()
+                    .filter(|other| {
+                        other.kind == Kind::Tag
+                            && !other.manual
+                            && other.review_choice.is_none()
+                            && other.confidence.is_some_and(|v| v >= 0.85)
+                            && crate::ocr::normalize_tag(&other.text).is_some()
+                            && !crate::safety::is_safety(other)
+                    })
+                    .filter_map(|other| other.rect.clipped_local(page.crop))
+                    .collect();
+                source_signals.extend(signals::readout_gap_dashes(
+                    img,
+                    target,
+                    &hard_exclusions,
+                    &line_exclusions,
+                    &automatic_tags,
+                ));
+            }
+            for (x, y) in source_signals {
                 if seen.len() >= MAX_POINTS {
                     audit.limited = true;
                     break;
@@ -222,6 +273,7 @@ impl Audit {
             }
             let step = (((x1 - x0) as usize * (y1 - y0) as usize) / 4096).max(1);
             let mut ink = Vec::new();
+            let ink_threshold = tone.luma(tone.canvas()).saturating_sub(6).min(145);
             for (offset, (x, y)) in (y0..y1)
                 .flat_map(|y| (x0..x1).map(move |x| (x, y)))
                 .enumerate()
@@ -234,7 +286,7 @@ impl Audit {
                     break;
                 }
                 let p = img.get_pixel(x, y).0;
-                if tone.luma(p) <= 145
+                if tone.luma(p) <= ink_threshold
                     && px_sat(p) <= 32
                     && !seen.contains(&(x, y))
                     && !px_protected(
@@ -243,7 +295,7 @@ impl Audit {
                         w as usize,
                         h as usize,
                         &protect,
-                        &[],
+                        &soft_units,
                     )
                 {
                     ink.push((x, y));
@@ -251,9 +303,9 @@ impl Audit {
                 }
             }
             let mut reference = if r.kind == Kind::Alarm {
-                fringes::capture_alarm(img, target, &protect, &[])
+                fringes::capture_alarm(img, target, &protect, &soft_units)
             } else {
-                fringes::capture(img, target, &protect, &[])
+                fringes::capture(img, target, &protect, &soft_units)
             };
             reference.exclude_structural(&seen);
             // Count both stored references, including their overlap, so the
@@ -385,14 +437,15 @@ impl Audit {
                 tone,
             }))
         {
+            let ink_threshold = tone.luma(tone.canvas()).saturating_sub(6).min(155);
             let remaining = ink
                 .iter()
-                .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155)
+                .filter(|&&(x, y)| tone.luma(img.get_pixel(x, y).0) <= ink_threshold)
                 .count();
             let coherent = fringes::coherent(
                 ink.iter()
                     .copied()
-                    .filter(|&(x, y)| tone.luma(img.get_pixel(x, y).0) <= 155),
+                    .filter(|&(x, y)| tone.luma(img.get_pixel(x, y).0) <= ink_threshold),
                 min_span,
             );
             if expected.as_ref().is_some_and(|r| r.remaining(img))

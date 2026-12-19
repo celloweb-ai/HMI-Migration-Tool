@@ -953,6 +953,15 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
         }
         let gauge_bg = median_rgb_of(&samples, vessel_bg);
         let gauge_lum = tone.luma(gauge_bg);
+        let light_gauge = if sat(gauge_bg) <= 18 && luma(gauge_bg) >= 180 {
+            gauge_bg
+        } else {
+            crate::processing::light_surface(
+                &src,
+                (gx0 as u32, gy0 as u32, gx1 as u32 + 1, gy1 as u32 + 1),
+                gauge_bg,
+            )
+        };
 
         // Clear dynamic dark/gray interior bar fills (runs >= 3 rows) while preserving 1-2px ticks.
         let in_x0 = gx0 + 1;
@@ -991,6 +1000,20 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                 // cannot authorize erasing this ambiguous part of the raster.
                 continue;
             };
+            // An empty dark source chamber is still a dark surface. Lift its
+            // known flat background too, while leaving ticks and rails alone.
+            if light_gauge != gauge_bg {
+                for y in gy0 + top_depth..=gy1.saturating_sub(bottom_depth) {
+                    for x in in_x0..in_x1 {
+                        let p = src.get_pixel(x as u32, y as u32).0;
+                        if p.iter().zip(gauge_bg).all(|(a, b)| a.abs_diff(b) <= 4)
+                            && !is_protected_pixel(x, y, w, h, &protect_boxes)
+                        {
+                            img.put_pixel(x as u32, y as u32, Rgb(light_gauge));
+                        }
+                    }
+                }
+            }
             let mut dark_row = vec![false; gy1 - gy0 + 1];
             for y in (gy0 + top_depth)..=gy1.saturating_sub(bottom_depth) {
                 let dark_px = (in_x0..in_x1)
@@ -1016,7 +1039,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                         let y = gy0 + r;
                         for x in in_x0..in_x1 {
                             if !is_protected_pixel(x, y, w, h, &protect_boxes) {
-                                img.put_pixel(x as u32, y as u32, Rgb(gauge_bg));
+                                img.put_pixel(x as u32, y as u32, Rgb(light_gauge));
                             }
                         }
                     }
@@ -1481,6 +1504,9 @@ fn enclosing_control_frame(
 ) -> Option<(usize, usize, usize, usize)> {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let (x0, y0, x1, y1) = text;
+    if x1 <= x0 || y1 <= y0 || x1 > w || y1 > h {
+        return None;
+    }
     let glyph = (y1 - y0).max(4);
     let (left, right) = (x0.saturating_sub(glyph * 6), (x1 + glyph * 6).min(w));
     let ink = |x: usize, y: usize| {
@@ -1565,25 +1591,64 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
                         (m.x - rect.x).abs() < 0.12 && (m.y - rect.y).abs() < m.h.max(rect.h) * 5.
                     })
             });
+            if !module {
+                return None;
+            }
             let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
-            (module
-                && enclosing_control_frame(
+            let glyph = (y1 - y0) as usize;
+            let inset = (glyph / 4).min((x1 - x0) as usize / 4).max(1);
+            // OCR may include the bevel in its text box. Search the actual
+            // closed frame around an inset core, still requiring the paired
+            // navigation buttons and nearby module caption below.
+            let frame = enclosing_control_frame(
+                img,
+                (x0 as usize, y0 as usize, x1 as usize, y1 as usize),
+                tone.canvas(),
+            )
+            .or_else(|| {
+                if (x1 - x0) as usize <= inset * 2 || (y1 - y0) as usize <= inset * 2 {
+                    return None;
+                }
+                enclosing_control_frame(
                     img,
-                    (x0 as usize, y0 as usize, x1 as usize, y1 as usize),
+                    (
+                        x0 as usize + inset,
+                        y0 as usize + inset,
+                        x1 as usize - inset,
+                        y1 as usize - inset,
+                    ),
                     tone.canvas(),
                 )
-                .is_some())
-            .then_some((index, rect))
+            });
+            let frame = frame?;
+            let frame_rect = BoxN {
+                x: frame.0 as f32 / w as f32,
+                y: frame.1 as f32 / h as f32,
+                w: (frame.2 - frame.0) as f32 / w as f32,
+                h: (frame.3 - frame.1) as f32 / h as f32,
+            };
+            if page.regions.iter().any(|r| {
+                (r.kind == Kind::Protect || (r.manual && !r.remove))
+                    && r.rect
+                        .clipped_local(page.crop)
+                        .is_some_and(|r| r.iou(frame_rect) > 0.)
+            }) {
+                return None;
+            }
+            Some((index, rect, frame))
         })
         .collect();
     let navigation: Vec<_> = framed_navigation
         .iter()
-        .filter(|(i, a)| {
-            framed_navigation.iter().any(|(j, b)| {
-                i != j && (a.y - b.y).abs() < a.h.max(b.h) && (a.x - b.x).abs() < 0.12
+        .filter(|(i, a, fa)| {
+            framed_navigation.iter().any(|(j, b, fb)| {
+                i != j
+                    && (fa.2 <= fb.0 || fb.2 <= fa.0)
+                    && (a.y - b.y).abs() < a.h.max(b.h)
+                    && (a.x - b.x).abs() < 0.12
             })
         })
-        .copied()
+        .map(|&(i, r, _)| (i, r))
         .collect();
     let is_control_text = |raw: &str| -> bool {
         let up = raw
@@ -1810,6 +1875,171 @@ pub fn clean_experion_top_right_controls(img: &mut RgbImage, page: &Page, patter
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn navigation_label_for_audit(
+        text: &str,
+        [x, y, w, h]: [u32; 4],
+        size: (u32, u32),
+    ) -> crate::model::Region {
+        crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Label,
+            text: text.into(),
+            rect: BoxN {
+                x: x as f32 / size.0 as f32,
+                y: y as f32 / size.1 as f32,
+                w: w as f32 / size.0 as f32,
+                h: h as f32 / size.1 as f32,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_ocr_on_one_frame_does_not_prove_paired_station_controls() {
+        let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));
+        for y in 100..126 {
+            for x in 820..890 {
+                source.put_pixel(
+                    x,
+                    y,
+                    Rgb([if x == 820 || x == 889 || y == 100 || y == 125 {
+                        60
+                    } else {
+                        128
+                    }; 3]),
+                );
+            }
+        }
+        for x in 750..980 {
+            source.put_pixel(x, 175, Rgb([30; 3]));
+        }
+        for duplicate in [[820, 100, 70, 26], [821, 101, 68, 24]] {
+            let mut page = Page::new(
+                0,
+                "one physical frame".into(),
+                Source::Image("unused.png".into()),
+            );
+            page.regions = vec![
+                navigation_label_for_audit("AREA", [820, 100, 70, 26], (1000, 500)),
+                navigation_label_for_audit("AREA", duplicate, (1000, 500)),
+                navigation_label_for_audit("MODULE 1", [850, 132, 100, 15], (1000, 500)),
+            ];
+            let mut cleaned = source.clone();
+            clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+            assert_eq!(
+                cleaned, source,
+                "Duplicate OCR boxes cannot replace a second physical frame: {duplicate:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_and_two_pixel_navigation_boxes_leave_the_source_intact() {
+        let mut source = RgbImage::from_pixel(100, 100, Rgb([192; 3]));
+        source.put_pixel(12, 80, Rgb([20, 90, 210]));
+        for x in 10..60 {
+            source.put_pixel(x, 85, Rgb([40; 3]));
+        }
+        for (width, height) in [(10, 1), (10, 2), (1, 10), (2, 10), (1, 1), (2, 2)] {
+            let mut page = Page::new(
+                0,
+                "small OCR box".into(),
+                Source::Image("unused.png".into()),
+            );
+            page.regions = vec![
+                navigation_label_for_audit("AREA", [80, 10, width, height], (100, 100)),
+                navigation_label_for_audit("SITE", [90, 10, width, height], (100, 100)),
+                navigation_label_for_audit("MODULE 1", [80, 13, 18, 1], (100, 100)),
+            ];
+            let mut cleaned = source.clone();
+            clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+            assert_eq!(cleaned, source, "Small OCR box {width}x{height}");
+        }
+        for invalid in [
+            (80, 11, 89, 10),
+            (81, 10, 80, 20),
+            (80, 10, 80, 20),
+            (80, 10, 90, 10),
+        ] {
+            assert!(enclosing_control_frame(&source, invalid, [192; 3]).is_none());
+        }
+    }
+
+    #[test]
+    fn paired_station_buttons_are_removed_when_ocr_includes_their_bevels() {
+        let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));
+        for left in [820, 900] {
+            for y in 100..126 {
+                for x in left..left + 70 {
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb(if x == left || x == left + 69 || y == 100 || y == 125 {
+                            [60; 3]
+                        } else {
+                            [128; 3]
+                        }),
+                    );
+                }
+            }
+        }
+        for x in 750..980 {
+            source.put_pixel(x, 175, Rgb([30; 3]));
+        }
+        let mut page = Page::new(0, "navigation".into(), Source::Image("unused.png".into()));
+        for (text, x, y, w, h) in [
+            ("AREA", 820., 100., 70., 26.),
+            ("SITE", 900., 100., 70., 26.),
+            ("MODULE 1", 850., 132., 100., 15.),
+        ] {
+            page.regions.push(crate::model::Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Label,
+                text: text.into(),
+                rect: BoxN {
+                    x: x / 1000.,
+                    y: y / 500.,
+                    w: w / 1000.,
+                    h: h / 500.,
+                },
+                manual: false,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: Some(0.99),
+                independently_confirmed: true,
+                removal_requested: false,
+                review_choice: None,
+            });
+        }
+        let mut cleaned = source.clone();
+        clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+        for left in [820, 900] {
+            for y in 100..126 {
+                for x in left..left + 70 {
+                    assert_eq!(cleaned.get_pixel(x, y).0, [192; 3], "navigation at {x},{y}");
+                }
+            }
+        }
+        for x in 750..980 {
+            assert_eq!(cleaned.get_pixel(x, 175), source.get_pixel(x, 175));
+        }
+        page.regions[0].choose(crate::model::ReviewChoice::Keep);
+        let mut kept = source.clone();
+        clean_experion_top_right_controls(&mut kept, &page, &[]);
+        assert_eq!(
+            kept, source,
+            "A manually preserved button breaks the pair proof"
+        );
+    }
     #[test]
     fn zero_level_pointer_and_detached_underline_at_native_scale_leave_no_ghost() {
         let mut image = RgbImage::from_pixel(900, 720, Rgb([210; 3]));
@@ -2635,7 +2865,13 @@ mod tests {
                             });
                             clean_vessel_level_gauges(&mut image, &page);
                             for (x, y, before) in original.enumerate_pixels() {
-                                let expected = if bar(x, y) { native(221) } else { *before };
+                                let expected = if inverted && inside(x, y) {
+                                    Rgb([192; 3])
+                                } else if bar(x, y) {
+                                    native(221)
+                                } else {
+                                    *before
+                                };
                                 assert_eq!(*image.get_pixel(x, y), expected,
                                     "scale={factor}, dark={inverted}, wall={wall}, fill={fill}, caps={top_cap}/{bottom_cap}, top={touches_top}, at {x},{y}");
                             }
@@ -2801,6 +3037,11 @@ mod tests {
                     .get_pixel(x, y)
                     .0
                     .map(|value| if dark { 255 - value } else { value });
+                let expected = if dark && matches!((x, y), (76, 108) | (120, 100)) {
+                    [192; 3]
+                } else {
+                    expected
+                };
                 assert_eq!(
                     variant
                         .get_pixel(x * factor + factor / 2, y * factor + factor / 2)

@@ -46,6 +46,55 @@ impl Drop for Preparation {
     }
 }
 impl App {
+    pub(super) fn ocr_activity(&self) -> Option<(String, usize, usize)> {
+        if self.busy && self.foreground_ocr && !self.cancel.load(Ordering::Relaxed) {
+            return Some((
+                tr("Região selecionada"),
+                self.progress.0,
+                self.progress.1.max(1),
+            ));
+        }
+        let (id, _) = self
+            .preparation
+            .entries
+            .iter()
+            .filter(|(id, entry)| {
+                entry.stage == Stage::Queued
+                    && entry.phase == Some(worker::AnalysisPhase::Recognizing)
+                    && !entry.token.load(Ordering::Relaxed)
+                    && self.pages.get(**id).is_some_and(|p| p.selected)
+            })
+            .min_by_key(|(id, _)| (Some(**id) != self.focus, **id))?;
+        let ready = self
+            .pages
+            .iter()
+            .filter(|p| p.selected && self.preparation_ready(p.id))
+            .count();
+        Some((self.pages[*id].label.clone(), ready, self.count()))
+    }
+
+    fn cancel_preparation(&mut self) {
+        self.preparation.paused = true;
+        self.preparation.waiting_validation = false;
+        for entry in self
+            .preparation
+            .entries
+            .values_mut()
+            .filter(|e| e.stage == Stage::Queued)
+        {
+            entry.token.store(true, Ordering::Relaxed);
+            entry.stage = Stage::Waiting;
+        }
+    }
+
+    pub(super) fn cancel_analysis(&mut self) {
+        if self.busy && self.foreground_ocr {
+            self.cancel.store(true, Ordering::Relaxed);
+        } else {
+            self.cancel_preparation();
+        }
+    }
+
     pub(super) fn interrupt_preparation(&mut self) {
         for entry in self.preparation.entries.values_mut() {
             entry.token.store(true, Ordering::Relaxed);
@@ -198,10 +247,20 @@ impl App {
             return;
         }
         let cancelled = entry.token.load(Ordering::Relaxed);
+        let same_review = self.pages.get(id).is_some_and(|page| {
+            entry.configuration
+                == export::review_configuration(std::slice::from_ref(page), &self.settings)
+        });
         match result {
             Ok(prepared) => {
                 let current = &mut self.pages[id];
-                if current.needs_ocr() && prepared.page.analyzed {
+                if same_review {
+                    // Adopt the normalized regions and their stable UIDs together. Raw OCR
+                    // alone would lose compound splitting and enqueue this input forever.
+                    *current = (*prepared.page).clone();
+                    self.dirty = true;
+                    self.bump_content();
+                } else if current.needs_ocr() && prepared.page.analyzed {
                     if let (Some(automatic), Some(version)) =
                         (prepared.ocr_regions, prepared.page.analysis_source_version)
                     {
@@ -210,6 +269,21 @@ impl App {
                     }
                     self.dirty = true;
                     self.bump_content();
+                }
+                if !same_review {
+                    let policy_changed = if let Some(images) = &prepared.images {
+                        let normalized =
+                            crate::processing::operational_page(&images.original, &self.pages[id]);
+                        let changed = normalized.regions != self.pages[id].regions;
+                        self.pages[id] = normalized;
+                        changed
+                    } else {
+                        self.pages[id].apply_operational_policy()
+                    };
+                    if policy_changed {
+                        self.dirty = true;
+                        self.bump_content();
+                    }
                 }
                 let configuration = export::review_configuration(
                     std::slice::from_ref(&self.pages[id]),
@@ -226,7 +300,7 @@ impl App {
                     entry.message = prepared.effective;
                     if self.focus == Some(id) && self.step == 2 {
                         if let Some(images) = prepared.images {
-                            self.preview_geometry = images.geometry;
+                            self.set_preview_geometry(images.geometry);
                             self.pixels = Some(images.original.to_rgb8());
                             self.original = Some(texture(ctx, "preview-before", &images.original));
                             self.preview_source_version = images.source_version;
@@ -242,6 +316,7 @@ impl App {
                             self.preview_filters = images.filters_applied;
                             self.preview_error = images.warning;
                             self.preview_due = None;
+                            self.align_pending_region();
                         } else {
                             self.preview_due = Some(Instant::now());
                         }
@@ -343,14 +418,7 @@ impl App {
         let ready = self
             .pages
             .iter()
-            .filter(|p| {
-                p.selected
-                    && self
-                        .preparation
-                        .entries
-                        .get(&p.id)
-                        .is_some_and(|e| e.stage == Stage::Ready)
-            })
+            .filter(|p| p.selected && self.preparation_ready(p.id))
             .count();
         ui.label(RichText::new(tr(format!("{} de {} telas prontas", ready, total))).strong());
         if total > 0 {
@@ -383,17 +451,7 @@ impl App {
             .any(|e| e.stage == Stage::Queued)
             && ui.soft_button(tr("Cancelar preparação")).clicked()
         {
-            self.preparation.paused = true;
-            self.preparation.waiting_validation = false;
-            for entry in self
-                .preparation
-                .entries
-                .values_mut()
-                .filter(|e| e.stage == Stage::Queued)
-            {
-                entry.token.store(true, Ordering::Relaxed);
-                entry.stage = Stage::Waiting;
-            }
+            self.cancel_preparation();
         }
         if self.preparation.paused && ui.soft_button(tr("Retomar preparação")).clicked() {
             self.start_preparation(false);
@@ -414,6 +472,36 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::regression::{app, source};
+    #[test]
+    fn ocr_activity_tracks_recognition_not_cache_reuse_and_stops_on_cancel() {
+        let ctx = egui::Context::default();
+        let (mut app, _, work) = app(&ctx);
+        let source = source("ocr-visible-progress");
+        let mut page = Page::new(0, "Tela em análise".into(), source.clone());
+        page.selected = true;
+        app.pages = vec![page];
+        app.set_focus(0);
+        app.advance_workflow();
+        app.advance_workflow();
+        let mut queued = jobs(&work);
+        let job = queued.pop().unwrap();
+        assert!(app.ocr_activity().is_none());
+        app.preparation_phase(job.ticket, 0, worker::AnalysisPhase::Reusing);
+        assert!(app.ocr_activity().is_none());
+        app.preparation_phase(job.ticket, 0, worker::AnalysisPhase::Recognizing);
+        assert_eq!(app.ocr_activity(), Some(("Tela em análise".into(), 0, 1)));
+        app.cancel_analysis();
+        assert!(job.cancel.load(Ordering::Relaxed));
+        assert!(app.ocr_activity().is_none());
+        app.foreground_ocr = true;
+        app.busy = true;
+        app.progress = (0, 1, String::new());
+        app.cancel.store(false, Ordering::Relaxed);
+        assert!(app.ocr_activity().is_some());
+        app.busy = false;
+        assert!(app.ocr_activity().is_none());
+        std::fs::remove_file(source.path()).unwrap();
+    }
     fn jobs(work: &std::sync::mpsc::Receiver<(u64, Task)>) -> Vec<worker::PreparationJob> {
         work.try_iter()
             .filter_map(|(_, task)| {
@@ -425,6 +513,237 @@ mod tests {
             })
             .collect()
     }
+
+    fn compound() -> Region {
+        Region {
+            kind: Kind::Value,
+            text: "10 %".into(),
+            rect: BoxN {
+                x: 0.1,
+                y: 0.2,
+                w: 0.5,
+                h: 0.2,
+            },
+            number_bbox: Some(BoxN {
+                x: 0.1,
+                y: 0.2,
+                w: 0.2,
+                h: 0.2,
+            }),
+            manual: false,
+            remove: true,
+            numeric_only: true,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: true,
+            review_choice: None,
+        }
+    }
+
+    fn normalized_result(
+        job: &worker::PreparationJob,
+        raw: &[Region],
+        images: bool,
+    ) -> worker::PreparedPage {
+        let original = Arc::new(crate::ingest::load_native(&job.page.source).unwrap());
+        let mut page = (*job.page).clone();
+        let ocr_regions = page.needs_ocr().then(|| {
+            page.apply_ocr_result(raw.to_vec(), 0., page.source.version().unwrap());
+            raw.to_vec()
+        });
+        page = crate::processing::operational_page(&original, &page);
+        let qa = crate::experion_theme::run_qa_gate(
+            &image::RgbImage::from_pixel(1, 1, image::Rgb([192; 3])),
+            (1, 1),
+            0,
+        );
+        worker::PreparedPage {
+            configuration: export::review_configuration(std::slice::from_ref(&page), &job.settings),
+            images: images.then(|| {
+                Box::new(worker::PreviewImages {
+                    geometry: None,
+                    analyzed_page: None,
+                    source_version: page.source.version().ok(),
+                    original,
+                    normalized: None,
+                    comparison_original: None,
+                    warning: String::new(),
+                    qa_gate: Some(qa.clone()),
+                    filters_applied: vec![],
+                })
+            }),
+            page: Box::new(page),
+            ocr_regions,
+            qa: Some(qa),
+            effective: "OCR concluído · comparação pronta".into(),
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn operational_preparation_adopts_compound_split_once_and_keeps_unit_identity_without_more_ocr()
+    {
+        for needs_ocr in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut app, _, work) = app(&ctx);
+            let source = source(&format!("operational-prepared-split-{needs_ocr}"));
+            let raw = vec![compound()];
+            let mut page = Page::new(0, "compound".into(), source.clone());
+            page.selected = true;
+            page.confirm_crop();
+            page.apply_ocr_result(raw.clone(), 0., source.version().unwrap());
+            page.analyzed = !needs_ocr;
+            app.pages = vec![page];
+            app.set_focus(0);
+            app.step = 2;
+            app.workflow_reached = 2;
+            app.schedule_preparation();
+            let mut queued = jobs(&work);
+            assert_eq!(queued.len(), 1);
+            let job = queued.pop().unwrap();
+            assert_eq!(job.page.needs_ocr(), needs_ocr);
+            let result = normalized_result(&job, &raw, false);
+            assert_eq!(result.page.regions.len(), 2);
+            let expected = result.page.regions.clone();
+            app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
+            assert_eq!(app.pages[0].regions, expected);
+            assert!(app.preparation_ready(0));
+            assert!(app.preparation.entries[&0].qa.as_ref().unwrap().passed);
+            assert!(!app.pages[0].needs_ocr());
+            assert!(app.pages[0].regions[0].authorized_for_removal());
+            let unit = &app.pages[0].regions[1];
+            assert_eq!(unit.kind, Kind::Unit);
+            assert_eq!(unit.text, "%");
+            assert!(!unit.remove);
+            let unit_uid = unit.uid;
+            for _ in 0..3 {
+                app.schedule_preparation();
+            }
+            assert!(
+                jobs(&work).is_empty(),
+                "A successful split cannot requeue itself"
+            );
+            // An appearance edit requires one render, while the reviewed OCR
+            // and generated unit identity remain reusable.
+            app.settings.background = Some([221; 3]);
+            app.invalidate();
+            app.schedule_preparation();
+            let mut queued = jobs(&work);
+            assert_eq!(queued.len(), 1);
+            let job = queued.pop().unwrap();
+            assert!(!job.page.needs_ocr());
+            let result = normalized_result(&job, &raw, false);
+            assert!(result.ocr_regions.is_none());
+            assert_eq!(result.page.regions[1].uid, unit_uid);
+            app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
+            assert!(app.preparation_ready(0));
+            assert_eq!(app.pages[0].regions[1].uid, unit_uid);
+            app.schedule_preparation();
+            assert!(jobs(&work).is_empty());
+            std::fs::remove_file(source.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_protection_survives_normalized_preparation_and_requires_only_one_fresh_render() {
+        for with_images in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut app, _, work) = app(&ctx);
+            let source = source(&format!("operational-prepared-concurrent-{with_images}"));
+            let raw = vec![compound()];
+            let mut page = Page::new(0, "compound".into(), source.clone());
+            page.selected = true;
+            page.confirm_crop();
+            page.apply_ocr_result(raw.clone(), 0., source.version().unwrap());
+            app.pages = vec![page];
+            app.set_focus(0);
+            app.step = 2;
+            app.workflow_reached = 2;
+            app.schedule_preparation();
+            let mut queued = jobs(&work);
+            assert_eq!(queued.len(), 1);
+            let job = queued.pop().unwrap();
+            let result = normalized_result(&job, &raw, with_images);
+            let stale_configuration = result.configuration.clone();
+            let mut guard = compound();
+            guard.kind = Kind::Protect;
+            guard.text = "new operator protection".into();
+            guard.numeric_only = false;
+            guard.number_bbox = None;
+            guard.choose(ReviewChoice::Keep);
+            app.pages[0].regions.push(guard.clone());
+            app.invalidate();
+            let before_receive = app.content_rev;
+            app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
+            assert!(app.pages[0].regions.contains(&guard));
+            assert!(!app.preparation_ready(0));
+            assert_eq!(
+                app.preparation.entries[&0].stage as u8,
+                Stage::Waiting as u8
+            );
+            assert!(
+                app.preparation.entries[&0].qa.is_none(),
+                "Never adopt the stale result's QA"
+            );
+            assert!(app.preview_qa.is_none());
+            assert_ne!(
+                export::review_configuration(&app.pages, &app.settings),
+                stale_configuration
+            );
+            let current_unit = app.pages[0]
+                .regions
+                .iter()
+                .find(|r| r.kind == Kind::Unit)
+                .map(|r| r.uid);
+            if with_images {
+                assert!(current_unit.is_some());
+                assert!(
+                    app.content_rev > before_receive,
+                    "Derived regions must invalidate cached counters"
+                );
+            }
+            app.schedule_preparation();
+            let mut queued = jobs(&work);
+            assert_eq!(
+                queued.len(),
+                1,
+                "Only the changed review needs another render"
+            );
+            let job = queued.pop().unwrap();
+            assert!(!job.page.needs_ocr());
+            let result = normalized_result(&job, &raw, with_images);
+            assert!(result.ocr_regions.is_none());
+            if let Some(uid) = current_unit {
+                assert_eq!(
+                    result
+                        .page
+                        .regions
+                        .iter()
+                        .find(|r| r.kind == Kind::Unit)
+                        .unwrap()
+                        .uid,
+                    uid
+                );
+            }
+            let final_regions = result.page.regions.clone();
+            app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
+            assert_eq!(app.pages[0].regions, final_regions);
+            assert!(app.pages[0].regions.contains(&guard));
+            assert!(app.preparation_ready(0));
+            assert_eq!(
+                app.preparation.entries[&0].configuration,
+                export::review_configuration(&app.pages, &app.settings)
+            );
+            app.schedule_preparation();
+            assert!(
+                jobs(&work).is_empty(),
+                "A fresh matching result ends the render cycle"
+            );
+            std::fs::remove_file(source.path()).unwrap();
+        }
+    }
+
     fn complete(app: &mut App, ctx: &egui::Context, mut job: worker::PreparationJob) {
         complete_with_ocr(app, ctx, &mut job, Vec::new());
     }

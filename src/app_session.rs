@@ -36,7 +36,7 @@ impl App {
             }
         }
         if let Some(step) = step {
-            let target = step.min(2);
+            let target = step.min(3);
             if target == 0 {
                 self.go(0);
             } else if !self.pages.is_empty() && self.count() > 0 {

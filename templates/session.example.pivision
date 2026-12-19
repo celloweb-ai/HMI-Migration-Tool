@@ -1,5 +1,5 @@
 {
-  "version": 15,
+  "version": 17,
   "pages": [
     {
       "id": 0,
@@ -16,7 +16,7 @@
       },
       "regions": [],
       "analyzed": false,
-      "pipeline_version": 15,
+      "pipeline_version": 17,
       "angle": 0.0,
       "warnings": []
     }
@@ -26,6 +26,9 @@
     "output_format": "Both",
     "safety_seals": "Preserve",
     "preserve_static_labels": true,
+    "remove_values": true,
+    "remove_units": false,
+    "remove_dynamic_status": true,
     "sharpness": false,
     "detail": 0,
     "value_placeholder": "Off",

@@ -37,7 +37,6 @@ impl App {
             self.invalidate();
         }
         self.review_regions_panel(ui);
-        self.export_report_panel(ui);
     }
 
     fn review_analysis_panel(&mut self, ui: &mut egui::Ui) {
@@ -72,55 +71,10 @@ impl App {
     }
 
     fn review_display_panel(&mut self, ui: &mut egui::Ui) {
-        Self::section_card(ui, "Revisão da limpeza", |ui| {
-            ui.label(tr(
-                "Aparência original · tags, unidades, títulos e limites protegidos",
-            ));
-            ui_kit::checkbox_tip(
-                ui, &mut self.settings.remove_values, "Remover valores confirmados",
-                "Apaga a tinta das leituras confirmadas. Preserve ou corrija cada região na imagem.",
-            );
-            if let Some(page) = self
-                .focus
-                .and_then(|i| self.pages.get(i))
-                .filter(|p| p.analyzed)
-            {
-                let selected = page
-                    .regions
-                    .iter()
-                    .filter(|r| r.authorized_for_removal())
-                    .count();
-                let pending = page
-                    .regions
-                    .iter()
-                    .filter(|r| r.numeric_value() && !r.remove && !r.manual)
-                    .count();
-                ui.label(
-                    RichText::new(tr(format!(
-                        "{} valores marcados para remoção · {} candidatos para revisar",
-                        selected, pending
-                    )))
-                    .small()
-                    .color(palette().muted),
-                );
-                let dynamic = page.regions.iter().any(|r| r.kind == Kind::Status);
-                if dynamic {
-                    ui.collapsing(tr("Elementos dinâmicos detectados"), |ui| {
-                        ui_kit::checkbox_tip(
-                            ui,
-                            &mut self.settings.remove_dynamic_status,
-                            "Limpar indicadores dinâmicos",
-                            "Revise as máscaras; regiões marcadas como Proteger são preservadas.",
-                        );
-                        ui_kit::checkbox_tip(
-                            ui,
-                            &mut self.settings.remove_colored_borders,
-                            "Limpar molduras de alarme",
-                            "Retira molduras dinâmicas reconhecidas, preservando símbolos e selos.",
-                        );
-                    });
-                }
-            }
+        Self::section_card(ui, "Limpeza automática", |ui| {
+            ui.label(tr("Leituras confirmadas, MOS e alarmes L / LL / H / HH são retirados automaticamente."));
+            ui.label(tr("As unidades, tags, títulos e contornos são preservados. Preenchimentos cinza-escuros reconhecidos ficam cinza-claros."));
+            ui_kit::help_tip(ui, "A limpeza usa as regiões reconhecidas e protege os traços do sinótico. Se uma leitura estiver ambígua, corrija o texto ou a caixa em Pendências. Não é necessário selecionar o que retirar.");
         });
     }
 
@@ -140,13 +94,17 @@ impl App {
                     }
                     ui.separator();
                     let mut custom_background = self.settings.background.is_some();
-                    if ui.soft_checkbox(&mut custom_background, tr("Personalizar cor do fundo")).changed() {
+                    if ui.soft_checkbox(&mut custom_background, tr("Personalizar cor do fundo"))
+                        .help_on_hover(tr("Substitui o fundo original por uma cor escolhida. Confira o contraste dos símbolos na prévia antes de validar a revisão."))
+                        .changed() {
                         self.settings.background = custom_background.then_some([192; 3]);
                         // Contrast correction belongs to the custom background profile.
                         self.settings.contrast = custom_background;
                     }
                     if let Some(mut color) = self.settings.background {
-                        if ui.color_edit_button_srgb(&mut color).changed() {
+                        if ui.color_edit_button_srgb(&mut color)
+                            .help_on_hover(tr("Escolha a cor do fundo. A imagem será atualizada; os textos e contornos protegidos continuam sujeitos à verificação de contraste."))
+                            .changed() {
                             self.settings.background = Some(color);
                         }
                         ui.label(RichText::new(format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2])).small());
@@ -166,7 +124,9 @@ impl App {
                         ui.collapsing(tr("Padrões de controles interativos"), |ui| {
                             ui.label(tr("Uma regra por linha. * aceita qualquer sufixo."));
                             let mut patterns = self.settings.interactive_controls.join("\n");
-                            if ui.soft_input_enabled(true, egui::TextEdit::multiline(&mut patterns).desired_rows(4).char_limit(4096)).changed() {
+                            if ui.soft_input_enabled(true, egui::TextEdit::multiline(&mut patterns).desired_rows(4).char_limit(4096))
+                                .help_on_hover(tr("Define os textos de controles da estação que podem ser retirados, uma regra por linha. O asterisco aceita qualquer sufixo; não use regras que correspondam a tags do processo."))
+                                .changed() {
                                 self.settings.interactive_controls = patterns.lines().map(str::trim).filter(|line| !line.is_empty()).take(64).map(str::to_owned).collect();
                             }
                         });
@@ -177,7 +137,9 @@ impl App {
                         for effect in legacy { ui.label(RichText::new(tr(effect)).small()); }
                         ui.label(RichText::new(tr("Esses ajustes continuam alterando a imagem. Restaurar ajustes os substitui pelos padrões atuais.")).small());
                     }
-                    if ui.soft_button(tr("Restaurar ajustes")).clicked() {
+                    if ui.soft_button(tr("Restaurar ajustes"))
+                        .help_on_hover(tr("Restaura apenas os ajustes de aparência desta seção. Recortes, OCR e correções de regiões são mantidos; Ctrl+Z desfaz a restauração."))
+                        .clicked() {
                         self.settings.reset_image_adjustments();
                     }
                 });
@@ -256,7 +218,7 @@ impl App {
     }
 
     fn review_regions_panel(&mut self, ui: &mut egui::Ui) {
-        Self::section_card(ui, "REVISÃO DE REGIÕES", |ui| {
+        ui.collapsing(tr("Corrigir análise na imagem"), |ui| {
             let p = palette();
             ui_kit::checkbox_tip(
                 ui,
@@ -307,7 +269,7 @@ impl App {
                 ] {
                     if ui
                         .soft_selectable_label(self.draw == Some(kind), tr(format!("+ {}", kind.name())))
-                        .on_hover_text(tr(tip))
+                        .help_on_hover(tr(tip))
                         .clicked()
                     {
                         self.draw = if self.draw == Some(kind) {

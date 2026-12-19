@@ -12,14 +12,14 @@ A versão 4.1.4 acrescenta estas correções à base 4.1.3. Os pacotes são vers
 | Preenchimento de válvulas | Neutraliza superfícies cinza fechadas comprovadas por pares de triângulos; conserva contornos e tubulações. |
 | Totalizadores | Completa franjas conectadas a leituras já apagadas em campos claros. Corrige a separação por tinta quando a confirmação do valor sobrepõe o começo da unidade. |
 | Qualidade BAD | Qualifica o status isolado junto a um campo de leitura; não promove prosa contendo BAD a uma remoção automática. |
-| MOS e alarmes | A lista **MOS e alarmes** oferece seleção por ocorrência: marcar retira; desmarcar mantém. **Ver na imagem** localiza o elemento. Há decisões por categoria, persistência e desfazer/refazer. |
-| Contornos da revisão | Marcações de seleção na imagem normalizada aparecem durante a interação, evitando confundi-las com resíduos da imagem. |
+| MOS e alarmes | A lista **MOS e alarmes (opcional)** oferece seleção por ocorrência: marcar retira; desmarcar mantém. **Localizar** destaca o elemento. **Aplicar a vários itens** confirma grupo, ação e alcance; há persistência e desfazer/refazer. |
+| Contornos da revisão | A original recebe os destaques; a normalizada mostra somente os pixels de saída, inclusive durante a interação. |
 
 A escolha explícita por ocorrência vale mesmo com a limpeza geral de status desligada. A prévia e a exportação usam a mesma política. Unidades L (litros) e h (horas) permanecem separadas de limites L/LL/H/HH; ESD/PSD/HIPPS não são apagados. A neutralização de cor segue a política de selos existente. Manter e Proteger continuam prioritários.
 
 Letras de alarme podem ter caixas OCR recortadas. Sua recuperação usa componentes pequenos e limitados; uma linha de processo ligada ao componente não é apagada automaticamente. A análise não é infalível: quando faltar uma detecção, a revisão manual de regiões continua disponível.
 
-O reconhecimento tem identidade v10, para revalidar classificações e geometrias antigas sem descartar decisões manuais compatíveis. MSUO exige prova local concordante e moldura da fonte; a limpeza da moldura completa não usa o padding de uma caixa de texto. Provas estáticas da fonte protegem linhas nos demais subpasses. O QA do título distingue branco de ícones azuis sem retocar o antialiasing. O pipeline interno permanece em 15. Não há novos modelos ou dependências. A [auditoria de ruídos](AUDITORIA_RUIDOS_4.1.4.md) detalha as novas correções de proteção, tinta fraca e geometrias incompletas.
+O reconhecimento tem identidade v10, para revalidar classificações e geometrias antigas sem descartar decisões manuais compatíveis. MSUO exige prova local concordante e moldura da fonte; a limpeza da moldura completa não usa o padding de uma caixa de texto. Provas estáticas da fonte protegem linhas nos demais subpasses. O QA do título distingue branco de ícones azuis sem retocar o antialiasing. O pipeline interno passa a 16 na [revisão final de interface e proteção](REVISAO_FINAL_4.1.4.md). Não há novos modelos ou dependências. A [auditoria de ruídos](AUDITORIA_RUIDOS_4.1.4.md) detalha as novas correções de proteção, tinta fraca e geometrias incompletas.
 
 ## Validação
 

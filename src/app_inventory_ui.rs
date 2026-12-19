@@ -8,6 +8,7 @@ impl App {
                 has_regions && !self.busy,
                 egui::Button::new(tr("Exportar inventário…")),
             )
+            .help_on_hover(tr("Salva uma cópia do inventário em CSV, Excel ou JSON. O ZIP final já inclui Tags.xlsx automaticamente, sem esta ação."))
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()
@@ -29,6 +30,7 @@ impl App {
                 has_regions && !self.busy,
                 egui::Button::new(tr("Importar inventário…")),
             )
+            .help_on_hover(tr("Carrega correções de texto e associação de um inventário exportado por este app. As unidades continuam protegidas e a política de limpeza automática é mantida."))
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()

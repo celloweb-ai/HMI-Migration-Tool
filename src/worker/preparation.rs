@@ -121,7 +121,10 @@ pub(super) fn prepare_with_progress(
     }
     report(AnalysisPhase::Rendering);
     let (source, version) = load_cached_original(&job.page.source, original)?;
-    let images = render_preview(&job.page, source, &job.settings, false)?;
+    let mut images = render_preview(&job.page, source, &job.settings, false)?;
+    if let Some(normalized) = images.analyzed_page.take() {
+        job.page = normalized;
+    }
     anyhow::ensure!(
         job.page.source.version()? == version
             && preparation_key(&job.page, &job.settings)? == job.input,
@@ -271,7 +274,7 @@ mod tests {
         assert_eq!(second.regions.len(), 1);
         assert!(second.regions[0].remove);
         assert!(!second.regions[0].manual);
-        assert_eq!(second.regions[0].review_choice, None);
+        assert_eq!(second.regions[0].review_choice, Some(ReviewChoice::Remove));
         assert_eq!(second.angle, -0.8);
         assert!(second
             .warnings

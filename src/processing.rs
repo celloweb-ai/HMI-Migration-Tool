@@ -1,4 +1,90 @@
 use crate::model::{BoxN, Kind, Page, Settings};
+#[cfg(test)]
+mod operational_policy_tests {
+    use super::*;
+    #[test]
+    fn operational_compound_split_preserves_unit_and_is_idempotent() {
+        let mut page = Page::new(
+            0,
+            "compound".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Value,
+            text: "10 %".into(),
+            rect: BoxN {
+                x: 0.1,
+                y: 0.2,
+                w: 0.5,
+                h: 0.2,
+            },
+            number_bbox: Some(BoxN {
+                x: 0.1,
+                y: 0.2,
+                w: 0.2,
+                h: 0.2,
+            }),
+            numeric_only: true,
+            remove: true,
+            manual: false,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: true,
+            review_choice: None,
+        });
+        let original = DynamicImage::ImageRgb8(RgbImage::from_pixel(240, 160, Rgb([192; 3])));
+        let normalized = operational_page(&original, &page);
+        assert_eq!(normalized.regions.len(), 2);
+        assert_eq!(normalized.regions[0].text, "10");
+        assert!(normalized.regions[0].authorized_for_removal());
+        let unit = &normalized.regions[1];
+        assert_eq!(unit.kind, Kind::Unit);
+        assert_eq!(unit.text, "%");
+        assert!(!unit.remove && !unit.manual);
+        assert_eq!(unit.review_choice, Some(crate::model::ReviewChoice::Keep));
+        let repeated = operational_page(&original, &normalized);
+        assert_eq!(
+            repeated.regions, normalized.regions,
+            "Rendering cannot create new unit UIDs"
+        );
+    }
+    #[test]
+    fn operational_unit_is_preserved_despite_legacy_globals_and_imported_remove() {
+        let mut page = Page::new(
+            0,
+            "unit".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Unit,
+            text: "L/h".into(),
+            rect: BoxN::default(),
+            number_bbox: None,
+            numeric_only: false,
+            remove: true,
+            manual: true,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: true,
+            review_choice: Some(crate::model::ReviewChoice::Remove),
+        });
+        let settings = Settings {
+            remove_units: true,
+            ..Settings::default()
+        };
+        assert_eq!(
+            removal_action(&page.regions[0], &page, &settings),
+            "preserved"
+        );
+        assert_eq!(
+            crate::review::choices(&page, &settings),
+            vec![crate::model::ReviewChoice::Keep]
+        );
+        assert!(crate::export::validate_for_export(&[page], &settings).is_empty());
+    }
+}
 mod appearance;
 mod area;
 mod filters;
@@ -8,8 +94,10 @@ mod noise_regression;
 mod protection;
 pub(crate) use area::apply_area_filter;
 mod faceplate;
+mod fills;
 mod framed_status;
 use faceplate::clean_status_badge_box;
+pub(crate) use fills::light_surface;
 mod geometry;
 mod placeholders;
 mod positions;
@@ -597,7 +685,10 @@ pub(crate) fn removal_action(
     page: &Page,
     settings: &Settings,
 ) -> &'static str {
-    if !region_is_removable(region, page, settings) {
+    let mut operational = region.clone();
+    operational.apply_operational_policy();
+    let settings = settings.operational();
+    if !region_is_removable(&operational, page, &settings) {
         return "preserved";
     }
     if crate::safety::is_safety(region) {
@@ -751,6 +842,21 @@ fn is_canvas_valve_percent_unit(
     med_lum.abs_diff(luma(canvas)) <= 14
 }
 
+/// Apply the complete removal decision before treating a canvas percent token
+/// as a valve position. Geometry alone cannot override a preserved Unit.
+fn canvas_valve_percent_removal_enabled(
+    region: &crate::model::Region,
+    page: &Page,
+    settings: &Settings,
+    image: &RgbImage,
+) -> bool {
+    settings.remove_values
+        && settings.remove_dynamic_status
+        && !(region.manual && !region.remove)
+        && region.review_choice != Some(crate::model::ReviewChoice::Keep)
+        && is_canvas_valve_percent_unit(region, page, image)
+}
+
 #[cfg(test)]
 pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbImage {
     clean_with_geometry(original, page, settings, None).image
@@ -795,6 +901,17 @@ pub(crate) fn render_final(
     page: &Page,
     settings: &Settings,
 ) -> FinalFrame {
+    let page = operational_page(original, page);
+    render_reference(original, &page, &settings.operational())
+}
+
+/// Literal rendering is reserved for source comparisons, QA diagnostics and
+/// tests. Product preview/export always enter through `render_final`.
+pub(crate) fn render_reference(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
+) -> FinalFrame {
     let cleaned = clean_with_geometry(original, page, settings, None);
     let bg = settings
         .background
@@ -830,6 +947,87 @@ pub(crate) fn render_final(
         qa,
         safety_records: cleaned.safety_records,
     }
+}
+
+/// Resolve a compound field using existing numeric geometry or source-ink
+/// separation. A suffix is always a separate, protected Unit in product output.
+pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
+    let mut page = source.clone();
+    page.apply_operational_policy();
+    let mut rgb = None;
+    let mut units = Vec::new();
+    let existing_units: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Unit)
+        .map(|r| (r.text.clone(), r.rect))
+        .collect();
+    for region in &mut page.regions {
+        let Some(parsed) = crate::numeric::parse_numeric_reading(&region.text) else {
+            continue;
+        };
+        let Some(unit) = parsed.unit_suffix else {
+            continue;
+        };
+        let confirmed = (region.kind == Kind::Value
+            && (region.numeric_only || region.removal_requested))
+            || (region.kind == Kind::Status
+                && unit == "%"
+                && region.independently_confirmed
+                && (region.remove || region.removal_requested));
+        if !confirmed {
+            continue;
+        }
+        let whole = region.rect;
+        let geometry = if region.numeric_unit_is_separated() {
+            let number = region.effective_numeric_rect();
+            Some((
+                number,
+                BoxN {
+                    x: number.x + number.w,
+                    y: whole.y,
+                    w: whole.x + whole.w - number.x - number.w,
+                    h: whole.h,
+                },
+            ))
+        } else {
+            let image = rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3]));
+            split_number_unit_by_ink_projection(
+                image,
+                whole,
+                parsed.numeric_text.chars().count(),
+                unit.chars().count(),
+            )
+        };
+        if let Some((number_box, unit_box)) = geometry {
+            let manual = region.manual;
+            let mut engineering =
+                region.split_reading(parsed.numeric_text, unit, number_box, unit_box);
+            region.manual = manual;
+            engineering.manual = false;
+            region.remove = true;
+            region.removal_requested = true;
+            region.apply_operational_policy();
+            if !existing_units.iter().any(|(text, rect)| {
+                text.trim().eq_ignore_ascii_case(engineering.text.trim())
+                    && (engineering.rect.contains_center(*rect)
+                        || engineering.rect.iou(*rect) >= 0.35)
+            }) {
+                units.push(engineering);
+            }
+        } else {
+            // Preserve the entire unresolved compound; QA/review blocks its
+            // requested removal instead of using the whole OCR box as a mask.
+            region.remove = false;
+            region.removal_requested = true;
+            region.review_choice = Some(crate::model::ReviewChoice::Pending);
+        }
+    }
+    page.regions.extend(units);
+    if page.regions != source.regions {
+        page.touch_review();
+    }
+    page
 }
 
 fn station_bounds_with_title(img: &RgbImage, page: &Page) -> ((u32, u32, u32, u32), u32) {
@@ -1008,12 +1206,7 @@ pub(crate) fn clean_with_geometry(
     let canvas_valve_pct: Vec<bool> = page
         .regions
         .iter()
-        .map(|r| {
-            settings.remove_values
-                && settings.remove_dynamic_status
-                && !(r.manual && !r.remove)
-                && is_canvas_valve_percent_unit(r, page, &img)
-        })
+        .map(|r| canvas_valve_percent_removal_enabled(r, page, settings, &img))
         .collect();
 
     // Build hard-protected rectangles (Protect, Tag, Label, unselected Value/Status)
@@ -1132,7 +1325,9 @@ pub(crate) fn clean_with_geometry(
                 &mut img,
                 target,
                 &hard_protected_boxes,
+                &soft_unit_boxes,
                 position_canvas,
+                &source_static_points,
             );
             continue;
         }
@@ -1226,14 +1421,17 @@ pub(crate) fn clean_with_geometry(
 
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     cleanup_audit.restore_explicit(&mut img);
+    if settings.remove_dynamic_status {
+        fills::neutralize(&mut img, page);
+    }
     let cleanup_validation = cleanup_audit.finish(&img);
     let mut protected_mask = image::GrayImage::new(img.width(), img.height());
     crate::safety::mark_final_protection(&mut protected_mask, &safety_snapshots, settings);
-    for r in page
-        .regions
-        .iter()
-        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
-    {
+    for r in page.regions.iter().filter(|r| {
+        r.kind == Kind::Protect
+            || (r.manual && !r.remove)
+            || (r.kind == Kind::Unit && r.review_choice == Some(crate::model::ReviewChoice::Keep))
+    }) {
         if let Some(rect) = r.rect.clipped_local(page.crop) {
             let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
             for y in y0..y1 {
@@ -4521,7 +4719,7 @@ mod tests {
     }
 
     #[test]
-    fn removes_pill_alarm_triangle_and_dark_status_off_preserving_borders_and_gray_badge() {
+    fn removes_pill_alarm_triangle_and_status_off_preserving_borders_and_lightening_gray_fill() {
         let mut img = RgbImage::from_pixel(300, 140, Rgb([192, 192, 192]));
         // White pill at y=16..42, x=20..220 with cyan border and cyan `[v]` triangle at x=26..38
         for y in 16..42 {
@@ -4548,7 +4746,7 @@ mod tests {
                 img.put_pixel(x, y, Rgb([20, 20, 20]));
             }
         }
-        // Neutral gray `[D]` badge inside white pill at y=58..82, x=20..220 -> must NOT be removed
+        // Gray badge fill inside a white pill: it becomes light while the pill border remains.
         for y in 58..82 {
             for x in 20..220 {
                 img.put_pixel(x, y, Rgb([236, 236, 236]));
@@ -4673,15 +4871,23 @@ mod tests {
         assert_eq!(out_keep_borders.get_pixel(100, 16).0, [0, 165, 185]);
 
         // With default settings (`remove_colored_borders: true`), cyan border is ALSO removed
-        // back to neutral canvas while neutral borders and [D] badge remain intact.
+        // back to neutral canvas while neutral borders remain intact.
         let out = clean(&DynamicImage::ImageRgb8(img), &page, &heuristic_settings());
         assert!(
             out.get_pixel(31, 28).0[0] > 215,
             "cyan alarm triangle must be erased"
         );
         assert_eq!(out.get_pixel(100, 16).0, [192, 192, 192]);
-        // Neutral gray [D] badge intact
-        assert_eq!(out.get_pixel(31, 70).0, [95, 95, 95]);
+        assert_eq!(
+            out.get_pixel(31, 70).0,
+            [192; 3],
+            "Proven dark badge fill becomes light"
+        );
+        assert_eq!(
+            out.get_pixel(100, 58).0,
+            [130; 3],
+            "Neutral pill border remains intact"
+        );
         // Dark gray OFF status erased, cell border intact
         assert!(out.get_pixel(56, 111).0[0] > 100, "OFF text must be erased");
         assert!(out.get_pixel(68, 111).0[0] > 100, "OFF F1 must be erased");

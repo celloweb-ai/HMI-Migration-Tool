@@ -4,7 +4,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 type Harness = (App, Sender<(u64, Message)>, Receiver<(u64, Task)>);
 
 #[test]
-fn optional_mos_and_alarm_selection_is_per_occurrence_reversible_and_persisted() {
+fn automatic_mos_and_alarm_policy_is_persisted_with_units_and_identifiers_preserved() {
     let ctx = egui::Context::default();
     let (mut a, _, _) = app(&ctx);
     let src = source("optional-indicators");
@@ -43,31 +43,26 @@ fn optional_mos_and_alarm_selection_is_per_occurrence_reversible_and_persisted()
     }
     a.pages = vec![p];
     a.focus = Some(0);
-    a.set_optional_indicator_removal(0, 0, false);
-    assert_eq!(a.element_states()[0], ReviewChoice::Keep);
-    assert_eq!(a.element_states()[1], ReviewChoice::Remove);
-    a.undo();
-    assert_eq!(a.element_states()[0], ReviewChoice::Remove);
-    a.redo();
-    assert_eq!(a.element_states()[0], ReviewChoice::Keep);
-    a.settings.remove_dynamic_status = false;
-    for index in 0..5 {
-        a.set_optional_indicator_removal(0, index, true);
-        assert_eq!(a.element_states()[index], ReviewChoice::Remove);
-        a.set_optional_indicator_removal(0, index, false);
-        assert_eq!(a.element_states()[index], ReviewChoice::Keep);
+    for region in &mut a.pages[0].regions[..5] {
+        region.choose(ReviewChoice::Keep);
     }
-    let guarded = a.pages[0].regions[5..].to_vec();
-    a.set_optional_indicator_removal(0, 5, false);
-    a.set_optional_indicator_removal(0, 6, false);
-    assert_eq!(a.pages[0].regions[5..], guarded);
-    let path = session("optional-indicators");
+    a.settings.remove_dynamic_status = false;
+    let states = a.element_states();
+    assert!(states[..5]
+        .iter()
+        .all(|state| *state == ReviewChoice::Remove));
+    assert_eq!(states[5], ReviewChoice::Keep);
+    assert_eq!(states[6], ReviewChoice::Keep);
+    let path = session("automatic-indicators");
     crate::session::write_session_file(&path, &a.pages, &a.settings).unwrap();
     let saved = crate::session::load_validated_session(&path).unwrap();
-    for r in &saved.pages[0].regions[..5] {
-        assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
-        assert!(r.manual);
+    assert!(saved.settings.remove_dynamic_status && !saved.settings.remove_units);
+    for region in &saved.pages[0].regions[..5] {
+        assert_eq!(region.review_choice, Some(ReviewChoice::Remove));
+        assert!(region.remove);
     }
+    assert!(!saved.pages[0].regions[5].remove);
+    assert!(!saved.pages[0].regions[6].remove);
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(src.path()).unwrap();
 }
@@ -121,6 +116,235 @@ pub(super) fn app(ctx: &egui::Context) -> Harness {
         work,
     )
 }
+
+pub(super) fn ux_text_centers(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<Pos2> {
+    fn collect(shape: &egui::epaint::Shape, label: &str, centers: &mut Vec<Pos2>) {
+        match shape {
+            egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                centers.push(Rect::from_min_size(text.pos, text.galley.size()).center());
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect(child, label, centers);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut centers = Vec::new();
+    for clipped in shapes {
+        collect(&clipped.shape, label, &mut centers);
+    }
+    centers.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    centers
+}
+
+pub(super) fn ux_pointer_events(position: Pos2, pressed: bool) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(position),
+        egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+fn canvas_ux_fixture(ctx: &egui::Context) -> App {
+    let _ = ctx.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    crate::localization::set_language(Language::Portuguese);
+    let (mut app, _, _) = app(ctx);
+    let mut page = Page::new(0, "zoom".into(), Source::Image("unused.png".into()));
+    page.selected = true;
+    page.analyzed = true;
+    let geometry = crate::processing::ImageGeometry::new(
+        (2400, 1800),
+        (200, 300, 2000, 1000),
+        0.,
+        (3072, 1806),
+    );
+    page.crop = geometry.source_crop();
+    app.pages = vec![page];
+    app.focus = Some(0);
+    app.step = 2;
+    app.review_comparison = false;
+    app.preview_geometry = Some(geometry);
+    app.original = Some(ctx.load_texture(
+        "canvas-ux-original",
+        egui::ColorImage::filled([2400, 1800], Color32::GRAY),
+        Default::default(),
+    ));
+    app.cleaned = Some(ctx.load_texture(
+        "canvas-ux-normalized",
+        egui::ColorImage::filled([3072, 1806], Color32::LIGHT_GRAY),
+        Default::default(),
+    ));
+    app.original_view.scale = Some(0.8);
+    app.normalized_view.scale = Some(0.3);
+    app
+}
+
+fn canvas_ux_frame(
+    ctx: &egui::Context,
+    app: &mut App,
+    size: Vec2,
+    events: Vec<egui::Event>,
+) -> Vec<egui::epaint::ClippedShape> {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui, true));
+        },
+    )
+    .shapes
+}
+
+fn canvas_ux_settle(
+    ctx: &egui::Context,
+    app: &mut App,
+    size: Vec2,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut shapes = Vec::new();
+    for _ in 0..3 {
+        shapes = canvas_ux_frame(ctx, app, size, vec![]);
+    }
+    shapes
+}
+
+fn canvas_ux_click(ctx: &egui::Context, app: &mut App, size: Vec2, position: Pos2) {
+    let _ = canvas_ux_frame(ctx, app, size, ux_pointer_events(position, true));
+    let _ = canvas_ux_frame(ctx, app, size, ux_pointer_events(position, false));
+}
+
+fn canvas_ux_image_scale(shapes: &[egui::epaint::ClippedShape], texture: &TextureHandle) -> f32 {
+    fn collect(shape: &egui::epaint::Shape, id: egui::TextureId, bounds: &mut Vec<Rect>) {
+        match shape {
+            egui::epaint::Shape::Mesh(mesh) if mesh.texture_id == id => {
+                let mut rect = Rect::NOTHING;
+                for vertex in &mesh.vertices {
+                    rect = rect.union(Rect::from_min_max(vertex.pos, vertex.pos));
+                }
+                bounds.push(rect);
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect(child, id, bounds);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut bounds = Vec::new();
+    for shape in shapes {
+        collect(&shape.shape, texture.id(), &mut bounds);
+    }
+    assert_eq!(
+        bounds.len(),
+        1,
+        "Expected one painted image, got {bounds:?}"
+    );
+    assert!(bounds[0].is_finite() && bounds[0].is_positive());
+    bounds[0].width() / texture.size_vec2().x
+}
+
+fn canvas_ux_assert_synced(app: &App, shapes: &[egui::epaint::ClippedShape]) {
+    let original = canvas_ux_image_scale(shapes, app.original.as_ref().unwrap());
+    let normalized = canvas_ux_image_scale(shapes, app.cleaned.as_ref().unwrap());
+    let geometry = app.preview_geometry.unwrap();
+    let factor = geometry.fitted.2 as f32 / geometry.rotated_size.0 as f32;
+    assert!(
+        (normalized - (original / factor).clamp(0.01, 8.)).abs() < 0.0001,
+        "Painted scales diverged: original={original}, normalized={normalized}, factor={factor}"
+    );
+}
+
+#[test]
+fn canvas_right_fit_survives_idle_and_resynchronizes_after_resize() {
+    let ctx = egui::Context::default();
+    let mut app = canvas_ux_fixture(&ctx);
+    let large = Vec2::new(1360., 900.);
+    let small = Vec2::new(1040., 620.);
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    let fit = ux_text_centers(&shapes, "Ajustar");
+    assert_eq!(fit.len(), 2);
+    canvas_ux_click(&ctx, &mut app, large, fit[1]);
+    assert!(
+        app.normalized_view.scale.is_none(),
+        "The right Fit button was not activated"
+    );
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    assert!(
+        app.normalized_view.scale.is_none(),
+        "Idle must not replace right Fit with a fixed scale"
+    );
+    canvas_ux_assert_synced(&app, &shapes);
+    let before = canvas_ux_image_scale(&shapes, app.original.as_ref().unwrap());
+    let shapes = canvas_ux_settle(&ctx, &mut app, small);
+    assert!(app.normalized_view.scale.is_none());
+    assert!((canvas_ux_image_scale(&shapes, app.original.as_ref().unwrap()) - before).abs() > 0.01);
+    canvas_ux_assert_synced(&app, &shapes);
+}
+
+#[test]
+fn canvas_left_fit_resynchronizes_after_resize_without_clamping_bounce() {
+    let ctx = egui::Context::default();
+    let mut app = canvas_ux_fixture(&ctx);
+    let large = Vec2::new(1360., 900.);
+    let small = Vec2::new(1040., 620.);
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    let fit = ux_text_centers(&shapes, "Ajustar");
+    assert_eq!(fit.len(), 2);
+    canvas_ux_click(&ctx, &mut app, large, fit[0]);
+    assert!(
+        app.original_view.scale.is_none(),
+        "The left Fit button was not activated"
+    );
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    canvas_ux_assert_synced(&app, &shapes);
+    let before = app.normalized_view.scale.unwrap();
+    let shapes = canvas_ux_settle(&ctx, &mut app, small);
+    assert!(
+        app.original_view.scale.is_none(),
+        "Follower clamping must not replace source Fit"
+    );
+    assert!((app.normalized_view.scale.unwrap() - before).abs() > 0.01);
+    canvas_ux_assert_synced(&app, &shapes);
+}
+
+#[test]
+fn canvas_sync_checkbox_aligns_existing_views_and_does_not_bounce_at_the_zoom_limit() {
+    for source_scale in [0.6, 0.01] {
+        let ctx = egui::Context::default();
+        let mut app = canvas_ux_fixture(&ctx);
+        app.sync_views = false;
+        app.original_view.scale = Some(source_scale);
+        app.normalized_view.scale = Some(0.8);
+        let size = Vec2::new(1360., 900.);
+        let shapes = canvas_ux_settle(&ctx, &mut app, size);
+        let toggle = ux_text_centers(&shapes, "Sincronizar zoom");
+        assert_eq!(toggle.len(), 1);
+        canvas_ux_click(&ctx, &mut app, size, toggle[0]);
+        assert!(
+            app.sync_views,
+            "The synchronization checkbox was not activated"
+        );
+        let shapes = canvas_ux_settle(&ctx, &mut app, size);
+        assert_eq!(app.original_view.scale, Some(source_scale));
+        canvas_ux_assert_synced(&app, &shapes);
+    }
+}
+
 pub(super) fn source(name: &str) -> Source {
     let path = std::env::temp_dir().join(format!(
         "hmi-app-regression-{}-{name}.bmp",
@@ -391,6 +615,7 @@ fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached()
         review_choice: None,
     });
     app.pages.push(page);
+    app.set_focus(0);
     app.preview_geometry = Some(crate::processing::ImageGeometry::new(
         (2000, 400),
         (0, 0, 2000, 400),
@@ -563,7 +788,8 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     .unwrap();
     app.receive(&ctx);
     assert!(!app.busy);
-    assert_eq!(app.step, 2);
+    assert_eq!(app.step, 3);
+    assert!(!work.try_iter().any(|(_, t)| matches!(t, Task::Export(..))));
     app.settings.output_format = OutputFormat::Jpeg;
     assert_eq!(
         app.workflow_limit(),
@@ -583,6 +809,8 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     assert!(app.pages[0].crop_confirmed());
     assert_eq!(app.workflow_limit(), 3);
     app.go(2);
+    app.review_validation = None;
+    app.preparation.dirty = true;
     app.advance_workflow();
     let revision = app.validation_request.unwrap();
     app.invalidate(); // edits made after the task snapshot
@@ -607,7 +835,7 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
     page.analyzed = true;
     page.confirm_crop();
     app.pages = vec![page];
-    app.step = 2;
+    app.step = 3;
     app.workflow_reached = 3;
     app.review_validation = Some(worker::ValidatedReview {
         pages: app.selected(),
@@ -676,7 +904,7 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
 }
 
 #[test]
-fn cleanup_choice_and_crop_approvals_survive_save_resume_undo_and_redo() {
+fn image_adjustments_and_crop_approvals_survive_save_resume_undo_and_redo() {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
     let source = source("resume-approvals");
@@ -688,14 +916,14 @@ fn cleanup_choice_and_crop_approvals_survive_save_resume_undo_and_redo() {
     app.step = 2;
     let original = app.settings.clone();
     app.snapshot_settings_discrete(&original);
-    app.settings.remove_values = false;
+    app.settings.denoise = true;
     app.invalidate();
     assert_eq!(app.history.len(), 1);
     app.undo();
-    assert!(app.settings.remove_values);
+    assert!(!app.settings.denoise);
     assert!(app.pages[0].crop_confirmed());
     app.redo();
-    assert!(!app.settings.remove_values);
+    assert!(app.settings.denoise);
     assert!(app.pages[0].crop_confirmed());
     let path = session("resume-approvals");
     crate::session::write_session_with_workflow(
@@ -706,7 +934,8 @@ fn cleanup_choice_and_crop_approvals_survive_save_resume_undo_and_redo() {
     )
     .unwrap();
     let loaded = crate::session::load_validated_session(&path).unwrap();
-    assert!(!loaded.settings.remove_values);
+    assert!(loaded.settings.denoise);
+    assert!(loaded.settings.remove_values); // mandatory operational policy
     assert!(loaded.pages[0].crop_confirmed());
     app.configure_start(None, Some(path.clone()));
     assert_eq!(app.step, 2);
@@ -753,4 +982,89 @@ fn restoring_image_adjustments_is_one_reversible_edit_and_keeps_region_decisions
     assert_eq!(app.settings, before);
     app.redo();
     assert!(app.settings.legacy_effects().is_empty());
+}
+
+#[test]
+fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units() {
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120., 740.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.region_editor(ui));
+            },
+        )
+        .shapes
+    }
+    let ctx = egui::Context::default();
+    let (mut app, _, _) = app(&ctx);
+    let mut page = Page::new(0, "Exception".into(), Source::Image("unused.png".into()));
+    let value = Region {
+        uid: new_region_id(),
+        kind: Kind::Value,
+        text: String::new(),
+        rect: BoxN {
+            x: 0.1,
+            y: 0.2,
+            w: 0.05,
+            h: 0.04,
+        },
+        manual: true,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: None,
+        independently_confirmed: false,
+        removal_requested: true,
+        review_choice: Some(ReviewChoice::Pending),
+    };
+    let mut unit = value.clone();
+    unit.uid = new_region_id();
+    unit.kind = Kind::Unit;
+    unit.text = "bar".into();
+    unit.rect.x = 0.17;
+    unit.choose(ReviewChoice::Keep);
+    page.regions = vec![value, unit];
+    app.pages = vec![page];
+    app.focus = Some(0);
+    app.selected_region = Some(0);
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        app.pages[0].regions[0].review_choice,
+        Some(ReviewChoice::Pending)
+    );
+    assert!(app.history.is_empty());
+    app.pages[0].regions[0].text = "12.5".into();
+    let mut shapes = Vec::new();
+    for _ in 0..3 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    let position = ux_text_centers(&shapes, "Confirmar análise corrigida")[0];
+    frame(&ctx, &mut app, ux_pointer_events(position, true));
+    frame(&ctx, &mut app, ux_pointer_events(position, false));
+    assert_eq!(
+        app.pages[0].regions[0].review_choice,
+        Some(ReviewChoice::Remove)
+    );
+    assert!(app.pages[0].regions[0].numeric_only);
+    assert_eq!(
+        app.pages[0].regions[1].review_choice,
+        Some(ReviewChoice::Keep)
+    );
+    assert_eq!(app.history.len(), 1);
+    app.undo();
+    assert_eq!(
+        app.pages[0].regions[0].review_choice,
+        Some(ReviewChoice::Pending)
+    );
+    assert!(!app.pages[0].regions[1].remove);
 }

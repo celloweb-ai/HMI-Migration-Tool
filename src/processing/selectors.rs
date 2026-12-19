@@ -127,6 +127,11 @@ pub(super) fn neutralize(image: &mut RgbImage, page: &Page) {
             if px_sat(surface) > 18 || luma(surface) < 140 {
                 continue;
             }
+            let surface = if luma(surface) >= 180 {
+                surface
+            } else {
+                [192; 3]
+            };
             // Interior only; the original one-pixel outline and all neighboring ink remain.
             for y in by + 1..ey {
                 for x in bx + 1..ex {

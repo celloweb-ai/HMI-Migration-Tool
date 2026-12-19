@@ -208,7 +208,11 @@ pub(crate) fn render_preview(
     if needs_ocr {
         ocr::analyze(&mut page)?;
     }
-    let processed = processing::render_final(&original, &page, settings);
+    let before = page.regions.clone();
+    page = processing::operational_page(&original, &page);
+    let policy_changed = before != page.regions;
+    let settings = settings.operational();
+    let processed = processing::render_final(&original, &page, &settings);
     for record in &processed.safety_records {
         if record.action == "color_neutralized" {
             let notice = format!(
@@ -229,7 +233,7 @@ pub(crate) fn render_preview(
     Ok(PreviewImages {
         geometry: Some(processed.geometry),
         warning: page.warnings.join(" · "),
-        analyzed_page: needs_ocr.then(|| Box::new(page)),
+        analyzed_page: (needs_ocr || policy_changed).then(|| Box::new(page)),
         original,
         source_version,
         normalized: Some(DynamicImage::ImageRgb8(clean)),
@@ -291,7 +295,7 @@ fn render_cached_preview(
     let needs_ocr = current.needs_ocr();
     preparation::ensure_ocr(&mut current, analysis, &AtomicBool::new(false), report)?;
     let mut result = render_preview(&current, original, settings, false)?;
-    if needs_ocr {
+    if needs_ocr && result.analyzed_page.is_none() {
         result.analyzed_page = Some(Box::new(current));
     }
     Ok(result)
@@ -1081,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn review_keeps_source_detail_and_numeric_toggle_changes_only_the_target() {
+    fn review_keeps_source_detail_and_legacy_toggle_cannot_disable_automatic_cleanup() {
         use crate::model::{Kind, Region};
         use image::{Rgb, RgbImage};
         let mut rgb = RgbImage::from_pixel(2500, 1000, Rgb([217, 217, 217]));
@@ -1141,6 +1145,15 @@ mod tests {
             3072,
             "Review and export share the fixed resolution"
         );
+        assert_eq!(
+            (removed.original.width(), removed.original.height()),
+            (2500, 1000)
+        );
+        assert_eq!(
+            removed.original.to_rgb8().get_pixel(1011, 459).0,
+            [32; 3],
+            "The source digit remains intact at native resolution"
+        );
         let removed = removed.normalized.as_ref().unwrap().to_rgb8();
         let preserved = preserved.normalized.as_ref().unwrap().to_rgb8();
         let geometry =
@@ -1158,13 +1171,26 @@ mod tests {
             (point.y * removed.height() as f32) as u32,
         );
         assert_eq!(removed.get_pixel(x, y).0, [217, 217, 217]);
-        assert!(
-            preserved.get_pixel(x, y).0.iter().all(|c| *c < 60),
-            "The original digit must remain visible after Lanczos sampling"
+        assert_eq!(
+            removed, preserved,
+            "A legacy toggle cannot change the effective cleanup policy"
         );
-        for x in 0..1920 {
-            assert_eq!(removed.get_pixel(x, 348), preserved.get_pixel(x, 348));
-        }
+        let line = geometry
+            .map_rect(BoxN {
+                x: 0.2,
+                y: 0.25,
+                w: 0.001,
+                h: 0.001,
+            })
+            .unwrap();
+        let (lx, ly) = (
+            (line.x * removed.width() as f32) as u32,
+            (line.y * removed.height() as f32) as u32,
+        );
+        assert!(
+            removed.get_pixel(lx, ly).0.iter().all(|c| *c < 160),
+            "The static process line remains visible"
+        );
     }
     fn page(id: usize) -> Page {
         Page::new(id, format!("{id}"), Source::Image("fixture.jpg".into()))

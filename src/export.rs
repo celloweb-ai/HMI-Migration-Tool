@@ -55,10 +55,10 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .iter()
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Tag)
-        .filter_map(|(region_id, r)| {
-            let tag = ocr::normalize_tag(&r.text)?;
+        .map(|(region_id, r)| {
+            let tag = ocr::normalize_tag(&r.text).unwrap_or_else(|| r.text.trim().to_owned());
             let link = links.get(&region_id).copied().flatten();
-            Some(TagRow {
+            TagRow {
                 region_id,
                 screen: page.label.clone(),
                 tag,
@@ -73,7 +73,7 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
                 y: r.rect.y,
                 w: r.rect.w,
                 h: r.rect.h,
-            })
+            }
         })
         .collect()
 }
@@ -163,7 +163,12 @@ pub fn review_configuration(pages: &[Page], settings: &Settings) -> String {
 /// Identity of the exact source revisions, edits and settings submitted to a task.
 pub fn configuration(pages: &[Page], settings: &Settings) -> String {
     use sha2::{Digest, Sha256};
-    let sources: Vec<_> = pages
+    let mut normalized = pages.to_vec();
+    for page in &mut normalized {
+        page.apply_operational_policy();
+    }
+    let settings = settings.operational();
+    let sources: Vec<_> = normalized
         .iter()
         .filter(|p| p.selected)
         .map(|p| {
@@ -188,7 +193,8 @@ impl Drop for Partial {
     }
 }
 
-pub fn blocking_regions(page: &Page) -> usize {
+#[cfg(test)]
+pub(crate) fn blocking_regions(page: &Page) -> usize {
     let policy = crate::review::Policy::new(page);
     page.regions
         .iter()
@@ -338,7 +344,11 @@ fn export_impl(
     mut progress: impl FnMut(usize, usize, String),
     approved: Option<&str>,
 ) -> Result<ExportReport> {
-    let mut settings = settings;
+    let mut settings = settings.operational();
+    let mut pages = pages;
+    for page in &mut pages {
+        page.apply_operational_policy();
+    }
     settings.output_format = crate::model::OutputFormat::Both;
     settings.quality = 100;
     let approved_pages = approved.map(|_| pages.clone());
@@ -365,13 +375,6 @@ fn export_impl(
     }
     if pages.is_empty() {
         bail!("Selecione pelo menos uma tela");
-    }
-    let blocked = validate_for_export(&pages, &settings);
-    if !blocked.is_empty() {
-        bail!(
-            "Exportação bloqueada: existem áreas genéricas selecionadas para remoção sem confirmação numérica ({}). Reexecute o OCR ou confirme/remova essas regiões na revisão.",
-            blocked.join("; ")
-        );
     }
     let partial = partial_zip_path(path);
     let file = OpenOptions::new()
@@ -445,12 +448,6 @@ fn export_impl(
                     ocr::analyze_with_cancel(&mut p,&cancel).context(
                         "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
                     )?;
-                    let blocked_now = blocking_regions(&p);
-                    if settings_ref.remove_values && blocked_now > 0 {
-                        bail!(
-                            "Página possui {blocked_now} região(ões) genérica(s) sem confirmação numérica após OCR"
-                        );
-                    }
                 }
                 let source_version = p.source.version()?;
                 anyhow::ensure!(
@@ -458,9 +455,13 @@ fn export_impl(
                     "O arquivo de origem mudou durante a exportação. Refaça a revisão."
                 );
                 check_cancel()?;
-                let mut final_tags = tags(&p);
                 let stem = display_stem(&p, *i);
                 let original = ingest::load_native(&p.source)?;
+                p = processing::operational_page(&original, &p);
+                let blocked = validate_for_export(std::slice::from_ref(&p), settings_ref);
+                anyhow::ensure!(blocked.is_empty(),
+                    "Exportação bloqueada: retirada sem confirmação numérica ou separação de unidade: {}", blocked.join("; "));
+                let mut final_tags = tags(&p);
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
                 let processed = processing::render_final(&original, &p, settings_ref);
@@ -655,7 +656,9 @@ mod tests {
             n ^= n << 13;
             n ^= n >> 17;
             n ^= n << 5;
-            image::Rgb([n as u8, (n >> 8) as u8, (n >> 16) as u8])
+            // High entropy still proves the absence of an artificial JPEG cap;
+            // random status colors would correctly fail the operational QA.
+            image::Rgb([n as u8; 3])
         })
         .save(&input)
         .unwrap();
@@ -782,11 +785,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let mut img = RgbImage::from_pixel(240, 120, Rgb([217, 217, 217]));
-        for y in 40..60 {
-            for x in 90..115 {
-                img.put_pixel(x, y, Rgb([20, 40, 120]));
-            }
-        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(&mut img, Rgb([20; 3]), 88, 38, 20., &font, "12.5");
+        imageproc::drawing::draw_text_mut(&mut img, Rgb([20; 3]), 140, 38, 20., &font, "bar");
         let img1 = dir.join("s1.png");
         let img2 = dir.join("s2.png");
         img.save(&img1).unwrap();
@@ -834,7 +838,7 @@ mod tests {
                     rect: BoxN {
                         x: 0.35,
                         y: 0.32,
-                        w: 0.16,
+                        w: 0.2,
                         h: 0.2,
                     },
                     kind: Kind::Value,
@@ -851,10 +855,10 @@ mod tests {
                     review_choice: None,
                     text: "Bar".into(),
                     rect: BoxN {
-                        x: 0.55,
+                        x: 0.58,
                         y: 0.35,
-                        w: 0.1,
-                        h: 0.1,
+                        w: 0.18,
+                        h: 0.2,
                     },
                     kind: Kind::Unit,
                 },
@@ -874,21 +878,22 @@ mod tests {
         assert!(format!("{err:#}").contains("Exportação bloqueada"));
         assert!(!blocked_zip.exists());
 
-        let preserved_generic = dir.join("preserved_generic.zip");
-        let preserved_report = export(
+        let legacy_disabled = dir.join("legacy_disabled.zip");
+        let err = export(
             vec![make_page(0, "Tela_Preservada", img1.clone(), false)],
             Settings {
                 remove_values: false,
                 ..Settings::default()
             },
-            &preserved_generic,
+            &legacy_disabled,
             Arc::new(AtomicBool::new(false)),
             |_, _, _| {},
         )
-        .unwrap();
-        assert_eq!(
-            preserved_report.exported, 1,
-            "Disabled numeric removal must not be blocked by inactive masks"
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("Exportação bloqueada"));
+        assert!(
+            !legacy_disabled.exists(),
+            "A legacy flag cannot bypass confirmation"
         );
 
         let zip_a = dir.join("out_a.zip");

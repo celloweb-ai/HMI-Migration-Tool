@@ -2,6 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn canvas(&mut self, ui: &mut egui::Ui, review: bool) {
+        let mut sync_activated = false;
         if review {
             let narrow = ui.available_width() < 760.0;
             if narrow {
@@ -18,39 +19,22 @@ impl App {
                         .color(palette().muted),
                 );
                 ui.soft_selectable_value(&mut self.review_comparison, false, tr("Dois painéis"))
-                    .on_hover_text(tr("Mostra ORIGINAL e NORMALIZADA lado a lado"));
+                    .help_on_hover(tr("Mostra ORIGINAL e NORMALIZADA lado a lado"));
                 ui.soft_selectable_value(&mut self.review_comparison, true, tr("Comparação"))
-                    .on_hover_text(tr(
+                    .help_on_hover(tr(
                         "Sobrepõe ORIGINAL e NORMALIZADA com divisória arrastável",
                     ));
                 if !self.review_comparison {
                     ui.separator();
-                    ui.soft_checkbox(&mut self.sync_views, tr("Sincronizar zoom"));
+                    sync_activated = ui.soft_checkbox(&mut self.sync_views, tr("Sincronizar zoom"))
+                        .help_on_hover(tr("Alinha a mesma região do processo nos dois painéis. Use os controles de qualquer imagem para ampliar ou mover as duas; os percentuais podem diferir conforme as dimensões."))
+                        .changed() && self.sync_views;
                     ui_kit::help_tip(
                         ui,
-                        "Mantém o mesmo nível de zoom e enquadramento entre ORIGINAL e NORMALIZADA",
+                        "Alinha a mesma região do processo nos dois painéis. Os percentuais podem ser diferentes porque a origem e a saída têm dimensões distintas. Use os controles de qualquer imagem para ampliar ou mover as duas.",
                     );
                 }
             });
-            if self.review_comparison {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = 180.;
-                    ui.label(RichText::new(tr("ORIGINAL")).small().strong());
-                    let mut normalized_amount = 1.0 - self.comparison_split;
-                    if ui_kit::gradient_slider(ui, &mut normalized_amount, 0.0..=1.0, 0.01)
-                        .on_hover_text(tr("0%: ORIGINAL · 100%: NORMALIZADA"))
-                        .changed()
-                    {
-                        self.comparison_split = 1.0 - normalized_amount;
-                    }
-                    ui.label(RichText::new(tr("NORMALIZADA")).small().strong());
-                    ui.label(
-                        RichText::new(format!("{:.0}%", normalized_amount * 100.))
-                            .small()
-                            .color(palette().muted),
-                    );
-                });
-            }
             if let Some(i) = self.focus {
                 let count = self.tag_count(i);
                 egui::CollapsingHeader::new(tr(format!("Tags originais · {} ocorrências", count)))
@@ -190,6 +174,15 @@ impl App {
                     self.expanded = Some(false);
                     self.expanded_view.fit();
                 }
+                if self.sync_views
+                    && (sync_activated || orig_view.changed || !self.normalized_view.initialized())
+                {
+                    self.normalized_view.sync_geometry(
+                        &self.original_view,
+                        self.preview_geometry.as_ref(),
+                        true,
+                    );
+                }
                 let norm_view = crate::viewer::show(
                     &mut columns[1],
                     "normalized-view",
@@ -204,20 +197,13 @@ impl App {
                     self.expanded = Some(true);
                     self.expanded_view.fit();
                 }
-                if self.sync_views {
-                    if orig_view.changed {
-                        self.normalized_view.sync_geometry(
-                            &self.original_view,
-                            self.preview_geometry.as_ref(),
-                            true,
-                        );
-                    } else if norm_view.changed {
-                        self.original_view.sync_geometry(
-                            &self.normalized_view,
-                            self.preview_geometry.as_ref(),
-                            false,
-                        );
-                    }
+                if self.sync_views && norm_view.changed && !orig_view.changed {
+                    self.original_view.sync_geometry(
+                        &self.normalized_view,
+                        self.preview_geometry.as_ref(),
+                        false,
+                    );
+                    columns[1].ctx().request_repaint();
                 }
             });
         } else {
@@ -512,8 +498,6 @@ impl App {
         if let Some(j) = hovered_region {
             if !image.panning && self.drag.is_none() && self.crop_drag.is_none() {
                 let region = self.pages[i].regions[j].clone();
-                let remove_status = self.settings.remove_dynamic_status;
-                let remove_units = self.settings.remove_units;
                 response.clone().on_hover_ui(|ui| {
                     ui.label(RichText::new(tr(region.kind.name())).strong());
                     if !region.text.is_empty() {
@@ -537,18 +521,14 @@ impl App {
                             },
                         ));
                     } else if region.kind == Kind::Status {
-                        let status = if region.remove && remove_status {
-                            "Status dinâmico (removido)"
+                        let status = if region.remove {
+                            "Retirada automática do indicador operacional"
                         } else {
                             "Status preservado"
                         };
                         ui.label(RichText::new(tr(status)).small().color(palette().muted));
                     } else if region.kind == Kind::Unit {
-                        let status = if remove_units {
-                            "Unidade (removida)"
-                        } else {
-                            "Unidade (preservada)"
-                        };
+                        let status = "Unidade sempre preservada";
                         ui.label(RichText::new(tr(status)).small().color(palette().muted));
                     }
                 });

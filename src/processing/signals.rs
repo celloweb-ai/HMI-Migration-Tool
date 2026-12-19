@@ -279,6 +279,210 @@ pub(super) fn dashed_vertical(
     result
 }
 
+/// A readout can pause a signal for longer than an ordinary inter-dash gap.
+/// Prove both flanks in the source, rather than treating an unchanged stem in
+/// the OCR box as an exception to cleanup QA. Only a minority of the source
+/// stripe may cross a lateral edge of the readout; a digit wholly inside it
+/// cannot qualify. Hard exclusions are never relaxed.
+pub(super) fn readout_gap_dashes(
+    image: &RgbImage,
+    target: BoxN,
+    hard_excluded: &[BoxN],
+    excluded: &[BoxN],
+    automatic_tags: &[BoxN],
+) -> Vec<(u32, u32)> {
+    let (width, height) = image.dimensions();
+    if width < 3 || height < 3 || !target.valid() {
+        return vec![];
+    }
+    let (x0, y0, x1, y1) = target.to_pixel_rect(width, height);
+    let glyph = y1 - y0;
+    if !(8..=512).contains(&glyph) || x1 <= x0 || u64::from(x1 - x0) * u64::from(glyph) > 256_000 {
+        return vec![];
+    }
+    let hard: Vec<_> = hard_excluded
+        .iter()
+        .map(|r| r.to_pixel_rect(width, height))
+        .collect();
+    let tone = crate::cv::Tone::for_region(image, target);
+    let max_width = (glyph / 8).clamp(1, 8);
+    let min_dash = (glyph / 4).max(5);
+    let max_gap = (glyph / 5 + 1).clamp(2, 32);
+    let reach = (glyph * 4).clamp(32, 512);
+    let (top, bottom) = (y0.saturating_sub(reach), (y1 + reach).min(height));
+    let mut candidates = HashSet::new();
+    let mut result = HashSet::new();
+    for x in [x0, x1 - 1] {
+        for y in y0..y1 {
+            let color = image.get_pixel(x, y).0;
+            if px_sat(color) > 24 || color_dist(color, tone.canvas()) < 6. {
+                continue;
+            }
+            let Some((left, right)) = stroke(image, x, y, color, max_width, &hard) else {
+                continue;
+            };
+            let inside = (right + 1).min(x1).saturating_sub(left.max(x0));
+            if inside == 0
+                || inside * 2 > right - left
+                || candidates.len() >= 8
+                || !candidates.insert((left, right, color))
+            {
+                continue;
+            }
+            // A leading OCR margin can contain the signal mistaken for an
+            // "i" before an instrument tag. This applies only to this stripe,
+            // only in a small leading margin, and never to a fixed protection.
+            let tag_margins: Vec<_> = automatic_tags
+                .iter()
+                .map(|r| r.to_pixel_rect(width, height))
+                .filter(|&(a, _, c, _)| {
+                    let margin = ((c - a) / 8).min((glyph / 8).clamp(1, 24));
+                    a <= left && right < a + margin
+                })
+                .collect();
+            let filtered: Vec<_> = excluded
+                .iter()
+                .copied()
+                .filter(|r| !tag_margins.contains(&r.to_pixel_rect(width, height)))
+                .chain(hard_excluded.iter().copied())
+                .collect();
+            let excluded_pixels: Vec<_> = filtered
+                .iter()
+                .map(|r| r.to_pixel_rect(width, height))
+                .collect();
+            let aligned = |yy| {
+                stroke(image, x, yy, color, max_width, &excluded_pixels) == Some((left, right))
+            };
+            let proof: HashSet<_> = dashed_vertical(image, target, &filtered)
+                .into_iter()
+                .collect();
+            let mut runs = Vec::new();
+            let mut yy = top;
+            while yy < bottom {
+                if !(left..=right).all(|xx| proof.contains(&(xx, yy))) {
+                    yy += 1;
+                    continue;
+                }
+                let start = yy;
+                while yy < bottom && (left..=right).all(|xx| proof.contains(&(xx, yy))) {
+                    yy += 1;
+                }
+                runs.push(Run {
+                    top: start,
+                    bottom: yy - 1,
+                });
+            }
+            for upper in [true, false] {
+                let boundary = if upper { y0 } else { y1 - 1 };
+                let Some(entry_index) = runs
+                    .iter()
+                    .position(|r| r.top <= boundary && r.bottom >= boundary)
+                else {
+                    continue;
+                };
+                let entry = runs[entry_index];
+                let mut flank = vec![entry];
+                let mut cursor = entry_index;
+                while if upper {
+                    cursor > 0
+                } else {
+                    cursor + 1 < runs.len()
+                } {
+                    let next = if upper { cursor - 1 } else { cursor + 1 };
+                    let gap = if upper {
+                        runs[cursor].top - runs[next].bottom - 1
+                    } else {
+                        runs[next].top - runs[cursor].bottom - 1
+                    };
+                    if !(2..=max_gap).contains(&gap) {
+                        break;
+                    }
+                    flank.push(runs[next]);
+                    cursor = next;
+                }
+                let external: Vec<_> = flank
+                    .iter()
+                    .filter(|r| {
+                        (if upper { r.bottom < y0 } else { r.top >= y1 })
+                            && r.bottom - r.top + 1 >= min_dash
+                    })
+                    .map(|r| r.bottom - r.top + 1)
+                    .collect();
+                if flank.len() < 3 || external.len() < 2 {
+                    continue;
+                }
+                let opposite_y = if upper { y1 - 1 } else { y0 };
+                if !aligned(opposite_y) {
+                    continue;
+                }
+                let mut opposite = Run {
+                    top: opposite_y,
+                    bottom: opposite_y,
+                };
+                while opposite.top > top && aligned(opposite.top - 1) {
+                    opposite.top -= 1;
+                }
+                while opposite.bottom + 1 < bottom && aligned(opposite.bottom + 1) {
+                    opposite.bottom += 1;
+                }
+                if opposite.top == top
+                    || opposite.bottom + 1 == bottom
+                    || branches(image, opposite, left, right, color)
+                {
+                    continue;
+                }
+                let (pause_top, pause_bottom, continuation) = if upper {
+                    (
+                        entry.bottom + 1,
+                        opposite.top,
+                        opposite.bottom.saturating_add(1).saturating_sub(y1),
+                    )
+                } else {
+                    (
+                        opposite.bottom + 1,
+                        entry.top,
+                        y0.saturating_sub(opposite.top),
+                    )
+                };
+                let pause = pause_bottom.saturating_sub(pause_top);
+                let length = opposite.bottom - opposite.top + 1;
+                if pause < glyph / 3
+                    || pause > glyph
+                    || continuation < glyph / 8
+                    || !external
+                        .iter()
+                        .any(|&n| length.abs_diff(n) <= length.max(n) / 3 + 1)
+                {
+                    continue;
+                }
+                let quiet = (pause_top..pause_bottom)
+                    .filter(|&yy| {
+                        (left..=right).all(|xx| {
+                            let p = image.get_pixel(xx, yy).0;
+                            px_sat(p) <= 24 && color_dist(p, color) >= 6.
+                        })
+                    })
+                    .count();
+                if quiet * 100 < pause as usize * 90 {
+                    continue;
+                }
+                for run in flank.iter().chain(std::iter::once(&opposite)) {
+                    for yy in run.top..=run.bottom {
+                        if aligned(yy) {
+                            for xx in left..=right {
+                                result.insert((xx, yy));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut result: Vec<_> = result.into_iter().collect();
+    result.sort_unstable();
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +501,113 @@ mod tests {
     fn font() -> FontRef<'static> {
         FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
             .unwrap()
+    }
+
+    fn paused_profile() -> (RgbImage, BoxN, BoxN, Vec<(u32, u32)>) {
+        let size = (360, 360);
+        let mut image = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+        let mut expected = Vec::new();
+        for (top, bottom) in [(88, 114), (121, 147), (155, 164), (231, 257)] {
+            for y in top..=bottom {
+                for x in 98..101 {
+                    image.put_pixel(x, y, Rgb([95; 3]));
+                    expected.push((x, y));
+                }
+            }
+        }
+        // Like the native OCR prefix "i TI-...", the tag's leading margin
+        // includes a pipe dash while its actual text starts farther right.
+        let tag = rect(96, 111, 214, 38, size);
+        let mut target = rect(100, 160, 54, 82, size);
+        // Keep the intended half-open pixel boundary despite f32 ceil rounding.
+        target.h -= 0.00001;
+        (image, target, tag, expected)
+    }
+
+    #[test]
+    fn readout_pause_requires_source_dashes_on_both_flanks_and_a_minor_lateral_overlap() {
+        for scale in [1u32, 2] {
+            for inverted in [false, true] {
+                for flipped in [false, true] {
+                    let (source, mut target, mut tag, expected) = paused_profile();
+                    let mut image =
+                        imageops::resize(&source, 360 * scale, 360 * scale, FilterType::Nearest);
+                    if inverted {
+                        for p in image.pixels_mut() {
+                            p.0 = p.0.map(|v| 255 - v);
+                        }
+                    }
+                    if flipped {
+                        image = imageops::flip_vertical(&image);
+                        let (_, _, _, b) = target.to_pixel_rect(360, 360);
+                        target.y = (360 - b) as f32 / 360.;
+                        tag.y = 1. - tag.y - tag.h;
+                    }
+                    let actual: HashSet<_> =
+                        readout_gap_dashes(&image, target, &[], &[tag], &[tag])
+                            .into_iter()
+                            .collect();
+                    let expected: HashSet<_> = expected
+                        .iter()
+                        .flat_map(|&(x, y)| {
+                            (0..scale).flat_map(move |dy| {
+                                (0..scale).map(move |dx| {
+                                    let yy = y * scale + dy;
+                                    (
+                                        x * scale + dx,
+                                        if flipped { 360 * scale - 1 - yy } else { yy },
+                                    )
+                                })
+                            })
+                        })
+                        .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "scale={scale}, inverted={inverted}, flipped={flipped}"
+                    );
+                    let (x0, y0, x1, y1) = target.to_pixel_rect(image.width(), image.height());
+                    let core = actual
+                        .iter()
+                        .filter(|&&(x, y)| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+                        .count();
+                    assert_eq!(core, 16 * (scale * scale) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn readout_pause_never_overrides_fixed_units_keep_protect_or_other_readings() {
+        let (image, target, tag, _) = paused_profile();
+        assert!(readout_gap_dashes(&image, target, &[tag], &[tag], &[tag]).is_empty());
+        let fixed = rect(100, 160, 1, 5, image.dimensions());
+        assert!(readout_gap_dashes(&image, target, &[fixed], &[tag, fixed], &[tag]).is_empty());
+        // A label or unverified/manual tag is not an eligible OCR margin.
+        assert!(readout_gap_dashes(&image, target, &[], &[tag], &[]).is_empty());
+    }
+
+    #[test]
+    fn a_stem_inside_the_field_missing_flank_and_shifted_continuation_are_not_pause_evidence() {
+        let (image, target, tag, _) = paused_profile();
+        let fully_inside = rect(96, 160, 58, 82, image.dimensions());
+        assert!(readout_gap_dashes(&image, fully_inside, &[], &[tag], &[tag]).is_empty());
+        let mostly_inside = rect(99, 160, 55, 82, image.dimensions());
+        assert!(readout_gap_dashes(&image, mostly_inside, &[], &[tag], &[tag]).is_empty());
+        for shifted in [false, true] {
+            let mut changed = image.clone();
+            let (top, bottom) = if shifted { (231, 257) } else { (88, 114) };
+            for y in top..=bottom {
+                for x in 98..101 {
+                    changed.put_pixel(x, y, Rgb([192; 3]));
+                }
+                if shifted {
+                    for x in 99..102 {
+                        changed.put_pixel(x, y, Rgb([95; 3]));
+                    }
+                }
+            }
+            assert!(readout_gap_dashes(&changed, target, &[], &[tag], &[tag]).is_empty());
+        }
     }
 
     fn profile(case: u8) -> (RgbImage, BoxN, Vec<(u32, u32)>) {

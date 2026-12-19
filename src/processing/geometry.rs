@@ -28,7 +28,7 @@ pub fn fit_rect(native: (u32, u32), output: (u32, u32)) -> (u32, u32, u32, u32) 
     ((ow - w) / 2, (oh - h) / 2, w, h)
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImageGeometry {
     pub source_size: (u32, u32),
     /// Actual source pixels after user crop and Station trim, before rotation.
