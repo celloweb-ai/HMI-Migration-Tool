@@ -1,4 +1,4 @@
-# Sessões e inventários — revisão UX Rev02 sobre a base 4.1.4
+# Sessões e inventários — 4.1.5
 
 - `session.example.pivision`: schema/pipeline **18**, sem OCR persistido; limpeza automática, unidades sempre preservadas, pacote PNG+JPG+Excel e perfil 3072 × 1806. Ajuste o caminho da origem.
 - `preferences.example.json`: idioma e tema.
@@ -12,7 +12,7 @@ CSV protege prefixos de fórmula com apóstrofo e marca `text_encoding=hmi-apost
 
 O ZIP principal gera automaticamente `Tags.xlsx`, com as ocorrências das telas efetivamente exportadas, coordenadas finais e referências PNG/JPG. Essa planilha é uma entrega para montagem das sobreposições, não o inventário de edição de regiões.
 
-O fluxo atual tem quatro etapas: Selecionar → Delimitar → Revisar → Exportar. Sessões antigas revalidam o OCR e migram decisões conflitantes para a política automática; unidades permanecem sempre mantidas. Preferências antigas de segmentação são ignoradas porque essa integração foi retirada; isso não remove os modelos ONNX usados pelo OCR.
+O fluxo atual tem quatro etapas: Selecionar → Delimitar → Revisar → Exportar. Sessões antigas revalidam análises incompatíveis e migram decisões conflitantes para a política automática; unidades permanecem sempre mantidas. Preferências da antiga segmentação opcional são ignoradas. O modelo v12 de preenchimentos é incorporado e automático; sua identidade revalida a revisão visual sem exigir novo OCR compatível. Os modelos ONNX usados pelo OCR continuam necessários.
 
 Sessões salvas por esta branch usam a versão interna 18 e exigem um aplicativo
 que a aceite. A leitura de sessões anteriores é preservada, com revalidação das

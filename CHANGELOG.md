@@ -1,6 +1,15 @@
 # Histórico — HMI Migration Tool
 
-A versão atual é **4.1.4**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
+A versão do código é **4.1.5**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
+
+## 4.1.5 — modelo v12 de preenchimentos integrado
+
+- Modelo ONNX v12 incorporado ao executável, sem instalação ou configuração adicional. A promoção modifica somente metadados de identificação e conserva o grafo e os pesos validados.
+- Clareamento neutro usa a fonte preparada pelo render, limiar 0,95, veto de textos e proteções e preservação de bordas. Falhas são transacionais e bloqueiam a revisão até recuperação.
+- Cache limitado de escores por fonte, modelo e política; identidade do modelo participa da revisão/exportação sem invalidar OCR compatível. Orçamento de memória da exportação ajustado.
+- Prévia, QA e exportação compartilham o modelo. ZIP conserva PNG sem perdas, JPG qualidade 100 e Tags.xlsx com valores originais, unidades e coordenadas.
+- Preservadas as mudanças da revisão UX Rev02: fila de exceções, editor com rascunho, escopo e prévia dos ajustes de lote, sem substituição das alterações em andamento.
+- Regressões públicas de inferência real, cache, proteção, falhas e promoção; testes locais contra referências congeladas e documentos privados. Veja [contrato e validação](docs/INTEGRACAO_MODELO_V12.md).
 
 ## 4.1.4 — limpeza automática e quatro etapas
 

@@ -4,6 +4,14 @@ Ferramentas para anotar telas de referência, treinar uma saída de preenchiment
 neutro e comparar a candidata com o render real do aplicativo. Este diretório não
 é carregado pelo app, pelo instalador ou pelo empacotador. Não treina o OCR.
 
+A candidata v12 está incorporada ao aplicativo 4.1.5. O controlador de produção
+e seus testes estão documentados em [Integração v12](../../docs/INTEGRACAO_MODELO_V12.md).
+`promote.py` valida o hash da candidata e altera somente metadados de
+identificação antes de criar o asset distribuível; não altera pesos ou operações.
+O benchmark agora identifica versão do app, modelo e política e recusa um cache
+de outra revisão. Preserve as referências históricas e use outra pasta de dados
+ao gerar referências para o aplicativo integrado.
+
 O modelo original mantém suas sete classes e seus pesos. Uma cabeça adicional
 recebe RGB e as características originais de refinamento: 4.497 parâmetros na
 piloto, ou 11.297 com `--wide`. A
@@ -151,6 +159,7 @@ cargo +1.99.1-x86_64-pc-windows-msvc clippy --workspace --all-targets --locked -
 cargo +1.99.1-x86_64-pc-windows-msvc test --workspace --locked
 ```
 
-Mantenha PDFs, imagens, inventários OCR, anotações e pesos derivados de documentos
-internos fora do Git. O diretório `.dev/` já é ignorado. A publicação de código
-genérico não autoriza publicar os documentos ou o modelo derivado deles.
+Mantenha PDFs, imagens, inventários OCR, anotações e checkpoints experimentais
+fora do Git. O diretório `.dev/` já é ignorado. Somente o asset v12 explicitamente
+promovido para integração faz parte de `assets/models/`; essa entrega não inclui
+os documentos de origem nem autoriza publicar outros artefatos privados.

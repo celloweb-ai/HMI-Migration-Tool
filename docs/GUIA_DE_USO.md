@@ -117,6 +117,8 @@ Inclusões e edições ficam em rascunho até Aplicar. Rascunhos não entram na 
 
 A preparação não exige escolher modos, alarmes ou unidades. Preenchimentos escuros só passam a claros quando o formato e o contexto comprovam o componente; a proximidade de uma tag não autoriza apagar outro símbolo. Contornos, textos, tubulações, unidades e áreas Proteger continuam preservados.
 
+O modelo v12 auxilia automaticamente o clareamento de preenchimentos neutros. Ele já está no executável; não há arquivo de modelo a instalar ou configuração a escolher. O OCR continua responsável por reconhecer tags, valores e unidades. Resultados compatíveis são reaproveitados ao revisar e exportar. Se a preparação falhar, use Tentar novamente na tela indicada; a exportação aguarda uma preparação válida.
+
 Sessões antigas revalidam a análise na versão vigente do pipeline. Preferências ou escolhas conflitantes com a política automática são migradas; uma opção antiga de retirada de unidades não permite apagá-las.
 
 ### Ajustes do lote e regras da estação

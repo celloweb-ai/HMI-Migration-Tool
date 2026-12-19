@@ -1,22 +1,9 @@
-# Segmentação opcional — retirada em 4.1.3
+# Preenchimentos neutros — modelo v12 incorporado
 
-A integração de segmentação foi removida a pedido do produto: código de inferência/contrato/cache, preferências, instalador, provisionamento opcional, fixture sintético e seus checks específicos. Não há modelo de segmentação a instalar nem aviso de indisponibilidade na interface.
+Na versão 4.1.5, o modelo v12 auxilia automaticamente a normalização dos preenchimentos cinza. Está incorporado ao executável e usa o runtime CPU já distribuído com o OCR. Não há download, seletor, preferência ou instalação separada. A antiga segmentação opcional, retirada em 4.1.3, não foi restaurada.
 
-ONNX Runtime e PaddleOCR continuam necessários para reconhecimento de texto e permanecem no pacote. Campos antigos de sessão referentes à segmentação são ignorados na migração. O histórico Git documenta a integração anterior; as instruções atuais estão no [guia](GUIA_DE_USO.md).
+O OCR reconhece texto; o modelo v12 propõe clareamento de superfícies neutras. Textos reconhecidos, unidades, contornos e áreas protegidas vetam a alteração. Prévia, QA e exportação executam o mesmo caminho. Erros na inferência não produzem uma imagem parcialmente modificada nem liberam uma exportação sem QA.
 
-Há um [experimento local de treinamento e avaliação](../tools/model_training/README.md)
-para uma nova saída de segmentação de preenchimentos neutros. Ele preserva as
-sete saídas do modelo original e compara a candidata com o render atual. As
-ferramentas não instalam o modelo no app nem alteram os pacotes publicados.
-Pesos e evidências derivados dos documentos internos ficam fora do Git.
+Veja o [contrato e os testes de integração](INTEGRACAO_MODELO_V12.md), a [validação comparativa do treinamento](AVALIACAO_SEGMENTACAO_RESIDUAL.md) e o [guia de uso](GUIA_DE_USO.md).
 
-As rodadas adicionais separam telas inéditas das já usadas e auditam repetições
-de layout antes do treino. A candidata pode ampliar a cabeça de preenchimentos,
-normalizar características usando apenas o treino e dar peso adicional aos
-exemplos difíceis. O teste final exige modelo, política, dados e pré-processamento
-congelados, comparação com a candidata anterior e o render atual, inspeção visual
-e preservação das máscaras no PNG final. Um ganho restrito aos preenchimentos
-anotados não significa melhoria do OCR nem validação de todos os pixels.
-
-O [resultado da validação ampliada da candidata v12](AVALIACAO_SEGMENTACAO_RESIDUAL.md)
-registra o ganho observado, as regressões concluídas e os limites da evidência.
+As [ferramentas de treinamento](../tools/model_training/README.md) permanecem separadas do aplicativo. Documentos, imagens extraídas, anotações, checkpoints e evidências privadas ficam em `.dev/`, fora do Git e dos pacotes. Um ganho restrito aos preenchimentos anotados não significa melhoria do OCR nem validação de todos os pixels.

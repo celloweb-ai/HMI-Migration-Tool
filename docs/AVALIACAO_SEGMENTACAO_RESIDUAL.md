@@ -1,8 +1,10 @@
 # Validação ampliada da candidata de preenchimentos v12
 
 A candidata v12 passou no critério experimental de ganho residual em telas
-inéditas. A integração de segmentação continua ausente do aplicativo: o modelo
-avaliado, seus dados e as imagens comparativas permanecem na entrega local.
+inéditas. Este relatório registra a avaliação anterior à integração. O modelo
+de inferência foi incorporado ao aplicativo 4.1.5 conforme o [contrato de
+integração](INTEGRACAO_MODELO_V12.md); dados e imagens comparativas permanecem
+na entrega local.
 
 Foram usadas 84 telas, incluindo 52 novas em relação à rodada anterior: 44 para
 treino, 24 para validação e 16 para teste em um documento separado. As anotações
@@ -20,13 +22,13 @@ teste e auditar a novidade contra todos os manifestos já avaliados.
 
 ## Resultado no teste inédito
 
-| Medida | App atual | Candidata v11 | Candidata v12 |
+| Medida | Referência sem v12 | Candidata v11 | Candidata v12 |
 |---|---:|---:|---:|
 | Pixels de preenchimento anotados claros | 91,16% | 94,87% | 95,34% |
 | Objetos com pelo menos 90% de limpeza | 21/31 | 27/31 | 28/31 |
 | Alterações adicionais em pixels anotados para preservar | Referência | 239 | 0 |
 
-Em relação ao app atual, a v12 removeu 204 dos 431 pixels residuais anotados:
+Em relação à referência, a v12 removeu 204 dos 431 pixels residuais anotados:
 redução de **47,33%**, com benefício em **5 das 16 telas**. O ganho absoluto foi
 4,18 pontos percentuais. Em relação à v11, houve mais 23 pixels-alvo clareados e
 foram evitadas as 239 alterações indevidas observadas nas regiões de preservação.
@@ -70,12 +72,13 @@ Os checks concluídos foram:
 
 As taxas descrevem preenchimentos anotados, não a acurácia da imagem inteira.
 A referência usa canvases raster extraídos dos PDFs pela rota de imagens do app
-com OCR real. A importação direta do PDF completo e uma integração de produção
-não foram exercitadas. DirectML/GPU não foi avaliado; o treino e a inferência
+com OCR real. Na rodada experimental, a importação direta do PDF completo e uma
+integração de produção não foram exercitadas. DirectML/GPU não foi avaliado; o treino e a inferência
 medidos usaram CPU. Pendências preexistentes de OCR e QA continuam separadas
 destes resultados.
 
-O código reproduzível e o contrato de aplicação estão no
-[guia das ferramentas](../tools/model_training/README.md). Os pesos, rótulos,
-documentos e evidências detalhadas não são versionados nem incluídos no pacote
-do aplicativo.
+O código reproduzível do experimento está no [guia das ferramentas](../tools/model_training/README.md).
+Esses limites descrevem a rodada experimental. A validação posterior da
+integração é registrada separadamente. Somente o asset de inferência promovido
+integra o aplicativo; checkpoints, rótulos, documentos e evidências detalhadas
+permanecem fora do Git e dos pacotes.

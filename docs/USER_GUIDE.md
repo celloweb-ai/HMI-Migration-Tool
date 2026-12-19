@@ -117,6 +117,8 @@ Additions and edits remain drafts until Apply. Drafts are excluded from sessions
 
 Preparation does not require choosing modes, alarms or units. Dark fills become light only when shape and context prove the component; proximity to a tag does not authorize erasing another symbol. Outlines, text, pipes, units and Protect regions remain preserved.
 
+The v12 model automatically assists neutral fill lightening. It is embedded in the executable; there is no model file to install or setting to choose. OCR remains responsible for recognizing tags, values and units. Compatible results are reused during review and export. If preparation fails, use Try again on the affected screen; export waits for valid preparation.
+
 Older sessions revalidate analysis under the current pipeline version. Preferences or choices conflicting with automatic policy are migrated; legacy unit-removal settings cannot erase units.
 
 ### Batch adjustments and station rules

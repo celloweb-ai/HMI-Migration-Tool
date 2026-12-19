@@ -1,4 +1,4 @@
-# HMI Migration Tool 4.1.4
+# HMI Migration Tool 4.1.5
 
 [![CI Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml/badge.svg)](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml)
 
@@ -26,7 +26,7 @@ Os pacotes da [versão 4.1.4](https://github.com/celloweb-ai/HMI-Migration-Tool/
 
 `Tags.xlsx` lista as tags elegíveis pela geometria final, incluindo identificadores literais que não correspondem ao padrão de normalização. Para cada ocorrência, registra a leitura original, a unidade quando a associação é inequívoca, as coordenadas normalizadas e em pixels e os nomes das duas imagens. A leitura original permanece na planilha após sua retirada da imagem. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 
-O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e confirmação local. ONNX Runtime e seus modelos públicos são dependências do **OCR**. A integração opcional de segmentação foi retirada integralmente: não há preferência, instalador, contrato ou aviso de modelo de segmentação ausente. DirectML continua opcional para OCR, com fallback CPU.
+O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e confirmação local. O modelo **v12 de preenchimentos neutros** está incorporado ao executável e atua automaticamente na mesma preparação usada pela prévia e exportação, conservando textos e proteções. Usa ONNX Runtime CPU, sem instalação de pesos ou controles adicionais. DirectML continua opcional para OCR, com fallback CPU. Consulte o [contrato de integração e validação](docs/INTEGRACAO_MODELO_V12.md).
 
 ## Portátil no Windows — uso interno
 
@@ -56,4 +56,4 @@ Windows 10/11 x64, Rust 1.99.1 e Python 3.11+. `python tools/fetch_assets.py` pr
 - [Correções A01–A21](docs/CORRECOES_AUDITORIA_4.1.3.md)
 - [Histórico](CHANGELOG.md)
 
-Código MIT. Pesos e runtimes públicos mantêm suas próprias licenças e atribuições. Documentos, capturas e pesos de cliente não integram o repositório.
+Código MIT. Pesos e runtimes de terceiros mantêm suas licenças e atribuições. O asset v12 necessário ao aplicativo está em `assets/models/`; documentos internos, capturas, anotações e checkpoints de treinamento permanecem fora do repositório.

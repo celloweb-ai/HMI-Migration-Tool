@@ -1,20 +1,29 @@
 # Estado atual — HMI Migration Tool
 
-Versão publicada **4.1.4**, pipeline interno **17**, reconhecimento **v10**. Essa versão acrescenta as correções gráficas, o guia completo e o [registro anterior de interface e proteção](REVISAO_FINAL_4.1.4.md) sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md).
+Código **4.1.5**, pipeline interno **18**, reconhecimento **v10**. O modelo v12 de preenchimentos neutros está incorporado ao executável, preservando as mudanças de interface em andamento. Veja [contrato e validação](INTEGRACAO_MODELO_V12.md). A última distribuição publicada permanece **4.1.4**; atualizar o código não substitui seus pacotes. A base inclui as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md) e o [registro anterior de interface e proteção](REVISAO_FINAL_4.1.4.md).
 
 ## Desenvolvimento da revisão UX Rev02
 
 A branch `feat/review-ux-rev02`, no [PR #5](https://github.com/celloweb-ai/HMI-Migration-Tool/pull/5), usa pipeline interno **18**. Ela reúne fila única, editor direto, rascunhos transitórios, escopo explícito, causas de qualidade localizadas e ajustes de lote com prévia local. A separação entre número e unidade passa a compartilhar o contrato de geometria e a excluir espaços da contagem de tinta.
 
-A validação local passou com **408 testes unitários**, **1 teste CLI**, **17 testes Python**, dois contratos de OCR executados separadamente e **23 capturas nativas**. O PR permanece em rascunho para aceite com operadores e profissional de automação. Consulte [arquivos, comandos, resultados e limites](UX_TELA3_REV02_IMPLEMENTACAO.md). Esses resultados identificam a branch; os pacotes publicados continuam sendo os da versão 4.1.4. Nenhum modelo ONNX foi retreinado.
+A validação anterior da UX passou com **408 testes unitários**, **1 teste CLI**, **17 testes Python**, dois contratos de OCR executados separadamente e **23 capturas nativas**. Consulte [arquivos, comandos, resultados e limites](UX_TELA3_REV02_IMPLEMENTACAO.md). A integração v12 conserva essas mudanças. O [treinamento posterior](AVALIACAO_SEGMENTACAO_RESIDUAL.md) altera apenas a cabeça de preenchimentos; não retreina o OCR.
 
 ## Fluxo e saída
+
+A integração v12 passou em 421 testes unitários, um CLI e 42 testes Python.
+As 40 referências conferiram pixel a pixel nas imagens nativas e finais; uma
+verificação independente confirmou os 80 arquivos RGB completos. As duas
+referências com ganho do modelo e QA aprovado exportaram PNG/JPG e Excel com
+44 e 22 tags, preservando leituras originais, unidades e geometria. Não houve
+regressões nas aprovações: 21 telas prontas e 19 pendências preexistentes.
+O autoteste do executável e o contrato de reaproveitamento de OCR também
+passaram. Consulte os [resultados e limites](INTEGRACAO_MODELO_V12.md).
 
 **Selecionar telas → Delimitar → Revisar → Exportar.** Confirmar recortes inicia a preparação automática, priorizando o foco. Comparações prontas são liberadas por tela. O OCR ativo usa indicador vermelho pulsante e barra de progresso do trabalho real; reaproveitamento e preparação da comparação têm fases próprias. A quarta etapa Exportar mostra o resumo do lote, revalida a revisão e pede o destino do ZIP.
 
 O pacote contém PNG sem perdas e JPG de qualidade 100 por tela, mais Tags.xlsx consolidado. O perfil é fixo em 3072 × 1806 px, com proporções preservadas. PNG usa os mesmos pixels da prévia. A planilha de tags é automática; inventário de edição CSV/XLSX/JSON continua secundário.
 
-Sessões antigas revalidam análises e migram decisões conflitantes para a política automática. Inventários schema 2 usam UID e revisão; schema 1 precisa ser reexportado para edição. A integração opcional de segmentação foi retirada integralmente; modelos Paddle e ONNX Runtime permanecem como dependências do OCR.
+Sessões antigas revalidam análises e migram decisões conflitantes para a política automática. Inventários schema 2 usam UID e revisão; schema 1 precisa ser reexportado para edição. A antiga segmentação opcional permanece retirada. O v12 é automático e incorporado ao executável, com cache de inferência separado do OCR e a mesma proteção na prévia e na exportação. Modelos Paddle e ONNX Runtime continuam no pacote.
 
 ## Política operacional atual
 
