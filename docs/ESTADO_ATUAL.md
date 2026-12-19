@@ -1,6 +1,12 @@
-# Estado atual — HMI Migration Tool 4.1.4
+# Estado atual — HMI Migration Tool
 
-Versão **4.1.4**, pipeline interno **17**, reconhecimento **v10**. Esta versão acrescenta as correções gráficas, o guia completo e o [registro anterior de interface e proteção](REVISAO_FINAL_4.1.4.md) sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md). A aceitação da versão atual é registrada abaixo; aprovações anteriores não a substituem.
+Versão publicada **4.1.4**, pipeline interno **17**, reconhecimento **v10**. Essa versão acrescenta as correções gráficas, o guia completo e o [registro anterior de interface e proteção](REVISAO_FINAL_4.1.4.md) sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md).
+
+## Desenvolvimento da revisão UX Rev02
+
+A branch `feat/review-ux-rev02`, no [PR #5](https://github.com/celloweb-ai/HMI-Migration-Tool/pull/5), usa pipeline interno **18**. Ela reúne fila única, editor direto, rascunhos transitórios, escopo explícito, causas de qualidade localizadas e ajustes de lote com prévia local. A separação entre número e unidade passa a compartilhar o contrato de geometria e a excluir espaços da contagem de tinta.
+
+A validação local passou com **408 testes unitários**, **1 teste CLI**, **17 testes Python**, dois contratos de OCR executados separadamente e **23 capturas nativas**. O PR permanece em rascunho para aceite com operadores e profissional de automação. Consulte [arquivos, comandos, resultados e limites](UX_TELA3_REV02_IMPLEMENTACAO.md). Esses resultados identificam a branch; os pacotes publicados continuam sendo os da versão 4.1.4. Nenhum modelo ONNX foi retreinado.
 
 ## Fluxo e saída
 
@@ -16,7 +22,7 @@ Leituras confirmadas ou já solicitadas com prova numérica, modos MOS/M/M*/MSUO
 
 Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros. Textos, unidades, contornos e graduações são preservados. Pendências trata exceções e correções da análise; opções rotineiras por ocorrência ou categoria foram retiradas. Ajuda por hover alcança botões, ícones e campos, inclusive desabilitados.
 
-## Validação local
+## Histórico de validação da versão publicada
 
 O aceite da política automática e da interface de quatro etapas do pipeline 17 é identificado pela execução de CI que gera os pacotes. As notas da versão registram a fonte, os resultados e os hashes da distribuição. Os resultados históricos abaixo não substituem o aceite dessa mudança de produto. O renderer literal de referência continua disponível internamente para testes e comparações de fidelidade.
 

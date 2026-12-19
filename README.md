@@ -12,7 +12,7 @@ Confirmar recortes inicia a preparação automática, com prioridade para o foco
 
 A limpeza é automática: retira leituras confirmadas ou já solicitadas com prova numérica, modos **MOS/M/M*/MSUO/ASUO** e alarmes exatos **L/LL/H/HH** confirmados. **Unidades são sempre mantidas**, inclusive `%`, `L` e `h`; campos compostos exigem separação numérica comprovada. Números estáticos, tags e áreas **Proteger** permanecem protegidos. Preferências e decisões antigas conflitantes são migradas para essa política.
 
-**Pendências** serve para exceções de reconhecimento, limites da região e associações. Selecione para localizar e corrigir a análise. A quarta etapa, **Exportar**, revalida origem, recortes, preparação e QA antes de pedir o destino do ZIP.
+**Pendências** reúne problemas de origem, preparação, reconhecimento e qualidade numa fila com escopo explícito. Um clique abre o editor. Edições permanecem em rascunho até Aplicar; a prévia de aparência é local até Aplicar ao lote. Veja a [implementação UX Rev02 em validação](docs/UX_TELA3_REV02_IMPLEMENTACAO.md). A quarta etapa, **Exportar**, revalida origem, recortes, preparação e QA antes de pedir o destino do ZIP.
 
 **F1** ou **Ajuda → Guia de uso** abre o manual PT/EN com índice e busca. Passe o cursor sobre botões, ícones e campos para ver ajuda contextual, inclusive quando desabilitados.
 
@@ -24,7 +24,7 @@ O perfil fixo é **3072 × 1806 px**, com proporções preservadas. Prévia, QA,
 
 Os pacotes da [versão 4.1.4](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.4) incluem o portátil, MSI e Setup EXE. As versões anteriores permanecem no histórico. Consulte a validação no estado atual e a [auditoria de ruídos de remoção](docs/AUDITORIA_RUIDOS_4.1.4.md).
 
-`Tags.xlsx` contém todas as ocorrências de tags reconhecidas pelo OCR, inclusive quando a leitura foi retirada da imagem, valor original e unidade quando a associação é inequívoca, coordenadas normalizadas e em pixels e os nomes das duas imagens. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
+`Tags.xlsx` lista as tags elegíveis pela geometria final, incluindo identificadores literais que não correspondem ao padrão de normalização. Para cada ocorrência, registra a leitura original, a unidade quando a associação é inequívoca, as coordenadas normalizadas e em pixels e os nomes das duas imagens. A leitura original permanece na planilha após sua retirada da imagem. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 
 O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e confirmação local. ONNX Runtime e seus modelos públicos são dependências do **OCR**. A integração opcional de segmentação foi retirada integralmente: não há preferência, instalador, contrato ou aviso de modelo de segmentação ausente. DirectML continua opcional para OCR, com fallback CPU.
 
