@@ -107,6 +107,7 @@ def main():
     ], env=env))
     resolved = {n["id"] for n in meta["resolve"]["nodes"]}
     notices = ["# Bibliotecas Rust\n\nInventário da resolução de dependências para Windows x64.\n"]
+    notices.append("\n## Modelo de preenchimentos incorporado\n\nO executável incorpora neutral_fill_v12.onnx. O asset e seu SHA-256 estão registrados em docs/INTEGRACAO_MODELO_V12.md e no código-fonte assets/models/. A promoção para distribuição altera somente metadados de identificação, mantendo operações e pesos validados. Documentos, imagens, anotações e checkpoints de treinamento não acompanham o pacote. A licença do código não altera os termos dos pesos de origem.\n")
     notices.append("\n## Modelos OCR e Runtime\n\nPaddleOCR PP-OCRv6 Tiny (detecção) + Small (reconhecimento multilíngue): Apache-2.0 (models/LICENSE-Paddle.txt). ONNX Runtime: MIT e avisos de terceiros (models/ORT-LICENSE.txt, models/ORT-ThirdPartyNotices.txt). DirectML: termos Microsoft de redistribuição para aplicações no Windows (models/directml/DirectML-LICENSE.txt), LICENSE-CODE e avisos de terceiros também incluídos. Hashes fixados em models/manifest.json.\n\n## Dependências Rust\n\n")
     for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
         if pkg["id"] not in resolved or not pkg["source"]:

@@ -1,0 +1,203 @@
+use super::*;
+use crate::model::{BoxN, Page, Source};
+use image::{Luma, Rgb};
+
+fn fixture() -> (RgbImage, GrayImage) {
+    let mut source = RgbImage::from_pixel(128, 128, Rgb([192; 3]));
+    for y in 29..51 {
+        for x in 39..61 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    for y in 30..50 {
+        for x in 40..60 {
+            source.put_pixel(x, y, Rgb([128; 3]));
+        }
+    }
+    (source, GrayImage::new(128, 128))
+}
+
+#[test]
+fn embedded_weights_match_the_pinned_asset_and_manifest() {
+    assert_eq!(format!("{:x}", Sha256::digest(MODEL)), MODEL_SHA256);
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../assets/models/neutral_fill_v12.json")).unwrap();
+    assert_eq!(manifest["bundled_sha256"], MODEL_SHA256);
+    assert_eq!(manifest["threshold"], THRESHOLD);
+    assert_eq!(manifest["computational_graph_unchanged"], true);
+}
+
+#[test]
+fn source_component_core_and_rim_match_the_validated_policy() {
+    let (source, protected) = fixture();
+    let candidates = controller::candidates(&source, &source, &protected).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].bounds, [40, 30, 20, 20]);
+    assert_eq!(candidates[0].core.len(), 16 * 16);
+    let mut current = source.clone();
+    let report = apply_candidates(&mut current, &candidates, |_| Ok((0.99, false))).unwrap();
+    assert_eq!(report.changed_pixels, 18 * 18);
+    for y in 0..128 {
+        for x in 0..128 {
+            let expected = if (41..59).contains(&x) && (31..49).contains(&y) {
+                Rgb([192; 3])
+            } else {
+                *source.get_pixel(x, y)
+            };
+            assert_eq!(*current.get_pixel(x, y), expected);
+        }
+    }
+}
+
+#[test]
+fn protection_and_already_clean_pixels_are_vetoed_before_inference() {
+    let (source, mut protected) = fixture();
+    protected.put_pixel(40, 30, Luma([1]));
+    assert!(controller::candidates(&source, &source, &protected)
+        .unwrap()
+        .is_empty());
+    protected.put_pixel(40, 30, Luma([0]));
+    let current = RgbImage::from_pixel(128, 128, Rgb([192; 3]));
+    assert!(controller::candidates(&source, &current, &protected)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn text_veto_includes_pending_numeric_text_and_real_crop_offsets() {
+    let mut page = Page::new(0, "sample".into(), Source::Image("unused.png".into()));
+    page.regions.push(crate::model::Region {
+        text: "12".into(),
+        rect: BoxN {
+            x: 44. / 256.,
+            y: 38. / 128.,
+            w: 20. / 256.,
+            h: 20. / 128.,
+        },
+        uid: crate::model::new_region_id(),
+        kind: crate::model::Kind::Value,
+        remove: false,
+        manual: false,
+        numeric_only: true,
+        number_bbox: None,
+        confidence: Some(0.9),
+        independently_confirmed: false,
+        removal_requested: false,
+        review_choice: None,
+    });
+    let geometry =
+        crate::processing::ImageGeometry::new((256, 128), (12, 8, 128, 96), 0., (3072, 1806));
+    let mut mask = GrayImage::new(128, 96);
+    controller::protect_text(&mut mask, &page, &geometry).unwrap();
+    assert!(mask.get_pixel(32, 30)[0] > 0);
+    assert!(mask.get_pixel(51, 49)[0] > 0);
+    assert_eq!(mask.get_pixel(5, 5)[0], 0);
+}
+
+#[test]
+fn patches_use_neutral_padding_and_preserve_native_coordinates() {
+    let source = RgbImage::from_pixel(20, 20, Rgb([70, 80, 90]));
+    let patch = controller::patch(&source, [0, 0, 4, 4]);
+    for channel in 0..3 {
+        assert_eq!(patch[channel * PATCH * PATCH], 192.0_f32 / 255.);
+        assert_eq!(
+            patch[channel * PATCH * PATCH + 96 * PATCH + 96],
+            f32::from(source.get_pixel(2, 2)[channel]) / 255.
+        );
+    }
+}
+
+#[test]
+fn uncertain_or_malformed_outputs_never_modify_the_image() {
+    let (source, protected) = fixture();
+    let candidates = controller::candidates(&source, &source, &protected).unwrap();
+    let mut current = source.clone();
+    assert_eq!(
+        apply_candidates(&mut current, &candidates, |_| Ok((0.9499, false)))
+            .unwrap()
+            .changed_pixels,
+        0
+    );
+    assert_eq!(source, current);
+    for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+        assert!(apply_candidates(&mut current, &candidates, |_| Ok((bad, false))).is_err());
+        assert_eq!(source, current);
+    }
+    let mut probability = vec![0.99; PATCH * PATCH];
+    probability[0] = f32::NAN;
+    assert!(engine::probability_score(&probability, &candidates[0].core).is_err());
+    assert!(engine::probability_score(&probability[..100], &candidates[0].core).is_err());
+}
+
+#[test]
+fn a_later_inference_failure_discards_the_entire_edit_plan() {
+    let (mut source, protected) = fixture();
+    for y in 70..90 {
+        for x in 80..100 {
+            source.put_pixel(x, y, Rgb([128; 3]));
+        }
+    }
+    let candidates = controller::candidates(&source, &source, &protected).unwrap();
+    assert_eq!(candidates.len(), 2);
+    let mut calls = 0;
+    let mut current = source.clone();
+    let result = apply_candidates(&mut current, &candidates, |_| {
+        calls += 1;
+        if calls == 1 {
+            Ok((0.99, false))
+        } else {
+            anyhow::bail!("test runtime failure")
+        }
+    });
+    assert!(result.is_err());
+    assert_eq!(current, source);
+}
+
+#[test]
+fn diagonal_connectivity_and_inner_holes_keep_the_source_structure() {
+    let mut source = RgbImage::from_pixel(128, 128, Rgb([192; 3]));
+    for (left, top) in [(40, 40), (48, 48)] {
+        for y in top..top + 8 {
+            for x in left..left + 8 {
+                source.put_pixel(x, y, Rgb([128; 3]));
+            }
+        }
+    }
+    let candidates = controller::candidates(&source, &source, &GrayImage::new(128, 128)).unwrap();
+    assert_eq!(
+        candidates.len(),
+        1,
+        "Components must use eight-connectivity"
+    );
+    assert_eq!(candidates[0].core.len(), 32);
+    let (mut source, protected) = fixture();
+    for y in 38..42 {
+        for x in 48..52 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    let candidates = controller::candidates(&source, &source, &protected).unwrap();
+    let mut current = source.clone();
+    let report = apply_candidates(&mut current, &candidates, |_| Ok((0.99, false))).unwrap();
+    assert_eq!(report.changed_pixels, 18 * 18 - 6 * 6);
+    for (before, after) in source.pixels().zip(current.pixels()) {
+        if before[0] == 0 {
+            assert_eq!(before, after);
+        }
+    }
+}
+
+#[test]
+fn excessive_candidate_counts_stop_before_any_pixel_change() {
+    let mut source = RgbImage::from_pixel(420, 400, Rgb([192; 3]));
+    for n in 0..MAX_CANDIDATES + 1 {
+        let left = 4 + (n % 17) as u32 * 24;
+        let top = 4 + (n / 17) as u32 * 24;
+        for y in top..top + 20 {
+            for x in left..left + 20 {
+                source.put_pixel(x, y, Rgb([128; 3]));
+            }
+        }
+    }
+    assert!(controller::candidates(&source, &source, &GrayImage::new(420, 400)).is_err());
+}

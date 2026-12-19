@@ -292,6 +292,14 @@ pub(crate) fn render_preview(
     let policy_changed = before != page.regions;
     let settings = settings.operational();
     let processed = processing::render_final(&original, &page, &settings);
+    if let Some(error) = processed
+        .report
+        .neutral_fill
+        .as_ref()
+        .and_then(|report| report.error.as_ref())
+    {
+        anyhow::bail!("Não foi possível concluir os preenchimentos: {error}. Tente novamente.");
+    }
     for record in &processed.safety_records {
         if record.action == "color_neutralized" {
             let notice = format!(

@@ -2,6 +2,8 @@ use crate::model::{BoxN, Kind, Page, Settings};
 #[cfg(test)]
 mod model_benchmark;
 #[cfg(test)]
+mod v12_acceptance;
+#[cfg(test)]
 mod operational_policy_tests {
     use super::*;
     #[test]
@@ -871,7 +873,7 @@ pub(crate) fn clean_with_trace(
     settings: &Settings,
     mut trace: impl FnMut(&str, &RgbImage),
 ) -> RgbImage {
-    clean_with_geometry(original, page, settings, Some(&mut trace)).image
+    clean_with_geometry_impl(original, page, settings, Some(&mut trace), true).image
 }
 
 type TraceCallback<'a> = Option<&'a mut dyn FnMut(&str, &RgbImage)>;
@@ -889,6 +891,7 @@ pub(crate) struct Cleaned {
     cleanup_validation: validation::Report,
     station_candidates: Vec<u64>,
     protected_mask: Option<image::GrayImage>,
+    neutral_fill: Option<crate::neutral_fill::Report>,
 }
 
 pub(crate) struct FinalFrame {
@@ -905,21 +908,24 @@ pub(crate) fn render_final(
     settings: &Settings,
 ) -> FinalFrame {
     let page = operational_page(original, page);
-    render_reference(original, &page, &settings.operational())
+    let settings = settings.operational();
+    render_reference_with_fill(original, &page, &settings)
 }
 
-/// Literal rendering is reserved for source comparisons, QA diagnostics and
-/// tests. Product preview/export always enter through `render_final`.
-pub(crate) fn render_reference(
+pub(crate) fn render_reference_with_fill(
     original: &DynamicImage,
     page: &Page,
     settings: &Settings,
 ) -> FinalFrame {
-    let cleaned = clean_with_geometry(original, page, settings, None);
+    let cleaned = clean_with_geometry_impl(original, page, settings, None, true);
+    render_cleaned(cleaned, page, settings)
+}
+
+fn render_cleaned(cleaned: Cleaned, page: &Page, settings: &Settings) -> FinalFrame {
     let bg = settings
         .background
         .unwrap_or_else(|| dominant(&cleaned.image));
-    let (image, report) = filters::fit_with_protection(
+    let (image, mut report) = filters::fit_with_protection(
         &cleaned.image,
         settings.size(),
         bg,
@@ -936,6 +942,20 @@ pub(crate) fn render_reference(
         report.protected_final_mask.as_ref(),
     );
     validation::apply(&mut qa, &cleaned.cleanup_validation);
+    if let Some(fill) = &cleaned.neutral_fill {
+        if let Some(error) = &fill.error {
+            qa.reasons.push(format!(
+                "Preenchimentos: {error}. Tente preparar a tela novamente."
+            ));
+            qa.passed = false;
+        }
+        if fill.changed_pixels > 0 {
+            report
+                .filters_applied
+                .push("Normalização de preenchimentos".into());
+        }
+    }
+    report.neutral_fill = cleaned.neutral_fill;
     qa.station_candidates = cleaned.station_candidates;
     if let Err(error) =
         crate::experion_theme::validate_control_rules(&settings.interactive_controls.join("\n"))
@@ -1150,11 +1170,22 @@ pub(crate) fn prepare_canvas(
     (img, geometry, title_height)
 }
 
+#[cfg(test)]
 pub(crate) fn clean_with_geometry(
     original: &DynamicImage,
     page: &Page,
     settings: &Settings,
+    trace: TraceCallback<'_>,
+) -> Cleaned {
+    clean_with_geometry_impl(original, page, settings, trace, false)
+}
+
+fn clean_with_geometry_impl(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
     mut trace: TraceCallback<'_>,
+    use_model: bool,
 ) -> Cleaned {
     let (mut img, geometry, title_height) = prepare_canvas(original, page, settings);
     if img.width() == 0 || img.height() == 0 {
@@ -1171,8 +1202,10 @@ pub(crate) fn clean_with_geometry(
             cleanup_validation: validation::Report::default(),
             station_candidates: Vec::new(),
             protected_mask: None,
+            neutral_fill: None,
         };
     }
+    let fill_source = (use_model && settings.remove_dynamic_status).then(|| img.clone());
 
     let mut adjusted_page = std::borrow::Cow::Borrowed(page);
     if geometry.source_crop() != page.crop {
@@ -1447,7 +1480,6 @@ pub(crate) fn clean_with_geometry(
     if settings.remove_dynamic_status {
         fills::neutralize(&mut img, page);
     }
-    let cleanup_validation = cleanup_audit.finish(&img);
     let mut protected_mask = image::GrayImage::new(img.width(), img.height());
     crate::safety::mark_final_protection(&mut protected_mask, &safety_snapshots, settings);
     for r in page.regions.iter().filter(|r| {
@@ -1502,6 +1534,21 @@ pub(crate) fn clean_with_geometry(
             support,
         );
     }
+    // Normalize in the source palette, before adapting its surfaces to the
+    // requested background. Otherwise a gray source fill could reintroduce
+    // source-colored pixels on a customized canvas.
+    let neutral_fill = fill_source.map(|source| {
+        let result =
+            crate::neutral_fill::apply(&source, &mut img, &protected_mask, page, &geometry);
+        emit_trace(&mut trace, "neutral-fill-v12", &img);
+        result.unwrap_or_else(|error| crate::neutral_fill::Report {
+            error: Some(format!("{error:#}")),
+            ..crate::neutral_fill::Report::default()
+        })
+    });
+    // Audit the complete cleanup, including the model, before intentional
+    // palette/contrast changes and geometric resampling.
+    let cleanup_validation = cleanup_audit.finish(&img);
     let protected_reference = protected_mask
         .pixels()
         .any(|p| p[0] > 0)
@@ -1572,6 +1619,7 @@ pub(crate) fn clean_with_geometry(
         safety_records,
         cleanup_validation,
         station_candidates,
+        neutral_fill,
         protected_mask: protected_mask
             .pixels()
             .any(|p| p[0] > 0)

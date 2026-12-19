@@ -1,4 +1,4 @@
-//! Opt-in local evidence for model experiments; no model is loaded by the app.
+//! Opt-in local evidence from the current app, including its embedded model.
 //! Source documents, OCR inventories and images stay in the supplied private root.
 use super::*;
 use anyhow::{Context, Result};
@@ -22,6 +22,10 @@ fn export_model_comparison_baseline() -> Result<()> {
         let destination = output.join(sid);
         // Resume completed immutable-source diagnostics without repeating OCR.
         if destination.join("complete.json").is_file() {
+            let cached: serde_json::Value =
+                serde_json::from_slice(&fs::read(destination.join("complete.json"))?)?;
+            anyhow::ensure!(cached["version"]==env!("CARGO_PKG_VERSION") && cached["model_identity"]==serde_json::json!(crate::neutral_fill::identity()),
+                "Baseline from another render version: use a new dataset directory; immutable prior evidence was preserved");
             continue;
         }
         fs::create_dir_all(&destination)?;
@@ -38,11 +42,12 @@ fn export_model_comparison_baseline() -> Result<()> {
         let page = preview.analyzed_page.unwrap_or_else(|| Box::new(page));
         anyhow::ensure!(page.analyzed, "OCR failed for {sid}");
         let (prepared, geometry, _) = prepare_canvas(&original, &page, &settings);
-        let cleaned = clean_with_geometry(
+        let cleaned = clean_with_geometry_impl(
             &original,
             &operational_page(&original, &page),
             &settings.operational(),
             None,
+            true,
         );
         anyhow::ensure!(
             geometry.rotation == 0.,
@@ -65,6 +70,7 @@ fn export_model_comparison_baseline() -> Result<()> {
             serde_json::to_vec_pretty(&serde_json::json!({
                 "sample": sid, "rgb_sha256": sample["rgb_sha256"],
                 "pipeline": crate::model::PIPELINE_VERSION, "version": env!("CARGO_PKG_VERSION"),
+                "model_identity":crate::neutral_fill::identity(),
                 "geometry": geometry, "regions": page.regions, "settings": settings,
                 "qa": preview.qa_gate, "ocr_timing": crate::ocr::last_timing_report(),
                 "seconds": started.elapsed().as_secs_f64(),
