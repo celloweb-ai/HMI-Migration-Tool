@@ -2,6 +2,7 @@ use super::*;
 
 impl App {
     pub(super) fn canvas(&mut self, ui: &mut egui::Ui, review: bool) {
+        let mut sync_activated = false;
         if review {
             let narrow = ui.available_width() < 760.0;
             if narrow {
@@ -25,32 +26,14 @@ impl App {
                     ));
                 if !self.review_comparison {
                     ui.separator();
-                    ui.soft_checkbox(&mut self.sync_views, tr("Sincronizar zoom"));
+                    sync_activated = ui.soft_checkbox(&mut self.sync_views, tr("Sincronizar zoom"))
+                        .changed() && self.sync_views;
                     ui_kit::help_tip(
                         ui,
-                        "Mantém o mesmo nível de zoom e enquadramento entre ORIGINAL e NORMALIZADA",
+                        "Alinha a mesma região do processo nos dois painéis. Os percentuais podem ser diferentes porque a origem e a saída têm dimensões distintas. Use os controles de qualquer imagem para ampliar ou mover as duas.",
                     );
                 }
             });
-            if self.review_comparison {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = 180.;
-                    ui.label(RichText::new(tr("ORIGINAL")).small().strong());
-                    let mut normalized_amount = 1.0 - self.comparison_split;
-                    if ui_kit::gradient_slider(ui, &mut normalized_amount, 0.0..=1.0, 0.01)
-                        .on_hover_text(tr("0%: ORIGINAL · 100%: NORMALIZADA"))
-                        .changed()
-                    {
-                        self.comparison_split = 1.0 - normalized_amount;
-                    }
-                    ui.label(RichText::new(tr("NORMALIZADA")).small().strong());
-                    ui.label(
-                        RichText::new(format!("{:.0}%", normalized_amount * 100.))
-                            .small()
-                            .color(palette().muted),
-                    );
-                });
-            }
             if let Some(i) = self.focus {
                 let count = self.tag_count(i);
                 egui::CollapsingHeader::new(tr(format!("Tags originais · {} ocorrências", count)))
@@ -190,6 +173,15 @@ impl App {
                     self.expanded = Some(false);
                     self.expanded_view.fit();
                 }
+                if self.sync_views
+                    && (sync_activated || orig_view.changed || !self.normalized_view.initialized())
+                {
+                    self.normalized_view.sync_geometry(
+                        &self.original_view,
+                        self.preview_geometry.as_ref(),
+                        true,
+                    );
+                }
                 let norm_view = crate::viewer::show(
                     &mut columns[1],
                     "normalized-view",
@@ -204,20 +196,13 @@ impl App {
                     self.expanded = Some(true);
                     self.expanded_view.fit();
                 }
-                if self.sync_views {
-                    if orig_view.changed {
-                        self.normalized_view.sync_geometry(
-                            &self.original_view,
-                            self.preview_geometry.as_ref(),
-                            true,
-                        );
-                    } else if norm_view.changed {
-                        self.original_view.sync_geometry(
-                            &self.normalized_view,
-                            self.preview_geometry.as_ref(),
-                            false,
-                        );
-                    }
+                if self.sync_views && norm_view.changed && !orig_view.changed {
+                    self.original_view.sync_geometry(
+                        &self.normalized_view,
+                        self.preview_geometry.as_ref(),
+                        false,
+                    );
+                    columns[1].ctx().request_repaint();
                 }
             });
         } else {

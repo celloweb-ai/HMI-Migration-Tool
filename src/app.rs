@@ -509,28 +509,59 @@ impl App {
         self.pages.iter().filter(|p| p.selected).count()
     }
     fn focus_region(&mut self, page_idx: usize, reg_idx: usize) {
-        if let Some(reg) = self
+        if let Some((rect, uid)) = self
             .pages
             .get(page_idx)
             .and_then(|p| p.regions.get(reg_idx))
+            .map(|r| (r.rect, r.uid))
         {
-            let rect = reg.rect;
+            if self.focus != Some(page_idx) {
+                self.set_focus(page_idx);
+            }
             self.selected_region = Some(reg_idx);
             self.elements.selected.clear();
             self.elements.selected.insert(reg_idx);
             self.elements.candidates = None;
             self.highlighted_bbox = Some(rect);
             self.scroll_to_region_editor = true;
-            self.original_view
-                .focus_on(Vec2::new(rect.x + rect.w / 2., rect.y + rect.h / 2.));
-            if let Some(mapped) = self
-                .preview_geometry
-                .and_then(|geometry| geometry.map_rect(rect))
-            {
-                let center = Vec2::new(mapped.x + mapped.w / 2., mapped.y + mapped.h / 2.);
-                self.normalized_view.focus_on(center);
-                self.comparison_view.focus_on(center);
+            self.align_region_views(rect);
+            if self.preview_geometry.is_none() {
+                self.elements.pending_focus = Some(uid);
             }
+        }
+    }
+    fn align_region_views(&mut self, rect: BoxN) {
+        self.original_view
+            .focus_on(Vec2::new(rect.x + rect.w / 2., rect.y + rect.h / 2.));
+        if let Some(mapped) = self
+            .preview_geometry
+            .and_then(|geometry| geometry.map_rect(rect))
+        {
+            let center = Vec2::new(mapped.x + mapped.w / 2., mapped.y + mapped.h / 2.);
+            self.normalized_view.focus_on(center);
+            self.comparison_view.focus_on(center);
+        }
+    }
+    fn set_preview_geometry(&mut self, geometry: Option<crate::processing::ImageGeometry>) {
+        if self.preview_geometry != geometry {
+            self.normalized_view.invalidate_alignment();
+        }
+        self.preview_geometry = geometry;
+    }
+    fn align_pending_region(&mut self) {
+        if self.preview_geometry.is_none() {
+            return;
+        }
+        let Some(uid) = self.elements.pending_focus.take() else {
+            return;
+        };
+        if let Some(rect) = self
+            .focus
+            .and_then(|p| self.pages.get(p))
+            .and_then(|p| p.regions.iter().find(|r| r.uid == uid))
+            .map(|r| r.rect)
+        {
+            self.align_region_views(rect);
         }
     }
     fn invalidate(&mut self) {
@@ -765,7 +796,7 @@ impl App {
         }
         if self.focus != Some(i) {
             let _ = self.send_task(Task::PrioritizePreparation(i));
-            self.elements = Default::default();
+            self.elements = self.elements.for_next_page();
             self.undo_coalescing.reset();
             self.focus = Some(i);
             self.original = None;
@@ -1143,7 +1174,7 @@ impl App {
                             qa_gate,
                             filters_applied,
                         }) => {
-                            self.preview_geometry = geometry;
+                            self.set_preview_geometry(geometry);
                             // OCR and its pixels belong to this exact revision. Apply both together;
                             // an independent Updated message would invalidate and discard the image.
                             if let Some(page) = analyzed_page {
@@ -1172,6 +1203,7 @@ impl App {
                             self.preview_error = warning;
                             self.preview_qa = qa_gate;
                             self.preview_filters = filters_applied;
+                            self.align_pending_region();
                         }
                         Err(e) => {
                             self.preview_error = e;
@@ -1735,10 +1767,10 @@ impl App {
         });
     }
     fn selection(&mut self, ui: &mut egui::Ui) {
-        ui.heading(tr("Suas telas, em um só lugar"));
+        ui.heading(tr("Preparação de sinóticos para migração"));
         ui.label(
             RichText::new(tr(
-                "PDF, imagens do Word e capturas de supervisório. Os originais são preservados.",
+                "Importe arquivos PDF, DOCX ou imagens para preparar as telas para o PI Vision. Os arquivos de origem são preservados.",
             ))
             .color(palette().muted),
         );

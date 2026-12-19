@@ -84,18 +84,19 @@ Confira cada selecionada. O OCR sugere regiões e associações, mas pode perder
 
 ### Pendências
 
-- Precisam de revisão mostra candidatos pendentes e a seleção atual. Todos os elementos inclui os demais.
-- Revisar próximo localiza outra pendência. Em Navegar por pendências, escolha Esta tela ou Telas selecionadas.
+- Revisar pendências mostra quantos itens precisam de conferência na tela atual. Somente pendências filtra a lista; Todos os elementos permite conferir decisões já tomadas.
+- Próxima pendência destaca outro item. Em Mais opções de revisão, escolha se a navegação percorre esta tela ou as telas selecionadas.
 - Clique na linha de um elemento para destacá-lo. Se houver caixas sobrepostas, escolha o elemento correto na lista.
-- Manter na imagem conserva a ocorrência. Confirmar retirada do valor, da unidade ou do estado autoriza a ação indicada.
-- Selecionar área na imagem seleciona várias caixas por retângulo. Ctrl ou Shift amplia a seleção; selecionar não altera a imagem por si só.
-- Ações por categoria podem alcançar vários elementos. Confira a proposta e o alcance; Ctrl+Z permite desfazer.
+- Manter conserva a ocorrência selecionada. Retirar confirma sua retirada; a unidade associada fica preservada. A decisão atual aparece abaixo dos botões.
+- Corrigir região e associação reúne a separação entre número e unidade e a correção dos vínculos de tag e unidade.
+- Mais opções de revisão → Selecionar várias regiões na imagem seleciona caixas por retângulo. Ctrl ou Shift amplia a seleção; selecionar não altera a imagem.
+- Aplicar a vários itens fica recolhido. Escolha o grupo, Manter ou Retirar e o alcance. Conferir alterações mostra quantos itens serão alterados em quantas telas; Confirmar alterações aplica a proposta. Itens duvidosos e decisões manuais de preservação não são removidos em lote. Ctrl+Z desfaz a aplicação.
 
 Um candidato conservado por dúvida não é automaticamente uma remoção solicitada. A validação diferencia avisos de bloqueios. Não confirme conteúdo duvidoso apenas para esvaziar a lista.
 
 ### MOS e alarmes opcionais
 
-Abra MOS e alarmes. Cada ocorrência tem sua própria opção Retirar: marcar confirma a retirada; desmarcar mantém no sinótico. Ver na imagem localiza aquela ocorrência. As escolhas são salvas na sessão e respeitadas pelo PNG/JPG.
+Abra MOS e alarmes (opcional). Cada ocorrência tem sua própria opção Retirar: marcar confirma a retirada; desmarcar mantém no sinótico. Localizar destaca aquela ocorrência. As escolhas são salvas na sessão e respeitadas pelo PNG/JPG.
 
 A lista inclui modos reconhecidos M, M*, MOS, MSUO e ASUO e limites de alarme L, LL, H e HH. L ou h usados como unidade de engenharia permanecem separados dessas decisões.
 
@@ -107,7 +108,7 @@ Dois painéis mostra origem e normalizada lado a lado. Comparação alinha as ca
 
 Use + e −, 100%, Ajustar e a ampliação da própria imagem. Ctrl+roda aproxima no cursor. Space+arrastar ou botão do meio move a imagem. Na comparação, arraste o fundo para navegar e a divisória para revelar antes/depois.
 
-As caixas coloridas de seleção pertencem à revisão e não são desenhadas no arquivo exportado. Afaste o cursor da normalizada para conferir sem o destaque de interação. Uma marca também presente no PNG faz parte do resultado e precisa ser revisada.
+As caixas coloridas de seleção aparecem na original. A normalizada mostra os pixels de saída sem desenhar essas caixas, mesmo com o cursor sobre a imagem. Uma marca também presente no PNG faz parte do resultado e precisa ser revisada.
 
 ### Corrigir um item
 

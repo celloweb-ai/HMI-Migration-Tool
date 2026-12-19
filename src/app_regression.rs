@@ -121,6 +121,235 @@ pub(super) fn app(ctx: &egui::Context) -> Harness {
         work,
     )
 }
+
+pub(super) fn ux_text_centers(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<Pos2> {
+    fn collect(shape: &egui::epaint::Shape, label: &str, centers: &mut Vec<Pos2>) {
+        match shape {
+            egui::epaint::Shape::Text(text) if text.galley.job.text == label => {
+                centers.push(Rect::from_min_size(text.pos, text.galley.size()).center());
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect(child, label, centers);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut centers = Vec::new();
+    for clipped in shapes {
+        collect(&clipped.shape, label, &mut centers);
+    }
+    centers.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    centers
+}
+
+pub(super) fn ux_pointer_events(position: Pos2, pressed: bool) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(position),
+        egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+fn canvas_ux_fixture(ctx: &egui::Context) -> App {
+    let _ = ctx.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
+    crate::localization::set_language(Language::Portuguese);
+    let (mut app, _, _) = app(ctx);
+    let mut page = Page::new(0, "zoom".into(), Source::Image("unused.png".into()));
+    page.selected = true;
+    page.analyzed = true;
+    let geometry = crate::processing::ImageGeometry::new(
+        (2400, 1800),
+        (200, 300, 2000, 1000),
+        0.,
+        (3072, 1806),
+    );
+    page.crop = geometry.source_crop();
+    app.pages = vec![page];
+    app.focus = Some(0);
+    app.step = 2;
+    app.review_comparison = false;
+    app.preview_geometry = Some(geometry);
+    app.original = Some(ctx.load_texture(
+        "canvas-ux-original",
+        egui::ColorImage::filled([2400, 1800], Color32::GRAY),
+        Default::default(),
+    ));
+    app.cleaned = Some(ctx.load_texture(
+        "canvas-ux-normalized",
+        egui::ColorImage::filled([3072, 1806], Color32::LIGHT_GRAY),
+        Default::default(),
+    ));
+    app.original_view.scale = Some(0.8);
+    app.normalized_view.scale = Some(0.3);
+    app
+}
+
+fn canvas_ux_frame(
+    ctx: &egui::Context,
+    app: &mut App,
+    size: Vec2,
+    events: Vec<egui::Event>,
+) -> Vec<egui::epaint::ClippedShape> {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.canvas(ui, true));
+        },
+    )
+    .shapes
+}
+
+fn canvas_ux_settle(
+    ctx: &egui::Context,
+    app: &mut App,
+    size: Vec2,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut shapes = Vec::new();
+    for _ in 0..3 {
+        shapes = canvas_ux_frame(ctx, app, size, vec![]);
+    }
+    shapes
+}
+
+fn canvas_ux_click(ctx: &egui::Context, app: &mut App, size: Vec2, position: Pos2) {
+    let _ = canvas_ux_frame(ctx, app, size, ux_pointer_events(position, true));
+    let _ = canvas_ux_frame(ctx, app, size, ux_pointer_events(position, false));
+}
+
+fn canvas_ux_image_scale(shapes: &[egui::epaint::ClippedShape], texture: &TextureHandle) -> f32 {
+    fn collect(shape: &egui::epaint::Shape, id: egui::TextureId, bounds: &mut Vec<Rect>) {
+        match shape {
+            egui::epaint::Shape::Mesh(mesh) if mesh.texture_id == id => {
+                let mut rect = Rect::NOTHING;
+                for vertex in &mesh.vertices {
+                    rect = rect.union(Rect::from_min_max(vertex.pos, vertex.pos));
+                }
+                bounds.push(rect);
+            }
+            egui::epaint::Shape::Vec(children) => {
+                for child in children {
+                    collect(child, id, bounds);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut bounds = Vec::new();
+    for shape in shapes {
+        collect(&shape.shape, texture.id(), &mut bounds);
+    }
+    assert_eq!(
+        bounds.len(),
+        1,
+        "Expected one painted image, got {bounds:?}"
+    );
+    assert!(bounds[0].is_finite() && bounds[0].is_positive());
+    bounds[0].width() / texture.size_vec2().x
+}
+
+fn canvas_ux_assert_synced(app: &App, shapes: &[egui::epaint::ClippedShape]) {
+    let original = canvas_ux_image_scale(shapes, app.original.as_ref().unwrap());
+    let normalized = canvas_ux_image_scale(shapes, app.cleaned.as_ref().unwrap());
+    let geometry = app.preview_geometry.unwrap();
+    let factor = geometry.fitted.2 as f32 / geometry.rotated_size.0 as f32;
+    assert!(
+        (normalized - (original / factor).clamp(0.01, 8.)).abs() < 0.0001,
+        "Painted scales diverged: original={original}, normalized={normalized}, factor={factor}"
+    );
+}
+
+#[test]
+fn canvas_right_fit_survives_idle_and_resynchronizes_after_resize() {
+    let ctx = egui::Context::default();
+    let mut app = canvas_ux_fixture(&ctx);
+    let large = Vec2::new(1360., 900.);
+    let small = Vec2::new(1040., 620.);
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    let fit = ux_text_centers(&shapes, "Ajustar");
+    assert_eq!(fit.len(), 2);
+    canvas_ux_click(&ctx, &mut app, large, fit[1]);
+    assert!(
+        app.normalized_view.scale.is_none(),
+        "The right Fit button was not activated"
+    );
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    assert!(
+        app.normalized_view.scale.is_none(),
+        "Idle must not replace right Fit with a fixed scale"
+    );
+    canvas_ux_assert_synced(&app, &shapes);
+    let before = canvas_ux_image_scale(&shapes, app.original.as_ref().unwrap());
+    let shapes = canvas_ux_settle(&ctx, &mut app, small);
+    assert!(app.normalized_view.scale.is_none());
+    assert!((canvas_ux_image_scale(&shapes, app.original.as_ref().unwrap()) - before).abs() > 0.01);
+    canvas_ux_assert_synced(&app, &shapes);
+}
+
+#[test]
+fn canvas_left_fit_resynchronizes_after_resize_without_clamping_bounce() {
+    let ctx = egui::Context::default();
+    let mut app = canvas_ux_fixture(&ctx);
+    let large = Vec2::new(1360., 900.);
+    let small = Vec2::new(1040., 620.);
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    let fit = ux_text_centers(&shapes, "Ajustar");
+    assert_eq!(fit.len(), 2);
+    canvas_ux_click(&ctx, &mut app, large, fit[0]);
+    assert!(
+        app.original_view.scale.is_none(),
+        "The left Fit button was not activated"
+    );
+    let shapes = canvas_ux_settle(&ctx, &mut app, large);
+    canvas_ux_assert_synced(&app, &shapes);
+    let before = app.normalized_view.scale.unwrap();
+    let shapes = canvas_ux_settle(&ctx, &mut app, small);
+    assert!(
+        app.original_view.scale.is_none(),
+        "Follower clamping must not replace source Fit"
+    );
+    assert!((app.normalized_view.scale.unwrap() - before).abs() > 0.01);
+    canvas_ux_assert_synced(&app, &shapes);
+}
+
+#[test]
+fn canvas_sync_checkbox_aligns_existing_views_and_does_not_bounce_at_the_zoom_limit() {
+    for source_scale in [0.6, 0.01] {
+        let ctx = egui::Context::default();
+        let mut app = canvas_ux_fixture(&ctx);
+        app.sync_views = false;
+        app.original_view.scale = Some(source_scale);
+        app.normalized_view.scale = Some(0.8);
+        let size = Vec2::new(1360., 900.);
+        let shapes = canvas_ux_settle(&ctx, &mut app, size);
+        let toggle = ux_text_centers(&shapes, "Sincronizar zoom");
+        assert_eq!(toggle.len(), 1);
+        canvas_ux_click(&ctx, &mut app, size, toggle[0]);
+        assert!(
+            app.sync_views,
+            "The synchronization checkbox was not activated"
+        );
+        let shapes = canvas_ux_settle(&ctx, &mut app, size);
+        assert_eq!(app.original_view.scale, Some(source_scale));
+        canvas_ux_assert_synced(&app, &shapes);
+    }
+}
+
 pub(super) fn source(name: &str) -> Source {
     let path = std::env::temp_dir().join(format!(
         "hmi-app-regression-{}-{name}.bmp",
@@ -391,6 +620,7 @@ fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached()
         review_choice: None,
     });
     app.pages.push(page);
+    app.set_focus(0);
     app.preview_geometry = Some(crate::processing::ImageGeometry::new(
         (2000, 400),
         (0, 0, 2000, 400),

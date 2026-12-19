@@ -84,18 +84,19 @@ Check every selected screen. OCR suggests regions and associations but can miss 
 
 ### Review items
 
-- Need review shows pending candidates and the current selection. All elements includes the others.
-- Review next locates another item. Choose This screen or Selected screens to set the navigation scope.
+- Review pending items shows how many items need checking on the current screen. Pending only filters the list; All elements also shows completed decisions.
+- Next pending item highlights another candidate. More review options sets navigation to this screen or the selected screens.
 - Click an item to highlight it. If boxes overlap, choose the correct element from the displayed list.
-- Keep in image preserves an occurrence. Confirm removal of a value, unit or state authorizes the stated action.
-- Select area in image selects several boxes by rectangle. Ctrl or Shift extends selection; selection alone does not change the image.
-- Category actions can affect several elements. Check the proposal and scope; Ctrl+Z can undo them.
+- Keep preserves the selected occurrence. Remove confirms its removal while preserving the associated unit. The current decision appears below the buttons.
+- Correct region and association contains number/unit splitting and tag/unit association corrections.
+- More review options → Select multiple regions in image selects boxes by rectangle. Ctrl or Shift extends selection; selection alone does not alter the image.
+- Apply to multiple items is collapsed. Choose the group, Keep or Remove and the scope. Preview changes shows how many items and screens will change; Confirm changes applies the proposal. Uncertain items and manual preservation decisions are not removed in bulk. Ctrl+Z undoes the operation.
 
 A candidate retained because of uncertainty is not automatically a requested removal. Validation distinguishes warnings from blockers. Do not confirm doubtful content merely to empty the list.
 
 ### Optional MOS and alarms
 
-Open MOS and alarms. Each occurrence has its own Remove choice: checking confirms removal; unchecking keeps it in the synoptic. Show in image locates that occurrence. Choices are saved in the session and respected in PNG/JPG.
+Open MOS and alarms (optional). Each occurrence has its own Remove choice: checking confirms removal; unchecking keeps it in the synoptic. Locate highlights that occurrence. Choices are saved in the session and respected in PNG/JPG.
 
 The list includes recognized modes M, M*, MOS, MSUO and ASUO, plus alarm limits L, LL, H and HH. L or h used as engineering units remain separate from these decisions.
 
@@ -107,7 +108,7 @@ Two panels displays source and normalized images side by side. Comparison aligns
 
 Use + and −, 100%, Fit and the image enlargement control. Ctrl+wheel zooms at the cursor. Space+drag or the middle button pans. In comparison, drag the background to pan and the divider to reveal before/after.
 
-Colored selection boxes belong to review and are not drawn in exported files. Move the cursor away from the normalized image to inspect without interaction highlights. A mark also present in the PNG belongs to the result and needs review.
+Colored selection boxes appear on the original. The normalized image shows the output pixels without these boxes, even while hovered. A mark also present in the PNG belongs to the result and needs review.
 
 ### Correct an item
 

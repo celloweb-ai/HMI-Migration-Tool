@@ -226,7 +226,7 @@ impl App {
                     entry.message = prepared.effective;
                     if self.focus == Some(id) && self.step == 2 {
                         if let Some(images) = prepared.images {
-                            self.preview_geometry = images.geometry;
+                            self.set_preview_geometry(images.geometry);
                             self.pixels = Some(images.original.to_rgb8());
                             self.original = Some(texture(ctx, "preview-before", &images.original));
                             self.preview_source_version = images.source_version;
@@ -242,6 +242,7 @@ impl App {
                             self.preview_filters = images.filters_applied;
                             self.preview_error = images.warning;
                             self.preview_due = None;
+                            self.align_pending_region();
                         } else {
                             self.preview_due = Some(Instant::now());
                         }
