@@ -842,6 +842,21 @@ fn is_canvas_valve_percent_unit(
     med_lum.abs_diff(luma(canvas)) <= 14
 }
 
+/// Apply the complete removal decision before treating a canvas percent token
+/// as a valve position. Geometry alone cannot override a preserved Unit.
+fn canvas_valve_percent_removal_enabled(
+    region: &crate::model::Region,
+    page: &Page,
+    settings: &Settings,
+    image: &RgbImage,
+) -> bool {
+    settings.remove_values
+        && settings.remove_dynamic_status
+        && !(region.manual && !region.remove)
+        && region.review_choice != Some(crate::model::ReviewChoice::Keep)
+        && is_canvas_valve_percent_unit(region, page, image)
+}
+
 #[cfg(test)]
 pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbImage {
     clean_with_geometry(original, page, settings, None).image
@@ -1191,13 +1206,7 @@ pub(crate) fn clean_with_geometry(
     let canvas_valve_pct: Vec<bool> = page
         .regions
         .iter()
-        .map(|r| {
-            settings.remove_values
-                && settings.remove_dynamic_status
-                && !(r.manual && !r.remove)
-                && r.review_choice != Some(crate::model::ReviewChoice::Keep)
-                && is_canvas_valve_percent_unit(r, page, &img)
-        })
+        .map(|r| canvas_valve_percent_removal_enabled(r, page, settings, &img))
         .collect();
 
     // Build hard-protected rectangles (Protect, Tag, Label, unselected Value/Status)

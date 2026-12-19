@@ -60,6 +60,19 @@ impl Audit {
         };
         let mut seen = HashSet::new();
         let mut points = 0;
+        // Use the same soft Unit guard as numeric cleanup, including its one
+        // source-pixel AA margin. A hard-only reference can join a removed
+        // number to the preserved fringe of its adjacent engineering unit.
+        let soft_units: Vec<_> = page
+            .regions
+            .iter()
+            .filter(|unit| {
+                unit.kind == Kind::Unit
+                    && !region_is_removable(unit, page, s)
+                    && !canvas_valve_percent_removal_enabled(unit, page, s, img)
+            })
+            .filter_map(|unit| unit.rect.clipped_local(page.crop))
+            .collect();
         for (index, r) in page.regions.iter().enumerate() {
             let Some(local) = r.rect.clipped_local(page.crop) else {
                 continue;
@@ -282,7 +295,7 @@ impl Audit {
                         w as usize,
                         h as usize,
                         &protect,
-                        &[],
+                        &soft_units,
                     )
                 {
                     ink.push((x, y));
@@ -290,9 +303,9 @@ impl Audit {
                 }
             }
             let mut reference = if r.kind == Kind::Alarm {
-                fringes::capture_alarm(img, target, &protect, &[])
+                fringes::capture_alarm(img, target, &protect, &soft_units)
             } else {
-                fringes::capture(img, target, &protect, &[])
+                fringes::capture(img, target, &protect, &soft_units)
             };
             reference.exclude_structural(&seen);
             // Count both stored references, including their overlap, so the

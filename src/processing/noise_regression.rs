@@ -574,6 +574,133 @@ fn a_real_digit_one_residue_inside_a_paused_signal_still_blocks_export_qa() {
 }
 
 #[test]
+fn numeric_qa_shares_the_existing_unit_aa_guard_without_waiving_a_real_zero_residue() {
+    let size = (240, 140);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    // A clipped numeric OCR box and the zero's complete source outline.
+    for y in 51..81 {
+        for x in 80..97 {
+            if !(54..78).contains(&y) || !(83..94).contains(&x) {
+                source.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+    }
+    for y in 58..75 {
+        for x in 77..80 {
+            source.put_pixel(x, y, Rgb([166; 3]));
+        }
+        for x in 97..100 {
+            source.put_pixel(x, y, Rgb([147; 3]));
+        }
+    }
+    // Like the native raster, adjacent AA connects the zero to the clipped
+    // left edge of the percent sign before Unit protection separates them.
+    for y in 55..65 {
+        for x in 100..103 {
+            source.put_pixel(x, y, Rgb([126; 3]));
+        }
+        for x in 103..106 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+        for x in 111..114 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    for y in [52, 53, 65, 66] {
+        for x in 104..114 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    for y in 52..81 {
+        let x = 129 - (y - 52) / 2;
+        for xx in x..x + 3 {
+            source.put_pixel(xx, y, Rgb([0; 3]));
+        }
+    }
+    let mut page = Page::new(
+        0,
+        "zero and percent".into(),
+        Source::Image("unused.png".into()),
+    );
+    let target = bounds(80, 50, 17, 32, size);
+    let unit = bounds(103, 50, 30, 32, size);
+    page.regions = vec![
+        region(Kind::Value, "0", target),
+        region(Kind::Unit, "%", unit),
+        // A nearby valve makes the legacy canvas-percent raster heuristic
+        // match. Keep must veto that heuristic before building the Unit guard,
+        // just as it does in the actual cleanup caller.
+        region(Kind::Tag, "PV-1001", bounds(108, 53, 22, 4, size)),
+    ];
+    page.apply_operational_policy();
+    assert!(!page.regions[1].manual && !page.regions[1].remove);
+    assert!(is_canvas_valve_percent_unit(
+        &page.regions[1],
+        &page,
+        &source
+    ));
+    let mut settings = settings();
+    settings.remove_dynamic_status = true;
+    assert!(!canvas_valve_percent_removal_enabled(
+        &page.regions[1],
+        &page,
+        &settings,
+        &source
+    ));
+    let mut legacy_unit = page.regions[1].clone();
+    legacy_unit.review_choice = None;
+    assert!(canvas_valve_percent_removal_enabled(
+        &legacy_unit,
+        &page,
+        &settings,
+        &source
+    ));
+    let old_hard_only_reference = fringes::capture(&source, target, &[unit], &[]);
+    let reference = validation::Audit::capture(&source, &page, &settings, 0);
+    let after = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings);
+    assert_rect_equal(&after, &source, unit);
+    for y in 55..65 {
+        assert_eq!(
+            after.get_pixel(102, y),
+            source.get_pixel(102, y),
+            "Existing Unit AA guard {y}"
+        );
+    }
+    for y in 51..81 {
+        for x in 80..97 {
+            assert_eq!(after.get_pixel(x, y).0, [192; 3], "Zero residue {x},{y}");
+        }
+    }
+    assert!(
+        old_hard_only_reference.remaining(&after),
+        "The fixture must reproduce the old false QA"
+    );
+    let report = reference.finish(&after);
+    assert_eq!(report.remaining_values, 0);
+    assert_eq!(report.damaged_edges + report.damaged_protected, 0);
+    let mut qa = crate::experion_theme::run_qa_gate(&after, size, 0);
+    validation::apply(&mut qa, &report);
+    assert!(qa.passed, "{:?}", qa.reasons);
+    for level in [0, 175] {
+        let mut residual = after.clone();
+        for y in 65..69 {
+            for x in 80..83 {
+                assert_eq!(source.get_pixel(x, y).0, [0; 3]);
+                residual.put_pixel(x, y, Rgb([level; 3]));
+            }
+        }
+        let report = validation::Audit::capture(&source, &page, &settings, 0).finish(&residual);
+        assert!(
+            report.remaining_values > 0,
+            "Real zero stem at level {level} must block QA"
+        );
+        let mut qa = crate::experion_theme::run_qa_gate(&residual, size, 0);
+        validation::apply(&mut qa, &report);
+        assert!(!qa.passed);
+    }
+}
+
+#[test]
 fn boxed_status_preserves_source_signal_in_its_halo_without_a_neighboring_timer() {
     use ab_glyph::FontRef;
     use imageproc::drawing::draw_text_mut;
