@@ -1,7 +1,7 @@
 use super::*;
 
 fn toolbar_pixel([r, g, b]: [u8; 3]) -> bool {
-    r >= 100 && b >= r.saturating_add(10) && g >= r.saturating_add(4)
+    r >= 100 && u16::from(b) >= u16::from(r) + 10 && u16::from(g) >= u16::from(r) + 4
 }
 
 pub(crate) fn residual_title_toolbar_pixels(img: &RgbImage, end: u32, protect: &[BoxN]) -> usize {
@@ -72,6 +72,80 @@ pub(crate) fn clean_title_toolbar(
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+
+    #[test]
+    fn toolbar_requires_real_channel_contrast_even_near_white() {
+        for gray in 0..=255 {
+            assert!(!toolbar_pixel([gray; 3]), "neutral {gray}");
+        }
+        for pixel in [
+            [255; 3],
+            [254, 255, 255],
+            [251, 255, 255],
+            [250, 254, 255],
+            [246, 250, 255],
+            [245, 249, 254],
+            [245, 248, 255],
+            [99, 120, 140],
+        ] {
+            assert!(!toolbar_pixel(pixel), "insufficient contrast: {pixel:?}");
+        }
+        for pixel in [
+            [100, 104, 110],
+            [140, 165, 180],
+            [244, 248, 254],
+            [245, 249, 255],
+        ] {
+            assert!(toolbar_pixel(pixel), "real blue contrast: {pixel:?}");
+        }
+    }
+
+    #[test]
+    fn toolbar_qa_counts_blue_residue_without_counting_white_title_antialiasing() {
+        let mut image = RgbImage::from_pixel(100, 60, Rgb([192; 3]));
+        for gray in 0u16..=255 {
+            image.put_pixel(
+                68 + u32::from(gray % 32),
+                u32::from(gray / 32),
+                Rgb([gray as u8; 3]),
+            );
+        }
+        assert_eq!(residual_title_toolbar_pixels(&image, 12, &[]), 0);
+        assert_eq!(
+            run_qa_gate(&image, image.dimensions(), 12).residual_toolbar_pixels,
+            0
+        );
+        for (x, color) in [
+            (70, [140, 165, 180]),
+            (71, [245, 249, 255]),
+            (72, [100, 104, 110]),
+        ] {
+            image.put_pixel(x, 10, Rgb(color));
+        }
+        image.put_pixel(73, 10, Rgb([250, 254, 255]));
+        image.put_pixel(20, 10, Rgb([140, 165, 180]));
+        image.put_pixel(80, 30, Rgb([140, 165, 180]));
+        assert_eq!(residual_title_toolbar_pixels(&image, 12, &[]), 3);
+        let protected = BoxN {
+            x: 0.7,
+            y: 10. / 60.,
+            w: 0.01,
+            h: 1. / 60.,
+        };
+        assert_eq!(residual_title_toolbar_pixels(&image, 12, &[protected]), 2);
+        assert_eq!(
+            run_qa_gate(&image, image.dimensions(), 12).residual_toolbar_pixels,
+            3
+        );
+        for x in 74..78 {
+            image.put_pixel(x, 10, Rgb([140, 165, 180]));
+        }
+        let qa = run_qa_gate(&image, image.dimensions(), 12);
+        assert_eq!(qa.residual_toolbar_pixels, 7);
+        assert!(qa.experion_chrome_detected);
+        assert!(!qa.passed);
+    }
+
     #[test]
     fn retained_title_is_the_only_automatic_header_content() {
         let mut img = RgbImage::from_pixel(1000, 400, Rgb([192; 3]));
