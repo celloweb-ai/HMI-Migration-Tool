@@ -6,7 +6,97 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 16;
+pub const PIPELINE_VERSION: u32 = 17;
+
+#[cfg(test)]
+mod operational_policy_tests {
+    use super::*;
+    fn region(kind: Kind, text: &str) -> Region {
+        Region {
+            uid: new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN::default(),
+            remove: false,
+            manual: false,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        }
+    }
+    #[test]
+    fn operational_units_override_legacy_removal_and_shortcuts_without_changing_identity() {
+        let mut automatic = region(Kind::Unit, "L/h");
+        let uid = automatic.uid;
+        automatic.remove = true;
+        automatic.review_choice = Some(ReviewChoice::Remove);
+        assert!(automatic.apply_operational_policy());
+        assert!(!automatic.manual && !automatic.remove && !automatic.removal_requested);
+        assert_eq!(automatic.uid, uid);
+        assert_eq!(automatic.review_choice, Some(ReviewChoice::Keep));
+        automatic.choose(ReviewChoice::Remove);
+        assert_eq!(automatic.review_choice, Some(ReviewChoice::Keep));
+        assert!(!automatic.remove);
+        assert!(!automatic.apply_operational_policy());
+    }
+    #[test]
+    fn operational_exact_indicators_migrate_old_keeps_but_static_spellings_do_not() {
+        for (kind, texts) in [
+            (Kind::Status, vec!["M", "M*", "MOS", "MSUO", "ASUO"]),
+            (Kind::Alarm, vec!["L", "LL", "H", "HH"]),
+        ] {
+            for text in texts {
+                let mut r = region(kind, text);
+                let uid = r.uid;
+                r.choose(ReviewChoice::Keep);
+                assert!(r.apply_operational_policy());
+                assert_eq!(r.uid, uid);
+                assert!(r.remove);
+                assert_eq!(r.review_choice, Some(ReviewChoice::Remove));
+                assert!(!r.apply_operational_policy());
+            }
+        }
+        for kind in [Kind::Label, Kind::Tag, Kind::Protect, Kind::Interlock] {
+            let mut r = region(kind, "MOS");
+            let before = r.clone();
+            assert!(!r.apply_operational_policy());
+            assert_eq!(r, before);
+        }
+    }
+    #[test]
+    fn operational_numeric_policy_does_not_promote_unanchored_static_numbers_or_generic_masks() {
+        let mut r = region(Kind::Value, "25");
+        assert!(!r.apply_operational_policy());
+        assert!(!r.remove, "A bare OCR number is not field evidence");
+        r.numeric_only = false;
+        r.remove = true;
+        r.removal_requested = true;
+        r.apply_operational_policy();
+        assert!(
+            r.blocks_export(),
+            "Generic requested rectangles remain blocked"
+        );
+        r.numeric_only = true;
+        r.text = "25 Barg".into();
+        assert!(
+            !r.authorized_for_removal(),
+            "A compound cannot erase its unit"
+        );
+    }
+    #[test]
+    fn operational_settings_are_mandatory_without_mutating_reference_settings() {
+        let mut raw = Settings::default();
+        raw.apply_preset_original();
+        raw.remove_units = true;
+        let operational = raw.operational();
+        assert!(operational.remove_values && operational.remove_dynamic_status);
+        assert!(!operational.remove_units && operational.preserve_static_labels);
+        assert!(!raw.remove_values && !raw.remove_dynamic_status && raw.remove_units);
+    }
+}
 /// Shared classification of canonical, uppercase valve tags.
 pub(crate) fn is_control_valve_tag(text: &str) -> bool {
     [
@@ -255,6 +345,11 @@ fn remove_default() -> bool {
 }
 impl Region {
     pub fn choose(&mut self, choice: ReviewChoice) {
+        let choice = if self.kind == Kind::Unit {
+            ReviewChoice::Keep
+        } else {
+            choice
+        };
         self.removal_requested = match choice {
             ReviewChoice::Remove => true,
             ReviewChoice::Keep => false,
@@ -318,6 +413,65 @@ impl Region {
             && self.remove
             && self.numeric_only
             && crate::numeric::parse_numeric_reading(&self.text).is_some()
+            && self.numeric_unit_is_separated()
+    }
+    /// A compound readout never grants erasure of its engineering suffix.
+    pub fn numeric_unit_is_separated(&self) -> bool {
+        let Some(parsed) = crate::numeric::parse_numeric_reading(&self.text) else {
+            return false;
+        };
+        !parsed.has_unit_suffix
+            || self.number_bbox.is_some_and(|number| {
+                number.valid()
+                    && self.rect.contains_center(number)
+                    && number.x >= self.rect.x
+                    && number.x + number.w < self.rect.x + self.rect.w - self.rect.w * 0.02
+                    && number.y >= self.rect.y - self.rect.h * 0.05
+                    && number.y + number.h <= self.rect.y + self.rect.h * 1.05
+            })
+    }
+    pub fn automatic_indicator(&self) -> bool {
+        (self.kind == Kind::Alarm && crate::safety::semantic_kind(&self.text) == Some(Kind::Alarm))
+            || (self.kind == Kind::Status
+                && matches!(
+                    self.text.trim().to_ascii_uppercase().as_str(),
+                    "M" | "M*" | "MOS" | "ASUO" | "MSUO"
+                ))
+    }
+    /// Product policy, independent of legacy flags and imported decisions.
+    /// Kind/confirmed numeric geometry remain evidence; spellings never promote
+    /// a static Label/Tag or a generic numeric rectangle into removable ink.
+    pub fn apply_operational_policy(&mut self) -> bool {
+        let before = (self.remove, self.review_choice, self.removal_requested);
+        if self.kind == Kind::Unit
+            || (matches!(
+                self.kind,
+                Kind::Label | Kind::Tag | Kind::Protect | Kind::Interlock
+            ) && (self.remove
+                || self.removal_requested
+                || matches!(
+                    self.review_choice,
+                    Some(ReviewChoice::Remove | ReviewChoice::Pending)
+                )))
+        {
+            self.remove = false;
+            self.review_choice = Some(ReviewChoice::Keep);
+            self.removal_requested = false;
+        } else if (self.automatic_indicator() && crate::safety::confirmed(self))
+            || (self.kind == Kind::Value
+                && self.numeric_only
+                && crate::numeric::parse_numeric_reading(&self.text).is_some()
+                && (self.remove
+                    || self.removal_requested
+                    || self.review_choice == Some(ReviewChoice::Remove)
+                    || crate::numeric::parse_numeric_reading(&self.text)
+                        .is_some_and(|p| p.has_unit_suffix)))
+        {
+            self.remove = true;
+            self.review_choice = Some(ReviewChoice::Remove);
+            self.removal_requested = true;
+        }
+        before != (self.remove, self.review_choice, self.removal_requested)
     }
     pub fn blocks_export(&self) -> bool {
         self.kind == Kind::Value && self.remove && !self.authorized_for_removal()
@@ -664,7 +818,9 @@ impl Page {
                 ids.insert(region.uid);
             }
             if let Some(choice) = region.review_choice {
+                let manual = region.manual;
                 region.choose(choice);
+                region.manual = manual;
             }
         }
         if self.analysis_source_version.is_none() && self.angle.is_finite() && self.angle != 0. {
@@ -684,6 +840,43 @@ impl Page {
                     .into(),
             );
         }
+        self.apply_operational_policy();
+    }
+
+    pub fn apply_operational_policy(&mut self) -> bool {
+        let mut changed = false;
+        let mut legacy = false;
+        let anchored: std::collections::HashSet<_> = crate::review::occurrences(self)
+            .into_iter()
+            .filter(|link| link.tag.is_some() && link.unit.is_some())
+            .map(|link| link.value)
+            .collect();
+        for (index, region) in self.regions.iter_mut().enumerate() {
+            let previous = region.review_choice;
+            let removed_unit = region.kind == Kind::Unit && region.remove;
+            if anchored.contains(&index)
+                && region.kind == Kind::Value
+                && region.numeric_only
+                && region.independently_confirmed
+                && region.numeric_value()
+            {
+                region.removal_requested = true;
+            }
+            if region.apply_operational_policy() {
+                changed = true;
+                legacy |= removed_unit || previous.is_some();
+            }
+        }
+        if legacy {
+            let notice = "Política automática aplicada: unidades sempre mantidas; decisões antigas sobre leituras confirmadas, modos e alarmes foram atualizadas.";
+            if !self.warnings.iter().any(|warning| warning == notice) {
+                self.warnings.push(notice.into());
+            }
+        }
+        if changed {
+            self.touch_review();
+        }
+        changed
     }
     pub fn needs_ocr(&self) -> bool {
         !self.analyzed
@@ -826,6 +1019,7 @@ impl Page {
         detected.extend(unresolved_manual);
         self.regions = detected;
         self.pipeline_version = PIPELINE_VERSION;
+        self.apply_operational_policy();
     }
 }
 
@@ -956,6 +1150,20 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Mandatory operational policy. Reference rendering deliberately accepts
+    /// literal settings so diagnostics can compare against preserved values.
+    pub fn operational(&self) -> Self {
+        let mut settings = self.clone();
+        settings.remove_values = true;
+        settings.remove_dynamic_status = true;
+        settings.remove_units = false;
+        settings.preserve_static_labels = true;
+        settings.value_placeholder = ValuePlaceholder::Off;
+        settings.remove_colored_borders = true;
+        settings.trim_system_chrome = true;
+        settings.clean_experion_controls = true;
+        settings
+    }
     pub fn size(&self) -> (u32, u32) {
         OutputResolution::PiVision3072x1806.size()
     }

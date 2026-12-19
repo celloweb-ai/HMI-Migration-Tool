@@ -74,8 +74,12 @@ pub fn collect(
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize, String),
 ) -> Result<Vec<Row>> {
+    let settings = settings.operational();
     let mut rows = Vec::new();
-    for (index, page) in pages.iter().enumerate() {
+    for (index, input_page) in pages.iter().enumerate() {
+        let mut normalized = input_page.clone();
+        normalized.apply_operational_policy();
+        let page = &normalized;
         cancelled(cancel)?;
         ensure!(
             !page.needs_ocr(),
@@ -87,10 +91,10 @@ pub fn collect(
         let original = ingest::load_native(&page.source)?;
         let hash = image_hash(&original);
         let (canvas, frame_geometry, _) =
-            crate::processing::prepare_canvas(&original, page, settings);
+            crate::processing::prepare_canvas(&original, page, &settings);
         let mut adjusted = page.clone();
         adjusted.crop = frame_geometry.source_crop();
-        let safety_records = crate::safety::describe(&canvas, &adjusted, settings);
+        let safety_records = crate::safety::describe(&canvas, &adjusted, &settings);
         let geometry = serde_json::to_string(&frame_geometry)?;
         let tags = export::tags(page);
         for (region_id, region) in page.regions.iter().enumerate() {
@@ -105,7 +109,7 @@ pub fn collect(
             let action = if let Some(record) = record {
                 record.action
             } else {
-                crate::processing::removal_action(region, page, settings)
+                crate::processing::removal_action(region, page, &settings)
             };
             rows.push(Row {
                 schema: 2,
@@ -114,7 +118,7 @@ pub fn collect(
                 page_id: page.id,
                 region_id,
                 screen: page.label.clone(),
-                kind: crate::safety::semantic_kind(&region.text).unwrap_or(region.kind),
+                kind: region.kind,
                 text: region.text.clone(),
                 unit: association.map(|r| r.unit.clone()).unwrap_or_default(),
                 value: association.map(|r| r.value.clone()).unwrap_or_default(),
@@ -424,6 +428,9 @@ pub fn read_file(path: &Path) -> Result<Vec<Row>> {
 
 pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Page>> {
     let mut updated = pages.to_vec();
+    for page in &mut updated {
+        page.apply_operational_policy();
+    }
     let indices: HashMap<_, _> = pages
         .iter()
         .enumerate()
@@ -542,6 +549,11 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             region.rect == original && region.revision() == row.region_revision,
             "A região foi alterada após a exportação do inventário"
         );
+        ensure!(
+            !matches!(region.kind, Kind::Unit | Kind::Protect | Kind::Tag | Kind::Label | Kind::Interlock)
+                || row.kind == region.kind,
+            "Unidades e identificadores estáticos não podem ser reclassificados para retirada pelo inventário"
+        );
         let changed = region.text != row.text || region.kind != row.kind || region.rect != rect;
         if changed || region.remove != row.remove {
             region.text = row.text.clone();
@@ -560,6 +572,9 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             }
             region.refresh_numeric_confirmation();
         }
+    }
+    for page in &mut updated {
+        page.apply_operational_policy();
     }
     Ok(updated)
 }

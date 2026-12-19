@@ -56,7 +56,7 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Tag)
         .filter_map(|(region_id, r)| {
-            let tag = ocr::normalize_tag(&r.text)?;
+            let tag = ocr::normalize_tag(&r.text).unwrap_or_else(|| r.text.trim().to_owned());
             let link = links.get(&region_id).copied().flatten();
             Some(TagRow {
                 region_id,
@@ -163,7 +163,12 @@ pub fn review_configuration(pages: &[Page], settings: &Settings) -> String {
 /// Identity of the exact source revisions, edits and settings submitted to a task.
 pub fn configuration(pages: &[Page], settings: &Settings) -> String {
     use sha2::{Digest, Sha256};
-    let sources: Vec<_> = pages
+    let mut normalized = pages.to_vec();
+    for page in &mut normalized {
+        page.apply_operational_policy();
+    }
+    let settings = settings.operational();
+    let sources: Vec<_> = normalized
         .iter()
         .filter(|p| p.selected)
         .map(|p| {
@@ -188,7 +193,8 @@ impl Drop for Partial {
     }
 }
 
-pub fn blocking_regions(page: &Page) -> usize {
+#[cfg(test)]
+pub(crate) fn blocking_regions(page: &Page) -> usize {
     let policy = crate::review::Policy::new(page);
     page.regions
         .iter()
@@ -338,7 +344,11 @@ fn export_impl(
     mut progress: impl FnMut(usize, usize, String),
     approved: Option<&str>,
 ) -> Result<ExportReport> {
-    let mut settings = settings;
+    let mut settings = settings.operational();
+    let mut pages = pages;
+    for page in &mut pages {
+        page.apply_operational_policy();
+    }
     settings.output_format = crate::model::OutputFormat::Both;
     settings.quality = 100;
     let approved_pages = approved.map(|_| pages.clone());
@@ -365,13 +375,6 @@ fn export_impl(
     }
     if pages.is_empty() {
         bail!("Selecione pelo menos uma tela");
-    }
-    let blocked = validate_for_export(&pages, &settings);
-    if !blocked.is_empty() {
-        bail!(
-            "Exportação bloqueada: existem áreas genéricas selecionadas para remoção sem confirmação numérica ({}). Reexecute o OCR ou confirme/remova essas regiões na revisão.",
-            blocked.join("; ")
-        );
     }
     let partial = partial_zip_path(path);
     let file = OpenOptions::new()
@@ -445,12 +448,6 @@ fn export_impl(
                     ocr::analyze_with_cancel(&mut p,&cancel).context(
                         "OCR necessário antes da limpeza; conclua a revisão manual se OCR indisponível",
                     )?;
-                    let blocked_now = blocking_regions(&p);
-                    if settings_ref.remove_values && blocked_now > 0 {
-                        bail!(
-                            "Página possui {blocked_now} região(ões) genérica(s) sem confirmação numérica após OCR"
-                        );
-                    }
                 }
                 let source_version = p.source.version()?;
                 anyhow::ensure!(
@@ -458,9 +455,13 @@ fn export_impl(
                     "O arquivo de origem mudou durante a exportação. Refaça a revisão."
                 );
                 check_cancel()?;
-                let mut final_tags = tags(&p);
                 let stem = display_stem(&p, *i);
                 let original = ingest::load_native(&p.source)?;
+                p = processing::operational_page(&original, &p);
+                let blocked = validate_for_export(std::slice::from_ref(&p), settings_ref);
+                anyhow::ensure!(blocked.is_empty(),
+                    "Retirada sem confirmação numérica ou separação de unidade: {}", blocked.join("; "));
+                let mut final_tags = tags(&p);
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
                 let processed = processing::render_final(&original, &p, settings_ref);

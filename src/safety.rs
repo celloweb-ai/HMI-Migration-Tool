@@ -71,14 +71,15 @@ fn should_neutralize(snapshot: &Snapshot, settings: &Settings, badge: &InactiveB
         && ((settings.safety_seals == SealPolicy::Neutralize && confirmed(region))
             || (settings.remove_dynamic_status
                 && (confirmed(region) || region.confidence.unwrap_or(0.) >= 0.72)
-                && region
-                    .text
-                    .trim()
-                    .trim_matches(['[', ']', '(', ')'])
-                    .eq_ignore_ascii_case("PSD")
                 && badge.fill.is_some_and(|p| {
                     crate::processing::px_sat(p) <= 18
-                        || (p[0] > p[1].saturating_add(40) && p[0] > p[2].saturating_add(40))
+                        || (region
+                            .text
+                            .trim()
+                            .trim_matches(['[', ']', '(', ')'])
+                            .eq_ignore_ascii_case("PSD")
+                            && p[0] > p[1].saturating_add(40)
+                            && p[0] > p[2].saturating_add(40))
                 })))
 }
 
@@ -223,9 +224,8 @@ impl InactiveBadge {
                 && y >= y0
                 && y < y1
                 && crate::processing::px_sat(p.0) <= 18
-                && crate::processing::luma(p.0) >= 64
-                && crate::processing::luma(p.0).saturating_add(24)
-                    < crate::processing::luma(surface)
+                && (32..180).contains(&crate::processing::luma(p.0))
+                && p.0.iter().zip(surface).any(|(a, b)| a.abs_diff(b) >= 16)
             {
                 gray_fill.push(p.0);
             }
@@ -240,15 +240,26 @@ impl InactiveBadge {
                     > crate::processing::luma(surface).saturating_add(15).max(180)
         });
         let filled = light_glyphs && colors.len() * 4 >= ((x1 - x0) * (y1 - y0)) as usize;
-        let gray_filled = light_glyphs
-            && crate::processing::luma(surface) >= 140
-            && gray_fill.len() * 2 >= ((x1 - x0) * (y1 - y0)) as usize;
+        let gray_majority = gray_fill.len() * 2 >= ((x1 - x0) * (y1 - y0)) as usize;
+        let gray_frame = if gray_majority && !light_glyphs {
+            badge_frame(snapshot, surface)
+        } else {
+            None
+        };
+        let gray_filled = gray_majority && (light_glyphs || gray_frame.is_some());
         let fill = if filled {
             Some(median(&mut colors, snapshot.canvas))
         } else {
             gray_filled.then(|| median(&mut gray_fill, snapshot.canvas))
         };
-        let frame = fill.and_then(|_| badge_frame(snapshot, surface));
+        let frame = fill.and_then(|_| gray_frame.or_else(|| badge_frame(snapshot, surface)));
+        let surface = if fill.is_some_and(|p| crate::processing::px_sat(p) <= 18)
+            && crate::processing::luma(surface) < 180
+        {
+            [192; 3]
+        } else {
+            surface
+        };
         let bounds = frame.unwrap_or(snapshot.core);
         let mut spans = vec![None; snapshot.pixels.height() as usize];
         if let Some(fill) = fill {
@@ -287,6 +298,19 @@ impl InactiveBadge {
         let colored = crate::processing::px_sat(p) > 24;
         if let Some(fill) = self.fill {
             let gray = crate::processing::px_sat(fill) <= 18;
+            if gray
+                && inside
+                && !colored
+                && crate::processing::luma(p) < crate::processing::luma(fill)
+            {
+                // Black lettering has coverage against the old gray surface;
+                // keep that coverage when its surface becomes light as well.
+                return std::array::from_fn(|c| {
+                    (f32::from(self.surface[c]) * f32::from(p[c]) / f32::from(fill[c].max(1)))
+                        .round()
+                        .clamp(0., 255.) as u8
+                });
+            }
             if colored
                 || (inside
                     && if gray {
@@ -430,13 +454,38 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
             let height = bottom - top;
             let initial = capture_region(image, page, r, canvas, (height / 2).max(2))?;
             let badge = InactiveBadge::from_snapshot(&initial);
-            if badge.fill.is_none() || badge.framed {
+            if badge.framed {
+                return Some(initial);
+            }
+            let gray_dense = {
+                let (a, b, c, d) = initial.core;
+                let gray = (b..d)
+                    .flat_map(|y| (a..c).map(move |x| (x, y)))
+                    .filter(|&(x, y)| {
+                        let p = initial.pixels.get_pixel(x, y).0;
+                        crate::processing::px_sat(p) <= 18
+                            && (32..180).contains(&crate::processing::luma(p))
+                    })
+                    .count();
+                gray * 2 >= ((c - a) * (d - b)) as usize
+            };
+            if badge.fill.is_none() && !gray_dense {
                 return Some(initial);
             }
             // A tight OCR core can clip the enclosing frame beyond the usual
-            // half-height padding. Only an already proved fill authorizes a
-            // wider source snapshot; unrelated text keeps its original scope.
-            let expanded = capture_region(image, page, r, canvas, height.max(2))?;
+            // half-height padding. A dense gray core permits searching wider,
+            // but only a closed source frame authorizes using that snapshot.
+            let expanded = capture_region(
+                image,
+                page,
+                r,
+                canvas,
+                if gray_dense {
+                    height.saturating_mul(2).clamp(2, 128)
+                } else {
+                    height.max(2)
+                },
+            )?;
             let expanded_badge = InactiveBadge::from_snapshot(&expanded);
             let consistent_surface = badge
                 .surface
@@ -444,7 +493,12 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                 .zip(expanded_badge.surface)
                 .all(|(a, b)| a.abs_diff(b) <= 8);
             Some(
-                if expanded_badge.framed && expanded_badge.fill == badge.fill && consistent_surface
+                if expanded_badge.framed
+                    && ((expanded_badge.fill == badge.fill && consistent_surface)
+                        || (gray_dense
+                            && expanded_badge
+                                .fill
+                                .is_some_and(|p| crate::processing::px_sat(p) <= 18)))
                 {
                     expanded
                 } else {
@@ -529,7 +583,7 @@ pub fn restore(
                 continue;
             }
             if neutralize {
-                let inactive = badge.pixel(p, inside);
+                let inactive = badge.pixel(p, inside && badge.interior(x, y));
                 changed |= inactive != p;
                 p = inactive;
             }
@@ -562,7 +616,7 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
                 && snapshot.pixels.enumerate_pixels().any(|(x, y, p)| {
                     snapshot.mask[(y * snapshot.pixels.width() + x) as usize]
                         && (badge.fill.is_none() || badge.contains(x, y))
-                        && badge.pixel(p.0, badge.contains(x, y)) != p.0
+                        && badge.pixel(p.0, badge.contains(x, y) && badge.interior(x, y)) != p.0
                 });
             let region = snapshot.region;
             let action = if neutralized {
@@ -941,6 +995,76 @@ mod regression {
         page.regions[0].choose(crate::model::ReviewChoice::Keep);
         restore(&mut kept, &capture(&original, &page), &Settings::default());
         assert_eq!(kept, original);
+    }
+
+    #[test]
+    fn every_gray_seal_lightens_black_and_white_letters_but_preserves_its_bevel() {
+        for name in ["ESD", "PSD", "HIPPS"] {
+            for (canvas, white) in [(192, false), (192, true), (30, false), (30, true)] {
+                let mut original = RgbImage::from_pixel(200, 100, Rgb([canvas; 3]));
+                for y in 24..56 {
+                    for x in 30..110 {
+                        let value = if x == 30 || x == 109 || y == 24 || y == 55 {
+                            221
+                        } else if [48, 63, 78].contains(&x) && (33..47).contains(&y) {
+                            if white {
+                                255
+                            } else {
+                                0
+                            }
+                        } else if [49, 64, 79].contains(&x) && (33..47).contains(&y) {
+                            if white {
+                                191
+                            } else {
+                                64
+                            }
+                        } else {
+                            128
+                        };
+                        original.put_pixel(x, y, Rgb([value; 3]));
+                    }
+                }
+                for y in 60..90 {
+                    original.put_pixel(70, y, Rgb([95; 3]));
+                }
+                let mut p = page("gray safety cell");
+                // The text core cannot see the enclosing light bevel in its
+                // ordinary half-height snapshot; expansion needs frame proof.
+                p.regions
+                    .push(px_region(name, Kind::Interlock, 45, 32, 40, 16));
+                let snapshots = capture(&original, &p);
+                let badge = InactiveBadge::from_snapshot(&snapshots[0]);
+                assert!(badge.framed, "{name}, canvas{canvas}, white{white}");
+                let mut cleaned = original.clone();
+                let records = restore(&mut cleaned, &snapshots, &Settings::default());
+                assert!(crate::processing::luma(cleaned.get_pixel(40, 40).0) >= 180);
+                assert_eq!(cleaned.get_pixel(48, 40).0, [0; 3]);
+                let edge = crate::processing::luma(cleaned.get_pixel(49, 40).0);
+                assert!(
+                    (80..=120).contains(&edge),
+                    "Antialiased seal letter lost its coverage: {edge}"
+                );
+                for (x, y, before) in original.enumerate_pixels() {
+                    if before.0 == [221; 3] || before.0 == [95; 3] || before.0 == [canvas; 3] {
+                        assert_eq!(
+                            cleaned.get_pixel(x, y),
+                            before,
+                            "source contour/canvas at {x},{y}"
+                        );
+                    }
+                }
+                assert_eq!(records[0].action, "color_neutralized");
+                assert_eq!(
+                    describe(&original, &p, &Settings::default())[0].action,
+                    records[0].action
+                );
+                p.regions[0].choose(crate::model::ReviewChoice::Keep);
+                let mut kept = original.clone();
+                let records = restore(&mut kept, &capture(&original, &p), &Settings::default());
+                assert_eq!(kept, original);
+                assert_eq!(records[0].action, "preserved");
+            }
+        }
     }
 
     #[test]

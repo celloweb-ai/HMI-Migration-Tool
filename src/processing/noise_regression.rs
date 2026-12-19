@@ -440,6 +440,120 @@ fn source_dashed_signal_is_preserved_and_audited_separately_from_a_reading_or_ti
     }
 }
 
+fn paused_numeric_signal() -> (RgbImage, Page, Vec<(u32, u32)>) {
+    let size = (360, 360);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    let mut pipe = Vec::new();
+    for (top, bottom) in [(88, 114), (121, 147), (155, 164), (231, 257)] {
+        for y in top..=bottom {
+            for x in 98..101 {
+                source.put_pixel(x, y, Rgb([95; 3]));
+                pipe.push((x, y));
+            }
+        }
+    }
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 112, 180, 30., &font, "28");
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 115, 113, 22., &font, "TI-1001");
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 164, 180, 22., &font, "DegC");
+    let mut page = Page::new(
+        0,
+        "paused signal".into(),
+        Source::Image("unused.png".into()),
+    );
+    let mut target = bounds(100, 160, 54, 82, size);
+    // This fixture deliberately has exactly five plus eleven pipe pixels in
+    // the readout; do not let f32 ceil add another boundary row.
+    target.h -= 0.00001;
+    page.regions = vec![
+        region(Kind::Value, "28", target),
+        region(Kind::Tag, "i TI-1001", bounds(96, 111, 214, 38, size)),
+        region(Kind::Unit, "DegC", bounds(160, 175, 75, 36, size)),
+    ];
+    (source, page, pipe)
+}
+
+#[test]
+fn readout_pause_keeps_sixteen_pipe_pixels_and_audits_source_damage_without_waiving_qa() {
+    let (source, page, pipe) = paused_numeric_signal();
+    let reference = validation::Audit::capture(&source, &page, &settings(), 0);
+    let points = reference.static_points();
+    for &point in &pipe {
+        assert!(
+            points.contains(&point),
+            "missing source pipe proof {point:?}"
+        );
+    }
+    let (x0, y0, x1, y1) = page.regions[0].rect.to_pixel_rect(360, 360);
+    assert_eq!(
+        pipe.iter()
+            .filter(|&&(x, y)| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+            .count(),
+        16
+    );
+    let after = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings());
+    for &(x, y) in &pipe {
+        assert_eq!(
+            after.get_pixel(x, y),
+            source.get_pixel(x, y),
+            "pipe {x},{y}"
+        );
+    }
+    assert_rect_equal(&after, &source, page.regions[2].rect);
+    for y in 170..225 {
+        for x in 105..154 {
+            assert_eq!(after.get_pixel(x, y).0, [192; 3], "numeric residue {x},{y}");
+        }
+    }
+    let report = reference.finish(&after);
+    assert_eq!(report.remaining_values, 0);
+    assert_eq!(report.damaged_edges, 0);
+    let mut qa = crate::experion_theme::run_qa_gate(&after, after.dimensions(), 0);
+    validation::apply(&mut qa, &report);
+    assert!(qa.passed, "{:?}", qa.reasons);
+    let mut damaged = after;
+    damaged.put_pixel(100, 160, Rgb([192; 3]));
+    let report = validation::Audit::capture(&source, &page, &settings(), 0).finish(&damaged);
+    assert_eq!(report.damaged_edges, 1);
+    validation::apply(&mut qa, &report);
+    assert!(!qa.passed);
+}
+
+#[test]
+fn a_real_digit_one_residue_inside_a_paused_signal_still_blocks_export_qa() {
+    for flanks in [false, true] {
+        let (mut source, mut page, pipe) = paused_numeric_signal();
+        if !flanks {
+            for &(x, y) in &pipe {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        // A genuine digit has its head and foot outside the clipped OCR edge.
+        // Its stem occupies the same one-column intersection as the pipe.
+        one(&mut source, 94, 181, 20);
+        page.regions[0].text = "128".into();
+        let reference = validation::Audit::capture(&source, &page, &settings(), 0);
+        let mut after = source.clone();
+        for y in 170..225 {
+            for x in 105..154 {
+                after.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        let report = reference.finish(&after);
+        assert!(
+            report.remaining_values > 0,
+            "real 1 was waived, flanks={flanks}"
+        );
+        let mut qa = crate::experion_theme::run_qa_gate(&after, after.dimensions(), 0);
+        validation::apply(&mut qa, &report);
+        assert!(!qa.passed);
+        assert!(qa.remaining_numeric_regions > 0);
+    }
+}
+
 #[test]
 fn boxed_status_preserves_source_signal_in_its_halo_without_a_neighboring_timer() {
     use ab_glyph::FontRef;

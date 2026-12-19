@@ -208,7 +208,11 @@ pub(crate) fn render_preview(
     if needs_ocr {
         ocr::analyze(&mut page)?;
     }
-    let processed = processing::render_final(&original, &page, settings);
+    let before = page.regions.clone();
+    page = processing::operational_page(&original, &page);
+    let policy_changed = before != page.regions;
+    let settings = settings.operational();
+    let processed = processing::render_final(&original, &page, &settings);
     for record in &processed.safety_records {
         if record.action == "color_neutralized" {
             let notice = format!(
@@ -229,7 +233,7 @@ pub(crate) fn render_preview(
     Ok(PreviewImages {
         geometry: Some(processed.geometry),
         warning: page.warnings.join(" · "),
-        analyzed_page: needs_ocr.then(|| Box::new(page)),
+        analyzed_page: (needs_ocr || policy_changed).then(|| Box::new(page)),
         original,
         source_version,
         normalized: Some(DynamicImage::ImageRgb8(clean)),
@@ -291,7 +295,7 @@ fn render_cached_preview(
     let needs_ocr = current.needs_ocr();
     preparation::ensure_ocr(&mut current, analysis, &AtomicBool::new(false), report)?;
     let mut result = render_preview(&current, original, settings, false)?;
-    if needs_ocr {
+    if needs_ocr && result.analyzed_page.is_none() {
         result.analyzed_page = Some(Box::new(current));
     }
     Ok(result)

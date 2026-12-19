@@ -153,6 +153,16 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
         if keep.iter().any(|r| r.iou(symbol) > 0.) {
             continue;
         }
+        let canvas = fills::light_surface(
+            &source,
+            (
+                x0 + bounds.0 as u32,
+                y0 + bounds.1 as u32,
+                x0 + bounds.2 as u32 + 1,
+                y0 + bounds.3 as u32 + 1,
+            ),
+            canvas,
+        );
         let mut mask = vec![false; sw * sh];
         let mut seeds = std::collections::VecDeque::new();
         let colors = [surfaces[outer].color, surfaces[inner].color];

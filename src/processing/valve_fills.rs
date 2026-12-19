@@ -260,8 +260,19 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
                     triangle_surface(surface, g, right)
                         && hollow_partner(&source, surface, (x0, y0), g, center, right, canvas)
                 }) {
+                    let (a, b, c, d) = surface.bounds;
+                    let light = fills::light_surface(
+                        &source,
+                        (
+                            x0 + a as u32,
+                            y0 + b as u32,
+                            x0 + c as u32 + 1,
+                            y0 + d as u32 + 1,
+                        ),
+                        canvas,
+                    );
                     for &(x, y) in &surface.points {
-                        img.put_pixel(x0 + x as u32, y0 + y as u32, Rgb(canvas));
+                        img.put_pixel(x0 + x as u32, y0 + y as u32, Rgb(light));
                     }
                 }
             }
@@ -304,8 +315,18 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
             if edge < 4 {
                 continue;
             }
+            let light = fills::light_surface(
+                &source,
+                (
+                    x0 + l as u32,
+                    y0 + t as u32,
+                    x0 + rr as u32 + 1,
+                    y0 + bb as u32 + 1,
+                ),
+                canvas,
+            );
             for &(x, y) in &surface.points {
-                img.put_pixel(x0 + x as u32, y0 + y as u32, Rgb(canvas));
+                img.put_pixel(x0 + x as u32, y0 + y as u32, Rgb(light));
             }
         }
     }

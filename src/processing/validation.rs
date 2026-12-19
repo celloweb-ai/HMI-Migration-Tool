@@ -182,6 +182,17 @@ impl Audit {
                 })
                 .filter_map(|(_, other)| other.rect.clipped_local(page.crop))
                 .collect();
+            let other_values: Vec<_> = page
+                .regions
+                .iter()
+                .filter(|r| r.kind == Kind::Value)
+                .filter_map(|r| r.effective_numeric_rect().clipped_local(page.crop))
+                .filter(|r| {
+                    r.iou(target) < 0.05
+                        && !r.contains_center(target)
+                        && !target.contains_center(*r)
+                })
+                .collect();
             let line_exclusions: Vec<_> = protect
                 .iter()
                 .copied()
@@ -192,17 +203,7 @@ impl Audit {
                         .filter_map(|r| r.rect.clipped_local(page.crop))
                         .filter(|r| r.iou(target) < 0.5),
                 )
-                .chain(
-                    page.regions
-                        .iter()
-                        .filter(|r| r.kind == Kind::Value)
-                        .filter_map(|r| r.effective_numeric_rect().clipped_local(page.crop))
-                        .filter(|r| {
-                            r.iou(target) < 0.05
-                                && !r.contains_center(target)
-                                && !target.contains_center(*r)
-                        }),
-                )
+                .chain(other_values.iter().copied())
                 .collect();
             // A boxed status also paints a bounded halo. Prove structures in
             // that same footprint even without a neighboring timer/readout.
@@ -211,7 +212,44 @@ impl Audit {
             } else {
                 target
             };
-            for (x, y) in signals::dashed_vertical(img, signal_target, &line_exclusions) {
+            let mut source_signals = signals::dashed_vertical(img, signal_target, &line_exclusions);
+            if numeric {
+                let hard_exclusions: Vec<_> = page
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, other)| {
+                        *i != index
+                            && (matches!(other.kind, Kind::Unit | Kind::Protect)
+                                || crate::safety::is_safety(other)
+                                || (other.manual && !other.remove)
+                                || other.review_choice == Some(crate::model::ReviewChoice::Keep))
+                    })
+                    .filter_map(|(_, other)| other.rect.clipped_local(page.crop))
+                    .chain(other_values.iter().copied())
+                    .collect();
+                let automatic_tags: Vec<_> = page
+                    .regions
+                    .iter()
+                    .filter(|other| {
+                        other.kind == Kind::Tag
+                            && !other.manual
+                            && other.review_choice.is_none()
+                            && other.confidence.is_some_and(|v| v >= 0.85)
+                            && crate::ocr::normalize_tag(&other.text).is_some()
+                            && !crate::safety::is_safety(other)
+                    })
+                    .filter_map(|other| other.rect.clipped_local(page.crop))
+                    .collect();
+                source_signals.extend(signals::readout_gap_dashes(
+                    img,
+                    target,
+                    &hard_exclusions,
+                    &line_exclusions,
+                    &automatic_tags,
+                ));
+            }
+            for (x, y) in source_signals {
                 if seen.len() >= MAX_POINTS {
                     audit.limited = true;
                     break;

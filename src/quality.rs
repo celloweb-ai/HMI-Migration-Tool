@@ -78,14 +78,11 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
             region.choose(ReviewChoice::Keep);
         }
     }
-    let unchanged = worker::render_preview(&preserved_page, original, &preserve, false)?;
-    let preserved = unchanged
-        .normalized
-        .as_ref()
-        .context("Prévia de preservação ausente")?;
+    let unchanged = processing::render_reference(&original, &preserved_page, &preserve);
+    let preserved = unchanged.image;
     preserved.save(directory.join("values-preserved.png"))?;
     let on = normalized.to_rgb8();
-    let off = preserved.to_rgb8();
+    let off = preserved;
     ensure!(
         on.dimensions() == off.dimensions(),
         "A opção numérica alterou as dimensões da tela"

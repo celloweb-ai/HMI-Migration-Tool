@@ -121,7 +121,10 @@ pub(super) fn prepare_with_progress(
     }
     report(AnalysisPhase::Rendering);
     let (source, version) = load_cached_original(&job.page.source, original)?;
-    let images = render_preview(&job.page, source, &job.settings, false)?;
+    let mut images = render_preview(&job.page, source, &job.settings, false)?;
+    if let Some(normalized) = images.analyzed_page.take() {
+        job.page = normalized;
+    }
     anyhow::ensure!(
         job.page.source.version()? == version
             && preparation_key(&job.page, &job.settings)? == job.input,

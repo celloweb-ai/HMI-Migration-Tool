@@ -953,6 +953,15 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
         }
         let gauge_bg = median_rgb_of(&samples, vessel_bg);
         let gauge_lum = tone.luma(gauge_bg);
+        let light_gauge = if sat(gauge_bg) <= 18 && luma(gauge_bg) >= 180 {
+            gauge_bg
+        } else {
+            crate::processing::light_surface(
+                &src,
+                (gx0 as u32, gy0 as u32, gx1 as u32 + 1, gy1 as u32 + 1),
+                gauge_bg,
+            )
+        };
 
         // Clear dynamic dark/gray interior bar fills (runs >= 3 rows) while preserving 1-2px ticks.
         let in_x0 = gx0 + 1;
@@ -991,6 +1000,20 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                 // cannot authorize erasing this ambiguous part of the raster.
                 continue;
             };
+            // An empty dark source chamber is still a dark surface. Lift its
+            // known flat background too, while leaving ticks and rails alone.
+            if light_gauge != gauge_bg {
+                for y in gy0 + top_depth..=gy1.saturating_sub(bottom_depth) {
+                    for x in in_x0..in_x1 {
+                        let p = src.get_pixel(x as u32, y as u32).0;
+                        if p.iter().zip(gauge_bg).all(|(a, b)| a.abs_diff(b) <= 4)
+                            && !is_protected_pixel(x, y, w, h, &protect_boxes)
+                        {
+                            img.put_pixel(x as u32, y as u32, Rgb(light_gauge));
+                        }
+                    }
+                }
+            }
             let mut dark_row = vec![false; gy1 - gy0 + 1];
             for y in (gy0 + top_depth)..=gy1.saturating_sub(bottom_depth) {
                 let dark_px = (in_x0..in_x1)
@@ -1016,7 +1039,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                         let y = gy0 + r;
                         for x in in_x0..in_x1 {
                             if !is_protected_pixel(x, y, w, h, &protect_boxes) {
-                                img.put_pixel(x as u32, y as u32, Rgb(gauge_bg));
+                                img.put_pixel(x as u32, y as u32, Rgb(light_gauge));
                             }
                         }
                     }
@@ -2842,7 +2865,13 @@ mod tests {
                             });
                             clean_vessel_level_gauges(&mut image, &page);
                             for (x, y, before) in original.enumerate_pixels() {
-                                let expected = if bar(x, y) { native(221) } else { *before };
+                                let expected = if inverted && inside(x, y) {
+                                    Rgb([192; 3])
+                                } else if bar(x, y) {
+                                    native(221)
+                                } else {
+                                    *before
+                                };
                                 assert_eq!(*image.get_pixel(x, y), expected,
                                     "scale={factor}, dark={inverted}, wall={wall}, fill={fill}, caps={top_cap}/{bottom_cap}, top={touches_top}, at {x},{y}");
                             }
@@ -3008,6 +3037,11 @@ mod tests {
                     .get_pixel(x, y)
                     .0
                     .map(|value| if dark { 255 - value } else { value });
+                let expected = if dark && matches!((x, y), (76, 108) | (120, 100)) {
+                    [192; 3]
+                } else {
+                    expected
+                };
                 assert_eq!(
                     variant
                         .get_pixel(x * factor + factor / 2, y * factor + factor / 2)

@@ -70,6 +70,11 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
     ensure!(bytes.len() as u64 <= MAX_SESSION, "Sessão excede 128 MiB");
     let mut session: Session = serde_json::from_slice(&bytes)?;
     ensure!(session_is_valid(&session), "Sessão inválida/incompatível");
+    session.settings = session.settings.operational();
+    if let Some(workflow) = &mut session.workflow {
+        workflow.step = workflow.step.min(3);
+        workflow.reached = workflow.reached.min(3);
+    }
     let mut versions: HashMap<PathBuf, Option<SourceVersion>> = HashMap::new();
     for (id, page) in session.pages.iter_mut().enumerate() {
         page.id = id;
@@ -95,6 +100,13 @@ pub(crate) fn write_session_with_workflow(
     settings: &Settings,
     workflow: Option<Workflow>,
 ) -> Result<()> {
+    let settings = settings.operational();
+    let mut normalized = pages.to_vec();
+    for page in &mut normalized {
+        page.apply_operational_policy();
+    }
+    let pages = normalized.as_slice();
+    let settings = &settings;
     ensure!(
         data_is_valid(PIPELINE_VERSION, pages, settings),
         "Sessão inválida ou excede os limites de páginas/regiões"

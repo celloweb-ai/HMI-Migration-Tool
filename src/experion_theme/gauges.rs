@@ -240,7 +240,9 @@ mod tests {
                                 && y >= inner_top
                                 && y < inner_bottom;
                             let bar = full || (y >= 150 * scale && (fill != 0 || y < 180 * scale));
-                            let expected = if chamber && bar && fill != 221 {
+                            let expected = if chamber && inverted {
+                                Rgb([192; 3])
+                            } else if chamber && bar && fill != 221 {
                                 native(if full { 210 } else { 221 })
                             } else {
                                 *before
