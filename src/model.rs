@@ -414,6 +414,26 @@ fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBindin
     if manual.kind != Kind::Label || manual.review_choice.is_none() {
         return vec![];
     }
+    // A prior MSU label can be the clipped spelling of this boxed override.
+    // Only the newly proved, uniquely overlapping complete occurrence can
+    // change its kind; MSU elsewhere remains a static label.
+    if manual.text.trim().eq_ignore_ascii_case("MSU") {
+        return detected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, region)| {
+                (region.kind == Kind::Status
+                    && region.text.trim().eq_ignore_ascii_case("MSUO")
+                    && same_readout_row(manual.rect, region.rect)
+                    && covered_fraction(manual.rect, region.rect) >= 0.8
+                    && region.rect.w <= manual.rect.w * 1.8)
+                    .then_some(DecisionBinding {
+                        target: index,
+                        unit: None,
+                    })
+            })
+            .collect();
+    }
     let Some(unit_text) = unresolved_readout_unit(&manual.text) else {
         return vec![];
     };
@@ -1413,6 +1433,91 @@ mod tests {
         let conserved = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
         assert_eq!(conserved.rect, old.rect);
         assert_eq!(conserved.review_choice, Some(ReviewChoice::Pending));
+    }
+
+    fn recovered_override_fixture(choice: ReviewChoice) -> (Region, Region) {
+        let mut old = audit_reading();
+        old.kind = Kind::Label;
+        old.text = "MSU".into();
+        old.numeric_only = false;
+        old.number_bbox = None;
+        old.rect = BoxN {
+            x: 851. / 6124.,
+            y: 1389. / 3398.,
+            w: 113. / 6124.,
+            h: 44. / 3398.,
+        };
+        old.choose(ReviewChoice::Remove);
+        old.choose(choice);
+        let mut complete = old.clone();
+        complete.uid = new_region_id();
+        complete.kind = Kind::Status;
+        complete.text = "MSUO".into();
+        complete.rect = BoxN {
+            x: 860. / 6124.,
+            y: 1382. / 3398.,
+            w: 132. / 6124.,
+            h: 56. / 3398.,
+        };
+        complete.manual = false;
+        complete.remove = true;
+        complete.review_choice = None;
+        complete.confidence = Some(0.99);
+        (old, complete)
+    }
+
+    #[test]
+    fn recovered_canvas_override_inherits_only_the_same_occurrences_choice_and_full_frame() {
+        for choice in [
+            ReviewChoice::Keep,
+            ReviewChoice::Pending,
+            ReviewChoice::Remove,
+        ] {
+            let (old, complete) = recovered_override_fixture(choice);
+            let mut neighbor = complete.clone();
+            neighbor.uid = new_region_id();
+            neighbor.rect.x += 180. / 6124.;
+            let mut page = Page::new(0, "override".into(), Source::Image("unused".into()));
+            page.regions = vec![old.clone()];
+            for _ in 0..2 {
+                page.replace_ocr_regions(vec![complete.clone(), neighbor.clone()]);
+                assert_eq!(page.regions.len(), 2);
+                let migrated = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+                assert_eq!(migrated.kind, Kind::Status);
+                assert_eq!(migrated.text, "MSUO");
+                assert_eq!(migrated.rect, complete.rect);
+                assert_eq!(migrated.review_choice, Some(choice));
+                assert_eq!(migrated.remove, choice == ReviewChoice::Remove);
+                assert_eq!(migrated.removal_requested, old.removal_requested);
+                let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
+                assert!(untouched.remove && !untouched.manual);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_unproved_canvas_override_keeps_the_old_label_conservative() {
+        for duplicate in [false, true] {
+            let (old, mut complete) = recovered_override_fixture(ReviewChoice::Remove);
+            let mut detected = Vec::new();
+            if duplicate {
+                let mut other = complete.clone();
+                other.uid = new_region_id();
+                other.rect.x += 1. / 6124.;
+                detected.push(other);
+            } else {
+                complete.independently_confirmed = false;
+            }
+            detected.push(complete);
+            let mut page = Page::new(0, "override".into(), Source::Image("unused".into()));
+            page.regions = vec![old.clone()];
+            page.replace_ocr_regions(detected);
+            assert!(page.regions.iter().all(|r| !r.remove));
+            let conserved = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+            assert_eq!(conserved.kind, Kind::Label);
+            assert_eq!(conserved.rect, old.rect);
+            assert_eq!(conserved.review_choice, Some(ReviewChoice::Pending));
+        }
     }
 
     #[test]

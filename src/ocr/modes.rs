@@ -265,6 +265,7 @@ pub(super) fn recover(
         out.push(proof);
         out.push(line);
     }
+    out.extend(super::overrides::recover(models, rgb, detections, cancel)?);
     Ok(out)
 }
 

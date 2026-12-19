@@ -22,6 +22,8 @@ mod fusion;
 mod paddle;
 use fusion::fuse_detections_with_verifier;
 mod modes;
+mod overrides;
+pub(crate) use overrides::canvas_override_frame;
 mod readouts;
 mod recognition_cache;
 mod recovery;

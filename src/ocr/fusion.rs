@@ -691,6 +691,7 @@ pub(super) fn fuse_detections_with_verifier(
 
     super::recovery::apply_positions(&mut regions, &detections, rgb);
     super::modes::apply(&mut regions, &detections, rgb);
+    super::overrides::apply(&mut regions, &detections, rgb);
     crate::processing::normalize_mode_labels(&mut regions, rgb);
     // L (litres) and h (hours) inside a bright value field remain units.
     // The separate limit labels sit outside the field and keep Alarm semantics.
