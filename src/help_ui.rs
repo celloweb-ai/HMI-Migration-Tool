@@ -1,278 +1,439 @@
 use super::*;
+use std::sync::OnceLock;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum HelpTab {
-    #[default]
-    Steps,
-    PrecisionCrop,
-    FiltersQa,
-    Shortcuts,
-    QualityExport,
+#[derive(Default)]
+pub(super) struct HelpState {
+    topic: usize,
+    query: String,
+}
+
+struct Chapter {
+    title: String,
+    blocks: Vec<Block>,
+    searchable: String,
+}
+
+enum Block {
+    Heading(String),
+    Paragraph(String),
+    Bullet(String),
+    Code(String),
+}
+impl Block {
+    fn text(&self) -> &str {
+        match self {
+            Self::Heading(text) | Self::Paragraph(text) | Self::Bullet(text) | Self::Code(text) => {
+                text
+            }
+        }
+    }
+}
+
+fn folded(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .filter_map(|c| {
+            Some(match c {
+                '\u{0300}'..='\u{036f}' => return None,
+                'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+                'é' | 'è' | 'ê' | 'ë' => 'e',
+                'í' | 'ì' | 'î' | 'ï' => 'i',
+                'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+                'ú' | 'ù' | 'û' | 'ü' => 'u',
+                'ç' => 'c',
+                other => other,
+            })
+        })
+        .collect()
+}
+
+fn flush_paragraph(chapter: &mut Option<Chapter>, paragraph: &mut Vec<String>) {
+    if !paragraph.is_empty() {
+        if let Some(chapter) = chapter {
+            chapter.blocks.push(Block::Paragraph(paragraph.join(" ")));
+        }
+        paragraph.clear();
+    }
+}
+
+/// The embedded manuals use headings, paragraphs, lists and fenced commands.
+/// Parsing once keeps the in-app guide and the shipped Markdown in sync.
+fn parse_guide(source: &str) -> Vec<Chapter> {
+    let mut result = Vec::new();
+    let mut chapter: Option<Chapter> = None;
+    let mut paragraph = Vec::new();
+    let mut code: Option<Vec<String>> = None;
+    for line in source.lines() {
+        let line = line.trim_end();
+        let fence = line.starts_with("~~~") || line.as_bytes().starts_with(b"\x60\x60\x60");
+        if fence {
+            flush_paragraph(&mut chapter, &mut paragraph);
+            if let Some(lines) = code.take() {
+                if let Some(chapter) = &mut chapter {
+                    chapter.blocks.push(Block::Code(lines.join("\n")));
+                }
+            } else {
+                code = Some(Vec::new());
+            }
+            continue;
+        }
+        if let Some(lines) = &mut code {
+            lines.push(line.to_owned());
+            continue;
+        }
+        if let Some(title) = line.strip_prefix("## ") {
+            flush_paragraph(&mut chapter, &mut paragraph);
+            if let Some(previous) = chapter.take() {
+                result.push(previous);
+            }
+            chapter = Some(Chapter {
+                title: title.to_owned(),
+                blocks: Vec::new(),
+                searchable: String::new(),
+            });
+            continue;
+        }
+        if chapter.is_none() {
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush_paragraph(&mut chapter, &mut paragraph);
+        } else if let Some(heading) = line.strip_prefix("### ") {
+            flush_paragraph(&mut chapter, &mut paragraph);
+            chapter
+                .as_mut()
+                .unwrap()
+                .blocks
+                .push(Block::Heading(heading.to_owned()));
+        } else if let Some(item) = line.strip_prefix("- ") {
+            flush_paragraph(&mut chapter, &mut paragraph);
+            chapter
+                .as_mut()
+                .unwrap()
+                .blocks
+                .push(Block::Bullet(item.to_owned()));
+        } else if line.split_once(". ").is_some_and(|(number, _)| {
+            !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())
+        }) {
+            flush_paragraph(&mut chapter, &mut paragraph);
+            chapter
+                .as_mut()
+                .unwrap()
+                .blocks
+                .push(Block::Paragraph(line.to_owned()));
+        } else {
+            paragraph.push(line.trim().to_owned());
+        }
+    }
+    if let Some(lines) = code {
+        if let Some(chapter) = &mut chapter {
+            chapter.blocks.push(Block::Code(lines.join("\n")));
+        }
+    }
+    flush_paragraph(&mut chapter, &mut paragraph);
+    if let Some(chapter) = chapter {
+        result.push(chapter);
+    }
+    for chapter in &mut result {
+        chapter.searchable = folded(&format!(
+            "{}\n{}",
+            chapter.title,
+            chapter
+                .blocks
+                .iter()
+                .map(Block::text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    result
+}
+
+fn chapters() -> &'static [Chapter] {
+    static PT: OnceLock<Vec<Chapter>> = OnceLock::new();
+    static EN: OnceLock<Vec<Chapter>> = OnceLock::new();
+    match crate::localization::language() {
+        Language::Portuguese => {
+            PT.get_or_init(|| parse_guide(include_str!("../docs/GUIA_DE_USO.md")))
+        }
+        Language::English => EN.get_or_init(|| parse_guide(include_str!("../docs/USER_GUIDE.md"))),
+    }
+}
+
+fn wording(pt: &'static str, en: &'static str) -> &'static str {
+    match crate::localization::language() {
+        Language::Portuguese => pt,
+        Language::English => en,
+    }
+}
+
+fn matching(guide: &[Chapter], query: &str) -> Vec<usize> {
+    let query = folded(query);
+    guide
+        .iter()
+        .enumerate()
+        .filter(|(_, chapter)| {
+            query
+                .split_whitespace()
+                .all(|term| chapter.searchable.contains(term))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub(super) fn handle_shortcuts(ctx: &egui::Context, open: &mut bool) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
+        *open = !*open;
+    }
+    if *open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        *open = false;
+    }
 }
 
 impl App {
     pub(super) fn help_window(&mut self, ctx: &egui::Context) {
-        if !self.show_help || self.confirm_close {
-            return;
+        if self.show_help && !self.confirm_close {
+            show_guide(ctx, &mut self.show_help, &mut self.help);
         }
-        egui::Modal::new(egui::Id::new("user-help-modal"))
-            .frame(
-                egui::Frame::new()
-                    .fill(palette().panel)
-                    .corner_radius(14.)
-                    .stroke(Stroke::new(1.0_f32, palette().border))
-                    .inner_margin(24.),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(780.);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(tr("Guia de uso — Passo a passo"))
-                            .size(21.)
-                            .strong()
-                            .color(palette().text),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("F1")
-                                .small()
-                                .strong()
-                                .color(palette().accent),
-                        );
+    }
+}
+
+fn show_guide(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) -> Rect {
+    let available = ctx.content_rect().size();
+    let width = (available.x - 64.).clamp(280., 960.);
+    let wide = width >= 730.;
+    let height = (available.y - if wide { 210. } else { 250. }).clamp(90., 540.);
+    let guide = chapters();
+    let focus_search = ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F));
+    let response = egui::Modal::new(egui::Id::new("user-help-modal"))
+        .frame(egui::Frame::new().fill(palette().panel).corner_radius(14.)
+            .stroke(Stroke::new(1_f32, palette().border)).inner_margin(16.))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.label(RichText::new(format!("{} — {}", crate::branding::APP_NAME,
+                wording("Guia de uso", "User guide"))).size(21.).strong().color(palette().text));
+            ui.label(RichText::new(wording(
+                "Do primeiro arquivo à conferência do ZIP. Escolha um assunto ou pesquise no guia completo.",
+                "From your first file to checking the ZIP. Choose a topic or search the complete guide."
+            )).small().color(palette().muted));
+            ui.add_space(6.);
+            let mut query_changed = false;
+            ui.horizontal(|ui| {
+                let label = ui.label(wording("Buscar", "Search"));
+                let clear_width = if state.query.is_empty() { 0. } else { 62. };
+                let search_width = (ui.available_width() - clear_width - 8.).max(100.);
+                let input = ui.soft_input_enabled(true,
+                    egui::TextEdit::singleline(&mut state.query)
+                        .id_salt("guide-search")
+                        .hint_text(wording("OCR, recorte, MOS, Excel…", "OCR, crop, MOS, Excel…"))
+                        .char_limit(96).desired_width(search_width)).labelled_by(label.id);
+                query_changed = input.changed();
+                if focus_search { input.request_focus(); }
+                if !state.query.is_empty() && ui.soft_small_button(wording("Limpar", "Clear")).clicked() {
+                    state.query.clear();
+                    query_changed = true;
+                    input.request_focus();
+                }
+            });
+            let hits = matching(guide, &state.query);
+            if !hits.contains(&state.topic) {
+                state.topic = hits.first().copied().unwrap_or(0);
+                query_changed = true;
+            }
+            ui.label(RichText::new(format!("{} / {} {}", hits.len(), guide.len(),
+                wording("assuntos", "topics"))).small().color(palette().muted));
+            ui.separator();
+            if wide {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(190.);
+                        egui::ScrollArea::vertical().id_salt("guide-topics").max_height(height).show(ui, |ui| {
+                            for &index in &hits {
+                                if ui.soft_selectable_label(state.topic == index, &guide[index].title).clicked() {
+                                    state.topic = index;
+                                    query_changed = true;
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_width((width - 212.).max(240.));
+                        guide_body(ui, guide, &hits, state, height, query_changed);
                     });
                 });
-                ui.label(
-                    RichText::new(tr(
-                        "Fluxo completo offline: da importação do PDF/DOCX/imagem até o pacote JPG e PNG para o PI Vision.",
-                    ))
-                    .small()
-                    .color(palette().muted),
-                );
+            } else {
+                if !hits.is_empty() {
+                    egui::ComboBox::from_id_salt("guide-topic-picker")
+                        .width(ui.available_width()).height(240.)
+                        .selected_text(&guide[state.topic].title).soft_show_ui(ui, |ui| {
+                            for &index in &hits {
+                                if ui.soft_selectable_value(&mut state.topic, index, &guide[index].title).changed() {
+                                    query_changed = true;
+                                }
+                            }
+                        });
+                }
+                guide_body(ui, guide, &hits, state, height, query_changed);
+            }
+            ui.separator();
+            let close = ui.soft_add_sized([ui.available_width(), 34.],
+                egui::Button::new(wording("Fechar", "Close"))).clicked();
+            (ui.min_rect(), close)
+        });
+    if response.inner.1 || response.should_close() {
+        *open = false;
+    }
+    response.response.rect
+}
+
+fn guide_body(
+    ui: &mut egui::Ui,
+    guide: &[Chapter],
+    hits: &[usize],
+    state: &HelpState,
+    height: f32,
+    changed: bool,
+) {
+    egui::ScrollArea::vertical()
+        .id_salt(("guide-body", state.topic))
+        .max_height(height)
+        .show(ui, |ui| {
+            let Some(chapter) = guide.get(state.topic).filter(|_| !hits.is_empty()) else {
+                ui.label(wording(
+                    "Nenhum assunto encontrado. Tente outra palavra ou limpe a busca.",
+                    "No topic found. Try another word or clear the search.",
+                ));
+                return;
+            };
+            let title = ui.label(
+                RichText::new(&chapter.title)
+                    .size(18.)
+                    .strong()
+                    .color(palette().accent),
+            );
+            let query = folded(&state.query);
+            let terms: Vec<_> = query.split_whitespace().collect();
+            let mut seek = changed;
+            if seek
+                && (terms.is_empty()
+                    || terms
+                        .iter()
+                        .all(|term| folded(&chapter.title).contains(term)))
+            {
+                title.scroll_to_me(Some(egui::Align::Min));
+                seek = false;
+            }
+            for block in &chapter.blocks {
                 ui.add_space(6.);
-                ui.horizontal_wrapped(|ui| {
-                    for (tab, label, color) in [
-                        (HelpTab::Steps, "Passo a passo", palette().accent),
-                        (HelpTab::PrecisionCrop, "Recorte preciso", palette().accent_alt),
-                        (HelpTab::FiltersQa, "Filtros e QA Gate", palette().violet),
-                        (HelpTab::QualityExport, "Qualidade e exportação", palette().emerald),
-                        (HelpTab::Shortcuts, "Atalhos e mouse", palette().amber),
-                    ] {
-                        if ui_kit::anim_toggle_pill(
-                            ui,
-                            &format!("help-tab-{label}"),
-                            self.help_tab == tab,
-                            tr(label),
-                            color,
-                            30.0,
-                            "",
-                        )
-                        .clicked()
-                        {
-                            self.help_tab = tab;
-                        }
+                let text = block.text().replace("**", "").replace('\u{0060}', "");
+                let response = match block {
+                    Block::Heading(_) => {
+                        ui.label(RichText::new(text).strong().color(palette().accent))
                     }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("help-content")
-                    .max_height(500.)
-                    .show(ui, |ui| match self.help_tab {
-                        HelpTab::Steps => Self::help_steps(ui),
-                        HelpTab::PrecisionCrop => Self::help_precision_crop(ui),
-                        HelpTab::FiltersQa => Self::help_filters_qa(ui),
-                        HelpTab::Shortcuts => Self::help_shortcuts(ui),
-                        HelpTab::QualityExport => Self::help_quality_export(ui),
-                    });
-                ui.separator();
-                if ui
-                    .soft_add_sized(
-                        [ui.available_width(), 38.],
-                        egui::Button::new(
-                            RichText::new(tr("Fechar")).strong().color(ui_kit::contrast_text(palette().accent)),
-                        )
-                        .fill(palette().accent),
-                    )
-                    .clicked()
-                {
-                    self.show_help = false;
+                    Block::Paragraph(_) => ui.label(text),
+                    Block::Bullet(_) => ui.label(format!("• {text}")),
+                    Block::Code(code) => {
+                        egui::Frame::new()
+                            .fill(palette().subtle)
+                            .corner_radius(8.)
+                            .inner_margin(8.)
+                            .soft_show(ui, |ui| ui.label(RichText::new(code).monospace()))
+                            .inner
+                    }
+                };
+                if seek && terms.iter().any(|term| folded(block.text()).contains(term)) {
+                    response.scroll_to_me(Some(egui::Align::Min));
+                    seek = false;
                 }
-            });
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LanguageGuard(Language);
+    impl Drop for LanguageGuard {
+        fn drop(&mut self) {
+            crate::localization::set_language(self.0);
+        }
     }
 
-    fn help_section(ui: &mut egui::Ui, number: &str, title: &str, bullets: &[&str]) {
-        egui::Frame::new()
-            .fill(palette().subtle)
-            .stroke(Stroke::new(1.0_f32, palette().border))
-            .corner_radius(14.)
-            .inner_margin(12.)
-            .soft_show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(format!("{number}. {}", tr(title)))
-                        .strong()
-                        .size(15.)
-                        .color(palette().accent),
-                );
-                ui.add_space(4.);
-                for item in bullets {
-                    ui.label(format!("• {}", tr(item)));
+    #[test]
+    fn guide_parser_keeps_fenced_headings_and_accent_insensitive_search() {
+        let guide = parse_guide("# Manual\r\n\r\n## Sessão\r\nSalve a sessão.\r\n\r\n~~~text\r\n## código, não capítulo\r\n~~~\r\n\r\n## Saída\r\nPNG e Excel.");
+        assert_eq!(guide.len(), 2);
+        assert!(matches!(&guide[0].blocks[1], Block::Code(code) if code.contains("## código")));
+        assert_eq!(matching(&guide, "SESSAO"), vec![0]);
+        assert_eq!(matching(&guide, "sai\u{0301}da EXCEL"), vec![1]);
+        assert!(matching(&guide, "inexistente").is_empty());
+    }
+
+    #[test]
+    fn embedded_guides_fit_narrow_and_wide_windows_in_both_languages() {
+        let _restore = LanguageGuard(crate::localization::language());
+        for language in [Language::Portuguese, Language::English] {
+            crate::localization::set_language(language);
+            assert!(!chapters().is_empty());
+            for size in [Vec2::new(640., 480.), Vec2::new(1360., 860.)] {
+                for topic in 0..chapters().len() {
+                    let ctx = egui::Context::default();
+                    let mut state = HelpState {
+                        topic,
+                        ..Default::default()
+                    };
+                    let mut rect = Rect::NOTHING;
+                    for _ in 0..3 {
+                        let input = egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                            ..Default::default()
+                        };
+                        let _ = ctx.run(input, |ctx| {
+                            rect = show_guide(ctx, &mut true, &mut state);
+                        });
+                    }
+                    assert!(rect.width() <= size.x && rect.height() <= size.y,
+                        "guide overflow language={language:?} topic={topic} size={size:?} rect={rect:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn help_shortcuts_close_only_the_guide_and_leave_unhandled_escape_available() {
+        let ctx = egui::Context::default();
+        let mut open = false;
+        for (key, expected) in [(egui::Key::F1, true), (egui::Key::Escape, false)] {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                handle_shortcuts(ctx, &mut open);
+                assert_eq!(open, expected);
             });
-        ui.add_space(8.);
-    }
-
-    fn help_steps(ui: &mut egui::Ui) {
-        Self::help_section(
-            ui,
-            "1",
-            "Etapa 1 — Selecionar telas",
-            &[
-                "Use Adicionar arquivos para abrir um PDF, um DOCX ou um lote de imagens. Arrastar e soltar também é aceito.",
-                "Ao abrir um PDF ou lote, o programa inicia com Nenhuma página selecionada para evitar processar páginas desnecessárias.",
-                "Use Buscar no documento para localizar texto em PDF ou DOCX e navegar com ← Anterior / Próximo → diretamente para a miniatura.",
-                "Inspecione as miniaturas, marque as telas desejadas e avance por Delimitar telas. As etapas futuras indicam seus pré-requisitos.",
-            ],
-        );
-        Self::help_section(
-            ui,
-            "2",
-            "Etapa 2 — Delimitar display (Crop)",
-            &[
-                "Clique em Detectar molduras do lote para localizar automaticamente apenas a área do display, ignorando cabeçalhos, carimbos, marcas d'água laterais e bordas brancas.",
-                "Refine qualquer lado arrastando as 8 alças quadradas nos cantos e bordas com auxílio da lupa 4× ao vivo.",
-                "Em Precisão e inclinação, use coordenadas em px ou %. Usar página inteira restaura o enquadramento da origem.",
-                "Confira cada recorte e use Confirmar recortes para aceitar o lote. O recorte é livre; o app enquadra a saída sem deformação.",
-            ],
-        );
-        Self::help_section(
-            ui,
-            "3",
-            "Etapa 3 — Revisar e exportar",
-            &[
-                "Confirmar recortes prepara o lote automaticamente, priorizando a tela em foco. Revise as telas prontas enquanto as demais são processadas. Use Tentar novamente para recuperar falhas.",
-                "Exportar ZIP valida a revisão e abre o destino. O pacote inclui PNG sem perdas, JPG de qualidade 100 e Tags.xlsx em 3072 × 1806 px.",
-                "A aparência original é o padrão. Revise as leituras confirmadas e use Proteger, preservar ou corrigir na região selecionada.",
-                "Prévia e exportação usam a mesma geometria final. Arraste o divisor na imagem para comparar as camadas; arraste o fundo para navegar e use os controles de zoom.",
-            ],
-        );
-    }
-
-    fn help_filters_qa(ui: &mut egui::Ui) {
-        Self::help_section(
-            ui,
-            "1",
-            "Limpeza Experion PKS → AVEVA PI Vision",
-            &[
-                "Recorte automático das barras superiores do Experion Station (abas, paginação << < 1 > >>) e remoção de bordas residuais de 1–3 px.",
-                "PSD/HIPPS/ESD, limites, tags, unidades e regiões Proteger conservam sua identificação. PSD acionado e estados vermelhos de bombas são neutralizados, mantendo as letras legíveis.",
-                "A remoção de valores exige confirmação numérica. Status reconhecidos seguem suas opções de remoção; símbolos não reconhecidos não são apagados apenas pela forma.",
-            ],
-        );
-        Self::help_section(
-            ui,
-            "2",
-            "Ordem do pipeline e filtros opcionais",
-            &[
-                "A análise e a limpeza precedem o enquadramento proporcional. Prévia, QA, inventário e exportação usam a mesma geometria e as proteções do render final.",
-                "Tratar imagem degradada aplica redução de ruído conservadora somente quando solicitado. Novas sessões não aplicam nitidez, Dark-Boost ou uniformização de fundo.",
-                "Sem blur gaussiano global nem binarização P&B (Otsu): linhas tracejadas (- - -) de 1 px e tons de cinza de vasos e faceplates permanecem intactos.",
-            ],
-        );
-        Self::help_section(
-            ui,
-            "3",
-            "Ajustes da imagem e QA",
-            &[
-                "Ajustes Avançados reúne tratamento de imagem degradada, cor personalizada. Ajustes legados continuam ativos e são identificados; Restaurar ajustes é reversível.",
-                "O QA Gate valida dimensões, barras superiores e resíduos de cores. As proteções são transformadas para as coordenadas finais e o resultado aparece na revisão e na exportação.",
-            ],
-        );
-    }
-
-    fn help_precision_crop(ui: &mut egui::Ui) {
-        Self::help_section(
-            ui,
-            "1",
-            "Detecção automática sem bordas brancas",
-            &[
-                "A detecção analisa tanto objetos embutidos do PDF quanto a densidade visual da página renderizada, separando o bloco do display por calhas brancas.",
-                "Cabeçalhos de documento, carimbos inferiores e textos verticais de margem (ex.: UNCONTROLLED WHEN PRINTED) são descartados automaticamente.",
-                "Ao final, todas as 4 bordas passam por aparo pixel a pixel para eliminar margens brancas ou franjas claras.",
-            ],
-        );
-        Self::help_section(
-            ui,
-            "2",
-            "Ajuste manual de alta precisão",
-            &[
-                "Use Ctrl + roda do mouse para dar zoom próximo da borda desejada e Space + arrastar (ou botão do meio) para navegar.",
-                "Arraste uma das 8 alças brancas (cantos ou meios das bordas) do retângulo de recorte; a lupa 4× e as guias de alinhamento mostram o pixel exato.",
-                "Alterne a unidade entre px e % na barra lateral para digitar coordenadas inteiras de pixel ou ajustar com 0,01% de passo.",
-                "Use Copiar recorte para selecionadas quando todas as páginas do documento tiverem o display na mesma posição.",
-            ],
-        );
-    }
-
-    fn help_shortcuts(ui: &mut egui::Ui) {
-        egui::Grid::new("help-shortcuts-grid")
-            .num_columns(2)
-            .striped(true)
-            .spacing([20., 8.])
-            .show(ui, |ui| {
-                ui.label(RichText::new(tr("Atalho / Ação")).strong());
-                ui.label(RichText::new(tr("Função")).strong());
-                ui.end_row();
-                for (key, desc) in [
-                    ("Ctrl + O", "Adicionar arquivos (PDF, DOCX, imagens)"),
-                    ("Ctrl + S", "Salvar sessão (.pivision)"),
-                    ("Ctrl + Z", "Desfazer última alteração"),
-                    ("Ctrl + Y / Ctrl + Shift + Z", "Refazer"),
-                    ("Ctrl + Enter", "Executar ação principal da etapa"),
-                    ("Ctrl + 0", "Ajustar imagem à janela (Fit)"),
-                    ("Ctrl + Roda", "Aumentar / diminuir zoom no cursor"),
-                    ("Space + Arrastar", "Mover imagem com zoom (pan)"),
-                    ("Botão do meio", "Mover imagem com zoom (pan)"),
-                    ("Alt + ← / PgUp", "Ir para tela selecionada anterior"),
-                    ("Alt + → / PgDn", "Ir para próxima tela selecionada"),
-                    ("Delete", "Excluir caixa/região selecionada"),
-                    (
-                        "Duplo clique (Etapa 1)",
-                        "Selecionar cartão e abrir Etapa 2",
-                    ),
-                    ("Esc", "Fechar modal ou cancelar ferramenta ativa"),
-                    ("F1", "Abrir ou fechar esta ajuda"),
-                ] {
-                    ui.label(
-                        RichText::new(tr(key))
-                            .monospace()
-                            .strong()
-                            .color(palette().accent),
-                    );
-                    ui.label(tr(desc));
-                    ui.end_row();
-                }
-            });
-    }
-
-    fn help_quality_export(ui: &mut egui::Ui) {
-        Self::help_section(
-            ui,
-            "1",
-            "PNG, JPG e Excel no mesmo pacote",
-            &[
-                "PNG sem perdas (padrão, sRGB) preserva os pixels da imagem normalizada sem artefatos de compressão.",
-                "JPG (sRGB) usa qualidade fixa de 100, sem redução automática para atingir um tamanho de arquivo artificial.",
-                "Exporte ou importe o inventário separado na etapa 3 em CSV UTF-8, XLSX ou JSON. As coordenadas correspondem à imagem final exportada.",
-            ],
-        );
-        Self::help_section(
-            ui,
-            "2",
-            "Restauração em alta qualidade e pós-processamento",
-            &[
-                "A saída usa o perfil fixo 3072 × 1806 px com proporções preservadas e margens quando necessárias. Não há seletor de resolução.",
-                "Salve a revisão em .pivision (Ctrl+S). A sessão preserva recortes, decisões e ajustes. A retomada revalida as etapas necessárias.",
-            ],
-        );
+        }
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            handle_shortcuts(ctx, &mut open);
+            assert!(ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
+        });
     }
 }
