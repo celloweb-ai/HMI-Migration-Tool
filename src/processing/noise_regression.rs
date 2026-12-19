@@ -503,11 +503,30 @@ fn readout_pause_keeps_sixteen_pipe_pixels_and_audits_source_damage_without_waiv
         );
     }
     assert_rect_equal(&after, &source, page.regions[2].rect);
+    let mut checked_ink = 0;
     for y in 170..225 {
         for x in 105..154 {
-            assert_eq!(after.get_pixel(x, y).0, [192; 3], "numeric residue {x},{y}");
+            let before = source.get_pixel(x, y).0;
+            let actual = after.get_pixel(x, y).0;
+            if color_dist(before, [192; 3]) >= 6. {
+                checked_ink += 1;
+                assert_eq!(actual, [192; 3], "numeric residue {x},{y}");
+            } else {
+                // The font rasterizer also emits coverage of only 1–3 gray
+                // levels (for example 190 on 192). The established source-ink
+                // floor is RGB distance 6: those pixels may be unchanged or
+                // cleared, but cleanup must not create new weak ink here.
+                assert!(
+                    actual == before || actual == [192; 3],
+                    "new weak ink {x},{y}: {before:?} -> {actual:?}"
+                );
+            }
         }
     }
+    assert!(
+        checked_ink > 100,
+        "The fixture must contain real numeric ink"
+    );
     let report = reference.finish(&after);
     assert_eq!(report.remaining_values, 0);
     assert_eq!(report.damaged_edges, 0);

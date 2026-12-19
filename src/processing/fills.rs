@@ -9,11 +9,16 @@ fn close(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
 }
 
 fn ring(source: &RgbImage, (a, b, c, d): (u32, u32, u32, u32)) -> Vec<[u8; 3]> {
-    let pad = ((c - a).min(d - b) / 4).clamp(2, 12);
+    let gap = ((c - a).min(d - b) / 4).clamp(4, 12);
+    let pad = gap * 2 + 4;
     let mut samples = Vec::new();
     for y in b.saturating_sub(pad)..(d + pad).min(source.height()) {
         for x in a.saturating_sub(pad)..(c + pad).min(source.width()) {
-            if (a..c).contains(&x) && (b..d).contains(&y) {
+            // The near edge may be a bright bevel or thick rail. Read the
+            // surrounding surface beyond that edge, not the contour itself.
+            if (a.saturating_sub(gap)..c + gap).contains(&x)
+                && (b.saturating_sub(gap)..d + gap).contains(&y)
+            {
                 continue;
             }
             let p = source.get_pixel(x, y).0;
@@ -102,6 +107,7 @@ struct Surface {
     white_ink: Vec<(u32, u32)>,
     outer: Vec<bool>,
     explicit_rim: bool,
+    rectangular: bool,
 }
 
 fn surface(
@@ -234,8 +240,8 @@ fn surface(
             }
         }
     }
-    let rectangular =
-        (cc.total + hole_area) * 100 >= (bw * bh) as usize * 90 && bw.max(bh) <= bw.min(bh) * 3;
+    let dense_rectangle = (cc.total + hole_area) * 100 >= (bw * bh) as usize * 90;
+    let rectangular = dense_rectangle && bw.max(bh) <= bw.min(bh) * 3;
     let ellipse = bw * 4 >= bh * 3
         && bh * 4 >= bw * 3
         && cc
@@ -258,6 +264,7 @@ fn surface(
         white_ink,
         outer,
         explicit_rim,
+        rectangular: dense_rectangle,
     })
 }
 
@@ -322,20 +329,24 @@ pub(super) fn neutralize(image: &mut RgbImage, page: &Page) -> usize {
             if !surface.explicit_rim && (c - a).min(d - b) < minimum.saturating_mul(2) {
                 continue;
             }
-            if !surface.explicit_rim
-                && text.iter().any(|r| {
-                    r.iou(rect) > 0. && rect.w * rect.h <= r.w * r.h * 2. && rect.h <= r.h * 1.5
-                })
-            {
+            let encloses = |r: &BoxN| {
+                let (rx0, ry0, rx1, ry1) = r.to_pixel_rect(w, h);
+                a + 1 < rx0 && b + 1 < ry0 && c > rx1 + 1 && d > ry1 + 1
+            };
+            if text.iter().any(|r| {
+                r.iou(rect) > 0.
+                    && rect.w * rect.h <= r.w * r.h * 2.
+                    && rect.h <= r.h * 1.5
+                    && !(surface.explicit_rim && surface.rectangular && encloses(r))
+            }) {
                 continue;
             }
-            if !surface.explicit_rim
-                && units.iter().any(|r| {
-                    r.iou(rect) > 0.
-                        && rect.w * w as f32 <= r.h * h as f32 * 1.5
-                        && rect.h <= r.h * 1.5
-                })
-            {
+            if units.iter().any(|r| {
+                r.iou(rect) > 0.
+                    && rect.w * w as f32 <= r.h * h as f32 * 1.5
+                    && rect.h <= r.h * 1.5
+                    && !(surface.explicit_rim && surface.rectangular && encloses(r))
+            }) {
                 continue;
             }
             let light = light_surface(&source, (a, b, c, d), canvas);
@@ -549,6 +560,16 @@ mod tests {
                 h: 30. / 180.,
             },
         ));
+        page.regions.push(region(
+            Kind::Label,
+            "ON h",
+            BoxN {
+                x: 35. / 320.,
+                y: 55. / 180.,
+                w: 180. / 320.,
+                h: 50. / 180.,
+            },
+        ));
         assert!(neutralize(&mut image, &page) > 100);
         let mut white = 0;
         for (x, y, p) in source.enumerate_pixels() {
@@ -710,6 +731,29 @@ mod tests {
         for (x, y, p) in source.enumerate_pixels() {
             if p.0 == [215; 3] {
                 assert_eq!(image.get_pixel(x, y), p);
+            }
+        }
+    }
+
+    #[test]
+    fn light_surface_reads_beyond_bright_rails_and_retains_their_contrast() {
+        for scale in [1, 2, 3] {
+            for (canvas, expected) in [(45, 192), (221, 221)] {
+                let mut source = RgbImage::from_pixel(360 * scale, 260 * scale, Rgb([canvas; 3]));
+                for y in 55 * scale..215 * scale {
+                    for x in 90 * scale..117 * scale {
+                        let rail = x < 94 * scale || x >= 114 * scale;
+                        source.put_pixel(x, y, Rgb([if rail { 255 } else { 34 }; 3]));
+                    }
+                }
+                // These inward wall faces leave thick bright rails directly
+                // outside the bounding box. Their color is not chamber fill.
+                let bounds = (94 * scale - 1, 55 * scale, 114 * scale + 1, 215 * scale);
+                assert_eq!(
+                    light_surface(&source, bounds, [34; 3]),
+                    [expected; 3],
+                    "scale={scale}, canvas={canvas}"
+                );
             }
         }
     }
