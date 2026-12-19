@@ -1,4 +1,4 @@
-# HMI Migration Tool 4.1.4 — em desenvolvimento
+# HMI Migration Tool 4.1.4
 
 [![CI Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml/badge.svg)](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml)
 
@@ -22,7 +22,7 @@ Um ZIP contém **PNG sem perdas + JPG de qualidade 100 por tela**, na pasta `dis
 
 O perfil fixo é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham geometria. O título permanece centralizado; faixas superiores comprovadamente vazias são aproveitadas sem esticar símbolos. Leituras confirmadas são retiradas preservando unidades, contornos e regiões protegidas. A limpeza de status retira BAD e os limites de alarme confirmados L/LL/H/HH; unidades L (litros) e h (horas) continuam protegidas. PSD vermelho acionado e preenchimentos comprovados de bombas e válvulas são neutralizados. R/U/T/O ficam em quatro quadrados vazados com letras e contornos cinza. Indicadores de nível ficam vazios, preservando paredes e graduações. ESD/HIPPS mantêm sua identificação; escolhas manuais prevalecem.
 
-Esta branch prepara a versão 4.1.4. A versão distribuída é a [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3); as correções desta rodada não substituem seus pacotes. Consulte a validação no estado atual e a [auditoria de ruídos de remoção](docs/AUDITORIA_RUIDOS_4.1.4.md).
+Os pacotes da [versão 4.1.4](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.4) incluem o portátil, MSI e Setup EXE. As versões anteriores permanecem no histórico. Consulte a validação no estado atual e a [auditoria de ruídos de remoção](docs/AUDITORIA_RUIDOS_4.1.4.md).
 
 `Tags.xlsx` contém ocorrências de tags, valor original e unidade quando a associação é inequívoca, coordenadas normalizadas e em pixels e os nomes das duas imagens. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 
@@ -33,7 +33,7 @@ O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e c
 Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
 
 ```powershell
-Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.3_Windows_x64_Portatil.zip'
+Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.4_Windows_x64_Portatil.zip'
 ```
 
 Extraia todo o pacote, execute **`Desbloquear.cmd`** por duplo clique e depois abra `HMI_Migration_Tool.exe`. O script remove a marca de download dos arquivos da própria pasta e subpastas, informa falhas e retorna código diferente de zero se algum arquivo não puder ser processado. Se o Actions entregar um ZIP externo contendo o `Portatil.zip`, desbloqueie cada ZIP antes da respectiva extração.

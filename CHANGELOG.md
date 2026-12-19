@@ -1,8 +1,8 @@
 # Histórico — HMI Migration Tool
 
-A versão atual dos fontes é **4.1.4 em desenvolvimento**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e publicação.
+A versão atual é **4.1.4**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
 
-## 4.1.4 — em desenvolvimento
+## 4.1.4 — fidelidade e guia completo
 
 - Limpeza localizada de alertas quadrados vermelhos junto a válvulas e de franjas de leituras confirmadas em campos claros.
 - Letras R/U/T/O em quatro quadrados vazados cinza, com correção contextual do reconhecimento de O como L/0.

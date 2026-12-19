@@ -1,4 +1,4 @@
-# Auditoria de ruídos de remoção — 4.1.4 em desenvolvimento
+# Auditoria de ruídos de remoção — 4.1.4
 
 ## Escopo e método
 
@@ -66,7 +66,7 @@ As cinco referências passaram no QA final, sem resíduos numéricos/dinâmicos 
 
 As **seis migrações Manter/Pendente** passaram com QA aprovado e exit 0: leitura recuperada, modo `M*` e a antiga Label `MSU` recuperada como `MSUO`. UID, decisão e pixels mantidos foram preservados, sem sombras concorrentes. Os 20 cenários de interface passaram sem erros nem gravação de preferências. O Help completo passou nos testes de parser, busca e atalhos e em 52 combinações de assunto, idioma e dimensão da janela; sua renderização foi conferida no portátil.
 
-O CI aprovado de `e260ac8` valida a rodada anterior, e não constitui prova destes novos patches. A revisão atual precisa do CI do novo commit antes de qualquer integração ou publicação.
+O CI Windows complementa os ensaios locais com Rust 1.99.1, auditorias, empacotamento e instalação/desinstalação de MSI e Setup em runner descartável. A integração e a publicação usam a execução aprovada do commit atual; aprovações de revisões anteriores não substituem esse vínculo. As notas da distribuição registram a proveniência dos binários.
 
 ### Comandos e rotas exercitadas
 

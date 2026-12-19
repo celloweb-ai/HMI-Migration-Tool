@@ -1,6 +1,6 @@
-# Correções gráficas e seleção — 4.1.4 em desenvolvimento
+# Correções gráficas e seleção — 4.1.4
 
-A base distribuída continua em 4.1.3. Esta rodada prepara a 4.1.4 na branch `fix/valve-status-square`, sem substituir a release anterior nem os pacotes de distribuição.
+A versão 4.1.4 acrescenta estas correções à base 4.1.3. Os pacotes são versionados, preservando as distribuições anteriores.
 
 ## Comportamento
 

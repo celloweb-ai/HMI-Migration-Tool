@@ -1,6 +1,6 @@
-# Estado atual — HMI Migration Tool 4.1.4 em desenvolvimento
+# Estado atual — HMI Migration Tool 4.1.4
 
-Fontes em **4.1.4 em desenvolvimento**, pipeline interno **15**, reconhecimento **v10**, branch `fix/valve-status-square`. A base publicada é a [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md). Aprovação de versões anteriores não valida esta rodada.
+Versão **4.1.4**, pipeline interno **15**, reconhecimento **v10**. Esta versão acrescenta as correções gráficas e o guia completo sobre a base [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3), que contém as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md). A aceitação da versão atual é registrada abaixo; aprovações anteriores não a substituem.
 
 ## Fluxo e saída
 
@@ -28,8 +28,8 @@ As regressões cobrem identidade, origem, decisões pendentes, geometria rotacio
 
 MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Menu Iniciar. A geração WiX e a validação ICE de um pacote sintético passaram; os avisos ICE91 correspondem à instalação deliberadamente restrita ao usuário atual. O CI exercita instalação, destino dos atalhos, reparo após exclusão do atalho e remoção nas duas rotas, numa máquina descartável. O teste não instala nem desinstala o app na máquina do operador.
 
-## Publicação e limites
+## Distribuição e limites
 
-Atualizar fontes não publica uma release nem substitui os pacotes no Drive ou na pasta de distribuição. A release distribuída é [4.1.3](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.3). Esta rodada trata as novas correções visuais; seus pacotes não foram publicados.
+A distribuição [4.1.4](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.4) reúne ZIP portátil, MSI e Setup EXE produzidos pelo mesmo CI Windows. Checksums e relatórios acompanham os pacotes. O GitHub, a pasta local de distribuição e o Google Drive devem conter os mesmos bytes verificados; as versões anteriores são preservadas. As notas da versão identificam o commit, a execução de CI e a origem dos binários.
 
 O CI Windows mantém Rust 1.99.1, fmt, Clippy, testes Rust/Python, aceitação com OCR real, audit, deny, neutralidade, portátil e instaladores. Não foram adicionadas dependências Rust/Python. GPU/DirectML, hardware diferente e uso com operadores não foram certificados nesta rodada. Fixtures de cliente não integram o repositório.

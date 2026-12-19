@@ -2,7 +2,7 @@
 
 O app é de uso interno e requer Windows 10/11 x64. O portátil, o MSI e o Setup EXE usam o mesmo payload aceito pelo autoteste. O MSI instala para o usuário atual; o Setup contém esse MSI e mantém o mesmo escopo. Não são necessárias mudanças de ExecutionPolicy global, GPO ou registro para desbloquear o portátil.
 
-Na 4.1.3, MSI e Setup criam **HMI Migration Tool** na Área de Trabalho e no Menu Iniciar por padrão. O destino usa a pasta de Área de Trabalho definida pelo Windows para o usuário, inclusive quando redirecionada. O MSI é responsável pelos dois atalhos, pela reparação e pela remoção na desinstalação; a pasta de Área de Trabalho é preservada. O portátil apenas é extraído e não cria atalhos de instalação.
+Desde a 4.1.3, MSI e Setup criam **HMI Migration Tool** na Área de Trabalho e no Menu Iniciar por padrão. O destino usa a pasta de Área de Trabalho definida pelo Windows para o usuário, inclusive quando redirecionada. O MSI é responsável pelos dois atalhos, pela reparação e pela remoção na desinstalação; a pasta de Área de Trabalho é preservada. O portátil apenas é extraído e não cria atalhos de instalação.
 
 O Setup preserva o nome versionado do MSI incorporado. Assim, o nome de mídia registrado pelo Windows Installer corresponde ao MSI fornecido para manutenção; não há renomeação interna para um MSI genérico.
 

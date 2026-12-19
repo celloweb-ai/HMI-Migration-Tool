@@ -1,6 +1,6 @@
-# HMI Migration Tool 4.1 — Manual rápido
+# HMI Migration Tool 4.1.4 — Manual rápido
 
-Versão 4.1.4 em desenvolvimento. O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. Os pacotes distribuídos da versão 4.1.3 continuam independentes desta rodada.
+O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. A distribuição 4.1.4 oferece ZIP portátil, MSI e Setup EXE; use uma das rotas de instalação. A ajuda completa abre por F1 ou Ajuda → Guia de uso, com índice e busca.
 
 ## Desbloqueio do pacote no Windows
 
