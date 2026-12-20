@@ -10,7 +10,7 @@ A validação anterior da UX passou com **408 testes unitários**, **1 teste CLI
 
 ## Fluxo e saída
 
-A integração v12 passou em 422 testes unitários, um CLI e 42 testes Python.
+A validação inicial da integração v12 passou em 422 testes unitários, um CLI e 42 testes Python.
 As 40 referências conferiram pixel a pixel nas imagens nativas e finais; uma
 verificação independente confirmou os 80 arquivos RGB completos. As duas
 referências com ganho do modelo e QA aprovado exportaram PNG/JPG e Excel com
@@ -19,10 +19,14 @@ regressões nas aprovações: 21 telas prontas e 19 telas com pendências preexi
 O autoteste do executável e o contrato de reaproveitamento de OCR também
 passaram. Consulte os [resultados e limites](INTEGRACAO_MODELO_V12.md).
 
-Na importação direta de três PDFs locais, dois casos passaram no QA e
-exportaram PNG/JPG/Excel com 23 e 44 tags. O terceiro manteve bloqueios por tinta
-residual numérica e de status; o modelo não alterou pixels nessa tela. A
-validação conserva esse impedimento, sem liberar automaticamente a exportação.
+Na importação direta de três PDFs locais, os três casos passaram no QA e
+exportaram PNG/JPG/Excel com 23, 44 e 14 linhas de tags. Os dois bloqueios do
+terceiro caso eram pontas de sinais tracejados incluídas nas caixas OCR. A
+correção conserva essas arestas também no passe de conclusão dos glifos e não
+relaxa os limiares de resíduos. O modelo continua sem alterar pixels nessa tela.
+Veja [causa e regressões](CORRECAO_CONTORNOS_E_NAVEGACAO_4.1.5.md).
+A rodada de contornos e navegação superior passou em 424 testes unitários,
+um CLI e 42 testes Python, com Clippy, assets offline e neutralidade aprovados.
 
 **Selecionar telas → Delimitar → Revisar → Exportar.** Confirmar recortes inicia a preparação automática, priorizando o foco. Comparações prontas são liberadas por tela. O OCR ativo usa indicador vermelho pulsante e barra de progresso do trabalho real; reaproveitamento e preparação da comparação têm fases próprias. A quarta etapa Exportar mostra o resumo do lote, revalida a revisão e pede o destino do ZIP.
 

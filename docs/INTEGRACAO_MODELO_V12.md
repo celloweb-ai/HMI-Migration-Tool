@@ -65,7 +65,7 @@ todas as telas ou resolve pendências preexistentes de OCR. As 40 telas já
 avaliadas deixam de ser testes inéditos para rodadas futuras. O modelo não
 substitui o reconhecimento de texto.
 
-## Resultados da integração
+## Resultados iniciais da integração
 
 - Formatação e Clippy com `-D warnings` aprovados; 422 testes unitários e um
   teste CLI aprovados. Os 19 testes opt-in são separados da suíte normal.
@@ -99,9 +99,14 @@ substitui o reconhecimento de texto.
 
 Os casos adicionais de importação direta dos documentos privados registram
 recorte, OCR, estágio v12, QA e exportação em `pdf-acceptance.json` na entrega
-local. Uma pendência impede exportar aquela tela; o teste não libera remoções
-sem confirmação para produzir um ZIP. Essas evidências e suas imagens ficam
-fora do repositório público.
+local. A [correção posterior de contornos](CORRECAO_CONTORNOS_E_NAVEGACAO_4.1.5.md)
+identificou as duas pontas de sinais que causavam os bloqueios do terceiro caso,
+protegeu os mesmos pixels no passe de conclusão de glifos e manteve os limiares
+do QA. Os três casos passaram e exportaram PNG/JPG/Excel com 23, 44 e 14 linhas
+de tags. O teste agora exige exportação efetiva de todos os casos, preservação
+das arestas/proteções e reaproveitamento do OCR; não aceita uma tela bloqueada
+como resultado aprovado. As evidências e imagens permanecem privadas. Não houve
+alteração dos pesos nem novo treinamento por causa dessa correção.
 
 Os checks usam Rust MSVC 1.99.1. Para a execução local dos ensaios de pixels foi
 usado `cargo test --workspace --locked` com os ajustes

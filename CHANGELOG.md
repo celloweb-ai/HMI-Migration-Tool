@@ -10,6 +10,8 @@ A versão do código é **4.1.5**. O histórico abaixo registra o comportamento 
 - Prévia, QA e exportação compartilham o modelo. ZIP conserva PNG sem perdas, JPG qualidade 100 e Tags.xlsx com valores originais, unidades e coordenadas.
 - Preservadas as mudanças da revisão UX Rev02: fila de exceções, editor com rascunho, escopo e prévia dos ajustes de lote, sem substituição das alterações em andamento.
 - Regressões públicas de inferência real, cache, proteção, falhas e promoção; testes locais contra referências congeladas e documentos privados. Veja [contrato e validação](docs/INTEGRACAO_MODELO_V12.md).
+- Pontas de sinais tracejados em caixas OCR deixam de ser contadas como tinta numérica/de status; a conclusão das bordas das letras conserva os mesmos contornos comprovados na origem. Unidades continuam protegidas e resíduos reais continuam bloqueando o ZIP.
+- Seletores superiores da estação com contexto `CTRL:` também são retirados sem legenda de módulo. Molduras comprovadas incluem a limpeza do antialiasing fraco, preservando o título e áreas protegidas. Veja [correção e regressões](docs/CORRECAO_CONTORNOS_E_NAVEGACAO_4.1.5.md).
 
 ## 4.1.4 — limpeza automática e quatro etapas
 

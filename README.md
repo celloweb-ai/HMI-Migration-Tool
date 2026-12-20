@@ -14,6 +14,8 @@ A limpeza é automática: retira leituras confirmadas ou já solicitadas com pro
 
 **Pendências** reúne problemas de origem, preparação, reconhecimento e qualidade numa fila com escopo explícito. Um clique abre o editor. Edições permanecem em rascunho até Aplicar; a prévia de aparência é local até Aplicar ao lote. Veja a [implementação UX Rev02 em validação](docs/UX_TELA3_REV02_IMPLEMENTACAO.md). A quarta etapa, **Exportar**, revalida origem, recortes, preparação e QA antes de pedir o destino do ZIP.
 
+A limpeza preserva sinais tracejados que cruzam caixas OCR e remove seletores comprovados da estação na faixa superior, conservando o título. Veja a [correção de contornos e navegação](docs/CORRECAO_CONTORNOS_E_NAVEGACAO_4.1.5.md).
+
 **F1** ou **Ajuda → Guia de uso** abre o manual PT/EN com índice e busca. Passe o cursor sobre botões, ícones e campos para ver ajuda contextual, inclusive quando desabilitados.
 
 ## Saída e fidelidade
