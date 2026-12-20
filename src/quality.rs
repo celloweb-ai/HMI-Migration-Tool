@@ -78,7 +78,7 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
             region.choose(ReviewChoice::Keep);
         }
     }
-    let unchanged = processing::render_reference(&original, &preserved_page, &preserve);
+    let unchanged = processing::render_reference_with_fill(&original, &preserved_page, &preserve);
     let preserved = unchanged.image;
     preserved.save(directory.join("values-preserved.png"))?;
     let on = normalized.to_rgb8();

@@ -15,6 +15,7 @@ mod inventory;
 mod localization;
 mod metrics;
 mod model;
+mod neutral_fill;
 mod numeric;
 mod ocr;
 mod preferences;

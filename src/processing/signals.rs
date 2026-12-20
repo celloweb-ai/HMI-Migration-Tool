@@ -1,4 +1,4 @@
-//! Source evidence for thin, repeated vertical signal dashes crossing OCR boxes.
+//! Source evidence for thin, repeated signal dashes crossing OCR boxes.
 use super::*;
 use std::collections::HashSet;
 
@@ -8,12 +8,54 @@ struct Run {
     bottom: u32,
 }
 
+/// Read either axis without copying or rotating a full-resolution PDF page.
+#[derive(Clone, Copy)]
+struct Plane<'a> {
+    image: &'a RgbImage,
+    transposed: bool,
+}
+impl<'a> Plane<'a> {
+    fn width(self) -> u32 {
+        if self.transposed {
+            self.image.height()
+        } else {
+            self.image.width()
+        }
+    }
+    fn height(self) -> u32 {
+        if self.transposed {
+            self.image.width()
+        } else {
+            self.image.height()
+        }
+    }
+    fn get_pixel(self, x: u32, y: u32) -> &'a Rgb<u8> {
+        if self.transposed {
+            self.image.get_pixel(y, x)
+        } else {
+            self.image.get_pixel(x, y)
+        }
+    }
+    fn rect(self, rect: BoxN) -> BoxN {
+        if self.transposed {
+            BoxN {
+                x: rect.y,
+                y: rect.x,
+                w: rect.h,
+                h: rect.w,
+            }
+        } else {
+            rect
+        }
+    }
+}
+
 fn same_color(a: [u8; 3], b: [u8; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3)
 }
 
 fn stroke(
-    image: &RgbImage,
+    image: Plane<'_>,
     x: u32,
     y: u32,
     color: [u8; 3],
@@ -49,7 +91,7 @@ fn stroke(
     Some((left, right))
 }
 
-fn branches(image: &RgbImage, run: Run, left: u32, right: u32, color: [u8; 3]) -> bool {
+fn branches(image: Plane<'_>, run: Run, left: u32, right: u32, color: [u8; 3]) -> bool {
     for y in [
         run.top.checked_sub(1),
         run.bottom.checked_add(1).filter(|&y| y < image.height()),
@@ -68,13 +110,13 @@ fn branches(image: &RgbImage, run: Run, left: u32, right: u32, color: [u8; 3]) -
     false
 }
 
-fn colored_interruption(image: &RgbImage, a: Run, b: Run, left: u32, right: u32) -> bool {
+fn colored_interruption(image: Plane<'_>, a: Run, b: Run, left: u32, right: u32) -> bool {
     a.bottom + 1 < b.top
         && (a.bottom + 1..b.top)
             .all(|y| (left..=right).all(|x| px_sat(image.get_pixel(x, y).0) >= 28))
 }
 
-fn horizontal_junction(image: &RgbImage, y: u32, left: u32, right: u32, minimum: u32) -> bool {
+fn horizontal_junction(image: Plane<'_>, y: u32, left: u32, right: u32, minimum: u32) -> bool {
     let center = (left + right) / 2;
     let color = image.get_pixel(center, y).0;
     if px_sat(color) > 24 {
@@ -114,13 +156,31 @@ pub(super) fn dashed_vertical(
     target: BoxN,
     excluded: &[BoxN],
 ) -> Vec<(u32, u32)> {
-    let (width, height) = image.dimensions();
+    dashed(image, target, excluded, false)
+}
+
+pub(super) fn dashed_horizontal(
+    image: &RgbImage,
+    target: BoxN,
+    excluded: &[BoxN],
+) -> Vec<(u32, u32)> {
+    dashed(image, target, excluded, true)
+}
+
+fn dashed(source: &RgbImage, target: BoxN, excluded: &[BoxN], transposed: bool) -> Vec<(u32, u32)> {
+    let image = Plane {
+        image: source,
+        transposed,
+    };
+    let (width, height) = (image.width(), image.height());
     if width < 3 || height < 3 || !target.valid() {
         return vec![];
     }
-    let (x0, y0, x1, y1) = target.to_pixel_rect(width, height);
-    let glyph = y1 - y0;
-    if !(8..=512).contains(&glyph) || x1 <= x0 || u64::from(x1 - x0) * u64::from(glyph) > 256_000 {
+    let (_, top, _, bottom) = target.to_pixel_rect(source.width(), source.height());
+    let glyph = bottom - top;
+    let (x0, y0, x1, y1) = image.rect(target).to_pixel_rect(width, height);
+    if !(8..=512).contains(&glyph) || x1 <= x0 || u64::from(x1 - x0) * u64::from(y1 - y0) > 256_000
+    {
         return vec![];
     }
     let reach = (glyph * 4).clamp(32, 512);
@@ -132,10 +192,10 @@ pub(super) fn dashed_vertical(
     let max_gap = (glyph / 5 + 1).clamp(2, 32);
     let excluded: Vec<_> = excluded
         .iter()
-        .map(|r| r.to_pixel_rect(width, height))
+        .map(|&r| image.rect(r).to_pixel_rect(width, height))
         .filter(|&(a, b, c, d)| a < x1 && c > x0 && b < bottom && d > top)
         .collect();
-    let tone = crate::cv::Tone::for_region(image, target);
+    let tone = crate::cv::Tone::for_region(source, target);
     let mut candidates = HashSet::new();
     let mut result = HashSet::new();
     for x in x0..x1 {
@@ -167,7 +227,24 @@ pub(super) fn dashed_vertical(
                     top: start,
                     bottom: yy - 1,
                 };
-                if branches(image, run, left, right, color) {
+                if branches(image, run, left, right, color)
+                    && ![
+                        run.top.checked_sub(1),
+                        run.bottom.checked_add(1).filter(|&yy| yy < height),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|yy| {
+                        !(y0..y1).contains(&yy)
+                            && horizontal_junction(
+                                image,
+                                yy,
+                                left,
+                                right,
+                                glyph.max((right - left + 1) * 8),
+                            )
+                    })
+                {
                     continue;
                 }
                 if let Some(previous) = runs.last_mut() {
@@ -274,7 +351,10 @@ pub(super) fn dashed_vertical(
             }
         }
     }
-    let mut result: Vec<_> = result.into_iter().collect();
+    let mut result: Vec<_> = result
+        .into_iter()
+        .map(|(x, y)| if transposed { (y, x) } else { (x, y) })
+        .collect();
     result.sort_unstable();
     result
 }
@@ -305,6 +385,11 @@ pub(super) fn readout_gap_dashes(
         .map(|r| r.to_pixel_rect(width, height))
         .collect();
     let tone = crate::cv::Tone::for_region(image, target);
+    let source = image;
+    let image = Plane {
+        image,
+        transposed: false,
+    };
     let max_width = (glyph / 8).clamp(1, 8);
     let min_dash = (glyph / 4).max(5);
     let max_gap = (glyph / 5 + 1).clamp(2, 32);
@@ -353,7 +438,7 @@ pub(super) fn readout_gap_dashes(
             let aligned = |yy| {
                 stroke(image, x, yy, color, max_width, &excluded_pixels) == Some((left, right))
             };
-            let proof: HashSet<_> = dashed_vertical(image, target, &filtered)
+            let proof: HashSet<_> = dashed_vertical(source, target, &filtered)
                 .into_iter()
                 .collect();
             let mut runs = Vec::new();

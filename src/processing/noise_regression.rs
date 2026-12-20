@@ -89,6 +89,107 @@ fn settings() -> Settings {
     settings
 }
 
+#[test]
+fn clipped_signal_dashes_survive_alarm_and_numeric_cleanup_without_false_residuals() {
+    let size = (640, 440);
+    let mut image = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    let mut signals = Vec::new();
+    // The OCR alarm box includes three rows of an unrelated horizontal dash.
+    for left in (330..550).step_by(33) {
+        for x in left..left + 26 {
+            for y in 100..103 {
+                image.put_pixel(x, y, Rgb([95; 3]));
+                signals.push((x, y));
+            }
+        }
+    }
+    // A white readout interrupts the signal. Its oversized numeric OCR box
+    // includes the first rows of the next dash below the field.
+    for y in 238..306 {
+        for x in 140..380 {
+            image.put_pixel(x, y, Rgb([if y == 238 || y == 305 { 153 } else { 221 }; 3]));
+        }
+    }
+    for (top, bottom) in [
+        (131, 157),
+        (164, 190),
+        (197, 223),
+        (306, 332),
+        (339, 365),
+        (372, 398),
+    ] {
+        for y in top..=bottom {
+            for x in 205..208 {
+                image.put_pixel(x, y, Rgb([95; 3]));
+                signals.push((x, y));
+            }
+        }
+    }
+    // The final dash joins a process line; its widened endpoint is not text.
+    for x in 80..600 {
+        for y in 399..402 {
+            image.put_pixel(x, y, Rgb([95; 3]));
+            signals.push((x, y));
+        }
+    }
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    for (text, x, y, scale) in [
+        ("LL", 330, 105, 40.),
+        ("0.66", 180, 244, 42.),
+        ("Barg", 290, 248, 35.),
+    ] {
+        imageproc::drawing::draw_text_mut(&mut image, Rgb([20; 3]), x, y, scale, &font, text);
+    }
+    let mut page = Page::new(
+        0,
+        "clipped signals".into(),
+        Source::Image("unused.png".into()),
+    );
+    let mut alarm = region(Kind::Alarm, "LL", bounds(330, 100, 50, 46, size));
+    alarm.choose(ReviewChoice::Remove);
+    page.regions = vec![
+        alarm,
+        region(Kind::Value, "0.66", bounds(180, 240, 100, 75, size)),
+        region(Kind::Unit, "Barg", bounds(287, 246, 85, 45, size)),
+    ];
+    let mut settings = settings();
+    settings.remove_dynamic_status = true;
+    let remaining = validation::Audit::capture(&image, &page, &settings, 0).finish(&image);
+    assert_eq!(
+        remaining.remaining_values, 1,
+        "An actual digit still blocks export"
+    );
+    assert_eq!(
+        remaining.remaining_status, 1,
+        "Actual alarm letters still block export"
+    );
+    let original = DynamicImage::ImageRgb8(image.clone());
+    let cleaned = clean_with_geometry(&original, &page, &settings, None);
+    assert_eq!(cleaned.cleanup_validation.remaining_values, 0);
+    assert_eq!(cleaned.cleanup_validation.remaining_status, 0);
+    assert_eq!(cleaned.cleanup_validation.damaged_edges, 0);
+    assert!(cleaned.cleanup_validation.checked_edges > 500);
+    for (x, y) in signals {
+        assert_eq!(
+            cleaned.image.get_pixel(x, y),
+            image.get_pixel(x, y),
+            "signal {x},{y}"
+        );
+    }
+    for y in 246..291 {
+        for x in 287..372 {
+            assert_eq!(
+                cleaned.image.get_pixel(x, y),
+                image.get_pixel(x, y),
+                "unit {x},{y}"
+            );
+        }
+    }
+}
+
 fn one(image: &mut RgbImage, x: u32, y: u32, level: u8) {
     for yy in y..y + 26 {
         for xx in x + 4..x + 7 {

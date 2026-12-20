@@ -28,9 +28,9 @@ impl Glyphs {
             }
         }
     }
-    pub fn exclude_structural(&mut self, edges: &std::collections::HashSet<(u32, u32)>) {
+    pub fn exclude_structural(&mut self, mut contains: impl FnMut((u32, u32)) -> bool) {
         self.components
-            .retain(|c| !c.iter().any(|&(x, y, _)| edges.contains(&(x, y))));
+            .retain(|c| !c.iter().any(|&(x, y, _)| contains((x, y))));
     }
     pub fn point_count(&self) -> usize {
         self.components.iter().map(Vec::len).sum()

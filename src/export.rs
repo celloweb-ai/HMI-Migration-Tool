@@ -78,6 +78,27 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         .collect()
 }
 
+/// The tag view and the mandatory workbook share this exact geometry filter.
+pub(crate) fn output_tags(page: &Page, geometry: &processing::ImageGeometry) -> Vec<TagRow> {
+    let mut rows = tags(page);
+    rows.retain_mut(|tag| {
+        let Some(rect) = geometry.map_rect(crate::model::BoxN {
+            x: tag.x,
+            y: tag.y,
+            w: tag.w,
+            h: tag.h,
+        }) else {
+            return false;
+        };
+        tag.x = rect.x;
+        tag.y = rect.y;
+        tag.w = rect.w;
+        tag.h = rect.h;
+        true
+    });
+    rows
+}
+
 fn tag_workbook(rows: &[(TagRow, String)], dimensions: (u32, u32)) -> Result<Vec<u8>> {
     anyhow::ensure!(
         rows.len() <= 100_000,
@@ -162,6 +183,10 @@ pub fn review_configuration(pages: &[Page], settings: &Settings) -> String {
 
 /// Identity of the exact source revisions, edits and settings submitted to a task.
 pub fn configuration(pages: &[Page], settings: &Settings) -> String {
+    configuration_with_model(pages, settings, crate::neutral_fill::identity())
+}
+
+fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &str)) -> String {
     use sha2::{Digest, Sha256};
     let mut normalized = pages.to_vec();
     for page in &mut normalized {
@@ -182,7 +207,7 @@ pub fn configuration(pages: &[Page], settings: &Settings) -> String {
             )
         })
         .collect();
-    let bytes = serde_json::to_vec(&(sources, settings)).expect("validated export snapshot");
+    let bytes = serde_json::to_vec(&(sources, settings, model)).expect("validated export snapshot");
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -298,7 +323,8 @@ fn estimated_render_bytes(page: &Page, settings: &Settings) -> u64 {
     }
     .min(ingest::MAX_PIXELS);
     let (w, h) = settings.size();
-    source_pixels * 16 + u64::from(w) * u64::from(h) * 12 + 32 * 1024 * 1024
+    // Prepared source, text mask, component bitset and bounded inference plans.
+    source_pixels * 21 + u64::from(w) * u64::from(h) * 12 + 64 * 1024 * 1024
 }
 
 fn batch_end(pages: &[(usize, Page)], start: usize, settings: &Settings, workers: usize) -> usize {
@@ -461,14 +487,10 @@ fn export_impl(
                 let blocked = validate_for_export(std::slice::from_ref(&p), settings_ref);
                 anyhow::ensure!(blocked.is_empty(),
                     "Exportação bloqueada: retirada sem confirmação numérica ou separação de unidade: {}", blocked.join("; "));
-                let mut final_tags = tags(&p);
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
                 let processed = processing::render_final(&original, &p, settings_ref);
-                final_tags.retain_mut(|tag| {
-                    let Some(rect)=processed.geometry.map_rect(crate::model::BoxN{x:tag.x,y:tag.y,w:tag.w,h:tag.h}) else{return false;};
-                    tag.x=rect.x;tag.y=rect.y;tag.w=rect.w;tag.h=rect.h;true
-                });
+                let final_tags=output_tags(&p,&processed.geometry);
                 let output = processed.image;
                 let post_report = processed.report;
                 let qa_gate = processed.qa;
@@ -608,6 +630,40 @@ mod tests {
     use super::*;
     use crate::model::PIPELINE_VERSION;
     use crate::model::{BoxN, Region, Source};
+    #[test]
+    fn model_and_policy_changes_invalidate_review_without_repeating_valid_ocr() {
+        let path =
+            std::env::temp_dir().join(format!("hmi-model-review-{}.png", std::process::id()));
+        image::RgbImage::new(12, 8).save(&path).unwrap();
+        let mut page = Page::new(0, "screen".into(), Source::Image(path.clone()));
+        page.selected = true;
+        page.analyzed = true;
+        page.analysis_crop = Some(page.crop);
+        assert!(!page.needs_ocr());
+        let pages = [page];
+        let settings = Settings::default();
+        let current = configuration_with_model(&pages, &settings, crate::neutral_fill::identity());
+        assert_eq!(current, review_configuration(&pages, &settings));
+        assert_ne!(
+            current,
+            configuration_with_model(
+                &pages,
+                &settings,
+                ("other-weights", crate::neutral_fill::POLICY_ID)
+            )
+        );
+        assert_ne!(
+            current,
+            configuration_with_model(
+                &pages,
+                &settings,
+                (crate::neutral_fill::MODEL_SHA256, "other-policy")
+            )
+        );
+        assert!(!pages[0].needs_ocr());
+        assert_eq!(current, configuration(&pages, &settings));
+        fs::remove_file(path).unwrap();
+    }
     #[test]
     fn adjacent_label_is_not_joined_to_tag_and_keeps_its_value_unit_association() {
         for (raw, expected) in [

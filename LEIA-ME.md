@@ -1,4 +1,4 @@
-# HMI Migration Tool 4.1.4 — Manual rápido
+# HMI Migration Tool 4.1.5 — Manual rápido
 
 O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. A distribuição 4.1.4 oferece ZIP portátil, MSI e Setup EXE; use uma das rotas de instalação. A ajuda completa abre por F1 ou Ajuda → Guia de uso, com índice e busca.
 
@@ -53,6 +53,6 @@ Arquivo reúne sessões e desfazer/refazer. Ajuda reúne orientações; Preferê
 
 Cancelar preparação conserva resultados válidos. Tentar novamente recupera falhas. Uma revisão alterada ou reprovada não é publicada silenciosamente. Mantenha os documentos originais: a sessão os referencia, sem incorporá-los.
 
-A integração de segmentação foi removida. Os modelos ONNX incluídos pertencem ao OCR e são necessários ao reconhecimento. Não apague a pasta models nem as DLLs do pacote.
+O modelo v12 de preenchimentos neutros está incorporado ao executável e atua automaticamente, preservando textos e áreas protegidas. Não exige configuração nem instalação separada. Os modelos OCR e o ONNX Runtime continuam necessários: não apague a pasta models nem as DLLs do pacote. Em caso de falha na preparação, confira os arquivos do pacote e use Tentar novamente na tela afetada.
 
 Veja [Guia](docs/GUIA_DE_USO.md), [templates](templates/README.md) e [Estado atual](docs/ESTADO_ATUAL.md).

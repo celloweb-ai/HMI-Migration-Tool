@@ -9,12 +9,18 @@ impl App {
         }
     }
     fn review_current(&self) -> bool {
+        if self.review_draft_dirty() {
+            return false;
+        }
         self.review_validation.as_ref().is_some_and(|v| {
             v.issues.is_empty()
                 && v.configuration == export::review_configuration(&self.selected(), &self.settings)
         })
     }
     pub(super) fn workflow_limit(&self) -> usize {
+        if self.review_draft_dirty() {
+            return self.checked_workflow_limit().min(2);
+        }
         if let Some((revision, limit)) = self
             .workflow_cache
             .get()
@@ -57,7 +63,10 @@ impl App {
         })
     }
     pub(super) fn advance_workflow(&mut self) {
-        if self.busy || self.count() == 0 {
+        if self.guard_review(app_review_workspace::Action::Advance) {
+            return;
+        }
+        if self.busy || self.count() == 0 || self.step == 2 && self.validation_waiting() {
             return;
         }
         match self.step {
@@ -109,7 +118,11 @@ impl App {
         revision: u64,
         result: Result<worker::ValidatedReview, String>,
     ) {
-        if self.validation_request != Some(revision) {
+        if self.workspace.validation_job == Some(revision) {
+            self.workspace.validation_job = None;
+            self.busy = false;
+        }
+        if self.review_draft_dirty() || self.validation_request != Some(revision) {
             return;
         }
         self.validation_request = None;
@@ -165,22 +178,12 @@ impl App {
         }
     }
     pub(super) fn focus_review_issue(&mut self) {
-        if let Some(issue) = self
-            .review_validation
-            .as_ref()
-            .and_then(|v| v.issues.first())
-        {
-            let (id, region, message) = (issue.page_id, issue.region, issue.message.clone());
-            self.go(2);
-            if let Some(region) = region {
-                self.focus_region(id, region);
-            } else {
-                self.set_focus(id);
+        if let Some(problem) = self.review_problems(true).first().cloned() {
+            if Some(problem.page) != self.focus {
+                self.remember_review_context();
             }
-            self.set_notice(
-                tr(format!("Revise a pendência: {message}")),
-                NoticeKind::Warning,
-            );
+            self.go(2);
+            self.focus_problem(&problem);
         }
     }
     pub(super) fn restore_workflow(&mut self, saved: Option<crate::session::Workflow>) {

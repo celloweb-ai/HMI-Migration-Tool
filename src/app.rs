@@ -12,8 +12,14 @@ mod app_inventory_ui;
 mod app_preparation;
 #[path = "app_privacy_ui.rs"]
 mod app_privacy_ui;
+#[path = "app_review_editor.rs"]
+mod app_review_editor;
+#[path = "app_review_problems.rs"]
+mod app_review_problems;
 #[path = "app_review_ui.rs"]
 mod app_review_ui;
+#[path = "app_review_workspace.rs"]
+mod app_review_workspace;
 #[path = "app_session.rs"]
 mod app_session;
 #[path = "app_smoke.rs"]
@@ -25,6 +31,9 @@ mod help_ui;
 #[cfg(test)]
 #[path = "app_regression.rs"]
 mod regression;
+#[cfg(test)]
+#[path = "app_review_workspace_tests.rs"]
+mod review_workspace_tests;
 use crate::localization::Language;
 use crate::preferences::{palette, Preferences, Theme};
 use crate::session::Session;
@@ -138,6 +147,7 @@ pub struct App {
     draw: Option<Kind>,
     selected_region: Option<usize>,
     elements: app_elements::ElementReview,
+    workspace: app_review_workspace::Workspace,
     scroll_to_region_editor: bool,
     history: crate::history::History,
     redo_history: crate::history::History,
@@ -292,6 +302,7 @@ impl App {
             draw: None,
             selected_region: None,
             elements: Default::default(),
+            workspace: Default::default(),
             scroll_to_region_editor: false,
             history: crate::history::History::default(),
             redo_history: crate::history::History::default(),
@@ -524,12 +535,30 @@ impl App {
             if self.focus != Some(page_idx) {
                 self.set_focus(page_idx);
             }
+            if self.focus != Some(page_idx) {
+                return;
+            }
+            if (self
+                .workspace
+                .adjustment
+                .as_ref()
+                .is_some_and(|d| d.dirty())
+                || self
+                    .workspace
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.value.uid != uid))
+                && self.guard_review(app_review_workspace::Action::Region(page_idx, uid, false))
+            {
+                return;
+            }
             self.selected_region = Some(reg_idx);
             self.elements.selected.clear();
             self.elements.selected.insert(reg_idx);
             self.elements.candidates = None;
             self.highlighted_bbox = Some(rect);
             self.scroll_to_region_editor = true;
+            self.open_region_draft(page_idx, reg_idx);
             self.align_region_views(rect);
             if self.preview_geometry.is_none() {
                 self.elements.pending_focus = Some(uid);
@@ -584,6 +613,7 @@ impl App {
         self.bump_content();
     }
     fn bump_content(&mut self) {
+        self.workspace.problem_cache = None;
         self.content_rev = self.content_rev.wrapping_add(1);
     }
     fn tag_count(&mut self, index: usize) -> usize {
@@ -621,18 +651,6 @@ impl App {
                 .expect("Tag rows were initialized")
                 .2,
         )
-    }
-    fn snapshot_settings_coalesced(&mut self, before: &Settings) {
-        let key = u64::from(self.settings.denoise_strength != before.denoise_strength)
-            | (u64::from(self.settings.dark_boost != before.dark_boost) << 1)
-            | (u64::from(self.settings.detail != before.detail) << 2)
-            | (u64::from(self.settings.unsharp_radius != before.unsharp_radius) << 3);
-        if !self.undo_coalescing.should_snapshot(key) {
-            self.dirty = true;
-            self.bump_content();
-        } else {
-            self.push_snapshot(before.clone());
-        }
     }
     fn has_selected_inventory_cached(&mut self) -> bool {
         let rev = self.content_rev;
@@ -782,6 +800,7 @@ impl App {
         self.cancel.store(false, Ordering::Relaxed);
         self.progress = (0, 1, tr("Reconhecendo valor…"));
         if !self.send_task(Task::RecognizeManualPatch {
+            request: None,
             page_id: self.pages[page_idx].id,
             source: self.pages[page_idx].source.clone(),
             region_idx: idx,
@@ -797,12 +816,18 @@ impl App {
         idx
     }
     fn set_focus(&mut self, i: usize) {
+        if self.focus != Some(i) && self.guard_review(app_review_workspace::Action::Focus(i)) {
+            return;
+        }
         if i >= self.pages.len() {
             return;
         }
         if self.focus != Some(i) {
             let _ = self.send_task(Task::PrioritizePreparation(i));
             self.elements = self.elements.for_next_page();
+            self.workspace.draft = None;
+            self.workspace.tool = app_review_workspace::Tool::Select;
+            self.draw = None;
             self.undo_coalescing.reset();
             self.focus = Some(i);
             self.original = None;
@@ -821,10 +846,13 @@ impl App {
             self.normalized_view.fit();
             self.comparison_view.fit();
             self.expanded_view.fit();
-            self.invalidate_view();
+            self.preview_only();
         }
     }
     fn go(&mut self, step: usize) {
+        if step != self.step && self.guard_review(app_review_workspace::Action::Step(step)) {
+            return;
+        }
         if !self.navigation_allowed(step) {
             self.set_notice(self.transition_reason(step), NoticeKind::Warning);
             return;
@@ -832,6 +860,8 @@ impl App {
         if self.step != step {
             self.undo_coalescing.reset();
             self.step = step;
+            self.workspace.draft = None;
+            self.workspace.tool = app_review_workspace::Tool::Select;
             self.draw = None;
             self.drag = None;
             self.crop_drag = None;
@@ -846,7 +876,7 @@ impl App {
             self.selected_region = None;
             self.highlighted_bbox = None;
             self.pending_zoom = None;
-            self.invalidate_view();
+            self.preview_only();
         }
         if step == 2 {
             self.start_preparation(false);
@@ -877,6 +907,9 @@ impl App {
     }
     fn import(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() || self.busy {
+            return;
+        }
+        if self.guard_review(app_review_workspace::Action::Import(paths.clone())) {
             return;
         }
         let (chosen, is_doc, warn) = classify_import_paths(&paths);
@@ -1016,6 +1049,7 @@ impl App {
                     break;
                 }
             };
+            self.workspace.problem_cache = None;
             match msg {
                 Message::Imported(mut pages, errors) => {
                     self.busy = false;
@@ -1184,7 +1218,9 @@ impl App {
                             self.set_preview_geometry(geometry);
                             // OCR and its pixels belong to this exact revision. Apply both together;
                             // an independent Updated message would invalidate and discard the image.
-                            if let Some(page) = analyzed_page {
+                            if let Some(page) =
+                                analyzed_page.filter(|_| self.workspace.adjustment.is_none())
+                            {
                                 if let Some(current) =
                                     self.focus.and_then(|i| self.pages.get_mut(i))
                                 {
@@ -1224,7 +1260,21 @@ impl App {
                         }
                     }
                 }
+                Message::ControlCandidates(configuration, result) => {
+                    self.busy = false;
+                    if let Some(d) = self.workspace.adjustment.as_ref() {
+                        if configuration == self.rule_preview_key(&d.value) {
+                            match result {
+                                Ok(candidates) => {
+                                    self.workspace.rule_preview = Some((configuration, candidates))
+                                }
+                                Err(e) => self.error(e),
+                            }
+                        }
+                    }
+                }
                 Message::ManualPatchRecognized {
+                    request,
                     page_id,
                     source,
                     region_idx,
@@ -1233,6 +1283,17 @@ impl App {
                     source_version,
                     result,
                 } => {
+                    if let Some(request) = request {
+                        self.receive_draft_ocr(
+                            request,
+                            page_id,
+                            region_uid,
+                            rect,
+                            source_version,
+                            result,
+                        );
+                        continue;
+                    }
                     let result = match result {
                         Ok(result) => result,
                         Err(error) => {
@@ -1397,7 +1458,7 @@ impl App {
                         self.preview_inflight = true;
                         let _ = self.send_task(Task::Preview(
                             Box::new(p.clone()),
-                            self.settings.clone(),
+                            self.preview_settings(),
                             self.rev,
                             self.step < 2 || !self.preparation_ready(i),
                         ));
@@ -1607,6 +1668,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(22, 10)),
             )
             .show(ctx, |ui| {
+                let review_status=if self.step==2 {Some(self.review_footer_status())}else{None};
                 let ocr_active = self.ocr_activity();
                 if let Some((label, completed, total)) = &ocr_active {
                     ui.horizontal(|ui| {
@@ -1633,6 +1695,13 @@ impl App {
                         .desired_height(5.),
                     );
                 }
+                if self.step==2 {
+                    let problems=self.review_problems(true);
+                    if !problems.is_empty(){ui.horizontal_wrapped(|ui|{
+                        ui.label(RichText::new(tr(format!("{} impedimentos conhecidos no lote",problems.len()))).strong());
+                        if ui.soft_small_button(tr("Revisar impedimentos")).clicked(){self.remember_review_context();self.elements.continue_batch=true;self.focus_problem(&problems[0]);}
+                    });}
+                }
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(tr(format!(
@@ -1656,15 +1725,16 @@ impl App {
                         [(ui.available_width() - actions_width).max(40.), 20.],
                         egui::Label::new(
                             RichText::new(tr(if self.preview_inflight {
-                                if self.step == 2
-                                    && self.focus.is_some_and(|i| !self.pages[i].analyzed)
+                                if self.step == 2 && self.ocr_activity().is_some()
                                 {
                                     "Reconhecendo valores e tags para aplicar a remoção…"
                                 } else {
                                     "Atualizando prévia em alta definição…"
                                 }
-                            } else {
+                            } else if self.notice_kind==NoticeKind::Warning {
                                 &self.notice
+                            } else {
+                                review_status.as_deref().unwrap_or(&self.notice)
                             }))
                             .small()
                             .color(notice_color),
@@ -1684,9 +1754,9 @@ impl App {
                                 _ => "Escolha onde salvar o ZIP com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx. A revisão precisa continuar válida.",
                             }
                         };
-                        if ui
+                        let next_response=ui
                             .soft_add_enabled(
-                                !self.busy && self.count() > 0,
+                                !self.busy && self.count() > 0 && !(self.step==2&&self.validation_waiting()),
                                 egui::Button::new(
                                     RichText::new(tr(match self.step {
                                         0 => "Delimitar telas",
@@ -1698,9 +1768,9 @@ impl App {
                                 )
                                 .fill(palette().accent),
                             )
-                            .help_on_hover(tr(next_tip))
-                            .clicked()
-                        {
+                            .help_on_hover(tr(next_tip));
+                        if self.step==2&&self.workspace.focus_queue&&self.workspace.draft.is_none()&&self.workspace.pending.is_none()&&!self.queue_contains_rows(){next_response.request_focus();self.workspace.focus_queue=false;}
+                        if next_response.clicked() {
                             self.advance_workflow();
                         }
                         if self.step > 0
@@ -1785,16 +1855,12 @@ impl App {
                     self.redo();
                 }
                 ui.separator();
+                let has_inventory = self.has_selected_inventory_cached();
+                self.inventory_buttons(ui, has_inventory);
+                ui.separator();
                 if ui.soft_button(tr("Nova sessão")).clicked() {
                     ui.close();
-                    if self.allow_project_replacement() {
-                        self.snapshot();
-                        self.pages.clear();
-                        self.settings = Settings::default();
-                        self.session_path = None;
-                        self.reset_project_state();
-                        self.dirty = false;
-                    }
+                    self.new_project();
                 }
             });
         });
@@ -2774,223 +2840,12 @@ impl App {
     }
 
     fn region_editor(&mut self, ui: &mut egui::Ui) {
-        if let (Some(i), Some(r)) = (self.focus, self.selected_region) {
-            if r < self.pages[i].regions.len() {
-                ui.add_space(4.);
-                let resp = egui::Frame::new()
-                    .fill(palette().panel)
-                    .stroke(Stroke::new(1.5_f32, palette().accent))
-                    .corner_radius(6.)
-                    .inner_margin(8.)
-                    .soft_show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr(format!("Região #{} selecionada", r + 1)))
-                                    .small()
-                                    .strong()
-                                    .color(palette().accent),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .soft_small_button("×")
-                                    .help_on_hover(tr("Fechar edição da região (Esc)"))
-                                    .clicked()
-                                {
-                                    self.selected_region = None;
-                                    self.highlighted_bbox = None;
-                                }
-                            });
-                        });
-                        let mut reg = self.pages[i].regions[r].clone();
-                        let prev_kind = reg.kind;
-                        let mut changed = false;
-                        let mut close_after = false;
-                        let text_resp = ui.text_edit_singleline(&mut reg.text).help_on_hover(tr("Corrige o texto reconhecido nesta região. A planilha de tags usa o texto corrigido; a retirada da leitura exige confirmação numérica."));
-                        if text_resp.has_focus() {self.elements.keyboard=false;}
-                        let text_changed = text_resp.changed();
-                        if text_resp.lost_focus() {
-                            self.text_edit_session = None;
-                        }
-                        changed |= text_changed;
-                        egui::ComboBox::from_id_salt("region-kind")
-                            .selected_text(tr(reg.kind.name()))
-                            .soft_show_ui(ui, |ui| {
-                                for k in [
-                                    Kind::Label,
-                                    Kind::Tag,
-                                    Kind::Value,
-                                    Kind::Unit,
-                                    Kind::Status,
-                                    Kind::Alarm,
-                                    Kind::Interlock,
-                                    Kind::Protect,
-                                ] {
-                                    changed |= ui
-                                        .soft_selectable_value(&mut reg.kind, k, tr(k.name()))
-                                        .changed();
-                                }
-                            }).response.help_on_hover(tr("Corrige a classificação da região. Tags, unidades, rótulos e áreas Proteger são preservados; leituras confirmadas e indicadores operacionais seguem a limpeza automática."));
-                        if prev_kind != Kind::Value && reg.kind == Kind::Value {
-                            reg.remove = true;
-                        }
-                        if prev_kind != Kind::Status && reg.kind == Kind::Status {
-                            reg.remove = true;
-                        }
-                        if reg.kind == Kind::Unit {
-                            ui.label(tr("Unidade sempre preservada no sinótico e na planilha."));
-                        }
-                        if reg.kind == Kind::Value {
-                            if reg.numeric_only {
-                                ui.label(
-                                    RichText::new(tr("● Limites numéricos confirmados"))
-                                        .small()
-                                        .color(palette().accent),
-                                );
-                            } else if reg.remove {
-                                ui.label(
-                                    RichText::new(tr(
-                                        "⚠ Sem confirmação numérica — bloqueia exportação",
-                                    ))
-                                    .small()
-                                    .color(palette().warning),
-                                );
-                                ui.label(
-                                    RichText::new(tr(
-                                        "Informe o número (ex.: 28, -0.00, NaN) para confirmar a remoção por máscara de tinta.",
-                                    ))
-                                    .small()
-                                    .color(palette().muted),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new(tr("Região preservada (não será apagada)"))
-                                        .small()
-                                        .color(palette().muted),
-                                );
-                            }
-                            if !reg.numeric_only {
-                                if let Some(parsed) = crate::numeric::parse_numeric_reading(&reg.text) {
-                                    if parsed.has_unit_suffix {
-                                        if let Some(unit_str) = parsed.unit_suffix.clone() {
-                                            if let Some(pixels) = &self.pixels {
-                                                let num_c = parsed
-                                                    .numeric_text
-                                                    .chars()
-                                                    .filter(|c| !c.is_whitespace())
-                                                    .count();
-                                                let unit_c = unit_str
-                                                    .chars()
-                                                    .filter(|c| !c.is_whitespace())
-                                                    .count();
-                                                if ui
-                                                    .soft_button(tr("Separar número e unidade"))
-                                                    .help_on_hover(tr(
-                                                        "Divide automaticamente número e unidade usando os pixels da imagem.",
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    if let Some((nb, ub)) =
-                                                        crate::processing::split_number_unit_by_ink_projection(
-                                                            pixels, reg.rect, num_c, unit_c,
-                                                        )
-                                                    {
-                                                        self.snapshot();
-                                                        let unit_reg = reg.split_reading(parsed.numeric_text, unit_str, nb, ub);
-                                                        self.pages[i].regions[r] = reg.clone();
-                                                        self.pages[i].regions.push(unit_reg);
-                                                        self.highlighted_bbox = Some(nb);
-                                                        self.invalidate();
-                                                        changed = false;
-                                                    } else {
-                                                        self.set_notice(
-                                                            tr("Não foi possível separar número e unidade pelos pixels."),
-                                                            NoticeKind::Warning,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if reg.text.trim().is_empty()
-                                    && ui
-                                        .soft_add_enabled(
-                                            !self.busy,
-                                            egui::Button::new(tr("Reconhecer texto (OCR)")),
-                                        )
-                                        .help_on_hover(tr(
-                                            "Executa OCR local na caixa selecionada para preencher e validar o valor.",
-                                        ))
-                                        .clicked()
-                                {
-                                    self.busy = true;
-                                    self.foreground_ocr = true;
-                                    self.progress = (0, 1, tr("Reconhecendo região selecionada"));
-                                    self.cancel.store(false, Ordering::Relaxed);
-                                    let _ = self.send_task(Task::RecognizeManualPatch {
-                                        page_id: self.pages[i].id,
-                                        source: self.pages[i].source.clone(),
-                                        region_idx: r,
-                                        region_uid: reg.uid,
-                                        rect: reg.rect,
-                                    });
-                                }
-                            }
-                        } else if matches!(reg.kind, Kind::Status | Kind::Alarm) {
-                            ui.label(tr("Indicadores operacionais reconhecidos são retirados automaticamente."));
-                        }
-                        if reg.review_choice == Some(ReviewChoice::Pending) || reg.blocks_export() {
-                            let mut confirmed = reg.clone();
-                            confirmed.manual = true;
-                            confirmed.refresh_numeric_confirmation();
-                            let valid = confirmed.confirm_analysis();
-                            if ui.soft_add_enabled(valid && !self.busy, egui::Button::new(tr("Confirmar análise corrigida")))
-                                .help_on_hover(tr("Conclui a correção desta pendência. Confira o texto e a caixa; leituras confirmadas seguem a limpeza automática e as unidades permanecem. Se indisponível, corrija o reconhecimento ou separe a unidade primeiro."))
-                                .clicked() {
-                                reg = confirmed;
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            if reg.remove != self.pages[i].regions[r].remove {
-                                reg.choose(if reg.remove {ReviewChoice::Remove}else{ReviewChoice::Keep});
-                            }
-                            reg.manual = true;
-                            reg.refresh_numeric_confirmation();
-                            reg.apply_operational_policy();
-                            let text_only = text_changed && reg.kind == prev_kind;
-                            if text_only && self.text_edit_session == Some((i, r)) {
-                                self.dirty = true;
-                                self.bump_content();
-                            } else {
-                                self.snapshot();
-                                self.text_edit_session = if text_only { Some((i, r)) } else { None };
-                            }
-                            self.pages[i].regions[r] = reg;
-                            self.invalidate();
-                        }
-                        if ui
-                            .soft_button(
-                                RichText::new(tr("Excluir caixa (Del)")).color(palette().danger),
-                            )
-                            .clicked()
-                        {
-                            self.snapshot();
-                            self.pages[i].regions.remove(r);
-                            close_after = true;
-                            self.invalidate();
-                        }
-                        if close_after {
-                            self.selected_region = None;
-                            self.highlighted_bbox = None;
-                        }
-                    });
-                if self.scroll_to_region_editor {
-                    resp.response.scroll_to_me(Some(egui::Align::Center));
-                    self.scroll_to_region_editor = false;
-                }
+        if self.workspace.draft.is_none() {
+            if let (Some(p), Some(i)) = (self.focus, self.selected_region) {
+                self.open_region_draft(p, i);
             }
         }
+        self.review_region_editor(ui);
     }
 }
 
@@ -3010,17 +2865,20 @@ impl eframe::App for App {
         self.element_candidates(ctx);
         if self.diagnostics.smoke.is_none()
             && ctx.input(|i| i.viewport().close_requested())
-            && (self.dirty || self.busy)
+            && (self.dirty || self.busy || self.review_draft_dirty())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
+            if !self.guard_review(app_review_workspace::Action::CloseApp) {
+                self.confirm_close = true;
+            }
         }
         let modal_open = self.show_about
             || self.show_help
             || self.confirm_close
             || self.thumb_zoom.is_some()
             || self.show_errors
-            || self.expanded.is_some();
+            || self.expanded.is_some()
+            || self.workspace.pending.is_some();
         if !ctx.wants_keyboard_input()
             && (matches!(self.step, 1 | 2) || modal_open)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0))
@@ -3053,7 +2911,9 @@ impl eframe::App for App {
             {
                 self.redo();
             }
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)) {
+            if !ctx.wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter))
+            {
                 self.advance_workflow();
             }
             if !ctx.wants_keyboard_input()
@@ -3085,11 +2945,17 @@ impl eframe::App for App {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
                     if let (Some(i), Some(r)) = (self.focus, self.selected_region) {
                         if self.pages.get(i).is_some_and(|p| r < p.regions.len()) {
-                            self.snapshot();
-                            self.pages[i].regions.remove(r);
-                            self.selected_region = None;
-                            self.highlighted_bbox = None;
-                            self.invalidate();
+                            if self.step == 2 {
+                                if !self.guard_review(app_review_workspace::Action::RemoveRegion) {
+                                    self.remove_review_region();
+                                }
+                            } else {
+                                self.snapshot();
+                                self.pages[i].regions.remove(r);
+                                self.selected_region = None;
+                                self.highlighted_bbox = None;
+                                self.invalidate();
+                            }
                         }
                     }
                 }
@@ -3113,27 +2979,25 @@ impl eframe::App for App {
                 self.confirm_close = false;
             } else if self.show_about {
                 self.show_about = false;
-            } else if self.busy {
-                // Escape never interrupts a running job; use the "Cancelar" button.
+            } else if self.workspace.pending.is_some() {
+                self.workspace.pending = None;
+                self.workspace.editor_focus = self.workspace.draft.is_some();
             } else if self.thumb_zoom.is_some() {
                 self.thumb_zoom = None;
             } else if self.expanded.is_some() {
                 self.expanded = None;
             } else if self.show_errors {
                 self.show_errors = false;
-            } else if self.draw.is_some() || self.drag.is_some() || self.crop_drag.is_some() {
-                if let Some((_, init)) = self.crop_drag.take() {
-                    // Abort an in-progress crop drag: put the crop back exactly as it was.
-                    if let Some(page) = self.focus.and_then(|i| self.pages.get_mut(i)) {
-                        page.crop = init;
-                    }
-                }
-                self.draw = None;
-
-                self.drag = None;
-            } else if self.selected_region.is_some() || self.highlighted_bbox.is_some() {
-                self.selected_region = None;
-                self.highlighted_bbox = None;
+            } else if self.cancel_review_tool() {
+                // A local gesture can be cancelled while a background job continues.
+            } else if self.busy {
+                // Escape never interrupts a running job; use the "Cancelar" button.
+            } else if (self.workspace.draft.is_some()
+                || self.selected_region.is_some()
+                || self.highlighted_bbox.is_some())
+                && !self.guard_review(app_review_workspace::Action::CloseEditor)
+            {
+                self.close_review_editor();
             }
         }
         self.top(ctx);
@@ -3152,6 +3016,10 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.set_max_width(ui.available_width());
+                    if self.step == 2 {
+                        self.review_controls(ui);
+                        return;
+                    }
                     egui::ScrollArea::vertical()
                         .max_width(ui.available_width())
                         .auto_shrink([false, false])
@@ -3298,6 +3166,7 @@ impl eframe::App for App {
                     });
                 });
         }
+        self.review_draft_modal(ctx);
         self.about(ctx);
         self.help_window(ctx);
         if !self.show_about && !self.show_help {

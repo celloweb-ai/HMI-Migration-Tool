@@ -179,6 +179,7 @@ pub struct PostProcessReport {
     pub filters_applied: Vec<String>,
     pub protected_pixels_checked: usize,
     pub damaged_protected_pixels: usize,
+    pub neutral_fill: Option<crate::neutral_fill::Report>,
     pub(super) protected_final_mask: Option<image::GrayImage>,
 }
 
@@ -320,6 +321,7 @@ pub(super) fn fit_with_protection(
         protected_pixels_checked,
         damaged_protected_pixels,
         protected_final_mask,
+        neutral_fill: None,
     };
     (canvas, report)
 }

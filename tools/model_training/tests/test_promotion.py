@@ -1,0 +1,78 @@
+"""Metadata-only promotion must never replace the validated computational graph."""
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import onnx
+from onnx import TensorProto, helper
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from promote import promote
+
+
+def fixture(path, value=1):
+    graph = helper.make_graph(
+        [helper.make_node('Identity', ['input'], ['output'])], 'source_graph',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, [1, 3, 192, 192])],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, [1, 3, 192, 192])])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)])
+    model.doc_string = 'source metadata'
+    model.domain = 'source.domain'
+    model.model_version = value
+    onnx.save(model, path)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class PromotionContract(unittest.TestCase):
+    def test_only_identification_metadata_changes_and_repeated_promotion_is_identical(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)/'source.onnx'
+            target = Path(directory)/'bundle.onnx'
+            digest = fixture(source)
+            report = promote(source, target, digest)
+            original = onnx.load(source)
+            bundled = onnx.load(target)
+            self.assertEqual(bundled.model_version, 12)
+            self.assertEqual(bundled.domain, '')
+            self.assertEqual(bundled.graph.node, original.graph.node)
+            self.assertEqual(bundled.graph.initializer, original.graph.initializer)
+            self.assertEqual(bundled.graph.input, original.graph.input)
+            self.assertEqual(bundled.graph.output, original.graph.output)
+            bundled.graph.name = original.graph.name
+            bundled.doc_string = original.doc_string
+            bundled.domain = original.domain
+            bundled.model_version = original.model_version
+            self.assertEqual(bundled.SerializeToString(), original.SerializeToString())
+            self.assertTrue(report['computational_graph_unchanged'])
+            before = target.read_bytes()
+            self.assertEqual(promote(source, target, digest), report)
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_unexpected_digest_rejects_before_creating_a_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)/'source.onnx'
+            target = Path(directory)/'bundle.onnx'
+            fixture(source)
+            with self.assertRaisesRegex(ValueError, 'digest'):
+                promote(source, target, '0'*64)
+            self.assertFalse(target.exists())
+
+    def test_existing_different_graph_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)/'source.onnx'
+            target = Path(directory)/'bundle.onnx'
+            digest = fixture(source)
+            fixture(target)
+            other = onnx.load(target)
+            other.graph.node[0].op_type = 'Relu'
+            onnx.save(other, target)
+            before = target.read_bytes()
+            with self.assertRaises(FileExistsError):
+                promote(source, target, digest)
+            self.assertEqual(target.read_bytes(), before)
+
+
+if __name__ == '__main__':
+    unittest.main()
