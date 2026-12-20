@@ -468,23 +468,37 @@ fn v12_real_pdf_crop_ocr_conversion_and_export() -> Result<()> {
         fs::create_dir_all(&folder)?;
         normalized.save(folder.join("normalized.png"))?;
         let blockers = crate::export::validate_for_export(std::slice::from_ref(&page), &settings);
-        let exported = if frame.qa.passed && blockers.is_empty() {
-            let tags = crate::export::output_tags(&page, &frame.geometry);
-            let approved =
-                crate::export::review_configuration(std::slice::from_ref(&page), &settings);
-            let zip = folder.join("conversion.zip");
-            crate::export::export_reviewed(
-                vec![page.clone()],
-                settings.clone(),
-                &zip,
-                Arc::new(AtomicBool::new(false)),
-                |_, _, _| {},
-                &approved,
-            )?;
-            Some(assert_archive(&zip, &normalized, &tags)?)
-        } else {
-            None
-        };
+        anyhow::ensure!(
+            frame.qa.passed && blockers.is_empty(),
+            "PDF case {} cannot export: QA={:?}, review={blockers:?}",
+            index + 1,
+            frame.qa.reasons
+        );
+        anyhow::ensure!(
+            frame.qa.remaining_numeric_regions == 0
+                && frame.qa.remaining_dynamic_regions == 0
+                && frame.qa.damaged_static_edge_pixels == 0
+                && frame.qa.damaged_protected_pixels == 0,
+            "PDF cleanup did not preserve the export contract"
+        );
+        let tags = crate::export::output_tags(&page, &frame.geometry);
+        anyhow::ensure!(!tags.is_empty(), "PDF OCR inventory is empty");
+        let approved = crate::export::review_configuration(std::slice::from_ref(&page), &settings);
+        let zip = folder.join("conversion.zip");
+        let ocr_before = serde_json::to_value(crate::ocr::last_timing_report())?;
+        crate::export::export_reviewed(
+            vec![page.clone()],
+            settings.clone(),
+            &zip,
+            Arc::new(AtomicBool::new(false)),
+            |_, _, _| {},
+            &approved,
+        )?;
+        anyhow::ensure!(
+            serde_json::to_value(crate::ocr::last_timing_report())? == ocr_before,
+            "Export repeated compatible PDF OCR"
+        );
+        let exported = assert_archive(&zip, &normalized, &tags)?;
         reports.push(serde_json::json!({"case":index+1,"source_page":number,"crop":page.crop,"tags":crate::export::tags(&page).len(),
             "model":model,"qa_passed":frame.qa.passed,"qa_reasons":frame.qa.reasons,"blockers":blockers,"archive":exported}));
         eprintln!("v12 PDF case {} complete", index + 1);
