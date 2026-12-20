@@ -228,6 +228,11 @@ impl Audit {
                 target
             };
             let mut source_signals = signals::dashed_vertical(img, signal_target, &line_exclusions);
+            source_signals.extend(signals::dashed_horizontal(
+                img,
+                signal_target,
+                &line_exclusions,
+            ));
             if numeric {
                 let hard_exclusions: Vec<_> = page
                     .regions
@@ -309,7 +314,7 @@ impl Audit {
             } else {
                 fringes::capture(img, target, &protect, &soft_units)
             };
-            reference.exclude_structural(&seen);
+            reference.exclude_structural(|point| seen.contains(&point));
             // Count both stored references, including their overlap, so the
             // memory budget remains a hard bound rather than assuming a subset.
             let extra = reference.point_count();

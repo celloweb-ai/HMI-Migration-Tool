@@ -15,12 +15,12 @@ pub(super) fn clean_canvas_position(
     let (sx, sy) = selected.origin;
     let (sw, sh) = selected.source.dimensions();
     let mut fringe = fringes::capture(img, rect, protected, units);
-    let structural = static_points
+    let structural: std::collections::HashSet<_> = static_points
         .iter()
         .copied()
         .filter(|&(x, y)| x >= sx && x < sx + sw && y >= sy && y < sy + sh)
         .collect();
-    fringe.exclude_structural(&structural);
+    fringe.exclude_structural(|point| structural.contains(&point));
     let glyph = (rect.h * h as f32).round() as u32;
     let aa = (glyph / 8).clamp(1, 5) as u8;
     let structural_mask = imageproc::morphology::dilate(

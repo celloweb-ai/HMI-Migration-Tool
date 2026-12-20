@@ -1383,11 +1383,15 @@ fn clean_with_geometry_impl(
         let fringes = ((region.kind == Kind::Value && region.authorized_for_removal())
             || crate::review::optional_indicator(region))
         .then(|| {
-            if region.kind == Kind::Alarm {
+            let mut captured = if region.kind == Kind::Alarm {
                 fringes::capture_alarm(&img, target, &hard_protected_boxes, &soft_unit_boxes)
             } else {
                 fringes::capture(&img, target, &hard_protected_boxes, &soft_unit_boxes)
-            }
+            };
+            // Fringe completion must honor the same source-proved contour
+            // pixels as the main eraser and the final cleanup audit.
+            captured.exclude_structural(|point| source_static_points.binary_search(&point).is_ok());
+            captured
         });
         if region.kind == Kind::Status {
             clean_status_badge_box(
