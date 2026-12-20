@@ -1605,6 +1605,30 @@ pub(crate) fn validate_control_rules(text: &str) -> Result<Vec<String>, &'static
     Ok(rules)
 }
 
+fn control_frame(
+    img: &RgbImage,
+    text: (usize, usize, usize, usize),
+    canvas: [u8; 3],
+) -> Option<(usize, usize, usize, usize)> {
+    let (x0, y0, x1, y1) = text;
+    // OCR sometimes includes a bevel in its box. Reuse the same proof for
+    // candidate detection and complete erasure, including low-contrast AA ink.
+    enclosing_control_frame(img, text, canvas).or_else(|| {
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let inset = ((y1 - y0).max(4) / 4).min((x1 - x0) / 4).max(1);
+        if x1 - x0 <= inset * 2 || y1 - y0 <= inset * 2 {
+            return None;
+        }
+        enclosing_control_frame(
+            img,
+            (x0 + inset, y0 + inset, x1 - inset, y1 - inset),
+            canvas,
+        )
+    })
+}
+
 pub(crate) fn station_control_candidates(
     img: &RgbImage,
     page: &Page,
@@ -1620,8 +1644,8 @@ pub(crate) fn station_control_candidates(
         return Vec::new();
     }
 
-    // Station location buttons are identified by their paired frames and
-    // nearby module caption, without coupling cleanup to installation names.
+    // Paired station selectors may have either a module caption or a CTRL:
+    // caption on the same row. Never match installation-specific button names.
     let framed_navigation: Vec<_> = page
         .regions
         .iter()
@@ -1645,36 +1669,29 @@ pub(crate) fn station_control_candidates(
                         (m.x - rect.x).abs() < 0.12 && (m.y - rect.y).abs() < m.h.max(rect.h) * 5.
                     })
             });
-            if !module {
+            let selector = page.regions.iter().any(|m| {
+                m.kind == Kind::Label
+                    && m.text
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        .to_ascii_uppercase()
+                        .starts_with("CTRL:")
+                    && m.rect.clipped_local(page.crop).is_some_and(|m| {
+                        m.x < rect.x
+                            && rect.x - m.x < 0.12
+                            && (m.y - rect.y).abs() < m.h.max(rect.h)
+                    })
+            });
+            if !module && !selector {
                 return None;
             }
             let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
-            let glyph = (y1 - y0) as usize;
-            let inset = (glyph / 4).min((x1 - x0) as usize / 4).max(1);
-            // OCR may include the bevel in its text box. Search the actual
-            // closed frame around an inset core, still requiring the paired
-            // navigation buttons and nearby module caption below.
-            let frame = enclosing_control_frame(
+            let frame = control_frame(
                 img,
                 (x0 as usize, y0 as usize, x1 as usize, y1 as usize),
                 tone.canvas(),
-            )
-            .or_else(|| {
-                if (x1 - x0) as usize <= inset * 2 || (y1 - y0) as usize <= inset * 2 {
-                    return None;
-                }
-                enclosing_control_frame(
-                    img,
-                    (
-                        x0 as usize + inset,
-                        y0 as usize + inset,
-                        x1 as usize - inset,
-                        y1 as usize - inset,
-                    ),
-                    tone.canvas(),
-                )
-            });
-            let frame = frame?;
+            )?;
             let frame_rect = BoxN {
                 x: frame.0 as f32 / w as f32,
                 y: frame.1 as f32 / h as f32,
@@ -1818,6 +1835,26 @@ pub(crate) fn apply_station_candidates(
             continue;
         }
 
+        let frames: Vec<_> = group_boxes
+            .iter()
+            .filter_map(|rect| {
+                let (a, b, c, d) = rect.to_pixel_rect(w as u32, h as u32);
+                control_frame(
+                    img,
+                    (a as usize, b as usize, c as usize, d as usize),
+                    tone.canvas(),
+                )
+                .map(|(a, b, c, d)| {
+                    (
+                        a.saturating_sub(1),
+                        b.saturating_sub(1),
+                        (c + 1).min(w),
+                        (d + 1).min(h),
+                    )
+                })
+            })
+            .collect();
+
         let mut wx0 = sx0.saturating_sub(scale.pixels(28.));
         let mut wy0 = sy0.saturating_sub(scale.pixels(10.));
         let mut wx1 = (sx1 + scale.pixels(28.)).min(w);
@@ -1828,6 +1865,12 @@ pub(crate) fn apply_station_candidates(
             enclosing_control_frame(img, (sx0, sy0, sx1, sy1), tone.canvas())
         {
             (wx0, wy0, wx1, wy1) = (a, b, c, d);
+        }
+        for &(a, b, c, d) in &frames {
+            wx0 = wx0.min(a);
+            wy0 = wy0.min(b);
+            wx1 = wx1.max(c);
+            wy1 = wy1.max(d);
         }
         // Clip window against any non-matching nearby label/tag (`MODULE 4P`, pipes below, etc.).
         for &(px0, py0, px1, py1) in &protect_boxes {
@@ -1930,12 +1973,17 @@ pub(crate) fn apply_station_candidates(
             imageproc::morphology::dilate(&mask, imageproc::distance_transform::Norm::LInf, 1);
         for ly in 0..wh {
             for lx in 0..ww {
-                if dilated.get_pixel(lx as u32, ly as u32)[0] == 255 {
-                    let gx = wx0 + lx;
-                    let gy = wy0 + ly;
-                    if !is_protected_pt(gx, gy) {
-                        img.put_pixel(gx as u32, gy as u32, Rgb(canvas_bg));
-                    }
+                let gx = wx0 + lx;
+                let gy = wy0 + ly;
+                // A closed control surface is proved geometrically. Its weak
+                // glyph AA must clear even when it never seeded the ink flood.
+                let framed = frames
+                    .iter()
+                    .any(|&(a, b, c, d)| (a..c).contains(&gx) && (b..d).contains(&gy));
+                if (framed || dilated.get_pixel(lx as u32, ly as u32)[0] == 255)
+                    && !is_protected_pt(gx, gy)
+                {
+                    img.put_pixel(gx as u32, gy as u32, Rgb(canvas_bg));
                 }
             }
         }
@@ -1970,6 +2018,79 @@ mod tests {
             removal_requested: false,
             review_choice: None,
         }
+    }
+
+    #[test]
+    fn station_selector_without_module_caption_is_removed_but_single_labels_and_keeps_survive() {
+        let size = (1000, 500);
+        let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+        for left in [820, 900] {
+            for y in 60..86 {
+                for x in left..left + 70 {
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb([if x == left || x == left + 69 || y == 60 || y == 85 {
+                            60
+                        } else if left == 820 {
+                            128
+                        } else {
+                            192
+                        }; 3]),
+                    );
+                }
+            }
+        }
+        // A low-contrast letter edge can be disconnected from the bevel and
+        // below the ordinary flood threshold, even on an unselected button.
+        for y in 68..78 {
+            for x in 930..934 {
+                source.put_pixel(x, y, Rgb([187; 3]));
+            }
+        }
+        // The title, nearby static label and process contour are unrelated.
+        for (x, y) in [(500, 40), (850, 110), (750, 175)] {
+            source.put_pixel(x, y, Rgb([30; 3]));
+        }
+        let mut page = Page::new(
+            0,
+            "station selector".into(),
+            Source::Image("unused.png".into()),
+        );
+        page.regions = vec![
+            navigation_label_for_audit("AREA", [825, 64, 60, 18], size),
+            navigation_label_for_audit("SITE", [905, 64, 60, 18], size),
+            navigation_label_for_audit("PROCESS OVERVIEW", [400, 30, 220, 20], size),
+            navigation_label_for_audit("STATIC", [840, 105, 90, 15], size),
+            navigation_label_for_audit("CTRL :", [790, 64, 25, 18], size),
+        ];
+        let mut cleaned = source.clone();
+        clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+        for left in [820, 900] {
+            for y in 60..86 {
+                for x in left..left + 70 {
+                    assert_eq!(cleaned.get_pixel(x, y).0, [192; 3], "selector {x},{y}");
+                }
+            }
+        }
+        for (x, y) in [(500, 40), (850, 110), (750, 175)] {
+            assert_eq!(cleaned.get_pixel(x, y), source.get_pixel(x, y));
+        }
+        let selector = page.regions.pop().unwrap();
+        let mut no_caption = source.clone();
+        clean_experion_top_right_controls(&mut no_caption, &page, &[]);
+        assert_eq!(
+            no_caption, source,
+            "Two process labels without station context are not controls"
+        );
+        page.regions.push(selector);
+        page.regions[1].choose(crate::model::ReviewChoice::Keep);
+        cleaned = source.clone();
+        clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+        assert_eq!(cleaned, source, "Explicit protection breaks the pair proof");
+        page.regions.remove(1);
+        clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+        assert_eq!(cleaned, source, "A lone label is not station navigation");
     }
 
     #[test]
