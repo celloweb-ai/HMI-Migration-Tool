@@ -17,7 +17,7 @@ A distribuição Windows x64 contém ZIP portátil, MSI e Setup EXE. Use uma das
 
 A exportação do app contém PNG sem perdas e JPG de qualidade 100 por tela em 3072 × 1806 px, além de `Tags.xlsx` com leituras originais, unidades e coordenadas. Retirar uma leitura da imagem não a retira do inventário OCR associado à tag.
 
-Os três pacotes são produzidos pelo CI Windows do mesmo commit e acompanhados de checksums, inventário dos instaladores e relatório dos testes de instalação, reparo e desinstalação em ambiente isolado. O manifesto da distribuição associa commit, execução de CI e hashes. GitHub, pasta local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas.
+Os três pacotes são compilados do mesmo commit e acompanhados de checksums e inventário dos instaladores. O manifesto da distribuição identifica a origem da compilação, os testes efetivamente executados e os hashes. GitHub, pasta local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas.
 
 ## Validação e limites
 
@@ -25,6 +25,8 @@ Antes da promoção, passaram 551 testes unitários, um CLI, 17 regressões Pyth
 
 A amostra inclui Vendor packages 75, 76, 602, 603 e 604 e Topside 117, 118, 120, 160 e 161. Trata-se de regressão dirigida pelos problemas relatados, não de novo sorteio, treinamento ou avaliação de telas inéditas. Consulte o [registro completo de implementação e validação](CORRECOES_OCR_SETPOINTS_E_REVISAO.md).
 
-A promoção altera a identificação e a documentação. O CI repete os checks, exercita OCR real, valida o portátil e testa os payloads, atalhos, reparo e desinstalação nas duas rotas de instalação. Seus resultados acompanham a distribuição.
+A promoção altera a identificação e a documentação. A execução do CI desta versão foi impedida antes do primeiro passo por cobrança ou limite de gastos da conta GitHub. A distribuição é compilada localmente com Rust 1.99.1 para Windows x64, sem modificar as configurações financeiras da conta.
+
+A aceitação local verifica a suíte Rust, as regressões Python, o executável portátil, os arquivos empacotados, os payloads extraídos de MSI e EXE e a validação estrutural do MSI. Ela não substitui os testes de instalação, reparo de atalhos e desinstalação em uma máquina Windows descartável; esses ensaios permanecem pendentes do CI. Os relatórios da distribuição distinguem as verificações concluídas desse impedimento.
 
 Os ensaios de OCR e modelo foram executados em CPU. GPU/DirectML, Narrador e estudos com operadores não foram certificados nesta rodada. PDFs, imagens, anotações, sessões e checkpoints privados permanecem fora do Git e dos pacotes.

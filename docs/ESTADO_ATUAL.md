@@ -4,7 +4,7 @@
 
 A versão **4.1.7** usa pipeline **25** e reconhecimento **v23**. A versão anterior 4.1.6 usa pipeline 24 e reconhecimento v22; a 4.1.5 usa pipeline 18 e reconhecimento v10. O modelo v12 continua incorporado ao executável, sem mudança de pesos. Veja o [contrato do modelo](INTEGRACAO_MODELO_V12.md).
 
-As correções abrangem leituras truncadas, estados digitais, placas e letras de comando, além da retirada do número após SET @. A rodada inclui campos numéricos invertidos, tabelas com NLL1/NLL2/NLL3 e quadrados de diagnóstico. A compilação otimizada passou com **551 testes unitários**, um CLI e dez telas dirigidas com OCR e exportação reais; os dez ZIPs incluem PNG, JPG e Excel, totalizando 391 registros de tags. Veja o [registro de implementação e validação](CORRECOES_OCR_SETPOINTS_E_REVISAO.md). A distribuição usa os arquivos produzidos pelo CI Windows do commit registrado no manifesto, com aceite do portátil e testes isolados dos dois instaladores.
+As correções abrangem leituras truncadas, estados digitais, placas e letras de comando, além da retirada do número após SET @. A rodada inclui campos numéricos invertidos, tabelas com NLL1/NLL2/NLL3 e quadrados de diagnóstico. A compilação otimizada passou com **551 testes unitários**, um CLI e dez telas dirigidas com OCR e exportação reais; os dez ZIPs incluem PNG, JPG e Excel, totalizando 391 registros de tags. Veja o [registro de implementação e validação](CORRECOES_OCR_SETPOINTS_E_REVISAO.md). A origem dos arquivos e os testes de cada distribuição constam no manifesto. Na promoção 4.1.7, o CI foi impedido por cobrança ou limite de gastos da conta; os pacotes são compilados e verificados localmente, com os limites descritos nas notas da versão.
 
 ## Amostra aleatória dos documentos de referência
 
@@ -76,6 +76,6 @@ MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Men
 
 ## Distribuição e limites
 
-A distribuição [4.1.7](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.7) reúne ZIP portátil, MSI e Setup EXE produzidos pelo CI Windows a partir do pipeline 25 e reconhecimento v23. Checksums e relatórios acompanham os pacotes. GitHub, distribuição local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas. As notas e o manifesto de publicação identificam o commit, a execução de CI e a origem dos binários.
+A distribuição [4.1.7](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.7) reúne ZIP portátil, MSI e Setup EXE compilados localmente a partir do pipeline 25 e reconhecimento v23. Checksums e relatórios acompanham os pacotes. GitHub, distribuição local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas. As notas e o manifesto identificam o commit, a origem dos binários e o impedimento de cobrança ou limite de gastos que bloqueou o CI. A verificação dos payloads dos instaladores não é apresentada como teste de instalação e desinstalação em máquina descartável.
 
 O CI Windows mantém Rust 1.99.1, fmt, Clippy, testes Rust/Python, aceitação com OCR real, audit, deny, neutralidade, portátil e instaladores. Não foram adicionadas dependências Rust/Python. GPU/DirectML, hardware diferente e uso com operadores não foram certificados nesta rodada. Fixtures de cliente não integram o repositório.
