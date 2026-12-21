@@ -37,7 +37,7 @@ O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e c
 Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
 
 ```powershell
-Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.4_Windows_x64_Portatil.zip'
+Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.6_Windows_x64_Portatil.zip'
 ```
 
 Extraia todo o pacote, execute **`Desbloquear.cmd`** por duplo clique e depois abra `HMI_Migration_Tool.exe`. O script remove a marca de download dos arquivos da própria pasta e subpastas, informa falhas e retorna código diferente de zero se algum arquivo não puder ser processado. Se o Actions entregar um ZIP externo contendo o `Portatil.zip`, desbloqueie cada ZIP antes da respectiva extração.
