@@ -1,7 +1,7 @@
 use super::*;
 impl App {
-    pub(super) fn privacy_controls(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button(tr("Privacidade"), |ui| {
+    pub(super) fn cache_controls(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button(tr("Armazenamento local"), |ui| {
             if ui.soft_checkbox(&mut self.preferences.ram_only_cache, tr("Desativar cache em disco (somente RAM)"))
                 .help_on_hover(tr("Mantém os resultados temporários apenas na memória. Ao encerrar o app, eles são perdidos e o OCR pode precisar ser executado novamente. Sessões e exportações são salvas normalmente."))
                 .changed() {

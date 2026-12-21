@@ -23,6 +23,12 @@ fn field_reading(text: &str, unit: Option<&str>) -> Option<ParsedNumeric> {
                     .trim(),
                 "A",
             ),
+            Some(u) if u.eq_ignore_ascii_case("V") => (
+                text.strip_suffix('V')
+                    .or_else(|| text.strip_suffix('v'))?
+                    .trim(),
+                "V",
+            ),
             _ => return None,
         };
         let mut parsed = numeric::parse_numeric_reading(numeric)?;
@@ -41,6 +47,28 @@ struct Window {
     shadow: Detection,
 }
 
+// A wide decimal space can divide one source token into two component words.
+// Rejoin only words covered by that same instrument's numeric/unit hint, on
+// the same bounded field row. Recognition still has to confirm the full text.
+fn joined_field_words(mut rows: Vec<BoxN>, hint: BoxN, glyph: u32, size: (u32, u32)) -> Vec<BoxN> {
+    rows.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut output: Vec<BoxN> = Vec::new();
+    for row in rows {
+        if let Some(previous) = output.last_mut().filter(|previous| {
+            hint.contains_center(**previous)
+                && hint.contains_center(row)
+                && (row.y + row.h * 0.5 - previous.y - previous.h * 0.5).abs()
+                    <= row.h.min(previous.h) * 0.35
+                && (row.x - previous.x - previous.w).max(0.) * size.0 as f32 <= glyph as f32
+        }) {
+            *previous = union_boxes(&[*previous, row]).expect("valid component words");
+        } else {
+            output.push(row);
+        }
+    }
+    output
+}
+
 #[derive(Default)]
 pub(super) struct Recovered {
     proofs: Vec<Detection>,
@@ -48,6 +76,28 @@ pub(super) struct Recovered {
 }
 
 impl Recovered {
+    fn retire_field_hints(&mut self, window: &Window, detections: &[Detection]) {
+        self.shadows.extend(
+            detections
+                .iter()
+                .filter(|det| {
+                    window.unit.as_deref().is_some_and(|unit| {
+                        field_reading(&det.text, Some(unit)).is_some_and(|p| {
+                            p.unit_suffix
+                                .as_deref()
+                                .is_some_and(|u| u.eq_ignore_ascii_case(unit))
+                        })
+                    }) && window.rect.contains_center(det.rect)
+                        && (det.rect.y + det.rect.h * 0.5 - window.rect.y - window.rect.h * 0.5)
+                            .abs()
+                            <= window.rect.h.max(det.rect.h) * 0.4
+                        && det.rect.w <= window.rect.w * 1.2
+                        && det.rect.h <= window.rect.h * 2.
+                })
+                .cloned(),
+        );
+    }
+
     pub fn apply(self, detections: &mut Vec<Detection>) {
         detections.retain(|d| {
             !self.shadows.iter().any(|shadow| {
@@ -407,7 +457,12 @@ fn windows(
                 && (!unit.eq_ignore_ascii_case("A")
                     || matches!(
                         tag.text.trim().split('-').next(),
-                        Some("II" | "IIC" | "IT" | "IIT")
+                        Some("II" | "IIC" | "IC" | "IT" | "IIT")
+                    ))
+                && (!unit.eq_ignore_ascii_case("V")
+                    || matches!(
+                        tag.text.trim().split('-').next(),
+                        Some("EI" | "EIC" | "ET" | "EIT")
                     ))
                 && (unit != "m"
                     || matches!(
@@ -469,7 +524,12 @@ fn windows(
         // A nearby process line is classified as static by the component
         // localizer. Its presence must not become an apostrophe before zero.
         let readout = crate::cv::readout::Readout::new(rgb, rect, [221; 3], Some(glyph));
-        let rows = readout.field_word_boxes((w, h));
+        let rows = joined_field_words(
+            readout.field_word_boxes((w, h)),
+            reading_rect,
+            glyph,
+            (w, h),
+        );
         #[cfg(test)]
         if std::env::var_os("HMI_DEBUG_FIELD_READOUTS").is_some() {
             eprintln!("READOUT INK ROWS {} {rows:?}", shadow.text);
@@ -518,6 +578,12 @@ fn windows(
             let already_confirmed = detections.iter().any(|number| {
                 number.engine != Engine::LineRecognition
                     && row.contains_center(number.rect)
+                    // Agreement on a clipped suffix ("1 Barg") does not
+                    // account for the preceding source ink ("0.01 Barg").
+                    // Reuse is valid only for a complete localized row.
+                    && (number.rect.x - row.x) * w as f32 <= glyph as f32 * 0.25
+                    && (row.x + row.w - number.rect.x - number.rect.w) * w as f32
+                        <= glyph as f32 * 0.25
                     && numeric::parse_numeric_reading(&number.text).is_some_and(|parsed| {
                         parsed
                             .unit_suffix
@@ -1008,6 +1074,7 @@ pub(super) fn recover(
             continue;
         }
         if let Some(pair) = complete_primary_pair(rgb, &window, line, detections) {
+            output.retire_field_hints(&window, detections);
             output.shadows.push(window.shadow);
             output.proofs.extend(pair);
             continue;
@@ -1069,7 +1136,7 @@ pub(super) fn recover(
                 let mut line = line.clone();
                 line.rect = proof.rect;
                 line.char_boxes.clear();
-                if matches!(parsed.unit_suffix.as_deref(), Some("A" | "m" | "lp")) {
+                if matches!(parsed.unit_suffix.as_deref(), Some("A" | "V" | "m" | "lp")) {
                     proof.text = format!(
                         "{} {}",
                         parsed.numeric_text,
@@ -1078,6 +1145,20 @@ pub(super) fn recover(
                     line.text = proof.text.clone();
                 }
                 output.shadows.push(window.shadow.clone());
+                output.shadows.extend(
+                    detections
+                        .iter()
+                        .filter(|det| {
+                            det.text == window.shadow.text
+                                && window.rect.contains_center(det.rect)
+                                && overlaps(det.rect, window.rect)
+                        })
+                        .cloned(),
+                );
+                // The complete, freshly re-read field can correct a prior
+                // clipped sign or suffix. Retire only compound numeric hints
+                // on this same physical row, never the adjacent unit or tag.
+                output.retire_field_hints(&window, detections);
                 // Retire only automatic numeric fragments enclosed by the newly
                 // agreed numeric ink; adjacent readings and engineering units stay.
                 output.shadows.extend(
@@ -2516,6 +2597,112 @@ mod tests {
             "The leading zero must be in the recovery window"
         );
     }
+    #[test]
+    fn agreeing_compound_suffix_does_not_prove_omitted_leading_digits() {
+        let mut rgb = RgbImage::from_pixel(600, 240, image::Rgb([192; 3]));
+        for y in 100..180 {
+            for x in 50..450 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            110,
+            115,
+            40.,
+            &font,
+            "0.99 Barg",
+        );
+        let mut tag = detection("PI-1001", Engine::Paddle);
+        tag.rect = BoxN {
+            x: 130. / 600.,
+            y: 55. / 240.,
+            w: 150. / 600.,
+            h: 25. / 240.,
+        };
+        let mut suffix = detection("99 Barg", Engine::Paddle);
+        suffix.rect = BoxN {
+            x: 140. / 600.,
+            y: 115. / 240.,
+            w: 145. / 600.,
+            h: 45. / 240.,
+        };
+        let agreement = Detection {
+            engine: Engine::LineRecognition,
+            ..suffix.clone()
+        };
+        let agenda = windows(&rgb, &[tag, suffix, agreement], &[(50, 100, 450, 180)]);
+        assert_eq!(
+            agenda.len(),
+            1,
+            "Two matching suffixes still omit the leading source digit"
+        );
+        assert!(agenda[0].rect.x * 600. <= 111.);
+    }
+
+    #[test]
+    fn wide_decimal_gap_is_one_field_reading_including_its_electrical_unit() {
+        let mut rgb = RgbImage::from_pixel(600, 240, image::Rgb([192; 3]));
+        for y in 100..180 {
+            for x in 50..450 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            110,
+            115,
+            40.,
+            &font,
+            "6521",
+        );
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            200,
+            115,
+            40.,
+            &font,
+            ".10 V",
+        );
+        let mut hint = detection("6521.10V", Engine::Paddle);
+        hint.rect = BoxN {
+            x: 108. / 600.,
+            y: 115. / 240.,
+            w: 175. / 600.,
+            h: 45. / 240.,
+        };
+        let mut tag = detection("EI-1001-01", Engine::Paddle);
+        tag.rect = BoxN {
+            x: 130. / 600.,
+            y: 55. / 240.,
+            w: 150. / 600.,
+            h: 25. / 240.,
+        };
+        let source_words = crate::cv::readout::Readout::new(&rgb, hint.rect, [221; 3], Some(45))
+            .field_word_boxes((600, 240));
+        assert!(
+            source_words.len() >= 2,
+            "The decimal gap reproduces the split token"
+        );
+        let agenda = windows(&rgb, &[tag, hint.clone()], &[(50, 100, 450, 180)]);
+        assert_eq!(agenda.len(), 1);
+        assert!(agenda[0].rect.x * 600. <= 115.);
+        assert!((agenda[0].rect.x + agenda[0].rect.w) * 600. >= 260.);
+        assert_eq!(agenda[0].unit.as_deref(), Some("V"));
+        assert!(windows(&rgb, &[hint], &[(50, 100, 450, 180)]).is_empty());
+    }
+
     #[test]
     fn failed_or_cancelled_recovery_keeps_the_original_shadow() {
         let shadow = detection(") m3/hr", Engine::Paddle);

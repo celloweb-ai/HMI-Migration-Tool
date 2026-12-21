@@ -1,6 +1,6 @@
-# Sessões e inventários — 4.1.6
+# Sessões e inventários — 4.1.7
 
-- `session.example.pivision`: schema/pipeline **24**, sem OCR persistido; limpeza automática, unidades e alarmes L/LL/H/HH preservados, pacote PNG+JPG+Excel e perfil 3072 × 1806. Ajuste o caminho da origem.
+- `session.example.pivision`: formato de sessão e pipeline **25**, sem OCR persistido; limpeza automática, unidades e alarmes L/LL/H/HH preservados, pacote PNG+JPG+Excel e perfil 3072 × 1806. Ajuste o caminho da origem.
 - `preferences.example.json`: idioma e tema.
 - `tag_map.example.csv`: estrutura do inventário de revisão; o hash de exemplo não corresponde a uma origem real.
 
@@ -14,7 +14,7 @@ O ZIP principal gera automaticamente `Tags.xlsx`, com as ocorrências das telas 
 
 O fluxo atual tem quatro etapas: Selecionar → Delimitar → Revisar → Exportar. Sessões antigas revalidam análises incompatíveis e migram decisões conflitantes para a política automática; unidades permanecem sempre mantidas. Preferências da antiga segmentação opcional são ignoradas. O modelo v12 de preenchimentos é incorporado e automático; sua identidade revalida a revisão visual sem exigir novo OCR compatível. Os modelos ONNX usados pelo OCR continuam necessários.
 
-Sessões salvas por esta branch usam a versão interna 18 e exigem um aplicativo
+Sessões salvas por esta branch usam a versão interna 25 e exigem um aplicativo
 que a aceite. A leitura de sessões anteriores é preservada, com revalidação das
 análises e conservação das regiões manuais compatíveis. Rascunhos do editor e
 da aparência não integram o arquivo salvo; a confirmação resolve a edição antes

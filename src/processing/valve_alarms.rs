@@ -1,9 +1,10 @@
-//! Bounded red square warning icons with a dark central mark beside a valve.
-//! Require a recognized valve, solid square fill, central mark and closed rim.
+//! Bounded red warning icons beside valves or in proved discrete fields.
+//! Require a recognized source context, solid fill, central mark and closed rim.
 use super::*;
 
 #[derive(Clone)]
 pub(super) struct Icon {
+    pub bounds: BoxN,
     pub pixels: Vec<(u32, u32)>,
     pub background: [u8; 3],
 }
@@ -24,20 +25,29 @@ impl Icon {
 }
 
 pub(super) fn detect(img: &RgbImage, page: &Page) -> Vec<Icon> {
+    detect_regions(img, &page.regions, page.crop)
+}
+
+pub(super) fn detect_regions(
+    img: &RgbImage,
+    regions: &[crate::model::Region],
+    crop: BoxN,
+) -> Vec<Icon> {
     let (w, h) = img.dimensions();
     let tone = crate::cv::Tone::new(img);
-    let protected: Vec<_> = page
-        .regions
+    let protected: Vec<_> = regions
         .iter()
         .filter(|r| {
             matches!(
                 r.kind,
                 Kind::Protect | Kind::Tag | Kind::Unit | Kind::Alarm | Kind::Interlock
             ) || (r.manual && !r.remove)
+                || r.review_choice == Some(crate::model::ReviewChoice::Keep)
                 || (r.kind == Kind::Label
-                    && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+                    && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 3
+                    && crate::numeric::discrete_marker_hint(&r.text).is_none())
         })
-        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .filter_map(|r| r.rect.clipped_local(crop))
         .collect();
     let red = |p: [u8; 3]| {
         p[0] >= 150 && p[0] > p[1].saturating_add(55) && p[0] > p[2].saturating_add(55)
@@ -49,160 +59,229 @@ pub(super) fn detect(img: &RgbImage, page: &Page) -> Vec<Icon> {
     let mut found = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut flood = crate::cv::components::FloodFill::default();
-    for tag in page.regions.iter().filter(|r| {
+    for tag in regions.iter().filter(|r| {
         r.kind == Kind::Tag
             && r.confidence.unwrap_or(0.) >= 0.85
-            && crate::model::is_valve_tag(&r.text.to_ascii_uppercase())
+            && (crate::model::is_valve_tag(&r.text.to_ascii_uppercase())
+                || crate::ocr::is_digital_state_tag(&r.text)
+                || crate::ocr::is_measurement_tag(&r.text))
     }) {
-        let Some(local) = tag.rect.clipped_local(page.crop) else {
+        let Some(local) = tag.rect.clipped_local(crop) else {
             continue;
         };
         let (tx, ty, ex, ey) = local.to_pixel_rect(w, h);
         let glyph = (ey - ty).max(5);
         let center = (tx + ex) / 2;
-        let x0 = center.saturating_sub(glyph * 4);
-        let x1 = (center + glyph * 4).min(w);
-        let y0 = ey.min(h);
-        let y1 = (ey + glyph * 5).min(h);
-        let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
-        let mut visited = vec![false; cw * ch];
-        for y in 0..ch {
-            for x in 0..cw {
-                if visited[y * cw + x] || !red(img.get_pixel(x0 + x as u32, y0 + y as u32).0) {
+        let mut searches = if crate::model::is_valve_tag(&tag.text.to_ascii_uppercase()) {
+            vec![(
+                center.saturating_sub(glyph * 4),
+                ey.min(h),
+                (center + glyph * 4).min(w),
+                (ey + glyph * 5).min(h),
+            )]
+        } else {
+            Vec::new()
+        };
+        if crate::ocr::is_measurement_tag(&tag.text) {
+            for reading in regions.iter().filter(|r| {
+                r.confidence.unwrap_or(0.) >= 0.85
+                    && matches!(r.kind, Kind::Value | Kind::Label)
+                    && crate::numeric::parse_numeric_reading(&r.text).is_some()
+            }) {
+                let Some(rect) = reading.rect.clipped_local(crop) else {
                     continue;
-                }
-                let cc = flood.take((cw, ch), (x, y), &mut visited, 1, |xx, yy, dx, dy| {
-                    dx.abs() + dy.abs() == 1 && red(img.get_pixel(x0 + xx as u32, y0 + yy as u32).0)
-                });
-                let (a, b, c, d) = cc.bounds;
-                let (bw, bh) = ((c - a + 1) as u32, (d - b + 1) as u32);
-                if bw.min(bh) < 4
-                    || bw.max(bh) > glyph * 2
-                    || bw * 4 < bh * 3
-                    || bh * 4 < bw * 3
-                    || cc.points.len() * 100 < (bw * bh) as usize * 55
+                };
+                if rect.y < local.y
+                    || rect.y - local.y > rect.h.max(local.h) * 5.
+                    || (rect.x + rect.w * 0.5 - local.x - local.w * 0.5).abs() * w as f32
+                        > glyph as f32 * 6.
                 {
                     continue;
                 }
-                let (left, top, right, bottom) =
-                    (x0 + a as u32, y0 + b as u32, x0 + c as u32, y0 + d as u32);
-                if !seen.insert((left, top, right, bottom)) {
-                    continue;
+                if let Some(field) = crate::ocr::discrete_fields::bright_frame(img, rect) {
+                    searches.push(field.to_pixel_rect(w, h));
                 }
-                let mut mark = Vec::new();
-                for yy in top + bh / 6..bottom - bh / 6 {
-                    for xx in left + bw / 6..right - bw / 6 {
-                        if dark(xx, yy) {
-                            mark.push((xx, yy));
+            }
+        }
+        for state in regions.iter().filter(|r| {
+            crate::ocr::is_digital_state_tag(&tag.text)
+                && matches!(r.kind, Kind::Status | Kind::Label)
+                && crate::numeric::discrete_marker_hint(&r.text).is_some()
+        }) {
+            let Some(rect) = state.rect.clipped_local(crop) else {
+                continue;
+            };
+            if rect.y < local.y
+                || (rect.y - local.y) * h as f32 > (glyph as f32) * 4.
+                || (rect.x + rect.w * 0.5 - local.x - local.w * 0.5).abs() * w as f32
+                    > glyph as f32 * 6.
+            {
+                continue;
+            }
+            let hint = crate::numeric::discrete_marker_hint(&state.text).unwrap();
+            if let Some(field) = crate::ocr::digital_state_field(
+                img,
+                if hint.eq_ignore_ascii_case("TRIF") {
+                    "TRIP"
+                } else {
+                    hint
+                },
+                rect,
+                std::iter::once(local),
+            ) {
+                searches.push(field.to_pixel_rect(w, h));
+            }
+        }
+        searches.sort_unstable();
+        searches.dedup();
+        for (x0, y0, x1, y1) in searches {
+            let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            let mut visited = vec![false; cw * ch];
+            for y in 0..ch {
+                for x in 0..cw {
+                    if visited[y * cw + x] || !red(img.get_pixel(x0 + x as u32, y0 + y as u32).0) {
+                        continue;
+                    }
+                    let cc = flood.take((cw, ch), (x, y), &mut visited, 1, |xx, yy, dx, dy| {
+                        dx.abs() + dy.abs() == 1
+                            && red(img.get_pixel(x0 + xx as u32, y0 + yy as u32).0)
+                    });
+                    let (a, b, c, d) = cc.bounds;
+                    let (bw, bh) = ((c - a + 1) as u32, (d - b + 1) as u32);
+                    if bw.min(bh) < 4
+                        || bw.max(bh) > glyph * 2
+                        || bw * 4 < bh * 3
+                        || bh * 4 < bw * 3
+                        || cc.points.len() * 100 < (bw * bh) as usize * 55
+                    {
+                        continue;
+                    }
+                    let (left, top, right, bottom) =
+                        (x0 + a as u32, y0 + b as u32, x0 + c as u32, y0 + d as u32);
+                    if !seen.insert((left, top, right, bottom)) {
+                        continue;
+                    }
+                    let mut mark = Vec::new();
+                    for yy in top + bh / 6..bottom - bh / 6 {
+                        for xx in left + bw / 6..right - bw / 6 {
+                            if dark(xx, yy) {
+                                mark.push((xx, yy));
+                            }
                         }
                     }
-                }
-                let Some(mx0) = mark.iter().map(|p| p.0).min() else {
-                    continue;
-                };
-                let mx1 = mark.iter().map(|p| p.0).max().unwrap();
-                let my0 = mark.iter().map(|p| p.1).min().unwrap();
-                let my1 = mark.iter().map(|p| p.1).max().unwrap();
-                if mark.len() < 2
-                    || (mx1 - mx0 + 1) * 100 > bw * 38
-                    || (my1 - my0 + 1) * 100 < bh * 35
-                    || ((mx0 + mx1) / 2).abs_diff((left + right) / 2) * 100 > bw * 20
-                {
-                    continue;
-                }
-                let halo = (bw.min(bh) / 6).clamp(1, 8);
-                let reach = |side: usize| {
-                    let mut depth = 0;
-                    for distance in 1..=halo {
-                        let hits = match side {
-                            0 => (top + bh / 5..=bottom - bh / 5)
-                                .filter(|&y| left >= distance && dark(left - distance, y))
-                                .count(),
-                            1 => (top + bh / 5..=bottom - bh / 5)
-                                .filter(|&y| right + distance < w && dark(right + distance, y))
-                                .count(),
-                            2 => (left + bw / 5..=right - bw / 5)
-                                .filter(|&x| top >= distance && dark(x, top - distance))
-                                .count(),
-                            _ => (left + bw / 5..=right - bw / 5)
-                                .filter(|&x| bottom + distance < h && dark(x, bottom + distance))
-                                .count(),
-                        };
-                        let span = if side < 2 {
-                            bh - 2 * (bh / 5)
-                        } else {
-                            bw - 2 * (bw / 5)
-                        };
-                        if hits * 100 < (span as usize) * 60 {
-                            break;
-                        }
-                        depth = distance;
+                    let Some(mx0) = mark.iter().map(|p| p.0).min() else {
+                        continue;
+                    };
+                    let mx1 = mark.iter().map(|p| p.0).max().unwrap();
+                    let my0 = mark.iter().map(|p| p.1).min().unwrap();
+                    let my1 = mark.iter().map(|p| p.1).max().unwrap();
+                    if mark.len() < 2
+                        || (mx1 - mx0 + 1) * 100 > bw * 38
+                        || (my1 - my0 + 1) * 100 < bh * 35
+                        || ((mx0 + mx1) / 2).abs_diff((left + right) / 2) * 100 > bw * 20
+                    {
+                        continue;
                     }
-                    depth
-                };
-                let edges = [reach(0), reach(1), reach(2), reach(3)];
-                if edges.contains(&0) {
-                    continue;
-                }
-                let (a, b, c, d) = (
-                    left.saturating_sub(edges[0] + 1),
-                    top.saturating_sub(edges[2] + 1),
-                    (right + edges[1] + 1).min(w - 1),
-                    (bottom + edges[3] + 1).min(h - 1),
-                );
-                let bounds = BoxN {
-                    x: a as f32 / w as f32,
-                    y: b as f32 / h as f32,
-                    w: (c - a + 1) as f32 / w as f32,
-                    h: (d - b + 1) as f32 / h as f32,
-                };
-                if protected.iter().any(|r| r.iou(bounds) > 0.) {
-                    continue;
-                }
-                let mut samples = Vec::new();
-                for yy in b.saturating_sub(3)..=(d + 3).min(h - 1) {
-                    for xx in a.saturating_sub(3)..=(c + 3).min(w - 1) {
-                        if xx >= a && xx <= c && yy >= b && yy <= d {
-                            continue;
+                    let halo = (bw.min(bh) / 6).clamp(1, 8);
+                    let reach = |side: usize| {
+                        let mut depth = 0;
+                        for distance in 1..=halo {
+                            let hits = match side {
+                                0 => (top + bh / 5..=bottom - bh / 5)
+                                    .filter(|&y| left >= distance && dark(left - distance, y))
+                                    .count(),
+                                1 => (top + bh / 5..=bottom - bh / 5)
+                                    .filter(|&y| right + distance < w && dark(right + distance, y))
+                                    .count(),
+                                2 => (left + bw / 5..=right - bw / 5)
+                                    .filter(|&x| top >= distance && dark(x, top - distance))
+                                    .count(),
+                                _ => (left + bw / 5..=right - bw / 5)
+                                    .filter(|&x| {
+                                        bottom + distance < h && dark(x, bottom + distance)
+                                    })
+                                    .count(),
+                            };
+                            let span = if side < 2 {
+                                bh - 2 * (bh / 5)
+                            } else {
+                                bw - 2 * (bw / 5)
+                            };
+                            if hits * 100 < (span as usize) * 60 {
+                                break;
+                            }
+                            depth = distance;
                         }
-                        let p = img.get_pixel(xx, yy).0;
-                        if px_sat(p) < 15 && tone.luma(p) >= 160 {
-                            samples.push(p);
+                        depth
+                    };
+                    let edges = [reach(0), reach(1), reach(2), reach(3)];
+                    if edges.contains(&0) {
+                        continue;
+                    }
+                    let (a, b, c, d) = (
+                        left.saturating_sub(edges[0] + 1),
+                        top.saturating_sub(edges[2] + 1),
+                        (right + edges[1] + 1).min(w - 1),
+                        (bottom + edges[3] + 1).min(h - 1),
+                    );
+                    let bounds = BoxN {
+                        x: a as f32 / w as f32,
+                        y: b as f32 / h as f32,
+                        w: (c - a + 1) as f32 / w as f32,
+                        h: (d - b + 1) as f32 / h as f32,
+                    };
+                    if protected.iter().any(|r| r.iou(bounds) > 0.) {
+                        continue;
+                    }
+                    let mut samples = Vec::new();
+                    for yy in b.saturating_sub(3)..=(d + 3).min(h - 1) {
+                        for xx in a.saturating_sub(3)..=(c + 3).min(w - 1) {
+                            if xx >= a && xx <= c && yy >= b && yy <= d {
+                                continue;
+                            }
+                            let p = img.get_pixel(xx, yy).0;
+                            if px_sat(p) < 15 && tone.luma(p) >= 160 {
+                                samples.push(p);
+                            }
                         }
                     }
-                }
-                if samples.is_empty() {
-                    continue;
-                }
-                let background = median_rgb_of(&samples, tone.canvas());
-                let mut pixels = Vec::new();
-                for yy in b..=d {
-                    for xx in a..=c {
-                        // Keep an existing pipe that runs through the warning's rim.
-                        let line = dark(xx, yy)
-                            && (((xx.saturating_sub(bw * 2)..xx)
-                                .rev()
-                                .take_while(|&x| dark(x, yy))
-                                .count()
-                                + (xx..(xx + bw * 2).min(w))
+                    if samples.is_empty() {
+                        continue;
+                    }
+                    let background = median_rgb_of(&samples, tone.canvas());
+                    let mut pixels = Vec::new();
+                    for yy in b..=d {
+                        for xx in a..=c {
+                            // Keep an existing pipe that runs through the warning's rim.
+                            let line = dark(xx, yy)
+                                && (((xx.saturating_sub(bw * 2)..xx)
+                                    .rev()
                                     .take_while(|&x| dark(x, yy))
                                     .count()
-                                >= bw as usize * 2)
-                                || ((yy.saturating_sub(bh * 2)..yy)
-                                    .rev()
-                                    .take_while(|&y| dark(xx, y))
-                                    .count()
-                                    + (yy..(yy + bh * 2).min(h))
+                                    + (xx..(xx + bw * 2).min(w))
+                                        .take_while(|&x| dark(x, yy))
+                                        .count()
+                                    >= bw as usize * 2)
+                                    || ((yy.saturating_sub(bh * 2)..yy)
+                                        .rev()
                                         .take_while(|&y| dark(xx, y))
                                         .count()
-                                    >= bh as usize * 2));
-                        if !line && color_dist(img.get_pixel(xx, yy).0, background) > 3. {
-                            pixels.push((xx, yy));
+                                        + (yy..(yy + bh * 2).min(h))
+                                            .take_while(|&y| dark(xx, y))
+                                            .count()
+                                        >= bh as usize * 2));
+                            if !line && color_dist(img.get_pixel(xx, yy).0, background) > 3. {
+                                pixels.push((xx, yy));
+                            }
                         }
                     }
-                }
-                if !pixels.is_empty() {
-                    found.push(Icon { pixels, background });
+                    if !pixels.is_empty() {
+                        found.push(Icon {
+                            bounds,
+                            pixels,
+                            background,
+                        });
+                    }
                 }
             }
         }
@@ -261,6 +340,109 @@ mod tests {
             review_choice: None,
         });
         (img, page)
+    }
+    #[test]
+    fn panel_warning_is_removed_instead_of_turning_gray_and_field_borders_survive() {
+        let (mut source, mut page) = fixture();
+        page.regions[0].text = "PS-1001".into();
+        // The warning can be far left of the status text within one field.
+        for y in 120..160 {
+            for x in 140..380 {
+                if !(160..184).contains(&x) || !(127..151).contains(&y) {
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb([if x == 140 || x == 379 || y == 120 || y == 159 {
+                            128
+                        } else {
+                            221
+                        }; 3]),
+                    );
+                }
+            }
+        }
+        let mut state = page.regions[0].clone();
+        state.uid = crate::model::new_region_id();
+        state.kind = Kind::Label;
+        state.text = "ALARM".into();
+        state.rect = BoxN {
+            x: 250. / 400.,
+            y: 130. / 240.,
+            w: 90. / 400.,
+            h: 20. / 240.,
+        };
+        page.regions.push(state);
+        let mut marker_reading = page.regions[1].clone();
+        marker_reading.uid = crate::model::new_region_id();
+        marker_reading.text = "0 ALARM".into();
+        marker_reading.rect = BoxN {
+            x: 155. / 400.,
+            y: 125. / 240.,
+            w: 195. / 400.,
+            h: 31. / 240.,
+        };
+        page.regions.push(marker_reading);
+        let icons = detect(&source, &page);
+        assert_eq!(
+            icons.len(),
+            1,
+            "A source-proved panel warning needs no valve anchor"
+        );
+        let mut patch = imageops::crop_imm(&source, 150, 125, 210, 32).to_image();
+        crate::processing::SourceAlerts::capture(&source, &page.regions)
+            .erase_patch(&mut patch, (150, 125));
+        for (x, y, pixel) in patch.enumerate_pixels() {
+            let (gx, gy) = (x + 150, y + 125);
+            assert_eq!(
+                pixel.0,
+                if (160..184).contains(&gx) && (127..151).contains(&gy) {
+                    [221; 3]
+                } else {
+                    source.get_pixel(gx, gy).0
+                },
+                "Recognition copy offset {gx},{gy}"
+            );
+        }
+        let mut gray = source.clone();
+        for &(x, y) in &icons[0].pixels {
+            gray.put_pixel(x, y, Rgb([80; 3]));
+        }
+        assert!(
+            icons[0].remains(&gray),
+            "Grayscale alone cannot resolve an active warning"
+        );
+        icons[0].erase(&mut gray);
+        assert!(!icons[0].remains(&gray));
+        assert_eq!(icons[0].background, [221; 3]);
+        for (x, y, pixel) in source.enumerate_pixels() {
+            if !(160..184).contains(&x) || !(127..151).contains(&y) {
+                assert_eq!(gray.get_pixel(x, y), pixel, "Frame/neighbor {x},{y}");
+            }
+        }
+        let mut guard = page.regions[1].clone();
+        guard.kind = Kind::Protect;
+        guard.rect = icons[0].bounds;
+        page.regions.push(guard);
+        assert!(detect(&source, &page).is_empty());
+        page.regions.pop();
+        page.regions[0].text = "PI-1001".into();
+        assert!(
+            detect(&source, &page).is_empty(),
+            "A measurement label is not a discrete-field anchor"
+        );
+        page.regions.truncate(2);
+        page.regions[1].kind = Kind::Value;
+        page.regions[1].text = "12.34 barg".into();
+        assert_eq!(
+            detect(&source, &page).len(),
+            1,
+            "A real numeric field supplies its own independent alert context"
+        );
+        page.regions[1].text = "12.34 volts unknown".into();
+        assert!(
+            detect(&source, &page).is_empty(),
+            "Prose cannot authorize an alert through a measurement tag alone"
+        );
     }
     #[test]
     fn closed_warning_is_erased_completely_and_preserves_valve_pipe_and_manual_keep() {

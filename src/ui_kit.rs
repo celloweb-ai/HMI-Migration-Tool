@@ -190,11 +190,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Attention without hiding the command or flashing the entire interface.
 pub fn attention_phase(time: f64) -> f32 {
-    if crate::preferences::reduce_motion() {
-        1.
-    } else {
-        (0.7 + 0.3 * (time * std::f64::consts::TAU / 1.6).cos()) as f32
-    }
+    (0.7 + 0.3 * (time * std::f64::consts::TAU / 1.6).cos()) as f32
 }
 
 pub fn prompt_action(ui: &egui::Ui, response: &Response) {
@@ -208,10 +204,8 @@ pub fn prompt_action(ui: &egui::Ui, response: &Response) {
         Stroke::new(2.0_f32, palette().accent.gamma_multiply(phase)),
         StrokeKind::Outside,
     );
-    if !crate::preferences::reduce_motion() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(50));
-    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(50));
 }
 
 pub fn anim_button(
@@ -593,15 +587,8 @@ mod tests {
     }
 
     #[test]
-    fn reduced_motion_keeps_the_action_visible_and_disables_the_pulse() {
+    fn action_pulse_is_visible_throughout_its_cycle() {
         let ctx = egui::Context::default();
-        crate::preferences::Preferences {
-            reduce_motion: true,
-            ..Default::default()
-        }
-        .apply(&ctx);
-        assert_eq!(attention_phase(0.), 1.);
-        assert_eq!(attention_phase(0.8), 1.);
         crate::preferences::Preferences::default().apply(&ctx);
         assert!((attention_phase(0.) - attention_phase(1.6)).abs() < 0.001);
         assert!(attention_phase(0.8) >= 0.39 && attention_phase(0.8) < 0.41);
@@ -1146,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn tooltip_help_survives_a_real_privacy_submenu_and_leave_reenter_cycle() {
+    fn tooltip_help_survives_a_real_storage_submenu_and_leave_reenter_cycle() {
         fn frame(
             ctx: &egui::Context,
             time: f64,
@@ -1169,12 +1156,12 @@ mod tests {
                         let anchor = ui.button("Preferences menu");
                         egui::Popup::open_id(ctx, egui::Popup::default_response_id(&anchor));
                         egui::Popup::menu(&anchor).open_memory(None).show(|ui| {
-                            let menu = ui.menu_button("Privacy submenu", |ui| {
+                            let menu = ui.menu_button("Local storage submenu", |ui| {
                                 ui.add_enabled_ui(enabled, |ui| {
                                     let mut value = String::new();
                                     let response = ui
                                         .text_edit_singleline(&mut value)
-                                        .help_on_hover("Privacy submenu field help");
+                                        .help_on_hover("Local storage submenu field help");
                                     assert_eq!(response.layer_id.order, egui::Order::Foreground);
                                     field = response.rect;
                                 });
@@ -1202,29 +1189,29 @@ mod tests {
             assert!(egui::Popup::is_any_open(&ctx));
             frame(&ctx, 0.3, Some(field.center()), enabled);
             let out = frame(&ctx, 0.4, Some(field.center()), enabled).0;
-            assert!(help_centers(&out.shapes, "Privacy submenu field help").is_empty());
+            assert!(help_centers(&out.shapes, "Local storage submenu field help").is_empty());
             frame(&ctx, 0.8, Some(field.center()), enabled);
             let out = frame(&ctx, 0.9, Some(field.center()), enabled).0;
             assert_eq!(
-                help_centers(&out.shapes, "Privacy submenu field help").len(),
+                help_centers(&out.shapes, "Local storage submenu field help").len(),
                 1,
                 "Submenu help hidden: enabled={enabled}"
             );
             let out = frame(&ctx, 1.0, Some(egui::pos2(590., 390.)), enabled).0;
-            assert!(help_centers(&out.shapes, "Privacy submenu field help").is_empty());
+            assert!(help_centers(&out.shapes, "Local storage submenu field help").is_empty());
             frame(&ctx, 1.1, Some(submenu.center()), enabled);
             let (_, _, returned) = frame(&ctx, 1.2, Some(submenu.center()), enabled);
             assert!(returned.is_positive());
             frame(&ctx, 1.3, Some(returned.center()), enabled);
             let out = frame(&ctx, 1.4, Some(returned.center()), enabled).0;
             assert!(
-                help_centers(&out.shapes, "Privacy submenu field help").is_empty(),
+                help_centers(&out.shapes, "Local storage submenu field help").is_empty(),
                 "Returning to the submenu starts a fresh delay"
             );
             frame(&ctx, 1.8, Some(returned.center()), enabled);
             let out = frame(&ctx, 1.9, Some(returned.center()), enabled).0;
             assert_eq!(
-                help_centers(&out.shapes, "Privacy submenu field help").len(),
+                help_centers(&out.shapes, "Local storage submenu field help").len(),
                 1
             );
         }

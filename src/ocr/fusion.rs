@@ -141,12 +141,69 @@ fn numeric_identifier_prefix(part: &Region, regions: &[Region]) -> bool {
     })
 }
 
+/// A weak fragment inside a qualified BAD flag must not protect part of the
+/// same word. Require the complete flag and a confirmed adjacent measurement
+/// unit; explicit decisions and independently recognized labels remain intact.
+fn redundant_bad_fragment(part: &Region, regions: &[Region]) -> bool {
+    let text = part.text.trim().to_ascii_uppercase();
+    if part.kind != Kind::Label
+        || part.manual
+        || part.review_choice.is_some()
+        || part.independently_confirmed
+        || part.confidence.unwrap_or(1.) >= 0.9
+        || text.is_empty()
+        || text.len() >= 3
+        || !"BAD".contains(&text)
+        || regions.iter().any(|guard| {
+            (guard.kind == Kind::Protect || guard.manual || guard.review_choice.is_some())
+                && guard.rect.iou(part.rect) > 0.
+        })
+    {
+        return false;
+    }
+    regions.iter().any(|whole| {
+        let (a, b) = (part.rect, whole.rect);
+        whole.kind == Kind::Status
+            && whole.text.trim().eq_ignore_ascii_case("BAD")
+            && whole.remove
+            && !whole.manual
+            && whole.review_choice.is_none()
+            && whole.confidence.unwrap_or(0.) >= 0.95
+            && a.x >= b.x
+            && a.x + a.w <= b.x + b.w
+            && a.y >= b.y - b.h * 0.05
+            && a.y + a.h <= b.y + b.h * 1.05
+            && a.w <= b.w * 0.75
+            && a.h >= b.h * 0.4
+            && regions.iter().any(|unit| {
+                unit.kind == Kind::Unit
+                    && !unit.manual
+                    && !unit.remove
+                    && unit.independently_confirmed
+                    && unit.confidence.unwrap_or(0.) >= 0.9
+                    && numeric::is_known_unit(&unit.text)
+                    && !matches!(
+                        unit.review_choice,
+                        Some(
+                            crate::model::ReviewChoice::Remove
+                                | crate::model::ReviewChoice::Pending
+                        )
+                    )
+                    && unit.rect.x + unit.rect.w <= b.x
+                    && b.x - unit.rect.x - unit.rect.w <= b.h * 3.
+                    && (unit.rect.y + unit.rect.h * 0.5 - b.y - b.h * 0.5).abs()
+                        <= b.h.max(unit.rect.h) * 0.9
+            })
+    })
+}
+
 /// Discard contradictory duplicate boxes, never independent static labels.
 /// A detector can read the last zero as ')' and attach it to a known unit, or
 /// include a neighboring border as '1' before a timer. The narrower semantic
 /// detection remains the protection/removal reference for the same pixels.
 pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
     let semantic = regions.clone();
+    regions.retain(|part| !redundant_bad_fragment(part, &semantic));
     regions.retain(|part| !numeric_identifier_prefix(part, &semantic));
     // Independent OCR can confirm both a complete reading and a clipped
     // suffix (10.0 / 0.0). Only the complete occurrence owns those pixels.
@@ -454,7 +511,11 @@ pub(super) fn normalize_volume_zeros(
     }
 }
 
-fn repair_unit_boundaries(regions: &mut [Region], rgb: &RgbImage) {
+fn repair_unit_boundaries(
+    regions: &mut [Region],
+    rgb: &RgbImage,
+    alerts: &processing::SourceAlerts,
+) {
     let snapshot = regions.to_vec();
     for (i, value) in snapshot.iter().enumerate().filter(|(_, r)| {
         r.kind == Kind::Value && !r.manual && r.independently_confirmed && r.numeric_only
@@ -481,14 +542,38 @@ fn repair_unit_boundaries(regions: &mut [Region], rgb: &RgbImage) {
         let Some(bounds) = union_boxes(&[value.rect, unit.rect]) else {
             continue;
         };
-        let Some((number, engineering)) = processing::split_number_unit_by_ink_projection(
-            rgb,
-            bounds,
+        let counts = (
             value.text.chars().filter(|c| !c.is_whitespace()).count(),
             unit.text.chars().filter(|c| !c.is_whitespace()).count(),
-        ) else {
+        );
+        let split = if let Some((patch, context)) = alerts.numeric_patch(rgb, bounds) {
+            processing::split_number_unit_by_ink_projection(
+                &patch,
+                BoxN::default(),
+                counts.0,
+                counts.1,
+            )
+            .map(|(number, unit)| (number.global(context), unit.global(context)))
+        } else {
+            processing::split_number_unit_by_ink_projection(rgb, bounds, counts.0, counts.1)
+        };
+        let Some((number, engineering)) = split else {
             continue;
         };
+        let horizontal_glyph = value.rect.h * rgb.height() as f32 / rgb.width() as f32;
+        let loses_unit =
+            unit.independently_confirmed && engineering.x > unit.rect.x + horizontal_glyph * 0.5;
+        if loses_unit
+            || engineering.x < unit.rect.x - horizontal_glyph * 0.5
+                && engineering.x
+                    < value.effective_numeric_rect().x + value.effective_numeric_rect().w
+                        - horizontal_glyph * 0.25
+        {
+            // A later projection cannot trade already located numeric and
+            // unit glyphs. Small repairs can still recover a clipped letter
+            // or release a zero's trailing stem from a percentage unit.
+            continue;
+        }
         let shift = (unit.rect.x - engineering.x).abs();
         let independently_located = unit.independently_confirmed
             && unit.rect.iou(engineering) >= 0.35
@@ -510,18 +595,52 @@ pub(super) fn fuse_detections_with_verifier(
     value_pills: &[(usize, usize, usize, usize)],
 ) -> Vec<Region> {
     normalize_volume_zeros(&mut detections, rgb, value_pills);
+    let context: Vec<_> = detections
+        .iter()
+        .map(|d| Region {
+            uid: crate::model::new_region_id(),
+            text: d.text.clone(),
+            rect: d.rect,
+            kind: classify(&d.text),
+            confidence: Some(d.confidence),
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        })
+        .collect();
+    let alerts = processing::SourceAlerts::capture(rgb, &context);
     let contextual = super::readouts::verified_context_readings(rgb, &detections, value_pills);
     let mut expanded = Vec::new();
     for (index, det) in detections.iter().enumerate() {
-        if let Some((_, reading)) = contextual.iter().find(|(i, _)| *i == index) {
-            expanded.extend(expand_detection_with_reading(
-                det,
-                rgb,
-                Some(reading.clone()),
-            ));
-        } else {
-            expanded.extend(expand_detection(det, rgb));
+        if let Some(parts) = super::setpoints::expand(det, rgb) {
+            expanded.extend(parts);
+            continue;
         }
+        let reading = contextual
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, p)| p.clone())
+            .or_else(|| numeric::parse_numeric_reading(det.text.trim()));
+        if reading.as_ref().is_some_and(|p| p.has_unit_suffix) {
+            if let Some((patch, context)) = alerts.numeric_patch(rgb, det.rect) {
+                let mut local = det.clone();
+                local.rect = det.rect.local(context);
+                local.char_boxes = det.char_boxes.iter().map(|r| r.local(context)).collect();
+                let parts = expand_detection_with_reading(&local, &patch, reading);
+                expanded.extend(parts.into_iter().map(|mut part| {
+                    part.region.rect = part.region.rect.global(context);
+                    part.region.number_bbox = part.region.number_bbox.map(|r| r.global(context));
+                    part.parent_rect = part.parent_rect.map(|r| r.global(context));
+                    part
+                }));
+                continue;
+            }
+        }
+        expanded.extend(expand_detection_with_reading(det, rgb, reading));
     }
 
     // Native text precedes full-page detection and cropped line confirmation.
@@ -667,32 +786,43 @@ pub(super) fn fuse_detections_with_verifier(
 
     // Apply contextual qualification and independent-crop confirmation for automatic removal.
     let snapshot = regions.clone();
+    let state_alerts = processing::source_alert_boxes(rgb, &snapshot);
     for reg in &mut regions {
-        if reg.independently_confirmed && reg.confidence.unwrap_or(0.) >= 0.9 {
-            if let Some(field) = digital_state_field(
-                rgb,
-                &reg.text,
-                reg.rect,
-                snapshot
-                    .iter()
-                    .filter(|r| {
-                        r.kind == Kind::Tag
-                            && r.confidence.unwrap_or(0.) >= 0.9
-                            && is_digital_state_tag(&r.text)
-                    })
-                    .map(|r| r.rect),
-            ) {
-                let other_caption = snapshot.iter().any(|r| {
-                    matches!(r.kind, Kind::Tag | Kind::Label | Kind::Unit)
-                        && !r.text.trim().eq_ignore_ascii_case(reg.text.trim())
-                        && field.contains_center(r.rect)
-                });
-                if !other_caption {
-                    reg.kind = Kind::Status;
-                    reg.remove = true;
-                    continue;
-                }
+        if let Some(field) = digital_state_field(
+            rgb,
+            &reg.text,
+            reg.rect,
+            snapshot
+                .iter()
+                .filter(|r| {
+                    r.kind == Kind::Tag
+                        && r.confidence.unwrap_or(0.) >= 0.9
+                        && is_digital_state_tag(&r.text)
+                })
+                .map(|r| r.rect),
+        ) {
+            if !reg.independently_confirmed || reg.confidence.unwrap_or(0.) < 0.9 {
+                reg.remove = false;
+                continue;
             }
+            let other_caption = snapshot.iter().any(|r| {
+                matches!(r.kind, Kind::Tag | Kind::Label | Kind::Unit)
+                    && !r.text.trim().eq_ignore_ascii_case(reg.text.trim())
+                    && !(numeric::discrete_state_key(&r.text).is_some()
+                        && numeric::discrete_state_key(&r.text)
+                            == numeric::discrete_state_key(&reg.text))
+                    && !state_alerts.iter().any(|b| {
+                        b.contains_center(r.rect) && r.rect.w <= b.w * 1.5 && r.rect.h <= b.h * 1.5
+                    })
+                    && field.contains_center(r.rect)
+            });
+            if !other_caption {
+                reg.kind = Kind::Status;
+                reg.remove = true;
+            } else {
+                reg.remove = false;
+            }
+            continue;
         }
         if reg.kind == Kind::Status {
             let cy = reg.rect.y + reg.rect.h * 0.5;
@@ -1107,7 +1237,7 @@ pub(super) fn fuse_detections_with_verifier(
             r.remove = false;
         }
     }
-    repair_unit_boundaries(&mut regions, rgb);
+    repair_unit_boundaries(&mut regions, rgb, &alerts);
     prune_shadow_labels(&mut regions);
     super::fire_zones::apply(&mut regions, rgb);
     for r in &mut regions {
@@ -1140,6 +1270,188 @@ pub(super) fn fuse_detections_with_verifier(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_source_alert_cannot_move_decimal_digits_into_the_unit() {
+        let mut rgb = RgbImage::from_pixel(600, 300, image::Rgb([192; 3]));
+        for y in 130..205 {
+            for x in 70..520 {
+                rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb(
+                        [if x == 70 || x == 519 || y == 130 || y == 204 {
+                            128
+                        } else {
+                            221
+                        }; 3],
+                    ),
+                );
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            145,
+            143,
+            38.,
+            &font,
+            "6553.50barg",
+        );
+        for y in 145..176 {
+            for x in 110..140 {
+                rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb(if x == 110 || x == 139 || y == 145 || y == 175 {
+                        [20; 3]
+                    } else {
+                        [250, 35, 35]
+                    }),
+                );
+            }
+        }
+        for y in 151..163 {
+            rgb.put_pixel(125, y, image::Rgb([20; 3]));
+        }
+        rgb.put_pixel(125, 170, image::Rgb([20; 3]));
+        let rect = |x: f32, y: f32, w: f32, h: f32| BoxN {
+            x: x / 600.,
+            y: y / 300.,
+            w: w / 600.,
+            h: h / 300.,
+        };
+        let make = |text: &str, rect, engine| Detection {
+            text: text.into(),
+            rect,
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine,
+        };
+        let tag = make("PI-1001-01", rect(190., 90., 150., 20.), Engine::Paddle);
+        let mut reading = make("6553.50barg", rect(138., 143., 280., 44.), Engine::Paddle);
+        let chars: Vec<_> = "6553.50barg".chars().collect();
+        for i in 0..chars.len() {
+            let prefix: String = chars[..i].iter().collect();
+            let next: String = chars[..i + 1].iter().collect();
+            let x = 145 + imageproc::drawing::text_size(38., &font, &prefix).0;
+            let right = 145 + imageproc::drawing::text_size(38., &font, &next).0;
+            reading.char_boxes.push(rect(
+                x as f32,
+                143.,
+                right.saturating_sub(x).max(1) as f32,
+                44.,
+            ));
+        }
+        let r_start = 145 + imageproc::drawing::text_size(38., &font, "6553.50ba").0;
+        let g_start = 145 + imageproc::drawing::text_size(38., &font, "6553.50bar").0;
+        for x in r_start..g_start + 3 {
+            rgb.put_pixel(x, 163, image::Rgb([20; 3]));
+        }
+        let original = rgb.clone();
+        let fused = fuse_detections_with_verifier(
+            vec![
+                tag,
+                reading.clone(),
+                Detection {
+                    engine: Engine::LineRecognition,
+                    ..reading.clone()
+                },
+            ],
+            &rgb,
+            &[],
+        );
+        assert_eq!(rgb, original, "Recognition geometry never edits the source");
+        let number = fused
+            .iter()
+            .find(|r| r.kind == Kind::Value && r.text == "6553.50")
+            .unwrap();
+        let unit = fused
+            .iter()
+            .find(|r| r.kind == Kind::Unit && r.text == "barg")
+            .unwrap();
+        let unit_start = 145 + imageproc::drawing::text_size(38., &font, "6553.50").0;
+        assert!(number.independently_confirmed && number.numeric_only);
+        assert!(
+            unit.rect.x * 600. >= unit_start as f32 - 4.,
+            "A decimal suffix is not unit ink: {unit:?}"
+        );
+        assert!((number.rect.x + number.rect.w) * 600. >= unit_start as f32 - 8.);
+        let alerts = processing::SourceAlerts::capture(&rgb, &fused);
+        let (patch, _) = alerts
+            .numeric_patch(&rgb, reading.rect)
+            .expect("Source-proved alert fragment");
+        assert!(patch.pixels().all(|p| processing::px_sat(p.0) < 24));
+        let no_context: Vec<_> = fused.into_iter().filter(|r| r.kind != Kind::Tag).collect();
+        assert!(processing::SourceAlerts::capture(&rgb, &no_context)
+            .numeric_patch(&rgb, reading.rect)
+            .is_none());
+    }
+
+    #[test]
+    fn revisiting_a_unit_keeps_confirmed_numeric_ink_on_a_wide_canvas() {
+        let mut source = RgbImage::from_pixel(600, 300, image::Rgb([221; 3]));
+        // Seven numeric components and three unit components: the final two
+        // unit letters touch. The wide decimal gap must not become a unit.
+        for (a, b) in [
+            (100, 115),
+            (122, 137),
+            (144, 159),
+            (166, 181),
+            (203, 207),
+            (212, 227),
+            (234, 249),
+            (258, 269),
+            (275, 286),
+            (292, 319),
+        ] {
+            for y in if a == 203 { 135..140 } else { 110..140 } {
+                for x in a..b {
+                    source.put_pixel(x, y, image::Rgb([20; 3]));
+                }
+            }
+        }
+        let rect = |x: f32, width: f32| BoxN {
+            x: x / 600.,
+            y: 95. / 300.,
+            w: width / 600.,
+            h: 75. / 300.,
+        };
+        let make = |kind, text: &str, rect| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect,
+            confidence: Some(0.99),
+            manual: false,
+            remove: kind == Kind::Value,
+            numeric_only: kind == Kind::Value,
+            number_bbox: (kind == Kind::Value).then_some(rect),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut regions = vec![
+            make(Kind::Value, "1234.50", rect(98., 153.)),
+            make(Kind::Unit, "barg", rect(258., 62.)),
+        ];
+        let original = regions.clone();
+        let bounds = union_boxes(&[regions[0].rect, regions[1].rect]).unwrap();
+        let (_, wrong_unit) =
+            processing::split_number_unit_by_ink_projection(&source, bounds, 7, 4).unwrap();
+        let glyph_x = regions[0].rect.h * 300. / 600.;
+        assert!(
+            wrong_unit.x < regions[1].rect.x - glyph_x * 0.5,
+            "The fixture must exercise the misleading decimal gap"
+        );
+        let alerts = processing::SourceAlerts::capture(&source, &regions);
+        repair_unit_boundaries(&mut regions, &source, &alerts);
+        assert_eq!(regions,original,"Compare horizontal distance against a glyph's pixel height, accounting for image aspect");
+    }
 
     #[test]
     fn bad_quality_uses_a_real_empty_instrument_field_and_preserves_its_frame() {
@@ -2262,7 +2574,8 @@ mod tests {
             ),
         ];
         let clipped = regions[1].rect;
-        repair_unit_boundaries(&mut regions, &rgb);
+        let alerts = processing::SourceAlerts::capture(&rgb, &regions);
+        repair_unit_boundaries(&mut regions, &rgb, &alerts);
         assert!(regions[1].rect.x < clipped.x);
         assert_eq!(regions[0].rect.iou(regions[1].rect), 0.);
         assert!(regions[0].rect.x + regions[0].rect.w < regions[1].rect.x);
@@ -2308,7 +2621,8 @@ mod tests {
         ];
         let old = regions[1].rect;
         assert_eq!(regions[0].rect.iou(old), 0.);
-        repair_unit_boundaries(&mut regions, &rgb);
+        let alerts = processing::SourceAlerts::capture(&rgb, &regions);
+        repair_unit_boundaries(&mut regions, &rgb, &alerts);
         assert!(
             regions[1].rect.x > old.x,
             "The zero's trailing stem must leave the protected unit"
@@ -2341,6 +2655,187 @@ mod tests {
         assert!(bad.remove);
         let regions = fuse_detections_with_verifier(vec![make("BAD ACTOR", 0.25, 0.2)], &rgb, &[]);
         assert!(regions.iter().all(|r| !r.remove));
+    }
+
+    #[test]
+    fn a_qualified_bad_flag_retires_only_its_weak_contained_fragment() {
+        let make = |kind, text: &str, x: f32, width: f32| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: x / 800.,
+                y: 105. / 300.,
+                w: width / 800.,
+                h: 36. / 300.,
+            },
+            manual: false,
+            remove: kind == Kind::Status,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: kind == Kind::Unit,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let unit = make(Kind::Unit, "V", 350., 24.);
+        let status = make(Kind::Status, "BAD", 420., 70.);
+        let mut fragment = make(Kind::Label, "D", 464., 24.);
+        fragment.confidence = Some(0.85);
+        fragment.rect.y += 5. / 300.;
+        fragment.rect.h = 26. / 300.;
+        let mut regions = vec![unit.clone(), status.clone(), fragment.clone()];
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions, vec![unit.clone(), status.clone()]);
+        for changed in [
+            Region {
+                manual: true,
+                ..fragment.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Keep),
+                ..fragment.clone()
+            },
+            Region {
+                independently_confirmed: true,
+                ..fragment.clone()
+            },
+            Region {
+                confidence: Some(0.96),
+                ..fragment.clone()
+            },
+            Region {
+                text: "E".into(),
+                ..fragment.clone()
+            },
+            Region {
+                rect: BoxN {
+                    x: 0.8,
+                    ..fragment.rect
+                },
+                ..fragment.clone()
+            },
+        ] {
+            let mut rs = vec![unit.clone(), status.clone(), changed.clone()];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&changed));
+        }
+        for changed in [
+            Region {
+                remove: false,
+                ..status.clone()
+            },
+            Region {
+                confidence: Some(0.9),
+                ..status.clone()
+            },
+            Region {
+                text: "BAD ACTOR".into(),
+                ..status.clone()
+            },
+            Region {
+                manual: true,
+                ..status.clone()
+            },
+        ] {
+            let mut rs = vec![unit.clone(), changed, fragment.clone()];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&fragment));
+        }
+        for changed in [
+            Region {
+                independently_confirmed: false,
+                ..unit.clone()
+            },
+            Region {
+                confidence: Some(0.7),
+                ..unit.clone()
+            },
+            Region {
+                text: "caption".into(),
+                ..unit.clone()
+            },
+        ] {
+            let mut rs = vec![changed, status.clone(), fragment.clone()];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&fragment));
+        }
+        let mut without_unit = vec![status.clone(), fragment.clone()];
+        prune_shadow_labels(&mut without_unit);
+        assert!(without_unit.contains(&fragment));
+        for guard in [
+            Region {
+                kind: Kind::Protect,
+                ..fragment.clone()
+            },
+            Region {
+                kind: Kind::Unit,
+                manual: true,
+                ..fragment.clone()
+            },
+            Region {
+                kind: Kind::Unit,
+                review_choice: Some(crate::model::ReviewChoice::Keep),
+                ..fragment.clone()
+            },
+        ] {
+            let mut guarded = vec![unit.clone(), status.clone(), fragment.clone(), guard];
+            prune_shadow_labels(&mut guarded);
+            assert!(guarded.contains(&fragment));
+        }
+
+        let mut source = RgbImage::from_pixel(800, 300, image::Rgb([192; 3]));
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        for (text, x) in [("V", 350), ("BAD", 420)] {
+            imageproc::drawing::draw_text_mut(
+                &mut source,
+                image::Rgb([20; 3]),
+                x,
+                105,
+                36.,
+                &font,
+                text,
+            );
+        }
+        let mut page = Page::new(
+            0,
+            "quality overlap".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions = vec![unit.clone(), status, fragment.clone()];
+        let settings = crate::model::Settings {
+            trim_system_chrome: false,
+            deskew: false,
+            ..Default::default()
+        };
+        let original = DynamicImage::ImageRgb8(source.clone());
+        let before = processing::clean(&original, &page, &settings);
+        let dark = |img: &RgbImage| {
+            (110..141)
+                .flat_map(|y| (464..488).map(move |x| (x, y)))
+                .filter(|&(x, y)| img.get_pixel(x, y)[0] < 145)
+                .count()
+        };
+        assert!(
+            dark(&before) > 10,
+            "The automatic D must reproduce the residual"
+        );
+        prune_shadow_labels(&mut page.regions);
+        let after = processing::clean(&original, &page, &settings);
+        assert_eq!(dark(&after), 0, "The complete BAD must be cleared");
+        let (a, b, c, d) = unit.rect.to_pixel_rect(800, 300);
+        for y in b..d {
+            for x in a..c {
+                assert_eq!(
+                    after.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "Electrical unit"
+                );
+            }
+        }
     }
     #[test]
     fn litre_and_hour_units_inside_readouts_are_distinct_from_external_alarm_limits() {

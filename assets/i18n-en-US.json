@@ -547,7 +547,7 @@
   "Padrões de controles interativos": "Interactive control patterns",
   "Perfil ICC sRGB · PNG sem perdas ou JPG com qualidade configurável": "sRGB ICC profile · Lossless PNG or adjustable-quality JPG",
   "Manter cores dos selos": "Keep original seal colors",
-  "Privacidade": "Privacy",
+  "Armazenamento local": "Local storage",
   "Sem placeholder": "No placeholder",
   "Um pacote contendo exclusivamente as imagens normalizadas PNG ou JPG.": "A package containing only normalized PNG or JPG images.",
   "Uma regra por linha. * aceita qualquer sufixo.": "One rule per line. * matches any suffix.",
@@ -1089,7 +1089,5 @@
   "Continuar para exportação": "Continue to export",
   "1 tela selecionada · 3072 × 1806 px": "1 screen selected · 3072 × 1806 px",
   "Ajuda contextual": "Context help",
-  "Reduzir movimento": "Reduce motion",
-  "Mantém estáticos os destaques de ação, OCR e pendências. O texto e o progresso continuam visíveis.": "Keeps action, OCR and issue highlights steady. Text and progress remain visible.",
   "A preparação foi pausada. Retome a análise para continuar.": "Preparation was paused. Resume analysis to continue."
 }

@@ -912,12 +912,18 @@ mod tests {
         app.advance_workflow();
         app.advance_workflow();
         assert_eq!(app.step, 2);
+        assert!(app.workspace.collapsed);
+        assert!(!app.review_comparison);
         assert!(!app.busy);
         let mut pending = jobs(&work);
         assert_eq!(pending.len(), 3);
         assert_eq!(pending[0].page.id, 2);
+        app.workspace.collapsed = false;
+        app.review_comparison = true;
         app.go(1);
         app.go(2);
+        assert!(app.workspace.collapsed);
+        assert!(!app.review_comparison);
         app.schedule_preparation();
         assert!(jobs(&work).is_empty());
         complete(&mut app, &ctx, pending.remove(0));

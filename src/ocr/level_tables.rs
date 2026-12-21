@@ -5,44 +5,13 @@ use super::*;
 const LIMIT: usize = 32;
 
 fn row(text: &str) -> Option<(String, ParsedNumeric)> {
-    let text = text.trim();
-    let count = text
-        .char_indices()
-        .take_while(|(_, c)| c.is_ascii_alphabetic() || c.is_ascii_whitespace())
-        .map(|(i, c)| i + c.len_utf8())
-        .last()
-        .unwrap_or(0);
-    let (name, tail) = text.split_at(count);
-    let name = name.trim();
-    if !numeric::is_level_table_caption(name) {
-        return None;
-    }
-    let tail = tail.trim_start();
-    let (caption, tail) =
-        if let Some(separator) = tail.chars().next().filter(|c| matches!(c, '=' | ':')) {
-            (
-                format!("{name} {separator}"),
-                tail[separator.len_utf8()..].trim(),
-            )
-        } else {
-            (name.to_owned(), tail)
-        };
-    let parsed = numeric::parse_numeric_reading(tail)?;
-    if parsed.is_nan
-        || parsed
-            .unit_suffix
-            .as_deref()
-            .is_some_and(|u| !u.eq_ignore_ascii_case("mm"))
-    {
-        return None;
-    }
-    Some((caption, parsed))
+    numeric::level_table_reading(text)
 }
 
 fn caption_key(caption: &str) -> String {
     caption
         .chars()
-        .filter(|c| c.is_ascii_alphabetic())
+        .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>()
         .to_ascii_uppercase()
 }
@@ -109,7 +78,26 @@ fn pieces(source: &RgbImage, detection: &Detection) -> Option<Vec<Detection>> {
     let mut number = detection.clone();
     number.text = parsed.numeric_text.clone();
     number.rect = tail;
-    number.char_boxes.clear();
+    // Preserve actual character locations after stripping the row caption.
+    // Projected components can incorrectly split repeated `mm` between its
+    // letters and assign the first m to the removable numeric span.
+    let text = detection.text.trim();
+    let count = text.chars().filter(|c| !c.is_whitespace()).count();
+    let boxes: Vec<_> = if detection.char_boxes.len() == count {
+        detection.char_boxes.clone()
+    } else if detection.char_boxes.len() == text.chars().count() {
+        text.chars()
+            .zip(&detection.char_boxes)
+            .filter_map(|(c, r)| (!c.is_whitespace()).then_some(*r))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    number.char_boxes = boxes
+        .get(prefix_count..)
+        .filter(|tail| tail.len() == suffix_count)
+        .unwrap_or_default()
+        .to_vec();
     let mut caption_detection = detection.clone();
     caption_detection.text = caption;
     caption_detection.rect = prefix;
@@ -120,6 +108,7 @@ fn pieces(source: &RgbImage, detection: &Detection) -> Option<Vec<Detection>> {
         let (value_rect, unit_rect) = split_number_and_unit_geometry(&number, source, &parsed)?;
         number.text = parsed.numeric_text;
         number.rect = value_rect;
+        number.char_boxes.clear();
         let mut unit_detection = number.clone();
         unit_detection.text = unit;
         unit_detection.rect = unit_rect;
@@ -274,6 +263,90 @@ pub(super) fn recover(
 mod tests {
     use super::*;
     #[test]
+    fn repeated_mm_keeps_both_letters_despite_misleading_component_counts() {
+        let mut source = RgbImage::from_pixel(600, 300, image::Rgb([221; 3]));
+        // Two digits touch and the first unit letter has disconnected strokes.
+        // Their component count must not assign part of that m to the value.
+        for (a, b) in [
+            (40, 50),
+            (55, 65),
+            (70, 80),
+            (130, 140),
+            (146, 156),
+            (162, 193),
+            (199, 220),
+            (240, 260),
+            (267, 287),
+        ] {
+            for y in 110..140 {
+                for x in a..b {
+                    source.put_pixel(x, y, image::Rgb([20; 3]));
+                }
+            }
+        }
+        let rect = |a: f32, b: f32| BoxN {
+            x: a / 600.,
+            y: 100. / 300.,
+            w: (b - a) / 600.,
+            h: 60. / 300.,
+        };
+        let (_, wrong_unit) =
+            processing::split_number_unit_by_ink_projection(&source, rect(130., 287.), 4, 2)
+                .unwrap();
+        assert!(
+            wrong_unit.x > 215. / 600.,
+            "Exercise the misleading unit gap"
+        );
+        for space_box in [false, true] {
+            let mut boxes: Vec<_> = [
+                (40., 50.),
+                (55., 65.),
+                (70., 80.),
+                (130., 140.),
+                (146., 156.),
+                (162., 178.),
+                (178., 193.),
+                (199., 260.),
+                (267., 287.),
+            ]
+            .into_iter()
+            .map(|(a, b)| rect(a, b))
+            .collect();
+            if space_box {
+                boxes.insert(3, rect(80., 130.));
+            }
+            let row = Detection {
+                text: "LAL 1022mm".into(),
+                rect: rect(40., 287.),
+                char_boxes: boxes,
+                confidence: 0.99,
+                engine: Engine::Paddle,
+            };
+            let parts = pieces(&source, &row).unwrap();
+            let unit = parts.iter().find(|p| p.text == "mm").unwrap();
+            assert!(unit.rect.x <= 199. / 600.);
+            let verified = parts
+                .into_iter()
+                .flat_map(|part| {
+                    let proof = Detection {
+                        engine: Engine::LineRecognition,
+                        ..part.clone()
+                    };
+                    [part, proof]
+                })
+                .collect();
+            let regions = fuse_detections_with_verifier(verified, &source, &[]);
+            let unit = regions.iter().find(|r| r.kind == Kind::Unit).unwrap();
+            let value = regions.iter().find(|r| r.kind == Kind::Value).unwrap();
+            assert!(unit.independently_confirmed && value.independently_confirmed);
+            assert!(unit.rect.x <= 199. / 600.);
+            assert!(
+                value.effective_numeric_rect().x + value.effective_numeric_rect().w <= 199. / 600.
+            );
+            assert!(unit.rect.x + unit.rect.w >= 287. / 600.);
+        }
+    }
+    #[test]
     fn singular_level_heading_colon_rows_and_bottom_zero_split_real_ink() {
         use imageproc::drawing::{draw_text_mut, text_size};
         let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
@@ -286,13 +359,16 @@ mod tests {
             "LAHH:1950",
             "LAH: 1850",
             "NLL:1450",
+            "NLL3 1436mm",
+            "NLL2 1292mm",
+            "NLL1 1052mm",
             "LAL:450",
             "LALL: 300",
             "BOTTOM OF TANK : 0",
         ];
         let mut detections = Vec::new();
         for (index, text) in texts.iter().enumerate() {
-            let y = 70 + index as i32 * 45;
+            let y = 70 + index as i32 * 40;
             draw_text_mut(&mut source, image::Rgb([110; 3]), 100, y, 26., &font, text);
             detections.push(Detection {
                 text: (*text).into(),
@@ -307,7 +383,7 @@ mod tests {
                 engine: Engine::Paddle,
             });
         }
-        assert_eq!(agenda(&detections).len(), 6);
+        assert_eq!(agenda(&detections).len(), 9);
         for index in 1..texts.len() {
             let split = pieces(&source, &detections[index])
                 .expect("caption and number have distinct source ink");
@@ -329,7 +405,9 @@ mod tests {
             }
         }
         let regions = fuse_detections_with_verifier(verified, &source, &[]);
-        for text in ["1950", "1850", "1450", "450", "300", "0"] {
+        for text in [
+            "1950", "1850", "1450", "1436", "1292", "1052", "450", "300", "0",
+        ] {
             let number = regions
                 .iter()
                 .find(|r| r.kind == Kind::Value && r.text == text)
@@ -453,6 +531,50 @@ mod tests {
         for text in ["LIQUID LEVEL SENSOR", "BOTTOM OF TANK STATUS", "LAHH alarm"] {
             assert!(!numeric::is_level_table_heading(text));
         }
+        for text in [
+            "NLL31436mm",
+            "NLL9 1436mm",
+            "NLL3 alarm",
+            "NLL3 NaN",
+            "NLL3 14 bar",
+        ] {
+            assert!(row(text).is_none(), "Ambiguous or non-level row {text}");
+        }
+        assert_eq!(row("NLL3 1436mm").unwrap().0, "NLL3");
+        assert_eq!(caption_key(&row("NLL 3 1436mm").unwrap().0), "NLL3");
+        assert!(row("NLL9").is_none());
+        assert_eq!(caption_key("NLL3"), "NLL3");
+
+        let mut unsplit = page.clone();
+        unsplit
+            .regions
+            .retain(|r| r.kind == Kind::Label && numeric::is_level_table_heading(&r.text));
+        let hint = &detections[4];
+        unsplit.regions.push(Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Label,
+            text: hint.text.clone(),
+            rect: hint.rect,
+            confidence: Some(0.99),
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        });
+        let qa = processing::render_final(
+            &DynamicImage::ImageRgb8(source),
+            &unsplit,
+            &crate::model::Settings::default(),
+        )
+        .qa;
+        assert!(
+            !qa.passed && qa.numeric_labels_for_review > 0,
+            "An unsplit indexed level row must block export: {:?}",
+            qa.reasons
+        );
     }
     #[test]
     fn table_roles_require_a_heading_and_three_real_limit_rows_and_keep_mm() {

@@ -161,8 +161,6 @@ pub(super) fn rows(img: &RgbImage, page: &Page) -> Vec<SelectorRow> {
             || protected(region)
             || region.confidence.unwrap_or(0.) < 0.85
             || text.trim_end_matches(':') != "CTRL"
-            || rect.x < 0.70
-            || rect.y > 0.30
             || has_compound(page, rect)
         {
             continue;
@@ -174,6 +172,20 @@ pub(super) fn rows(img: &RgbImage, page: &Page) -> Vec<SelectorRow> {
             continue;
         };
         let buttons = frames.map(|frame| normalized(frame, size));
+        let named_pair = buttons.iter().all(|button| {
+            page.regions.iter().any(|r| {
+                r.kind == Kind::Label
+                    && !protected(r)
+                    && r.confidence.unwrap_or(0.) >= 0.85
+                    && navigation_name(&r.text)
+                    && r.rect
+                        .clipped_local(page.crop)
+                        .is_some_and(|rect| button.contains_center(rect))
+            })
+        });
+        if (rect.x < 0.70 || rect.y > 0.30) && !named_pair {
+            continue;
+        }
         // An explicit command or status reading is stronger evidence than
         // geometry. The raster fallback may recover missing navigation text;
         // it must never reinterpret a recognized process command as chrome.
@@ -427,6 +439,60 @@ mod tests {
         page.regions[2].kind = Kind::Tag;
         page.regions[3].kind = Kind::Unit;
         (image, page)
+    }
+
+    #[test]
+    fn named_station_selector_is_removed_at_mid_height_without_a_position_rule() {
+        let (mut source, mut page) = fixture(1);
+        let row = image::imageops::crop_imm(&source, 768, 60, 202, 26).to_image();
+        for y in 60..86 {
+            for x in 768..970 {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        for y in 200..340 {
+            for x in 20..400 {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        image::imageops::replace(&mut source, &row, 88, 260);
+        page.regions[0].rect.x -= 0.68;
+        page.regions[0].rect.y += 0.4;
+        assert!(
+            rows(&source, &page).is_empty(),
+            "Missing names cannot extend the raster fallback beyond top-right"
+        );
+        page.regions
+            .push(label("SITE", [145, 264, 45, 18], source.dimensions()));
+        page.regions
+            .push(label("ROOM", [225, 264, 45, 18], source.dimensions()));
+        let proved = rows(&source, &page);
+        assert_eq!(proved.len(), 1);
+        let mut output = source.clone();
+        clean_experion_top_right_controls(&mut output, &page, &[]);
+        let (a, b, c, d) = proved[0].bounds.to_pixel_rect(1000, 500);
+        for (x, y, pixel) in source.enumerate_pixels() {
+            assert_eq!(
+                output.get_pixel(x, y).0,
+                if (a..c).contains(&x) && (b..d).contains(&y) {
+                    [192; 3]
+                } else {
+                    pixel.0
+                },
+                "Only the proved selector row may change at {x},{y}"
+            );
+        }
+        page.regions.last_mut().unwrap().text = "STOP".into();
+        assert!(
+            rows(&source, &page).is_empty(),
+            "Process commands must survive"
+        );
+        page.regions.last_mut().unwrap().text = "ROOM".into();
+        page.regions.last_mut().unwrap().review_choice = Some(ReviewChoice::Keep);
+        assert!(
+            rows(&source, &page).is_empty(),
+            "Explicit protection takes precedence"
+        );
     }
 
     #[test]

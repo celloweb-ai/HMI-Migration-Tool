@@ -20,7 +20,7 @@ pub(super) const ASSETS: [&str; 3] = [
     "pp-ocrv6_small_rec.onnx",
     "ppocrv6_dict.txt",
 ];
-pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v22";
+pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v23";
 
 struct Backend {
     pages: Vec<OAROCR>,
@@ -596,6 +596,9 @@ pub(super) fn confirmations(
 ) -> Result<Vec<Detection>> {
     let mut rectangles = Vec::new();
     for detection in detections {
+        // Re-read the real number/unit span without asking OCR to interpret
+        // the printed @ a second time. The prefix remains a separate label.
+        let reading = super::setpoints::confirmation_rect(detection, rgb).unwrap_or(detection.rect);
         let digital_state = detection.confidence >= 0.85
             && digital_state_field(
                 rgb,
@@ -609,6 +612,7 @@ pub(super) fn confirmations(
             .is_some();
         if detection.engine != Engine::PdfNative
             && (numeric::parse_numeric_reading(&detection.text).is_some()
+                || numeric::setpoint_reading(&detection.text).is_some()
                 || super::recovery::position_reading(&detection.text).is_some()
                 || digital_state)
             && detection.confidence >= 0.6
@@ -617,15 +621,14 @@ pub(super) fn confirmations(
                 && detection.text.chars().all(|c| c.is_ascii_digit())
                 && detection.rect.w * (rgb.width() as f32)
                     < detection.rect.h * rgb.height() as f32 * 0.35;
-            let pad_x =
-                detection.rect.h * if narrow_digit { 0.6 } else { 0.15 } * rgb.height() as f32
-                    / rgb.width() as f32;
-            let pad_y = detection.rect.h * 0.15;
+            let pad_x = reading.h * if narrow_digit { 0.6 } else { 0.15 } * rgb.height() as f32
+                / rgb.width() as f32;
+            let pad_y = reading.h * 0.15;
             let rect = BoxN {
-                x: (detection.rect.x - pad_x).max(0.),
-                y: (detection.rect.y - pad_y).max(0.),
-                w: (detection.rect.w + 2. * pad_x).min(1. - (detection.rect.x - pad_x).max(0.)),
-                h: (detection.rect.h + 2. * pad_y).min(1. - (detection.rect.y - pad_y).max(0.)),
+                x: (reading.x - pad_x).max(0.),
+                y: (reading.y - pad_y).max(0.),
+                w: (reading.w + 2. * pad_x).min(1. - (reading.x - pad_x).max(0.)),
+                h: (reading.h + 2. * pad_y).min(1. - (reading.y - pad_y).max(0.)),
             };
             if !rectangles.iter().any(|r: &BoxN| r.iou(rect) > 0.6) {
                 rectangles.push(rect);

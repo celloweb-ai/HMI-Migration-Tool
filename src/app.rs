@@ -1,5 +1,7 @@
 use crate::localization::tr;
 use crate::ui_kit::{ComboExt, FrameExt, HoverHelp, NeumorphicUi};
+#[path = "app_cache_ui.rs"]
+mod app_cache_ui;
 #[path = "app_canvas.rs"]
 mod app_canvas;
 #[path = "app_elements.rs"]
@@ -10,8 +12,6 @@ mod app_export_ui;
 mod app_inventory_ui;
 #[path = "app_preparation.rs"]
 mod app_preparation;
-#[path = "app_privacy_ui.rs"]
-mod app_privacy_ui;
 #[path = "app_review_editor.rs"]
 mod app_review_editor;
 #[path = "app_review_problems.rs"]
@@ -407,9 +407,7 @@ impl App {
                     .help_on_hover(tr("Alternar para o tema escuro"));
             });
         }
-        self.privacy_controls(ui);
-        ui.soft_checkbox(&mut self.preferences.reduce_motion, tr("Reduzir movimento"))
-            .help_on_hover(tr("Mantém estáticos os destaques de ação, OCR e pendências. O texto e o progresso continuam visíveis."));
+        self.cache_controls(ui);
         if before != self.preferences {
             self.preferences.apply(ui.ctx());
             if let Some(path) = &self.preferences_path {
@@ -740,6 +738,9 @@ impl App {
             self.selected_region = None;
             self.highlighted_bbox = None;
             self.pending_zoom = None;
+            if step == 2 {
+                self.reset_review_presentation();
+            }
             self.preview_only();
         }
         if step == 2 {

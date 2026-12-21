@@ -445,6 +445,7 @@ fn v12_real_pdf_crop_ocr_conversion_and_export() -> Result<()> {
     let cases: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(cases_path)?)?;
     let mut reports = Vec::new();
     for (index, case) in cases.into_iter().enumerate() {
+        let started = std::time::Instant::now();
         let path = PathBuf::from(case["path"].as_str().context("PDF path")?);
         let number = case["page"].as_u64().context("PDF page")?;
         anyhow::ensure!(
@@ -457,15 +458,35 @@ fn v12_real_pdf_crop_ocr_conversion_and_export() -> Result<()> {
             .context("Page outside PDF")?;
         page.id = index;
         page.selected = true;
+        eprintln!(
+            "v12 PDF case {}: imported in {:?}",
+            index + 1,
+            started.elapsed()
+        );
         let settings = Settings::default();
         let original = Arc::new(crate::ingest::load_native(&page.source)?);
         page.set_crop(crate::worker::compute_auto_crop(&page.source, &original));
         anyhow::ensure!(page.confirm_crop(), "PDF crop not confirmed");
+        eprintln!(
+            "v12 PDF case {}: crop ready in {:?}",
+            index + 1,
+            started.elapsed()
+        );
         let preview = crate::worker::render_preview(&page, original.clone(), &settings, false)?;
+        eprintln!(
+            "v12 PDF case {}: preview ready in {:?}",
+            index + 1,
+            started.elapsed()
+        );
         let page = preview.analyzed_page.map(|p| *p).unwrap_or(page);
         anyhow::ensure!(page.analyzed && !page.needs_ocr(), "PDF OCR failed");
         let normalized = preview.normalized.context("PDF preview missing")?.to_rgb8();
         let frame = render_final(&original, &page, &settings);
+        eprintln!(
+            "v12 PDF case {}: repeated render ready in {:?}",
+            index + 1,
+            started.elapsed()
+        );
         anyhow::ensure!(frame.image == normalized, "PDF repeated preview differs");
         let model = frame
             .report

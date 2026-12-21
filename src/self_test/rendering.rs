@@ -59,15 +59,65 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
             rectangle(500., 400., 100., 60.),
         ),
     ];
+    let image = DynamicImage::ImageRgb8(source.clone());
+    let styled = processing::render_final(
+        &image,
+        &page,
+        &Settings {
+            resolution: OutputResolution::FullHd1920x1080,
+            trim_system_chrome: false,
+            deskew: false,
+            ..Settings::default()
+        },
+    );
+    let point = |x: f32, y: f32| {
+        let (x, y) = styled.geometry.map_point((x / 1920., y / 1080.));
+        (
+            (x * styled.image.width() as f32).floor() as u32,
+            (y * styled.image.height() as f32).floor() as u32,
+        )
+    };
+    let (bx, by) = point(150., 120.);
+    let ink = styled
+        .geometry
+        .map_rect(rectangle(112., 110., 6., 20.))
+        .context("Glyph geometry")?;
+    let (a, b, c, d) = ink.to_pixel_rect(styled.image.width(), styled.image.height());
+    let black = (b..d)
+        .flat_map(|y| (a..c).map(move |x| (x, y)))
+        .filter(|&(x, y)| styled.image.get_pixel(x, y).0 == [0; 3])
+        .count();
+    ensure!(
+        styled.image.get_pixel(bx, by).0 == [221; 3] && black * 4 >= ((c - a) * (d - b)) as usize,
+        "A placa inativa deve ter fundo cinza claro e glifo preto"
+    );
+    ensure!(
+        styled.qa.passed,
+        "QA rejeitou a placa padronizada: {:?}",
+        styled.qa.reasons
+    );
+    // Explicit legacy protection is a pixel-fidelity contract. Default seal
+    // styling is intentionally different from the active source appearance.
+    page.regions[0].choose(crate::model::ReviewChoice::Keep);
     let mut original = Settings::default();
     original.apply_preset_original();
     original.resolution = OutputResolution::FullHd1920x1080;
-    let image = DynamicImage::ImageRgb8(source.clone());
     let untouched = processing::render_final(&image, &page, &original);
     let mut expected = processing::fit_with_report(&source, original.size(), [192; 3], &original).0;
     for p in expected.pixels_mut() {
         *p = Rgb([processing::luma(p.0); 3]);
     }
+    let pipe = styled
+        .geometry
+        .map_rect(rectangle(790., 200., 20., 700.))
+        .context("Pipe geometry")?;
+    let (a, b, c, d) = pipe.to_pixel_rect(styled.image.width(), styled.image.height());
+    ensure!(
+        (b..d)
+            .flat_map(|y| (a..c).map(move |x| (x, y)))
+            .all(|(x, y)| styled.image.get_pixel(x, y) == expected.get_pixel(x, y)),
+        "A padronização da placa alterou a tubulação vizinha"
+    );
     ensure!(
         untouched.image == expected,
         "O enquadramento em cinza alterou a geometria ou a luminância da origem"

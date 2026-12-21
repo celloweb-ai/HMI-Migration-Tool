@@ -2,6 +2,12 @@
 use super::*;
 
 impl App {
+    pub(super) fn reset_review_presentation(&mut self) {
+        self.workspace.collapsed = true;
+        self.review_comparison = false;
+        self.expanded = None;
+    }
+
     pub(super) fn workflow_instruction(&mut self) -> &'static str {
         let step = self.step;
         match step {
@@ -233,6 +239,7 @@ impl App {
         self.workflow_reached = saved.map_or(allowed.min(2), |w| w.reached.min(3));
         self.step = requested.min(allowed).min(self.workflow_reached);
         if self.step == 2 {
+            self.reset_review_presentation();
             self.start_preparation(false);
         }
         if self.step < requested {

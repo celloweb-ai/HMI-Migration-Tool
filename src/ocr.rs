@@ -28,12 +28,14 @@ mod modes;
 pub(crate) use modes::proven_unread_cells;
 mod overrides;
 pub(crate) use overrides::canvas_override_frame;
+pub(crate) mod inverse_fields;
 mod level_tables;
 pub(crate) mod progress;
 mod readouts;
 mod recognition_cache;
 mod recovery;
 mod safety_badges;
+mod setpoints;
 mod side_readings;
 mod timing;
 pub(crate) use timing::last_report as last_timing_report;
@@ -493,7 +495,7 @@ pub(crate) fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, 
     pills
 }
 
-/// A complete discrete readout below an XY/XA/XS tag. Exact words alone never turn
+/// A complete discrete readout below an instrument status/command tag. Words alone never turn
 /// prose into removable status; the source must also prove a bright field.
 pub(crate) fn digital_state_field(
     rgb: &RgbImage,
@@ -501,9 +503,7 @@ pub(crate) fn digital_state_field(
     rect: BoxN,
     anchors: impl Iterator<Item = BoxN>,
 ) -> Option<BoxN> {
-    if !matches!(text.trim().to_ascii_uppercase().as_str(), "NORMAL" | "TRIP") {
-        return None;
-    }
+    numeric::discrete_state_key(text)?;
     let (w, h) = rgb.dimensions();
     let (a, b, c, d) = rect.to_pixel_rect(w, h);
     let glyph = d - b;
@@ -528,13 +528,19 @@ pub(crate) fn digital_state_field(
         return None;
     }
     let inset = (fh / 6).clamp(2, 12);
-    let samples: Vec<_> = (top + inset..bottom - inset)
-        .flat_map(|y| {
-            [left + inset, right - inset - 1].map(move |x| rgb.get_pixel(x as u32, y as u32).0)
-        })
-        .filter(|p| processing::px_sat(*p) <= 18)
-        .collect();
-    let surface = processing::median_rgb_of(&samples, canvas);
+    // An icon on the left and a right-aligned letter can occupy both edge
+    // probes. Use the dominant bounded interior, so glyphs cannot choose
+    // the field's surface or hide an otherwise valid status chamber.
+    let surface = processing::dominant(
+        &image::imageops::crop_imm(
+            rgb,
+            (left + inset) as u32,
+            (top + inset) as u32,
+            (fw - inset * 2) as u32,
+            (fh - inset * 2) as u32,
+        )
+        .to_image(),
+    );
     if processing::luma(surface) < 180
         || surface.iter().zip(canvas).all(|(a, b)| a.abs_diff(b) < 10)
     {
@@ -550,17 +556,64 @@ pub(crate) fn digital_state_field(
     anchors
         .filter(|tag| tag.valid())
         .any(|tag| {
-            tag.y + tag.h <= field.y + gap * 0.5
+            let above = tag.y + tag.h <= field.y + gap * 0.5
                 && field.y - tag.y - tag.h <= gap * 2.
                 && (tag.x + tag.w * 0.5 - field.x - field.w * 0.5).abs()
-                    <= field.w.max(tag.w) * 0.65
+                    <= field.w.max(tag.w) * 0.65;
+            // Status tables put the point tag at the start of the same row,
+            // a static description in the middle and its closed field last.
+            let same_row = tag.x + tag.w <= field.x
+                && field.x - tag.x - tag.w <= field.w * 3.
+                && (tag.y + tag.h * 0.5 - field.y - field.h * 0.5).abs()
+                    <= field.h.max(tag.h) * 0.35;
+            above || same_row
         })
         .then_some(field)
 }
 
 pub(crate) fn is_digital_state_tag(text: &str) -> bool {
     normalize_tag(text).is_some_and(|tag| {
-        tag.starts_with("XY-") || tag.starts_with("XA-") || tag.starts_with("XS-")
+        matches!(
+            tag.split('-').next(),
+            Some(
+                "XY" | "XA"
+                    | "XS"
+                    | "XI"
+                    | "II"
+                    | "HS"
+                    | "PS"
+                    | "LS"
+                    | "LA"
+                    | "LAL"
+                    | "LALL"
+                    | "LAH"
+                    | "LAHH"
+                    | "PDAL"
+                    | "PDAH"
+                    | "PDALL"
+                    | "PDAHH"
+            )
+        ) || {
+            // The generic tag reader may return only its first three parts.
+            // These four-part operating-mode/output tags need their suffix.
+            let literal = text.trim().to_ascii_uppercase().replace(' ', "");
+            let parts: Vec<_> = literal.split('-').collect();
+            let selector_output = parts.len() == 4
+                && parts[0] == "SY"
+                && parts[3] == "OP"
+                && parts[1..3].iter().all(|part| {
+                    !part.is_empty() && part.len() <= 7 && part.chars().all(|c| c.is_ascii_digit())
+                });
+            selector_output
+                || parts.len() == 4
+                    && parts[2] == "OPT"
+                    && parts[3] == "MOD"
+                    && parts[..2].iter().all(|part| {
+                        !part.is_empty()
+                            && part.len() <= 7
+                            && part.chars().all(|c| c.is_ascii_alphanumeric())
+                    })
+        }
     })
 }
 
@@ -587,6 +640,10 @@ pub(crate) fn is_measurement_tag(text: &str) -> bool {
                 | "VI"
                 | "ZI"
                 | "II"
+                | "IIC"
+                | "IC"
+                | "EI"
+                | "EIC"
                 | "SI"
                 | "PY"
         )
@@ -773,6 +830,90 @@ fn split_number_and_unit_geometry(
         return split_by_char_boxes();
     }
 
+    let character_boundary = || -> Option<(BoxN, BoxN)> {
+        let boxes: Vec<_> = if det.char_boxes.len() == text_non_ws {
+            det.char_boxes.clone()
+        } else if det.char_boxes.len() == norm_full.chars().count() {
+            norm_full
+                .chars()
+                .zip(&det.char_boxes)
+                .filter_map(|(c, r)| (!c.is_whitespace()).then_some(*r))
+                .collect()
+        } else {
+            return None;
+        };
+        let last = *boxes.get(num_end.checked_sub(1)?)?;
+        let first = *boxes.get(unit_start)?;
+        let pair = union_boxes(&[last, first])?;
+        let (w, h) = rgb.dimensions();
+        let (a, b, c, d) = pair.to_pixel_rect(w, h);
+        if u64::from(c - a) * u64::from(d - b) > 65_536 {
+            return None;
+        }
+        let patch = image::imageops::crop_imm(rgb, a, b, c - a, d - b).to_image();
+        let background = processing::dominant(&patch);
+        let contrast = |p: [u8; 3]| p.iter().zip(background).any(|(a, b)| a.abs_diff(b) > 16);
+        let left = (((last.x + last.w * 0.5) * w as f32).ceil() as u32).clamp(a, c);
+        let right = (((first.x + first.w * 0.5) * w as f32).floor() as u32).clamp(a, c);
+        if right <= left + 2 {
+            return None;
+        }
+        let rows: Vec<_> = (b..d)
+            .filter(|&y| {
+                (a..c).filter(|&x| contrast(rgb.get_pixel(x, y).0)).count() * 10
+                    < (c - a) as usize * 9
+            })
+            .collect();
+        if rows.len() < 3 {
+            return None;
+        }
+        let ink: Vec<_> = (left..right)
+            .map(|x| {
+                rows.iter()
+                    .filter(|&&y| contrast(rgb.get_pixel(x, y).0))
+                    .count()
+            })
+            .collect();
+        let target = (last.x + last.w + first.x) * 0.5 * w as f32;
+        let mut gaps = Vec::new();
+        let mut start = 0;
+        while start < ink.len() {
+            if ink[start] != 0 {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end < ink.len() && ink[end] == 0 {
+                end += 1;
+            }
+            if ink[..start].iter().sum::<usize>() >= 3 && ink[end..].iter().sum::<usize>() >= 3 {
+                gaps.push((left + start as u32, left + end as u32));
+            }
+            start = end;
+        }
+        let (numeric_right, unit_left) = gaps.into_iter().min_by(|&(a, b), &(c, d)| {
+            (((a + b) as f32 * 0.5) - target)
+                .abs()
+                .total_cmp(&(((c + d) as f32 * 0.5) - target).abs())
+        })?;
+        #[cfg(test)]
+        if std::env::var_os("HMI_DEBUG_FIELD_READOUTS").is_some() {
+            eprintln!(
+                "CHARACTER BOUNDARY {} {:?} gap {:?} background {:?}",
+                det.text,
+                pair,
+                (numeric_right, unit_left),
+                background
+            );
+        }
+        let (mut number, mut unit) = split_by_char_boxes()?;
+        number.w = numeric_right as f32 / w as f32 - number.x;
+        let right = unit.x + unit.w;
+        unit.x = unit_left as f32 / w as f32;
+        unit.w = right - unit.x;
+        (number.valid() && unit.valid() && number.x + number.w <= unit.x).then_some((number, unit))
+    };
+
     // For raster OCR detections without a stripped prefix, prefer the exact geometric ink-column
     // valley from the rendered image so CTC grids never trim adjacent unit glyphs (`0.0 MMSCFD`).
     let right_chars = text_non_ws.saturating_sub(num_non_ws);
@@ -780,6 +921,17 @@ fn split_number_and_unit_geometry(
         if let Some((number, mut unit)) =
             split_number_unit_with_upscale_fallback(rgb, det.rect, num_non_ws, right_chars)
         {
+            if unit_end == text_non_ws
+                && split_by_char_boxes().is_some_and(|(_, characters)| {
+                    (characters.x - unit.x).abs() * rgb.width() as f32
+                        > det.rect.h * rgb.height() as f32 * 0.5
+                })
+            {
+                // Touching letters within the unit can make an inter-digit
+                // space look like the token boundary. Character boxes locate
+                // the two bordering glyphs; their actual ink valley must agree.
+                return character_boundary();
+            }
             if unit_end < text_non_ws {
                 // A trailing mode letter belongs to a separate badge, not to
                 // the unit's protection mask. Require its actual ink boundary.
@@ -845,6 +997,9 @@ fn trailing_mode_badge(
 }
 
 fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
+    if let Some(parts) = setpoints::expand(det, rgb) {
+        return parts;
+    }
     expand_detection_with_reading(det, rgb, numeric::parse_numeric_reading(det.text.trim()))
 }
 
@@ -1266,7 +1421,7 @@ pub(crate) fn recognize_with_pdf(
 ) -> Result<(Vec<Region>, Option<f32>)> {
     check_cancel(cancel)?;
     let _session = timing::start();
-    let rgb = img.to_rgb8();
+    let mut rgb = img.to_rgb8();
     let models = models_dir();
     let cache = models
         .as_deref()
@@ -1291,7 +1446,7 @@ pub(crate) fn recognize_with_pdf(
             });
         }
     }
-    let pills = detect_indicator_pill_boxes(&rgb);
+    let mut pills = detect_indicator_pill_boxes(&rgb);
     let mut complete = true;
     if let Some(models) = &models {
         match paddle::page(models, &rgb, &pdf_tokens, cancel) {
@@ -1304,6 +1459,8 @@ pub(crate) fn recognize_with_pdf(
             Err(error) => return Err(error),
         }
         check_cancel(cancel)?;
+        inverse_fields::Plan::from_detections(&rgb, &detections).apply(&mut rgb);
+        pills = detect_indicator_pill_boxes(&rgb);
         match safety_badges::recover(models, &rgb, &detections, cancel) {
             Ok(seals) => detections.extend(seals),
             Err(error) => {

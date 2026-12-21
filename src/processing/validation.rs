@@ -25,6 +25,93 @@ struct Readout {
     min_span: usize,
     tone: crate::cv::Tone,
 }
+
+/// Audit the source ink omitted by a clipped numeric box independently of
+/// OCR agreement. A real bright field, adjacent unit and instrument tag are
+/// required; this reference can block export but cannot erase any pixels.
+fn omitted_prefix(img: &RgbImage, page: &Page, target: BoxN) -> Vec<(u32, u32)> {
+    let (w, h) = img.dimensions();
+    let glyph = target.h * h as f32;
+    let Some(unit) = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Unit)
+        .filter(|r| crate::numeric::is_known_unit(&r.text))
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .find(|u| {
+            u.x >= target.x + target.w * 0.8
+                && (u.x - target.x - target.w) * w as f32 <= glyph * 2.
+                && (u.y + u.h * 0.5 - target.y - target.h * 0.5).abs() <= u.h.max(target.h) * 0.5
+        })
+    else {
+        return Vec::new();
+    };
+    let Some(field) = crate::ocr::discrete_fields::bright_frame(img, unit) else {
+        return Vec::new();
+    };
+    if !field.contains_center(target)
+        || !page.regions.iter().any(|r| {
+            r.kind == Kind::Tag
+                && r.confidence.unwrap_or(0.) >= 0.9
+                && crate::ocr::normalize_tag(&r.text).is_some()
+                && r.rect.clipped_local(page.crop).is_some_and(|t| {
+                    t.y < field.y
+                        && (field.y - t.y) * h as f32 <= glyph * 5.
+                        && (t.x + t.w * 0.5 - field.x - field.w * 0.5).abs() <= field.w
+                })
+        })
+    {
+        return Vec::new();
+    }
+    let (l, t, r, bot) = field.to_pixel_rect(w, h);
+    let (a, b, _, d) = target.to_pixel_rect(w, h);
+    let right = a.saturating_sub((glyph as u32 / 5).max(2));
+    if right <= l + 2 || u64::from(r - l) * u64::from(bot - t) > 65_536 {
+        return Vec::new();
+    }
+    let search = BoxN {
+        x: (l + 2) as f32 / w as f32,
+        y: b.max(t + 2) as f32 / h as f32,
+        w: (right - l - 2) as f32 / w as f32,
+        h: d.min(bot - 2).saturating_sub(b.max(t + 2)) as f32 / h as f32,
+    };
+    if !search.valid() {
+        return Vec::new();
+    }
+    let background = dominant(&imageops::crop_imm(img, l, t, r - l, bot - t).to_image());
+    let ink = crate::cv::readout::Readout::new(img, search, background, Some(glyph.ceil() as u32));
+    let guards: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| {
+            matches!(r.kind, Kind::Protect | Kind::Unit)
+                || crate::safety::is_safety(r)
+                || (matches!(r.kind, Kind::Label | Kind::Tag)
+                    && crate::numeric::parse_numeric_reading(&r.text).is_none())
+                || r.manual && !r.remove
+                || r.review_choice == Some(crate::model::ReviewChoice::Keep)
+        })
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .collect();
+    let points: Vec<_> = ink
+        .points()
+        .into_iter()
+        .filter(|&(x, y)| {
+            x > l + 1
+                && x < right
+                && y > t + 1
+                && y + 2 < bot
+                && !guards
+                    .iter()
+                    .any(|g| g.contains((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32))
+        })
+        .collect();
+    if fringes::coherent(points.iter().copied(), (glyph as usize / 4).max(3)) {
+        points
+    } else {
+        Vec::new()
+    }
+}
 #[derive(Default)]
 pub(super) struct Report {
     pub marker_findings: Vec<(BoxN, usize)>,
@@ -161,6 +248,22 @@ impl Audit {
             let bottom = (y1 + glyph / 2).min(h);
             let gap = (glyph / 5).max(2);
             let table_number = numeric && positions::confirmed_level_number(img, page, r);
+            if numeric && !r.manual && !table_number {
+                let prefix = omitted_prefix(img, page, target);
+                if points + prefix.len() > max_points {
+                    audit.limited = true;
+                } else if !prefix.is_empty() {
+                    points += prefix.len();
+                    audit.readouts.push(Readout {
+                        uid: Some(r.uid),
+                        status: false,
+                        ink: prefix,
+                        expected: None,
+                        min_span: (glyph as usize / 8).max(3),
+                        tone,
+                    });
+                }
+            }
             // Long, thin neutral runs beside a readout are static frames/pipes.
             // Filled mode squares and individual letter strokes cannot qualify.
             for y in top..bottom {
@@ -338,6 +441,8 @@ impl Audit {
                             &soft_units,
                         )
                     });
+                    audit.edges.retain(|&(x, y, _)| !frame.is_descender((x, y)));
+                    seen.retain(|&point| !frame.is_descender(point));
                     let cost = frame.storage_points();
                     if points.saturating_add(cost) > max_points {
                         audit.limited = true;

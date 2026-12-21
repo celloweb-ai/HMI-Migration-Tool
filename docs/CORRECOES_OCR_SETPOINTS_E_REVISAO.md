@@ -1,0 +1,69 @@
+# OCR, placas e revisão — pipeline 25
+
+Estado: validação local concluída em compilação otimizada e promovida para o código da versão 4.1.7, com pipeline 25 e OCR v23. A versão anterior 4.1.6 usa pipeline 24 e OCR v22. A promoção altera a identificação da aplicação e a documentação; os resultados de compilação, portátil e instaladores da distribuição acompanham a release e seu manifesto. Os pesos do modelo v12 não mudaram.
+
+## Comportamento
+
+- `SET @ 9 barg` passa a `SET @ barg`. O prefixo, a unidade e a geometria são preservados. O número participa da confirmação independente e permanece no inventário OCR usado pelo Excel. Caixas de caracteres ou separação real da tinta delimitam os trechos; uma divisão proporcional não autoriza apagar pixels.
+- A concordância de dois OCRs sobre um sufixo truncado não confirma o campo inteiro. A recuperação relê a linha completa, e o QA compara a tinta que ficou à esquerda da caixa numérica. O teste negativo deixa `0.0` propositalmente na imagem e exige reprovação.
+- A, R, U e O usam quadrados individuais com borda preta, fundo 221 e letra preta, mantendo os glifos da origem. As demais letras comprovadas da mesma grade recebem a apresentação correspondente. A posição do elemento não permite inventar seu texto.
+- A isolado junto à bomba ou ao soprador exige identificação forte do equipamento, quadrado cinza real e traços claros na origem. Uma unidade elétrica junto à leitura, uma proteção ou um status reconhecido conservam prioridade. Quando o OCR não lê o glifo, a correção de contraste exige o quadrado isolado fechado e seus traços reais; não cria texto no inventário. Placas companheiras L/U continuam tratadas como grupo.
+- Placas PSD, ESD e HIPPS conservam a identificação em preto sobre cinza claro. Molduras, válvulas adjacentes e proteções explícitas continuam verificadas. MOS e alarmes L/LL/H/HH seguem preservados.
+- O preenchimento preto também participa da prova de superfície da placa, junto aos tons cinza escuros. Isso permite normalizar uma placa invertida e uniformizar o fundo de uma placa com letras pretas e moldura espessa, mantendo os glifos originais e a válvula vizinha.
+- Uma pequena margem da caixa OCR fora da placa não impede a busca da moldura. A tolerância acompanha a altura do glifo e tem limite de quatro pixels na origem; os quatro lados ainda precisam estar comprovados. Uma borda aberta não autoriza criar o contorno que falta.
+- Estados em campos próprios, como `N_AVAILABLE`, `N_RUN`, `UNAVAIL`, `E_STOP`, `MAN`, `LOCAL`, `STBY`, `ALARM`, `STOP`, `DISABLE`, `NORMAL`, `ACTVTD`, `TRIP` e as seleções `SEL_A`/`SEL_B`/`SEL_C`, exigem campo físico, tag correspondente e reconhecimento confirmado. Legendas como `REMOTE START/STOP` e `START ENABLE` não se tornam estados por conter essas palavras.
+- A mesma confirmação abrange `N_ACK`, `RESET`, `N_SEL`, `PERM`/`PERMI`/`PERMIT`, `GAS` e `LIQUID`. Em tabelas, a tag pode estar à esquerda, na mesma linha do campo, com uma legenda estática entre ambos. O alinhamento e a distância são limitados, e a moldura clara precisa existir na imagem. A saída `SY-7257-11-OP` qualifica esse contexto sem estender a regra a todas as tags SY.
+- Leituras de coluna d'água aceitam a variante OCR `mmH20`, com zero final, além de `mmH2O`. A classificação separa o número e conserva o texto e os pixels originais da unidade; não troca caracteres por suposição.
+- Uma leitura automática fraca de uma parte de `BAD`, inteiramente dentro da palavra completa e junto a uma unidade confirmada, deixa de proteger os mesmos pixels como legenda. Reconhecimentos independentes, legendas distintas e intervenções explícitas continuam preservados. A regressão de QA recoloca somente a última letra e exige bloqueio da exportação.
+- Um reconhecimento muito fraco de `V` sobre um triângulo ciano pode gerar uma falsa unidade e impedir a retirada de `NORMAL`. O descarte dessa hipótese exige campo digital, duas novas leituras concordantes da palavra completa e pixels coloridos efetivamente apagados pelo tratamento do alerta na cópia de reconhecimento. Unidade V monocromática, reconhecimento forte e ausência dessa remoção conservam o veto.
+- Separadores inferiores que ultrapassam o campo de `N_RUN`, `N_AVAILABLE`, `E_STOP`, `N_ACK` e `N_SEL` são conferidos na origem. A recomposição usa a cor de cada linha da moldura e do fundo; preserva tubulações e proteções explícitas. O QA também verifica esses pixels externos, inclusive quando o texto principal já desapareceu.
+- A exclamação é retirada por sua forma e contexto na origem. Uma leitura `0 TRIP` pode agendar a conferência, mas não autoriza tratar o zero como texto real nem substituir letras. O ícone precisa ser comprovado, e duas novas leituras precisam concordar sobre a palavra completa. O QA também detecta o indicador quando ele apenas foi convertido para cinza.
+- O seletor de estações com prefixo CTRL é tratado fora do cabeçalho quando dois botões físicos e seus nomes comprovam a linha. Comandos de processo e regiões protegidas continuam vetando a retirada.
+- Tabelas de nível distinguem `NLL1`, `NLL2` e `NLL3`, que são legendas estáticas, dos valores seguintes. Uma linha composta não resolvida também é verificada pelo QA. Unidades `mm`, siglas e grades permanecem.
+- Quadrados de diagnóstico com endereços completos de PLC são tratados como células de status quando o cabeçalho e as molduras repetidas comprovam a tabela. Um reconhecimento fraco de `C` sobre uma célula sem qualquer glifo não pode impedir o clareamento; unidade real e proteção explícita conservam prioridade.
+- Pares verticais de comando são capturados antes da limpeza, inclusive à direita da bomba. O preparo usa a cobertura do glifo completo, incluindo L e U, e conserva as duas células através do estágio de preenchimento. Uma célula cinza ligada à tubulação pelo topo exige suas quatro bordas, superfície e três lados externos comprovados; a linha permanece intacta.
+- Nos sopradores CBE, U e A de comando usam os glifos reais em preto sobre a superfície clara. A placa L conserva seu glifo e sua superfície originais; A segue a mesma padronização solicitada para A/R/U/O nas demais telas.
+- Faixas pretas dentro de campos numéricos identificados recebem normalização de contraste antes da releitura e da limpeza. A descoberta exige instrumento, campo físico fechado e superfície retangular com glifos; tubulações e legendas não são superfícies de leitura. Alertas coloridos mantêm a geometria necessária à sua classificação. Leituras elétricas com `A` ou `V` adjuntos exigem seu contexto de instrumento, sem liberar identificadores como `20A` no parser geral.
+- Espaços entre dígitos de um mesmo campo são reunidos na janela de conferência quando a leitura original cobre os componentes. As duas novas leituras precisam confirmar o número completo e sua unidade.
+- A separação numérica trata cópias limitadas dos campos com alertas comprovados. Letras encostadas dentro da unidade podem confundir a contagem de componentes; quando a projeção diverge das caixas de caracteres, os dois glifos da fronteira precisam apresentar uma separação real na imagem. A revisão posterior da geometria conserva essa delimitação.
+- A separação das linhas de tabelas conserva as caixas de caracteres do detector. Isso distingue os dois glifos de `mm` dos dígitos de `1022mm`, mesmo quando a contagem dos componentes da imagem diverge. Uma revisão geométrica posterior não pode transferir uma parte significativa da unidade confirmada para o trecho numérico; pequenos reparos de contorno continuam permitidos.
+- Ao entrar ou retomar a etapa Revisar, a lateral fica recolhida e a visualização usa Dois painéis. Voltar aos mesmos recortes conserva a preparação compatível. A preferência Reduzir movimento foi retirada; manutenção de cache aparece em Armazenamento local, separada da explicação de privacidade dos documentos.
+
+## Arquivos
+
+- Reconhecimento: [numeric.rs](../src/numeric.rs), [ocr.rs](../src/ocr.rs) e módulos [setpoints](../src/ocr/setpoints.rs), [readouts](../src/ocr/readouts.rs), [inverse_fields](../src/ocr/inverse_fields.rs), [level_tables](../src/ocr/level_tables.rs), [discrete_fields](../src/ocr/discrete_fields.rs), [fusion](../src/ocr/fusion.rs), [safety_badges](../src/ocr/safety_badges.rs) e [paddle](../src/ocr/paddle.rs).
+- Renderização e qualidade: [processing.rs](../src/processing.rs), [validation](../src/processing/validation.rs), [unresolved](../src/processing/unresolved.rs), [valve_alarms](../src/processing/valve_alarms.rs), [pump_states](../src/processing/pump_states.rs), [status_boxes](../src/processing/status_boxes.rs), [safety.rs](../src/safety.rs) e [station_controls](../src/experion_theme/station_controls.rs), com integração em [experion_theme.rs](../src/experion_theme.rs).
+- Operação: [app.rs](../src/app.rs), [app_workflow.rs](../src/app_workflow.rs), [app_preparation.rs](../src/app_preparation.rs), [preferences.rs](../src/preferences.rs), [app_cache_ui.rs](../src/app_cache_ui.rs), [app_canvas.rs](../src/app_canvas.rs), [ui_kit.rs](../src/ui_kit.rs) e tradução inglesa. `app_privacy_ui.rs` foi substituído pelo módulo de armazenamento local.
+- Regressões e aceitação: [noise_regression](../src/processing/noise_regression.rs), [v12_acceptance](../src/processing/v12_acceptance.rs), [audit_fixes](../src/audit_fixes.rs) e [autoteste visual](../src/self_test/rendering.rs), além dos testes junto aos módulos. Guias português/inglês e exemplo de sessão acompanham o comportamento vigente.
+
+## Verificação
+
+A suíte principal passou com **551 testes unitários**, sem falhas, tanto em execução serial quanto com dois testes simultâneos. Os 21 testes ignorados pela chamada padrão exigem execução explícita ou recursos próprios; os contratos de preparação e das dez telas reais foram executados separadamente. Passaram também um teste CLI, o autoteste do executável, os 11 cenários focados e os 18 grupos de regressão. Esses grupos repetem partes da suíte e não aumentam o total de 551 testes.
+
+Rustfmt, Clippy em todos os alvos com avisos tratados como erro, neutralidade e conferência de espaços passaram. As 17 regressões Python e a verificação offline dos ativos foram aprovadas nesta sequência de correções; os arquivos dessas ferramentas e os pesos dos modelos permaneceram iguais.
+
+Os contratos locais exercitam recorte real de PDF, OCR, modelo v12, renderização, QA, revisão e ZIP. Conferem PNG idêntico à prévia, JPG e `Tags.xlsx` de quatorze colunas, e verificam que exportar uma revisão compatível não repete o OCR. Imagens, PDFs e evidências particulares ficam em diretório local ignorado pelo Git.
+
+As dez telas geraram dez ZIPs íntegros, com PNG e JPG estritamente em tons de cinza e **391 registros de tags** nas planilhas, contando as ocorrências por tela. O PNG de cada pacote coincide com a prévia. Na página 602, as leituras originais `6521.10 V` e `-474.30 A` continuam no Excel após a retirada da imagem.
+
+A amostra desta rodada contém dez telas dirigidas pelos problemas relatados:
+
+| Documento | Páginas | Conferência específica |
+| --- | --- | --- |
+| Vendor packages | 75, 76 | Coluna d'água, estados em tabelas, quatro comandos A, fundo do PSD, seleção de equipamento e resíduo ciano |
+| Vendor packages | 602, 603, 604 | Leituras invertidas, unidades elétricas, BAD, limites de nível, quadrados de diagnóstico e pares L/U |
+| Topside | 117, 118, 120, 160, 161 | Prefixos decimais, estados, alertas, placas PSD e valores após SET @ |
+
+As verificações adicionais comparam máscaras de tinta anotadas na origem com os pixels finais: conferem os números retirados, as unidades completas, os glifos de comando e os contornos. O sinal tracejado acima de um BAD é uma estrutura preservada, não parte do texto a apagar. A amostra é de regressão dirigida; não é um novo sorteio nem uma avaliação de telas inéditas.
+
+Na página 75, passaram a retirada de `142.00` e `139.00`, a conservação integral das duas unidades de coluna d'água, a limpeza dos 15 estados anotados e do alerta de LIQUID, os quatro glifos A sobre superfície clara e a uniformização do fundo do PSD. Os quatro BAD da página 602 desapareceram por completo. Nas páginas 603 e 604, passaram os limites de nível, a conservação dos dois glifos de cada unidade `mm`, os pares L/U, os glifos U e os quatro quadrados vazados de diagnóstico. As letras L dos sopradores conservaram seus glifos e superfícies; a placa A do CBE-4213B recebeu o mesmo padrão claro das demais placas A.
+
+O executável normal também converteu as páginas 75 e 602 com cache OCR vazio e a página 603 com reaproveitamento do reconhecimento. As três imagens coincidiram pixel a pixel com os resultados dos contratos de teste. A conferência final vinculou o executável e os testes aos mesmos 122 arquivos de código e recursos verificados, sem alteração durante a rodada. Não houve danos detectados nos pixels protegidos nem nas arestas conferidas das dez telas.
+
+As verificações usam CPU e os modelos locais disponíveis. GPU/DirectML, novas instalações MSI/EXE e avaliação com operadores não integram esta rodada. Ela verifica correções de conversão; não representa treinamento nem validação inédita do modelo v12.
+
+## Código externo de geração
+
+Um gerador com primitivas de tubulação, sinal, texto e válvula pode ampliar os casos sintéticos já representados por [generate_demo.py](../tools/generate_demo.py). Os usos úteis são testar símbolos, espaçamentos, colisões e inventário contra referências conhecidas.
+
+O trecho externo avaliado ajusta coordenadas por substituição textual. Antes de reutilizá-lo como gerador, é necessário conferir o código completo, exigir a quantidade esperada de substituições e verificar as conexões. Uma saída monocromática na resolução correta não comprova a qualidade da conversão nem o conteúdo obrigatório do ZIP. Nenhum reposicionamento desse gerador foi incorporado à normalização das imagens de origem.

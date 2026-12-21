@@ -7,6 +7,18 @@ pub struct ParsedNumeric {
     pub is_nan: bool,
 }
 
+/// A printed SET @ is a readout prefix. Parse only its following number;
+/// arbitrary prose, equipment identifiers and unknown unit suffixes stay text.
+pub(crate) fn setpoint_reading(raw: &str) -> Option<(&str, ParsedNumeric)> {
+    let (prefix, rest) = raw.trim().split_once('@')?;
+    if !prefix.trim().eq_ignore_ascii_case("SET") {
+        return None;
+    }
+    let rest = rest.trim();
+    let parsed = parse_numeric_reading(rest)?;
+    (!parsed.is_nan).then_some((rest, parsed))
+}
+
 pub(crate) fn is_level_table_heading(text: &str) -> bool {
     let key: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     matches!(
@@ -29,8 +41,58 @@ pub(crate) fn is_level_table_caption(text: &str) -> bool {
         .collect();
     matches!(
         key.to_ascii_uppercase().as_str(),
-        "LAHH" | "LAH" | "NLL" | "LAL" | "LALL" | "BOTTOMOFTANK"
+        "LAHH" | "LAH" | "NLL" | "NLL1" | "NLL2" | "NLL3" | "LAL" | "LALL" | "BOTTOMOFTANK"
     )
+}
+
+/// The index in NLL1/NLL2/NLL3 is part of the static row name. It is never
+/// the level value. Require an explicit boundary before a following reading.
+pub(crate) fn level_table_reading(text: &str) -> Option<(String, ParsedNumeric)> {
+    let text = text.trim();
+    let mut count = text
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_alphabetic() || c.is_ascii_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let name = text[..count].trim();
+    if name.eq_ignore_ascii_case("NLL") {
+        let rest = &text[count..];
+        let separated = text[..count].ends_with(char::is_whitespace);
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            if rest.starts_with(['1', '2', '3'])
+                && rest[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, '=' | ':'))
+            {
+                count += 1;
+            } else if !separated || rest.len() == 1 {
+                return None;
+            }
+        }
+    }
+    let (name, tail) = text.split_at(count);
+    if !is_level_table_caption(name) {
+        return None;
+    }
+    let tail = tail.trim_start();
+    let (caption, tail) =
+        if let Some(separator) = tail.chars().next().filter(|c| matches!(c, '=' | ':')) {
+            (
+                format!("{} {separator}", name.trim()),
+                tail[separator.len_utf8()..].trim(),
+            )
+        } else {
+            (name.trim().to_owned(), tail)
+        };
+    let parsed = parse_numeric_reading(tail)?;
+    (!parsed.is_nan
+        && parsed
+            .unit_suffix
+            .as_deref()
+            .is_none_or(|u| u.eq_ignore_ascii_case("mm")))
+    .then_some((caption, parsed))
 }
 
 /// Unicode compatibility forms denote the same unit; this never changes numeric text.
@@ -78,6 +140,7 @@ const KNOWN_UNITS: &[&str] = &[
     "mmhg",
     "inh2o",
     "mmh2o",
+    "mmh20",
     "mmwc",
     "kg/cm2",
     "kg/cm²",
@@ -170,6 +233,7 @@ const KNOWN_UNITS: &[&str] = &[
     "amp",
     "amps",
     "a",
+    "v",
     "vdc",
     "vac",
     "deg",
@@ -206,13 +270,156 @@ const KNOWN_UNITS: &[&str] = &[
 ];
 
 const OPERATIONAL_STATES: &[&str] = &[
-    "OPEN", "OPENED", "CLOSED", "CLOSE", "RUN", "RUNNING", "STOP", "STOPPED", "ALM", "ALARM",
-    "BAD", "FAIL", "FAILED", "FAULT", "ON", "OFF", "AUTO", "MAN", "MANUAL", "CASC", "CASCADE",
-    "NORM", "NORMAL", "TRIP", "TRIPPED", "READY", "IDLE", "STANDBY", "LOCAL", "REMOTE", "BYPASS",
-    "INHIBIT", "OVR", "OVERRIDE", "START", "STARTED", "HOLD", "ACTIVE", "INACTIVE", "ENABLE",
-    "ENABLED", "DISABLE", "DISABLED", "HIGH", "LOW", "HI", "LO", "HH", "LL", "OK", "ERR", "ERROR",
-    "---", "----", "###", "####", "????", "N/A", "INF",
+    "OPEN",
+    "OPENED",
+    "CLOSED",
+    "CLOSE",
+    "RUN",
+    "RUNNING",
+    "STOP",
+    "STOPPED",
+    "ALM",
+    "ALARM",
+    "BAD",
+    "FAIL",
+    "FAILED",
+    "FAULT",
+    "ON",
+    "OFF",
+    "AUTO",
+    "MAN",
+    "MANUAL",
+    "CASC",
+    "CASCADE",
+    "NORM",
+    "NORMAL",
+    "TRIP",
+    "TRIPPED",
+    "READY",
+    "IDLE",
+    "STANDBY",
+    "LOCAL",
+    "REMOTE",
+    "BYPASS",
+    "INHIBIT",
+    "OVR",
+    "OVERRIDE",
+    "START",
+    "STARTED",
+    "HOLD",
+    "ACTIVE",
+    "INACTIVE",
+    "ENABLE",
+    "ENABLED",
+    "DISABLE",
+    "DISABLED",
+    "HIGH",
+    "LOW",
+    "HI",
+    "LO",
+    "HH",
+    "LL",
+    "OK",
+    "ERR",
+    "ERROR",
+    "ACTVTD",
+    "DEACTVTD",
+    "N_AVAILABLE",
+    "N AVAILABLE",
+    "NAVAILABLE",
+    "AVAILABLE",
+    "---",
+    "----",
+    "###",
+    "####",
+    "????",
+    "N/A",
+    "INF",
 ];
+
+/// A finite readout vocabulary, not permission to remove the same word in
+/// prose or a command caption. Callers must also prove the physical field,
+/// its instrument anchor and independent recognition. Only spacing and an
+/// underscore separator are interchangeable; letters are never inferred.
+pub(crate) fn discrete_state_key(raw: &str) -> Option<String> {
+    let raw = raw.trim().strip_prefix('!').unwrap_or(raw.trim()).trim();
+    let word = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect::<String>()
+        .to_ascii_uppercase();
+    matches!(
+        word.as_str(),
+        "NORMAL"
+            | "TRIP"
+            | "ALARM"
+            | "STOP"
+            | "STOPPED"
+            | "DISABLE"
+            | "DISABLED"
+            | "ENABLE"
+            | "ENABLED"
+            | "ACTVTD"
+            | "DEACTVTD"
+            | "ACTIVE"
+            | "INACTIVE"
+            | "AVAILABLE"
+            | "NAVAILABLE"
+            | "NOTAVAILABLE"
+            | "START"
+            | "STARTED"
+            | "READY"
+            | "FAULT"
+            | "FAILED"
+            | "RUN"
+            | "RUNNING"
+            | "OPEN"
+            | "OPENED"
+            | "CLOSE"
+            | "CLOSED"
+            | "ON"
+            | "OFF"
+            | "NRUN"
+            | "UNAVAIL"
+            | "ESTOP"
+            | "STBY"
+            | "SBY"
+            | "DTY"
+            | "MAN"
+            | "MANUAL"
+            | "AUTO"
+            | "LOCAL"
+            | "REMOTE"
+            | "SELA"
+            | "SELB"
+            | "SELC"
+            | "NACK"
+            | "RESET"
+            | "NSEL"
+            | "PERM"
+            | "PERMI"
+            | "PERMIT"
+            | "GAS"
+            | "LIQUID"
+    )
+    .then_some(word)
+}
+
+/// Scheduling only: OCR can read the adjacent alert glyph as 0/O/I/1.
+/// This never authorizes a state or replaces a letter in the recognized word.
+pub(crate) fn discrete_marker_hint(raw: &str) -> Option<&str> {
+    let text = raw.trim();
+    let known = |s: &str| discrete_state_key(s).is_some() || s.eq_ignore_ascii_case("TRIF");
+    if known(text) {
+        return Some(text);
+    }
+    let first = text.chars().next()?;
+    if !matches!(first, '0' | 'O' | 'I' | '1' | '!') {
+        return None;
+    }
+    let suffix = text[first.len_utf8()..].trim();
+    known(suffix).then_some(suffix)
+}
 
 fn normalize_unit_token(raw: &str) -> String {
     let normalized = raw
@@ -688,6 +895,8 @@ mod tests {
         for (raw, value, unit) in [
             ("2774mmWc", 2774., "mmWc"),
             ("-12,5 mmWC", -12.5, "mmWC"),
+            ("142.00mmH2O", 142., "mmH2O"),
+            ("139.00mmH20", 139., "mmH20"),
             (".00 MMSCF", 0., "MMSCF"),
             (",25 Barg", 0.25, "Barg"),
         ] {
@@ -695,7 +904,14 @@ mod tests {
             assert_eq!(parsed.canonical_value, value, "{raw}");
             assert_eq!(parsed.unit_suffix.as_deref(), Some(unit));
         }
-        for invalid in ["..00 MMSCF", ".0.1 Barg", "2774-MMWC-01", ". MMSCF"] {
+        for invalid in [
+            "..00 MMSCF",
+            ".0.1 Barg",
+            "2774-MMWC-01",
+            ". MMSCF",
+            "139.00mmH20Pump",
+            "142-mmH20-01",
+        ] {
             assert!(parse_numeric_reading(invalid).is_none(), "{invalid}");
         }
     }

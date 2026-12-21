@@ -2005,8 +2005,8 @@ pub(crate) fn station_control_candidates(
                 && !(r.manual && !r.remove)
                 && r.confidence.unwrap_or(0.) >= 0.85
                 && (text.trim_end_matches(':') == "CTRL" || proved_compounds.contains(&i))
-                && rect.x >= 0.70
-                && rect.y <= 0.30
+                && ((rect.x >= 0.70 && rect.y <= 0.30)
+                    || raster_rows.iter().any(|row| row.prefix_index == i))
                 && navigation.iter().any(|(_, n)| {
                     (n.y + n.h * 0.5 - rect.y - rect.h * 0.5).abs() <= rect.h.max(n.h)
                         && n.x >= rect.x + rect.w
@@ -2093,8 +2093,10 @@ pub(crate) fn station_control_candidates(
                         .any(|&button| station_controls::contains(button, lr, (w as u32, h as u32)))
                 });
             if lr.valid()
-                && lr.x >= 0.70
-                && lr.y <= 0.30
+                && ((lr.x >= 0.70 && lr.y <= 0.30)
+                    || raster_rows.iter().any(|row| row.prefix_index == idx)
+                    || geometric_button
+                    || caption_shadow)
                 && (is_control_text(&r.text)
                     || navigation_button
                     || geometric_button

@@ -18,8 +18,7 @@ impl Squares {
             .iter()
             .filter(|r| {
                 let t = r.text.to_ascii_uppercase();
-                r.kind == Kind::Label
-                    && r.confidence.unwrap_or(0.) >= 0.85
+                let ordinary = r.kind == Kind::Label
                     && t.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
                         matches!(
                             word,
@@ -36,7 +35,27 @@ impl Squares {
                                 | "REMOTE"
                                 | "START"
                         )
-                    })
+                    });
+                // Diagnostic captions are often classified as tags because
+                // they contain the complete PLC address. The heading and
+                // closed repeated source squares supply the table context.
+                let diagnostic = r.kind == Kind::Tag
+                    && t.split_whitespace()
+                        .any(|word| matches!(word, "FLT" | "FAULT"))
+                    && page.regions.iter().any(|heading| {
+                        heading.kind == Kind::Label
+                            && heading.confidence.unwrap_or(0.) >= 0.9
+                            && matches!(
+                                heading.text.trim().to_ascii_uppercase().as_str(),
+                                "SYSTEM DIAGNOSTIC" | "SYSTEM DIAGNOSTICS"
+                            )
+                            && heading.rect.y < r.rect.y
+                            && r.rect.y - heading.rect.y <= r.rect.h.max(heading.rect.h) * 20.
+                            && (heading.rect.x + heading.rect.w * 0.5 - r.rect.x - r.rect.w * 0.5)
+                                .abs()
+                                <= heading.rect.w
+                    });
+                r.confidence.unwrap_or(0.) >= 0.85 && (ordinary || diagnostic)
             })
             .take(128)
         {
@@ -51,8 +70,8 @@ impl Squares {
             let (x0, y0, x1, y1) = (
                 (c + glyph / 5).min(w),
                 b.saturating_sub(glyph / 2),
-                (c + glyph * 7).min(w),
-                (d + glyph * 3).min(h),
+                (c + glyph * if r.kind == Kind::Tag { 12 } else { 7 }).min(w),
+                (d + glyph * if r.kind == Kind::Tag { 1 } else { 3 }).min(h),
             );
             let (sw, sh) = ((x1 - x0) as usize, (y1 - y0) as usize);
             if sw * sh == 0 || sw * sh > 65_536 {
@@ -137,8 +156,9 @@ impl Squares {
                 matches!(r.kind, Kind::Protect | Kind::Unit | Kind::Tag)
                     || crate::safety::is_safety(r)
                     || (r.manual && !r.remove)
+                    || r.review_choice == Some(crate::model::ReviewChoice::Keep)
             })
-            .filter_map(|r| r.rect.clipped_local(page.crop))
+            .filter_map(|r| r.rect.clipped_local(page.crop).map(|rect| (r, rect)))
             .collect();
         let mut eligible = Vec::new();
         for &(a, b, c, d) in &frames {
@@ -160,7 +180,33 @@ impl Squares {
                 w: (c - a) as f32 / w as f32,
                 h: size as f32 / h as f32,
             };
-            if keep.iter().any(|r| r.iou(rect) > 0.) {
+            let blank = || {
+                let inset = (size / 8).clamp(2, 8);
+                let inner = imageops::crop_imm(
+                    image,
+                    a + inset,
+                    b + inset,
+                    c - a - inset * 2,
+                    size - inset * 2,
+                )
+                .to_image();
+                let fill = dominant(&inner);
+                inner
+                    .pixels()
+                    .filter(|p| color_dist(p.0, fill) > 8.)
+                    .take(3)
+                    .count()
+                    < 3
+            };
+            if keep.iter().any(|(r, bounds)| {
+                bounds.iou(rect) > 0.
+                    // A low-confidence C on a completely uniform source
+                    // square is a detector artefact, not a Celsius glyph.
+                    // Real unit ink, an explicit choice or protection wins.
+                    && !(r.kind == Kind::Unit && !r.manual
+                        && r.text.trim() == "C" && r.confidence.unwrap_or(0.) < 0.5
+                        && rect.contains_center(*bounds) && blank())
+            }) {
                 continue;
             }
             eligible.push((a, b, c, d));
@@ -252,6 +298,7 @@ mod tests {
             });
         }
         source.put_pixel(460, 440, Rgb([80; 3]));
+        let original_regions = p.regions.clone();
         let mut clean = source.clone();
         Squares::capture(&source, &p).apply(&mut clean);
         for y in [90, 190, 290] {
@@ -291,6 +338,58 @@ mod tests {
         let mut no_status = source.clone();
         Squares::capture(&source, &p).apply(&mut no_status);
         assert_eq!(no_status, source);
+
+        p.regions = original_regions;
+        for r in &mut p.regions {
+            r.kind = Kind::Tag;
+            r.text = "AA-LCP-1001 COMM FLT".into();
+            r.rect.x = 80. / 900.;
+            r.rect.w = 120. / 900.;
+            r.rect.y += 20. / 500.;
+        }
+        let mut heading = p.regions[0].clone();
+        heading.kind = Kind::Label;
+        heading.text = "SYSTEM DIAGNOSTIC".into();
+        heading.rect = BoxN {
+            x: 180. / 900.,
+            y: 30. / 500.,
+            w: 400. / 900.,
+            h: 30. / 500.,
+        };
+        p.regions.push(heading);
+        let mut false_unit = p.regions[0].clone();
+        false_unit.kind = Kind::Unit;
+        false_unit.text = "C".into();
+        false_unit.rect = BoxN {
+            x: 478. / 900.,
+            y: 188. / 500.,
+            w: 52. / 900.,
+            h: 52. / 500.,
+        };
+        false_unit.confidence = Some(0.35);
+        false_unit.review_choice = Some(crate::model::ReviewChoice::Keep);
+        p.regions.push(false_unit);
+        let mut diagnostic = source.clone();
+        Squares::capture(&source, &p).apply(&mut diagnostic);
+        for y in [90, 190, 290] {
+            assert_eq!(diagnostic.get_pixel(500, y + 20).0, [192; 3]);
+            assert_eq!(diagnostic.get_pixel(480, y + 20).0, [128; 3]);
+        }
+        let mut real_unit = source.clone();
+        for y in 203..215 {
+            real_unit.put_pixel(500, y, Rgb([20; 3]));
+        }
+        let mut preserved = real_unit.clone();
+        Squares::capture(&real_unit, &p).apply(&mut preserved);
+        for y in 190..238 {
+            for x in 480..528 {
+                assert_eq!(preserved.get_pixel(x, y), real_unit.get_pixel(x, y));
+            }
+        }
+        p.regions.retain(|r| r.text != "SYSTEM DIAGNOSTIC");
+        let mut without_heading = source.clone();
+        Squares::capture(&source, &p).apply(&mut without_heading);
+        assert_eq!(without_heading, source);
     }
 
     #[test]

@@ -1,8 +1,10 @@
 # Estado atual — HMI Migration Tool
 
-**Versão 4.1.6:** pipeline 24 e reconhecimento v22. Na validação local anterior à promoção, passaram 525 testes unitários, um CLI, 17 testes Python, as dez telas da amostra corrigida e cinco referências adicionais, com OCR e exportação reais. Os 407 oráculos da amostra passaram. Veja [correções, comandos, achados e limites](CORRECOES_REVISAO_E_FIDELIDADE.md) e as [notas da distribuição](RELEASE_4.1.6.md).
+**Versão 4.1.7:** pipeline 25 e reconhecimento v23. Na validação local anterior à promoção, passaram 551 testes unitários, um CLI, 17 testes Python e dez telas dirigidas com OCR e exportação reais. Veja [correções, comandos, achados e limites](CORRECOES_OCR_SETPOINTS_E_REVISAO.md) e as [notas da distribuição](RELEASE_4.1.7.md).
 
-Código **4.1.6**, com pipeline **24** e reconhecimento **v22**. A versão anterior 4.1.5 usava pipeline 18 e reconhecimento v10. O modelo v12 continua incorporado ao executável, sem mudança de pesos. Veja o [contrato do modelo](INTEGRACAO_MODELO_V12.md).
+A versão **4.1.7** usa pipeline **25** e reconhecimento **v23**. A versão anterior 4.1.6 usa pipeline 24 e reconhecimento v22; a 4.1.5 usa pipeline 18 e reconhecimento v10. O modelo v12 continua incorporado ao executável, sem mudança de pesos. Veja o [contrato do modelo](INTEGRACAO_MODELO_V12.md).
+
+As correções abrangem leituras truncadas, estados digitais, placas e letras de comando, além da retirada do número após SET @. A rodada inclui campos numéricos invertidos, tabelas com NLL1/NLL2/NLL3 e quadrados de diagnóstico. A compilação otimizada passou com **551 testes unitários**, um CLI e dez telas dirigidas com OCR e exportação reais; os dez ZIPs incluem PNG, JPG e Excel, totalizando 391 registros de tags. Veja o [registro de implementação e validação](CORRECOES_OCR_SETPOINTS_E_REVISAO.md). A distribuição usa os arquivos produzidos pelo CI Windows do commit registrado no manifesto, com aceite do portátil e testes isolados dos dois instaladores.
 
 ## Amostra aleatória dos documentos de referência
 
@@ -74,6 +76,6 @@ MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Men
 
 ## Distribuição e limites
 
-A distribuição [4.1.6](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.6) reúne ZIP portátil, MSI e Setup EXE produzidos pelo CI Windows a partir do pipeline 24 e reconhecimento v22. Checksums e relatórios acompanham os pacotes. GitHub, distribuição local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas. As notas e o manifesto de publicação identificam o commit, a execução de CI e a origem dos binários.
+A distribuição [4.1.7](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.7) reúne ZIP portátil, MSI e Setup EXE produzidos pelo CI Windows a partir do pipeline 25 e reconhecimento v23. Checksums e relatórios acompanham os pacotes. GitHub, distribuição local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas. As notas e o manifesto de publicação identificam o commit, a execução de CI e a origem dos binários.
 
 O CI Windows mantém Rust 1.99.1, fmt, Clippy, testes Rust/Python, aceitação com OCR real, audit, deny, neutralidade, portátil e instaladores. Não foram adicionadas dependências Rust/Python. GPU/DirectML, hardware diferente e uso com operadores não foram certificados nesta rodada. Fixtures de cliente não integram o repositório.

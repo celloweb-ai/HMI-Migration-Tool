@@ -1,6 +1,26 @@
 # Histórico — HMI Migration Tool
 
-A versão do código é **4.1.6**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
+A versão do código é **4.1.7**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
+
+## 4.1.7 — resíduos de OCR, placas uniformes e revisão simplificada
+
+- Leituras truncadas exigem cobertura completa do campo; o QA detecta prefixos decimais omitidos por duas leituras concordantes.
+- Placas PSD/ESD/HIPPS usam identificador preto e fundo cinza claro; letras de comando usam quadrados individuais com borda e letra pretas sobre cinza claro.
+- O número após SET @ é retirado, preservando a legenda, a unidade e os contornos.
+- Tabelas de nível distinguem os índices estáticos NLL1/NLL2/NLL3 das leituras à direita; linhas compostas não resolvidas passam a bloquear o QA.
+- Quadrados de diagnóstico usam a mesma superfície vazada; pares verticais de comando preservam o glifo completo da origem.
+- Pares L/U à direita da bomba conservam ambas as letras; U e A de sopradores CBE recebem o padrão claro, preservando o glifo e a superfície da placa L.
+- Tabelas conservam os dois glifos de mm quando a projeção numérica diverge das caixas de caracteres, inclusive após a revisão da geometria.
+- Campos numéricos invertidos recebem preparo de contraste limitado à sua superfície comprovada; leituras elétricas preservam A e V, incluindo sinais negativos.
+- Estados em campos digitais próprios e exclamações de alarme são retirados; o seletor CTRL entre estações também é tratado fora do cabeçalho.
+- Seleções SEL_A/B/C em campos digitais comprovados seguem a limpeza; um V fraco produzido pelo triângulo ciano não bloqueia a retirada do estado confirmado, mantendo a proteção da unidade elétrica real.
+- Estados N_ACK/RESET/N_SEL/PERM/GAS/LIQUID são tratados em campos comprovados, inclusive em tabelas com a tag à esquerda e uma legenda estática entre a tag e o campo.
+- Leituras de coluna d'água reconhecidas como mmH20 retiram o número e preservam todos os glifos da unidade original.
+- Fragmentos automáticos fracos dentro de BAD não protegem a mesma palavra junto à unidade confirmada; uma letra residual continua bloqueando o QA.
+- Comandos isolados junto a bombas e sopradores usam os glifos reais sobre cinza claro, com veto de unidades elétricas e status reconhecidos. Placas com preenchimento preto ou moldura espessa também recebem a superfície uniforme, preservando a identificação.
+- A busca da moldura aceita uma pequena margem externa da caixa OCR, mantendo a prova dos quatro lados da placa e o veto de bordas abertas.
+- Etapa Revisar inicia recolhida e em Dois painéis; guia bilíngue corrigido, controle Reduzir movimento retirado e cache agrupado em Armazenamento local.
+- Pipeline 25 e OCR v23 revalidam análises antigas; pesos v12 permanecem iguais.
 
 ## 4.1.6 — fidelidade, revisão guiada e exportação
 

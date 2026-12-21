@@ -1,4 +1,60 @@
 use crate::model::{BoxN, Kind, Page, Settings};
+
+pub(crate) fn source_alert_boxes(image: &RgbImage, regions: &[crate::model::Region]) -> Vec<BoxN> {
+    SourceAlerts::capture(image, regions)
+        .0
+        .into_iter()
+        .map(|i| i.bounds)
+        .collect()
+}
+
+pub(crate) struct SourceAlerts(Vec<valve_alarms::Icon>);
+impl SourceAlerts {
+    pub(crate) fn capture(image: &RgbImage, regions: &[crate::model::Region]) -> Self {
+        Self(valve_alarms::detect_regions(
+            image,
+            regions,
+            BoxN::default(),
+        ))
+    }
+    /// Clean a bounded OCR copy, retaining the original source as QA evidence.
+    pub(crate) fn erase_patch(&self, patch: &mut RgbImage, (left, top): (u32, u32)) {
+        for icon in &self.0 {
+            for &(x, y) in &icon.pixels {
+                if x >= left && y >= top && x - left < patch.width() && y - top < patch.height() {
+                    patch.put_pixel(x - left, y - top, Rgb(icon.background));
+                }
+            }
+        }
+    }
+    pub(crate) fn has_marker_in(&self, rect: BoxN) -> bool {
+        self.0.iter().any(|icon| rect.contains_center(icon.bounds))
+    }
+
+    /// Exclude proved alert strokes from number/unit geometry, without changing
+    /// the source used by state recognition, cleanup or reference QA.
+    pub(crate) fn numeric_patch(&self, image: &RgbImage, rect: BoxN) -> Option<(RgbImage, BoxN)> {
+        if !rect.valid() || !self.0.iter().any(|icon| icon.bounds.iou(rect) > 0.) {
+            return None;
+        }
+        let (w, h) = image.dimensions();
+        let (a, b, c, d) = rect.to_pixel_rect(w, h);
+        if u64::from(c - a) * u64::from(d - b) > 262_144 {
+            return None;
+        }
+        let mut patch = imageops::crop_imm(image, a, b, c - a, d - b).to_image();
+        self.erase_patch(&mut patch, (a, b));
+        Some((
+            patch,
+            BoxN {
+                x: a as f32 / w as f32,
+                y: b as f32 / h as f32,
+                w: (c - a) as f32 / w as f32,
+                h: (d - b) as f32 / h as f32,
+            },
+        ))
+    }
+}
 #[cfg(test)]
 mod model_benchmark;
 #[cfg(test)]
@@ -884,6 +940,10 @@ pub(crate) fn clean_with_trace(
 
 type TraceCallback<'a> = Option<&'a mut dyn FnMut(&str, &RgbImage)>;
 fn emit_trace(trace: &mut TraceCallback<'_>, stage: &str, image: &RgbImage) {
+    #[cfg(test)]
+    if std::env::var_os("HMI_TRACE_CLEANUP").is_some() {
+        eprintln!("cleanup {stage}");
+    }
     if let Some(callback) = trace.as_deref_mut() {
         callback(stage, image);
     }
@@ -1251,6 +1311,12 @@ fn clean_with_geometry_impl(
     if geometry.source_crop() != page.crop {
         adjusted_page.to_mut().crop = geometry.source_crop();
     }
+    let inverse_fields = settings
+        .remove_dynamic_status
+        .then(|| crate::ocr::inverse_fields::Plan::capture(&img, adjusted_page.as_ref()));
+    if let Some(fields) = &inverse_fields {
+        fields.apply(&mut img);
+    }
     let selector_fields = settings
         .remove_dynamic_status
         .then(|| selector_fields::Plan::capture(&img, adjusted_page.as_ref()));
@@ -1273,8 +1339,10 @@ fn clean_with_geometry_impl(
         .remove_values
         .then(|| field_markers::Plan::capture(&img, page));
     let marker_budget = field_markers.as_ref().map_or(0, |m| m.point_count());
+    emit_trace(&mut trace, "capturing-audit", &img);
     let mut cleanup_audit =
         validation::Audit::capture_reserved(&img, page, settings, title_height, marker_budget);
+    emit_trace(&mut trace, "captured-audit", &img);
     let mut source_static_points = cleanup_audit.static_points();
     let source_status_frames: Vec<_> =
         page.regions
@@ -1613,6 +1681,12 @@ fn clean_with_geometry_impl(
     if let Some(squares) = status_squares {
         squares.apply(&mut img);
         squares.protect(&mut protected_mask);
+    }
+    if let Some(fields) = &inverse_fields {
+        fields.protect(&mut protected_mask);
+    }
+    for frame in source_status_frames.iter().flatten() {
+        frame.protect_descenders(&mut protected_mask);
     }
     crate::safety::mark_final_protection(&mut protected_mask, &safety_snapshots, settings);
     for r in page.regions.iter().filter(|r| {

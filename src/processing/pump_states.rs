@@ -207,10 +207,10 @@ fn filled_cell_pixels(rect: BoxN, w: u32, h: u32) -> (u32, u32, u32, u32) {
     (a, b, (a + sw).min(w), (b + sh).min(h))
 }
 
-/// A white A on a compact gray square, below an HTR tag and HEATER caption,
-/// is a heater command. A current unit, a naked letter, or a neighboring
+/// A white A on a compact gray square needs a heater caption and HTR tag or
+/// a nearby pump/blower tag. A current unit, a naked letter, or a neighboring
 /// numeric readout cannot supply this proof. The source glyph is retained.
-fn heater_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
+fn single_a_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
     let (w, h) = img.dimensions();
     let mut blocks = Vec::new();
     for r in page.regions.iter().filter(|r| {
@@ -235,6 +235,7 @@ fn heater_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
             other.uid != r.uid
                 && (other.kind == Kind::Protect
                     || other.kind == Kind::Unit
+                    || other.kind == Kind::Status
                     || other.manual
                     || crate::safety::is_safety(other))
                 && other
@@ -254,37 +255,56 @@ fn heater_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
         if guarded || reading {
             continue;
         }
+        // A plate paired vertically with L/U is handled as a complete group.
+        // In particular, existing blower companion plates keep their pixels.
+        if page.regions.iter().any(|other| {
+            other.uid != r.uid
+                && matches!(other.text.trim(), "L" | "U" | "R" | "O")
+                && other.rect.clipped_local(page.crop).is_some_and(|q| {
+                    (q.x + q.w * 0.5 - rect.x - rect.w * 0.5).abs() * w as f32 <= sw as f32
+                        && (q.y + q.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32
+                            <= sh as f32 * 2.5
+                })
+        }) {
+            continue;
+        }
         let anchored = page.regions.iter().any(|tag| {
+            let pump = ["PBE-", "PBA-", "CBE-"]
+                .iter()
+                .any(|prefix| tag.text.starts_with(prefix));
+            let heater = tag
+                .text
+                .split('-')
+                .any(|part| part.eq_ignore_ascii_case("HTR"));
             tag.kind == Kind::Tag
                 && tag.confidence.unwrap_or(0.) >= 0.95
-                && tag
-                    .text
-                    .split('-')
-                    .any(|part| part.eq_ignore_ascii_case("HTR"))
+                && (pump || heater)
                 && tag.rect.clipped_local(page.crop).is_some_and(|tag| {
                     tag.y < rect.y
                         && rect.y - tag.y <= tag.h.max(rect.h) * 4.
                         && (tag.x + tag.w * 0.5 - rect.x - rect.w * 0.5).abs() * w as f32
                             <= sh as f32 * 5.
-                        && page.regions.iter().any(|caption| {
-                            caption.kind == Kind::Label
-                                && caption.confidence.unwrap_or(0.) >= 0.95
-                                && caption
-                                    .text
-                                    .split_whitespace()
-                                    .any(|word| word.eq_ignore_ascii_case("HEATER"))
-                                && caption
-                                    .rect
-                                    .clipped_local(page.crop)
-                                    .is_some_and(|caption| {
-                                        caption.y <= tag.y + tag.h
-                                            && (rect.y - caption.y).abs() <= tag.h * 4.
-                                            && (caption.x + caption.w * 0.5 - rect.x - rect.w * 0.5)
-                                                .abs()
-                                                * w as f32
-                                                <= sh as f32 * 5.
-                                    })
-                        })
+                        && (pump
+                            || page.regions.iter().any(|caption| {
+                                caption.kind == Kind::Label
+                                    && caption.confidence.unwrap_or(0.) >= 0.95
+                                    && caption
+                                        .text
+                                        .split_whitespace()
+                                        .any(|word| word.eq_ignore_ascii_case("HEATER"))
+                                    && caption.rect.clipped_local(page.crop).is_some_and(
+                                        |caption| {
+                                            caption.y <= tag.y + tag.h
+                                                && (rect.y - caption.y).abs() <= tag.h * 4.
+                                                && (caption.x + caption.w * 0.5
+                                                    - rect.x
+                                                    - rect.w * 0.5)
+                                                    .abs()
+                                                    * w as f32
+                                                    <= sh as f32 * 5.
+                                        },
+                                    )
+                            }))
                 })
         });
         let base = luma(img.get_pixel(a + 1, b + 1).0);
@@ -312,6 +332,145 @@ fn heater_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
         }
     }
     blocks
+}
+
+/// Preserve the raster of an isolated filled command even when OCR misses
+/// its letter. A closed square, real white strokes and an equipment tag are
+/// required; this supplies no text and never reclassifies a measurement unit.
+fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
+    let (w, h) = img.dimensions();
+    let mut result = Vec::new();
+    for tag in page.regions.iter().filter(|r| {
+        r.kind == Kind::Tag
+            && r.confidence.unwrap_or(0.) >= 0.95
+            && ["PBE-", "PBA-", "CBE-"]
+                .iter()
+                .any(|p| r.text.starts_with(p))
+    }) {
+        let Some(tag) = tag.rect.clipped_local(page.crop) else {
+            continue;
+        };
+        let (a, b, c, d) = tag.to_pixel_rect(w, h);
+        let glyph = (d - b).clamp(5, 128);
+        let (l, t, r, bot) = (
+            (a + c) / 2,
+            d,
+            (c + glyph * 2).min(w),
+            (d + glyph * 6).min(h),
+        );
+        let (sw, sh) = ((r - l) as usize, (bot - t) as usize);
+        if sw == 0 || sh == 0 {
+            continue;
+        }
+        let gray = |x: usize, y: usize| {
+            let p = img.get_pixel(l + x as u32, t + y as u32).0;
+            px_sat(p) <= 18 && (75..=145).contains(&luma(p))
+        };
+        let mut seen = vec![false; sw * sh];
+        let mut flood = crate::cv::components::FloodFill::default();
+        let mut cells = Vec::new();
+        for y in 0..sh {
+            for x in 0..sw {
+                if seen[y * sw + x] || !gray(x, y) {
+                    continue;
+                }
+                let cc = flood.take((sw, sh), (x, y), &mut seen, 1, |xx, yy, _, _| gray(xx, yy));
+                let (a, b, c, d) = cc.bounds;
+                let (cw, ch) = ((c - a + 1) as u32, (d - b + 1) as u32);
+                if a == 0
+                    || b == 0
+                    || c + 1 == sw
+                    || d + 1 == sh
+                    || cw.min(ch) < 7
+                    || cw.max(ch) > glyph * 2
+                    || cw * 10 < ch * 6
+                    || cw * 10 > ch * 13
+                    || cc.points.len() * 100 < (cw * ch) as usize * 60
+                {
+                    continue;
+                }
+                cells.push((l + a as u32, t + b as u32, cw, ch));
+            }
+        }
+        for &(a, b, cw, ch) in &cells {
+            if cells.iter().any(|&(x, y, ww, hh)| {
+                (x, y) != (a, b) && x.abs_diff(a) < cw.max(ww) * 2 && y.abs_diff(b) < ch.max(hh) * 2
+            }) {
+                continue;
+            }
+            let rect = BoxN {
+                x: a as f32 / w as f32,
+                y: b as f32 / h as f32,
+                w: cw as f32 / w as f32,
+                h: ch as f32 / h as f32,
+            };
+            if page.regions.iter().any(|r| {
+                matches!(r.text.trim(), "L" | "U" | "R" | "O")
+                    && r.rect.clipped_local(page.crop).is_some_and(|q| {
+                        (q.x + q.w * 0.5 - rect.x - rect.w * 0.5).abs() * w as f32 <= cw as f32
+                            && (q.y + q.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32
+                                <= ch as f32 * 2.5
+                    })
+            }) {
+                continue;
+            }
+            if page.regions.iter().any(|r| {
+                (r.manual
+                    || r.kind == Kind::Protect
+                    || r.kind == Kind::Unit
+                    || crate::safety::is_safety(r)
+                    || matches!(r.kind, Kind::Tag | Kind::Value | Kind::Label | Kind::Status))
+                    && r.rect
+                        .clipped_local(page.crop)
+                        .is_some_and(|r| r.iou(rect) > 0.)
+            }) {
+                continue;
+            }
+            let closed = [true, false].into_iter().all(|top| {
+                (a..a + cw)
+                    .filter(|&x| {
+                        gray(
+                            (x - l) as usize,
+                            (if top { b } else { b + ch - 1 } - t) as usize,
+                        )
+                    })
+                    .count()
+                    * 10
+                    >= cw as usize * 9
+            }) && [true, false].into_iter().all(|left| {
+                (b..b + ch)
+                    .filter(|&y| {
+                        gray(
+                            (if left { a } else { a + cw - 1 } - l) as usize,
+                            (y - t) as usize,
+                        )
+                    })
+                    .count()
+                    * 10
+                    >= ch as usize * 9
+            });
+            let ink = (b + ch / 6..b + ch - ch / 6)
+                .flat_map(|y| (a + cw / 6..a + cw - cw / 6).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let p = img.get_pixel(x, y).0;
+                    px_sat(p) <= 18 && luma(p) >= 205
+                })
+                .count();
+            if closed && ink >= 5 && ink * 2 < (cw * ch) as usize {
+                result.push(ModeBlock {
+                    x: a,
+                    y: b,
+                    width: cw,
+                    height: ch,
+                    pitch_x: 0,
+                    pitch_y: 0,
+                    rows: 1,
+                    cols: 1,
+                });
+            }
+        }
+    }
+    result
 }
 
 /// A source-framed A/R pair is a one-row command group, not a field's
@@ -463,6 +622,199 @@ fn ar_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                 rows: 1,
                 cols: 2,
             });
+        }
+    }
+    blocks
+}
+
+/// Recover a gray companion whose top touches a process line without treating
+/// that entire line as the command's filled rectangle.
+fn connected_gray_partner(img: &RgbImage, x: u32, y: u32, width: u32, height: u32) -> Option<BoxN> {
+    let (w, h) = img.dimensions();
+    if x == 0 || x + width >= w || u64::from(width) * u64::from(height) > 65_536 {
+        return None;
+    }
+    let gray = |x, y| {
+        let p = img.get_pixel(x, y).0;
+        px_sat(p) <= 18 && (75..=145).contains(&luma(p))
+    };
+    for gap in 0..=height / 2 {
+        let Some(top) = y.checked_sub(height + gap) else {
+            continue;
+        };
+        if top == 0 {
+            continue;
+        }
+        let bottom = top + height;
+        let sides = [x, x + width - 1]
+            .into_iter()
+            .all(|xx| (top..bottom).filter(|&yy| gray(xx, yy)).count() * 10 >= height as usize * 9);
+        let ends = [top, bottom - 1]
+            .into_iter()
+            .all(|yy| (x..x + width).filter(|&xx| gray(xx, yy)).count() * 10 >= width as usize * 9);
+        let outside = [x - 1, x + width]
+            .into_iter()
+            .all(|xx| (top..bottom).filter(|&yy| !gray(xx, yy)).count() * 5 >= height as usize * 4)
+            && (x..x + width).filter(|&xx| !gray(xx, bottom)).count() * 5 >= width as usize * 4;
+        let filled = (top..bottom)
+            .flat_map(|yy| (x..x + width).map(move |xx| (xx, yy)))
+            .filter(|&(xx, yy)| gray(xx, yy))
+            .count()
+            * 100
+            >= width as usize * height as usize * 55;
+        if sides && ends && outside && filled {
+            return Some(BoxN {
+                x: x as f32 / w as f32,
+                y: top as f32 / h as f32,
+                w: width as f32 / w as f32,
+                h: height as f32 / h as f32,
+            });
+        }
+    }
+    None
+}
+
+fn vertical_pair_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
+    let (w, h) = img.dimensions();
+    let mut blocks = Vec::new();
+    let mut flood = crate::cv::components::FloodFill::default();
+    for tag in page
+        .regions
+        .iter()
+        .filter(|r| {
+            r.kind == Kind::Tag
+                && r.confidence.unwrap_or(0.) >= 0.9
+                && ["PBE-", "PBA-", "PBT-", "PBP-", "PBC-", "PAT-", "CBE-"]
+                    .iter()
+                    .any(|p| r.text.starts_with(p))
+        })
+        .take(64)
+    {
+        let Some(rect) = tag.rect.clipped_local(page.crop) else {
+            continue;
+        };
+        let (tx, ty, ex, ey) = rect.to_pixel_rect(w, h);
+        let glyph = (ey - ty).max(5);
+        let (left, top, right, bottom) = (
+            tx.saturating_sub(glyph * 3),
+            ey,
+            (ex + glyph * 3).min(w),
+            (ey + glyph * 7).min(h),
+        );
+        let (sw, sh) = ((right - left) as usize, (bottom - top) as usize);
+        if sw * sh == 0 || sw * sh > 262_144 {
+            continue;
+        }
+        let red = |x: usize, y: usize| {
+            let p = img.get_pixel(left + x as u32, top + y as u32).0;
+            p[0] >= 150 && p[0] > p[1].saturating_add(70) && p[0] > p[2].saturating_add(70)
+        };
+        let mut seen = vec![false; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                if seen[y * sw + x] || !red(x, y) {
+                    continue;
+                }
+                let cc = flood.take((sw, sh), (x, y), &mut seen, 1, |xx, yy, dx, dy| {
+                    dx.abs() + dy.abs() == 1 && red(xx, yy)
+                });
+                let (a, b, c, d) = cc.bounds;
+                let (width, height) = ((c - a + 1) as u32, (d - b + 1) as u32);
+                if a == 0
+                    || b == 0
+                    || c + 1 == sw
+                    || d + 1 == sh
+                    || width < 7
+                    || height < 7
+                    || width.max(height) > glyph * 2
+                    || width * 10 < height * 6
+                    || width * 10 > height * 13
+                    || cc.points.len() * 100 < (width * height) as usize * 55
+                    || ![b, d].into_iter().all(|yy| {
+                        (a..=c).filter(|&xx| red(xx, yy)).count() * 5 >= width as usize * 4
+                    })
+                    || ![a, c].into_iter().all(|xx| {
+                        (b..=d).filter(|&yy| red(xx, yy)).count() * 5 >= height as usize * 4
+                    })
+                {
+                    continue;
+                }
+                let (x, y) = (left + a as u32, top + b as u32);
+                let hint = BoxN {
+                    x: x as f32 / w as f32,
+                    y: y.saturating_sub(height + glyph / 4) as f32 / h as f32,
+                    w: width as f32 / w as f32,
+                    h: height as f32 / h as f32,
+                };
+                let Some(first) = crate::cv::mode_cell::gray_cell(img, hint)
+                    .or_else(|| connected_gray_partner(img, x, y, width, height))
+                else {
+                    continue;
+                };
+                let (fa, fb, fc, fd) = filled_cell_pixels(first, w, h);
+                if fa.abs_diff(x) > 2
+                    || (fc - fa).abs_diff(width) > 2
+                    || (fd - fb).abs_diff(height) > 2
+                    || fd > y
+                    || y - fd > height / 2
+                {
+                    continue;
+                }
+                let group = BoxN {
+                    x: fa as f32 / w as f32,
+                    y: fb as f32 / h as f32,
+                    w: width as f32 / w as f32,
+                    h: (y + height - fb) as f32 / h as f32,
+                };
+                if page.regions.iter().any(|r| {
+                    (r.kind == Kind::Protect
+                        || r.kind == Kind::Unit
+                        || r.manual
+                        || r.review_choice == Some(crate::model::ReviewChoice::Keep)
+                            && !(matches!(r.kind, Kind::Alarm | Kind::Label | Kind::Status)
+                                && r.text.trim() == "L")
+                        || crate::safety::is_safety(r)
+                            && !(matches!(r.kind, Kind::Alarm | Kind::Label | Kind::Status)
+                                && r.text.trim() == "L"))
+                        && r.rect
+                            .clipped_local(page.crop)
+                            .is_some_and(|rect| rect.iou(group) > 0.)
+                }) {
+                    continue;
+                }
+                let white_glyph = |a: u32, b: u32| {
+                    let base = img.get_pixel(a + 1, b + 1).0;
+                    let ink = (b + height / 6..b + height - height / 6)
+                        .flat_map(|yy| {
+                            (a + width / 6..a + width - width / 6).map(move |xx| (xx, yy))
+                        })
+                        .filter(|&(xx, yy)| {
+                            let p = img.get_pixel(xx, yy).0;
+                            px_sat(p) <= 24 && luma(p) > luma(base).saturating_add(40).max(180)
+                        })
+                        .count();
+                    ink >= 5 && ink * 2 < (width * height) as usize
+                };
+                if white_glyph(fa, fb)
+                    && white_glyph(x, y)
+                    && !blocks
+                        .iter()
+                        .any(|q: &ModeBlock| q.x.abs_diff(fa) < 3 && q.y.abs_diff(fb) < 3)
+                {
+                    blocks.push(ModeBlock {
+                        x: fa,
+                        y: if tag.text.starts_with("CBE-") { y } else { fb },
+                        width,
+                        height,
+                        pitch_x: 0,
+                        pitch_y: y - fb,
+                        // Existing blower companion plates stay exact. Only
+                        // its proved red command needs a replacement surface.
+                        rows: if tag.text.starts_with("CBE-") { 1 } else { 2 },
+                        cols: 1,
+                    });
+                }
+            }
         }
     }
     blocks
@@ -637,6 +989,7 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
         }
     }
     blocks.extend(ar_blocks(img, page));
+    blocks.extend(vertical_pair_blocks(img, page));
     blocks
 }
 
@@ -711,7 +1064,7 @@ pub(crate) fn mode_letter_ids(img: &RgbImage, page: &Page) -> std::collections::
 #[derive(Default)]
 pub(super) struct CommandCells {
     cells: Vec<(u32, u32, RgbImage)>,
-    heater_units: std::collections::HashSet<u64>,
+    command_units: std::collections::HashSet<u64>,
 }
 
 impl CommandCells {
@@ -724,24 +1077,22 @@ impl CommandCells {
             .into_iter()
             .map(|block| (block, None))
             .collect();
-        let heaters = heater_blocks(source, page);
-        blocks.extend(heaters.into_iter().map(|(block, uid)| (block, Some(uid))));
-        let canvas = dominant(source);
+        blocks.extend(
+            single_a_blocks(source, page)
+                .into_iter()
+                .map(|(block, uid)| (block, Some(uid))),
+        );
+        blocks.extend(
+            isolated_mode_blocks(source, page)
+                .into_iter()
+                .map(|block| (block, None)),
+        );
         let mut cells = Vec::new();
-        let mut heater_units = std::collections::HashSet::new();
+        let mut command_units = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
         let mut pixels = 0_u64;
         for (block, heater_uid) in blocks {
-            let ModeBlock {
-                x: a,
-                y: b,
-                width: sw,
-                height: sh,
-                pitch_x,
-                pitch_y,
-                rows,
-                cols,
-            } = block;
+            let (sw, sh) = (block.width, block.height);
             let fresh: Vec<_> = block
                 .cells()
                 .filter(|&(x, y)| !seen.contains(&(x, y, sw, sh)))
@@ -750,23 +1101,16 @@ impl CommandCells {
             if cells.len() + fresh.len() > MAX_CELLS || pixels + area > MAX_PIXELS {
                 continue;
             }
-            let canvas = fills::light_surface(
-                source,
-                (
-                    a,
-                    b,
-                    a + (cols - 1) * pitch_x + sw,
-                    b + (rows - 1) * pitch_y + sh,
-                ),
-                canvas,
-            );
+            // Commands are inactive: use the same light cell surface for
+            // every real source letter, independently of its former state.
+            let canvas = [221; 3];
             let inset = (sw / 14).max(1);
             let edge = sw.min(sh).saturating_sub(inset * 2);
             if edge < 5 {
                 continue;
             }
             let width = (edge / 18).max(1);
-            let gray = Rgb([160; 3]);
+            let border = Rgb([0; 3]);
             for (left_source, top_source) in fresh {
                 let mut normalized = RgbImage::from_pixel(sw, sh, Rgb(canvas));
                 let base = source.get_pixel(left_source + 1, top_source + 1).0;
@@ -803,9 +1147,7 @@ impl CommandCells {
                         normalized.put_pixel(
                             xx - left_source,
                             yy - top_source,
-                            Rgb(canvas.map(|v| {
-                                (f32::from(v) + (160. - f32::from(v)) * coverage).round() as u8
-                            })),
+                            Rgb(canvas.map(|v| (f32::from(v) * (1. - coverage)).round() as u8)),
                         );
                     }
                 }
@@ -817,7 +1159,7 @@ impl CommandCells {
                             || yy < top + width
                             || yy >= top + edge - width
                         {
-                            normalized.put_pixel(xx, yy, gray);
+                            normalized.put_pixel(xx, yy, border);
                         }
                     }
                 }
@@ -826,18 +1168,18 @@ impl CommandCells {
             }
             pixels += area;
             if let Some(uid) = heater_uid {
-                heater_units.insert(uid);
+                command_units.insert(uid);
             }
         }
         Self {
             cells,
-            heater_units,
+            command_units,
         }
     }
 
     pub(super) fn assign_render_roles(&self, page: &mut Page) {
         for region in &mut page.regions {
-            if !region.manual && self.heater_units.contains(&region.uid) {
+            if !region.manual && self.command_units.contains(&region.uid) {
                 region.kind = Kind::Label;
                 region.remove = false;
                 region.numeric_only = false;
@@ -1023,6 +1365,249 @@ fn neutralize_other_cells(img: &mut RgbImage, page: &Page) {
 mod tests {
     use super::*;
     #[test]
+    fn vertical_source_command_pair_keeps_the_complete_u_after_the_model() {
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let mut source = RgbImage::from_pixel(700, 350, Rgb([192; 3]));
+        for (y, fill, text) in [(160, [128; 3], "L"), (200, [255, 0, 0], "U")] {
+            for yy in y..y + 34 {
+                for x in 200..230 {
+                    source.put_pixel(x, yy, Rgb(fill));
+                }
+            }
+            imageproc::drawing::draw_text_mut(
+                &mut source,
+                Rgb([255; 3]),
+                204,
+                y as i32 + 4,
+                28.,
+                &font,
+                text,
+            );
+        }
+        for x in 160..500 {
+            source.put_pixel(x, 150, Rgb([50; 3]));
+        }
+        for x in 140..500 {
+            source.put_pixel(x, 159, Rgb([128; 3]));
+        }
+        let rect = |x: f32, y: f32, w: f32, h: f32| BoxN {
+            x: x / 700.,
+            y: y / 350.,
+            w: w / 700.,
+            h: h / 350.,
+        };
+        let mut page = Page::new(
+            0,
+            "vertical command pair".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions = vec![crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "PBE-1001A".into(),
+            rect: rect(235., 110., 110., 20.),
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        }];
+        let mut letter = page.regions[0].clone();
+        letter.uid = crate::model::new_region_id();
+        letter.kind = Kind::Alarm;
+        letter.text = "L".into();
+        letter.rect = rect(204., 164., 20., 27.);
+        page.regions.push(letter);
+        // OCR normalizes the proved command L before applying the automatic
+        // keep policy. That automatic label is not an operator protection.
+        let mut raw = page.regions.clone();
+        normalize_mode_labels(&mut raw, &source);
+        page.regions = raw;
+        assert_eq!(page.regions[1].kind, Kind::Label);
+        page.apply_operational_policy();
+        let cells = CommandCells::capture(&source, &page);
+        assert_eq!(cells.cells.len(), 2);
+        let mut normalized = source.clone();
+        cells.apply(&mut normalized);
+        for x in 140..500 {
+            assert_eq!(
+                normalized.get_pixel(x, 159),
+                source.get_pixel(x, 159),
+                "The connected process line must remain exact"
+            );
+        }
+        for (x, y) in (205..229).flat_map(|y| (204..225).map(move |x| (x, y))) {
+            if source.get_pixel(x, y).0 == [255; 3] {
+                assert_eq!(normalized.get_pixel(x, y).0, [0; 3], "U at {x},{y}");
+            }
+        }
+        let frame = super::super::render_final(
+            &DynamicImage::ImageRgb8(source.clone()),
+            &page,
+            &Settings {
+                trim_system_chrome: false,
+                deskew: false,
+                ..Default::default()
+            },
+        );
+        for (y, cell) in [(160, &cells.cells[0].2), (200, &cells.cells[1].2)] {
+            for yy in 0..cell.height() {
+                for xx in 0..cell.width() {
+                    if (0..=40).contains(&cell.get_pixel(xx, yy)[0]) {
+                        let (a, b) = frame.geometry.map_point((
+                            (200 + xx) as f32 / 700. + 0.5 / 700.,
+                            (y + yy) as f32 / 350. + 0.5 / 350.,
+                        ));
+                        assert!(
+                            frame.image.get_pixel(
+                                (a * frame.image.width() as f32) as u32,
+                                (b * frame.image.height() as f32) as u32
+                            )[0] < 100
+                        );
+                    }
+                }
+            }
+        }
+        // Commands can also sit to the right of the pump and extend beyond
+        // its tag. No recognized L is available to rescue that geometry.
+        let mut right_source = source.clone();
+        let patch = imageops::crop_imm(&source, 200, 160, 30, 74).to_image();
+        for y in 160..234 {
+            for x in 200..230 {
+                right_source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        imageops::replace(&mut right_source, &patch, 350, 160);
+        let mut right_page = page.clone();
+        right_page.regions.retain(|r| r.kind == Kind::Tag);
+        let right_cells = CommandCells::capture(&right_source, &right_page);
+        assert_eq!(right_cells.cells.len(), 2, "Keep the full right-side pair");
+        let mut right_normalized = right_source.clone();
+        right_cells.apply(&mut right_normalized);
+        for y in 160..234 {
+            for x in 350..380 {
+                if right_source.get_pixel(x, y).0 == [255; 3] {
+                    assert_eq!(right_normalized.get_pixel(x, y).0, [0; 3]);
+                }
+            }
+        }
+        for x in 140..500 {
+            assert_eq!(right_normalized.get_pixel(x, 159), source.get_pixel(x, 159));
+        }
+        let mut guard = page.regions[0].clone();
+        let mut manual = page.clone();
+        manual.regions[1].choose(crate::model::ReviewChoice::Keep);
+        assert!(CommandCells::capture(&source, &manual).cells.is_empty());
+        guard.kind = Kind::Protect;
+        guard.rect = rect(195., 155., 40., 85.);
+        page.regions.push(guard);
+        assert!(CommandCells::capture(&source, &page).cells.is_empty());
+        page.regions
+            .retain(|r| r.kind != Kind::Protect && r.kind != Kind::Tag);
+        assert!(CommandCells::capture(&source, &page).cells.is_empty());
+    }
+    #[test]
+    fn blower_red_command_keeps_its_full_glyph_and_static_companions() {
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let mut source = RgbImage::from_pixel(700, 350, Rgb([192; 3]));
+        for (y, fill, text) in [(160, [128; 3], "L"), (200, [255, 0, 0], "U")] {
+            for yy in y..y + 34 {
+                for x in 200..230 {
+                    source.put_pixel(x, yy, Rgb(fill));
+                }
+            }
+            imageproc::drawing::draw_text_mut(
+                &mut source,
+                Rgb([255; 3]),
+                204,
+                y as i32 + 4,
+                28.,
+                &font,
+                text,
+            );
+        }
+        for x in 140..500 {
+            source.put_pixel(x, 159, Rgb([128; 3]));
+        }
+        let mut page = Page::new(
+            0,
+            "blower commands".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let tag = crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "CBE-4213A".into(),
+            rect: BoxN {
+                x: 235. / 700.,
+                y: 110. / 350.,
+                w: 110. / 700.,
+                h: 20. / 350.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        page.regions.push(tag.clone());
+        let cells = CommandCells::capture(&source, &page);
+        assert_eq!(cells.cells.len(), 1);
+        let mut normalized = source.clone();
+        cells.apply(&mut normalized);
+        for y in 150..195 {
+            for x in 140..500 {
+                assert_eq!(normalized.get_pixel(x, y), source.get_pixel(x, y));
+            }
+        }
+        for y in 200..234 {
+            for x in 200..230 {
+                if source.get_pixel(x, y).0 == [255; 3] {
+                    assert_eq!(normalized.get_pixel(x, y).0, [0; 3], "U at {x},{y}");
+                }
+            }
+        }
+        assert_eq!(normalized.get_pixel(215, 210).0, [221; 3]);
+        assert_eq!(normalized.get_pixel(202, 207).0, [0; 3]);
+        let mut inactive = source.clone();
+        for y in 200..234 {
+            for x in 200..230 {
+                inactive.put_pixel(x, y, Rgb([128; 3]));
+            }
+        }
+        imageproc::drawing::draw_text_mut(&mut inactive, Rgb([255; 3]), 204, 204, 28., &font, "A");
+        assert!(CommandCells::capture(&inactive, &page).cells.is_empty());
+        let mut guard = tag;
+        guard.uid = crate::model::new_region_id();
+        guard.kind = Kind::Unit;
+        guard.text = "A".into();
+        guard.rect = BoxN {
+            x: 200. / 700.,
+            y: 200. / 350.,
+            w: 30. / 700.,
+            h: 34. / 350.,
+        };
+        page.regions.push(guard.clone());
+        assert!(CommandCells::capture(&source, &page).cells.is_empty());
+        page.regions[1].kind = Kind::Protect;
+        assert!(CommandCells::capture(&source, &page).cells.is_empty());
+        page.regions[1].kind = Kind::Label;
+        page.regions[1].choose(crate::model::ReviewChoice::Keep);
+        assert!(CommandCells::capture(&source, &page).cells.is_empty());
+    }
+    #[test]
     fn framed_ar_pair_keeps_both_real_letters_on_matching_hollow_cells() {
         for gap in [0, 4] {
             let mut source = RgbImage::from_pixel(700, 350, Rgb([192; 3]));
@@ -1085,13 +1670,13 @@ mod tests {
                     [128; 3],
                     "The light-surface probe starts on real source fill, outside the glyph"
                 );
-                assert_eq!(output.get_pixel(left + 6, 180).0, [192; 3]);
+                assert_eq!(output.get_pixel(left + 6, 180).0, [221; 3]);
                 assert_eq!(
                     output.get_pixel(left + 6, 188).0,
-                    [160; 3],
+                    [0; 3],
                     "The old background probe is on the new hollow square's bottom rim"
                 );
-                assert_eq!(output.get_pixel(left + 2, 165).0, [160; 3]);
+                assert_eq!(output.get_pixel(left + 2, 165).0, [0; 3]);
                 let dark = (157..187)
                     .flat_map(|y| (left + 8..left + 33).map(move |x| (x, y)))
                     .filter(|&(x, y)| output.get_pixel(x, y)[0] <= 165)
@@ -1260,13 +1845,13 @@ mod tests {
             [128; 3],
             "The surface probe starts outside the actual source A glyph"
         );
-        assert_eq!(normalized.get_pixel(406, 180).0, [192; 3]);
+        assert_eq!(normalized.get_pixel(406, 180).0, [221; 3]);
         assert_eq!(
             normalized.get_pixel(406, 188).0,
-            [160; 3],
+            [0; 3],
             "The old probe is on the square's bottom rim"
         );
-        assert_eq!(normalized.get_pixel(402, 165).0, [160; 3]);
+        assert_eq!(normalized.get_pixel(402, 165).0, [0; 3]);
         let ink = (157..187)
             .flat_map(|y| (408..433).map(move |x| (x, y)))
             .filter(|&(x, y)| source.get_pixel(x, y)[0] > 210)
@@ -1359,6 +1944,42 @@ mod tests {
             }
         }
         assert!(CommandCells::capture(&loose, &page).cells.is_empty());
+        for tag in ["PBE-1001A", "CBE-1001A"] {
+            for recognized in [true, false] {
+                let mut pump = page.clone();
+                pump.regions[0].text = "PUMP".into();
+                pump.regions[1].text = tag.into();
+                pump.regions[1].rect.x = 290. / 700.;
+                if !recognized {
+                    pump.regions.remove(2);
+                }
+                let commands = CommandCells::capture(&source, &pump);
+                assert_eq!(commands.cells.len(), 1, "{tag} recognized={recognized}");
+                let mut image = source.clone();
+                commands.apply(&mut image);
+                assert_eq!(image.get_pixel(406, 180).0, [221; 3]);
+                assert_eq!(image.get_pixel(402, 165).0, [0; 3]);
+                let mut current = pump.clone();
+                current
+                    .regions
+                    .push(region(Kind::Unit, "A", 408., 154., 25., 35.));
+                current
+                    .regions
+                    .push(region(Kind::Value, "0.00", 320., 154., 70., 35.));
+                assert!(CommandCells::capture(&source, &current).cells.is_empty());
+                let mut state = pump.clone();
+                state
+                    .regions
+                    .push(region(Kind::Status, "M", 400., 150., 40., 45.));
+                assert!(
+                    CommandCells::capture(&source, &state).cells.is_empty(),
+                    "A recognized status cannot become a preserved command"
+                );
+                pump.regions
+                    .push(region(Kind::Protect, "keep", 400., 150., 40., 45.));
+                assert!(CommandCells::capture(&source, &pump).cells.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -1466,7 +2087,7 @@ mod tests {
         assert_eq!(kept, original);
     }
     #[test]
-    fn ruto_has_four_hollow_gray_squares_and_ocr_zero_or_limit_alias_is_a_mode_letter() {
+    fn ruto_has_four_black_framed_light_squares_and_preserves_source_letters() {
         use ab_glyph::FontRef;
         use imageproc::drawing::draw_text_mut;
         for (gap_x, gap_y, letter_confidence) in [(0, 0, 0.99), (2, 4, 0.47)] {
@@ -1560,11 +2181,11 @@ mod tests {
             neutralize(&mut image, &page);
             for i in 0..4 {
                 let (x, y) = (242 + (i % 2) * (24 + gap_x), 82 + (i / 2) * (30 + gap_y));
-                assert_eq!(image.get_pixel(x + 1, y + 4).0, [160; 3]);
-                assert_eq!(image.get_pixel(x + 3, y + 6).0, [192; 3]);
+                assert_eq!(image.get_pixel(x + 1, y + 4).0, [0; 3]);
+                assert_eq!(image.get_pixel(x + 3, y + 6).0, [221; 3]);
                 let count = (y..y + 30)
                     .flat_map(|yy| (x..x + 24).map(move |xx| (xx, yy)))
-                    .filter(|&(x, y)| image.get_pixel(x, y).0 != [192; 3])
+                    .filter(|&(x, y)| image.get_pixel(x, y).0 != [221; 3])
                     .count();
                 assert!(
                     count > 30 && count < 24 * 30 / 2,
@@ -1583,12 +2204,12 @@ mod tests {
             );
             assert_eq!(
                 cleaned.get_pixel(269 + gap_x, 88).0,
-                [192; 3],
+                [221; 3],
                 "Safety restoration cannot restore a command-cell fill"
             );
             assert_eq!(
                 cleaned.get_pixel(267 + gap_x, 116 + gap_y).0,
-                [160; 3],
+                [0; 3],
                 "The source-proved command-cell rim remains visible"
             );
             for y in 0..240 {

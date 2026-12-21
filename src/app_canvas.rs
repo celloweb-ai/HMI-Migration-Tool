@@ -324,9 +324,7 @@ impl App {
                         Stroke::new(3.0_f32, color),
                         StrokeKind::Outside,
                     );
-                    if !crate::preferences::reduce_motion() {
-                        ui.ctx().request_repaint_after(Duration::from_millis(80));
-                    }
+                    ui.ctx().request_repaint_after(Duration::from_millis(80));
                 }
             }
             return;

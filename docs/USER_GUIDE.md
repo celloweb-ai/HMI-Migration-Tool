@@ -11,8 +11,8 @@ Default cleanup is automatic and preserves geometry, static identifiers, outline
 1. Choose Add files and select only the screens you intend to migrate.
 2. Open Crop display, check each crop and include the synoptic title.
 3. Click Confirm crops. Preparation starts automatically; follow OCR progress and the comparisons that become ready.
-4. In Review, inspect the normalized image and correct reported analysis or association exceptions.
-5. Continue to Export, click Export ZIP, choose a destination, and check the report and package.
+4. In Review, inspect Original and Normalized in Two panels. Use Show review when an issue needs inspection or correction.
+5. Click Validate and continue. Once the review is approved, check the Export summary, click Export ZIP and choose a destination.
 
 Source files are preserved. Save a session before closing or starting another job to resume your crops and analysis corrections.
 
@@ -28,7 +28,7 @@ Before extracting, open the ZIP's Properties, select Unblock if offered, and app
 Unblock-File -LiteralPath '.\package.zip'
 ~~~
 
-Extract the ZIP and run Desbloquear.cmd in the extracted folder. This helper unblocks package files without changing global Windows policies. gh run download, internal file shares and Intune are distribution alternatives for the responsible team.
+Extract the ZIP and run Desbloquear.cmd in the extracted folder. This helper unblocks package files without changing global Windows policies.
 
 The installer creates shortcuts in the current user's Start menu and Desktop. Check the version in Help → About. Help → Open demo lets you explore the workflow with a sample image.
 
@@ -80,6 +80,8 @@ If a screen fails, read its error before retrying. Reanalyze recovers missing, s
 
 ## 3. Review
 
+Entering this step opens Two panels with Original and Normalized side by side and the review sidebar collapsed. This also applies when returning to the step or resuming a session in Review. Use Show review to open the sidebar. When an issue needs attention, this command pulses; opening an item displays its details and highlights its source location.
+
 Inspect each selected comparison. Cleanup removes readings with confirmed numeric proof and M/M*/MSUO/ASUO/SBY/DTY modes. MOS is retained in a light gray rectangle. Units and L/LL/H/HH annotations from the original are always retained, including in older sessions. Unproved text or generic boxes do not authorize erasing other static numbers.
 
 In identified level-limit tables, numbers are removed while row identifiers, equality signs, units and grid lines remain. Identified TRIP MULTIPLIER and STANDBY SELECTOR panels have their variable fields cleared while headings, captions and frames remain. Recognized equipment references in these fields remain in the tag inventory.
@@ -108,18 +110,22 @@ Review has no image selection, drawing, region creation or new manual protection
 
 ### Correct an item
 
-1. Open an occurrence from the queue or use Previous issue/Next issue. The original blinks at its location; coordinate entry is unnecessary.
+1. Use Show review, open an occurrence from the queue, or navigate with Previous and Next. The original blinks at its location; coordinate entry is unnecessary.
 2. Check the text, classification and planned treatment. Correct recognition only when needed.
 3. Split value and unit previews the number to remove and the unit to preserve. Without safe proof, no pixels are erased.
 4. Recognize text in this region supports an existing reading with empty text and no numeric confirmation. Its result enters the draft and cannot replace a newer edit.
 5. Inventory association links Tag and Unit. Optional uncertain links may stay blank; changing a link alone does not confirm pixel removal.
-6. Accept analysis confirms static content. Remove applies the planned treatment to a reading or dynamic status. Remove residue neutralizes only the proven chromatic component located by QA. These actions recalculate preview and quality; they cannot waive blockers. Treated items have a different color in All regions. Undo reverses a decision.
+6. Accept analysis confirms static content. Remove applies the planned treatment to a reading or dynamic status. Remove residue neutralizes only the proven chromatic component located by QA. These actions recalculate preview and quality; they cannot waive blockers. Use View detected elements to inspect treated items, shown in a different color. Undo reverses a decision.
 
 Edits stay in a draft until confirmed. Discard edit cancels it and Back to list returns to the queue. Drafts do not enter sessions, inventories or the ZIP. Leaving an altered draft offers confirmation, discard or continued editing. Deleting an annotation is not offered as a substitute for removing image residue.
 
 ## Automatic image treatment
 
 Normalized output accepts only white, black and shades of gray. This mandatory rule applies to the preview, PNG and JPG, including older sessions with colored backgrounds. The original remains available for comparison. MOS and UCP/LCP plates retain dark lettering inside a light gray rectangle. Palette QA evaluates the final image; source-based residue and contour checks remain active.
+
+Command letters such as A, R, U and O appear in individual squares with black borders, a light gray background and the original letter in black. PSD/ESD/HIPPS plates retain their identifier in black on light gray. Original L, LL, H and HH alarm annotations remain visible.
+
+After SET @, the following number is removed while SET @ and its unit remain. Recognized states in their own fields, such as NORMAL, ACTVTD, ALARM, STOP, DISABLE and N_AVAILABLE, are cleared. Static captions and field outlines remain. Exclamation indicators are completely removed, and the CTRL station selector is removed even outside the header.
 
 Preparation does not require choosing modes, alarms or units. Dark fills become light only when shape and context prove the component; proximity to a tag does not authorize erasing another symbol. Outlines, text, pipes, units and Protect regions remain preserved.
 
@@ -171,7 +177,7 @@ Use Import inventory… within the same review. Use the inventory to correct ana
 
 The unit, value and policy_action fields are derived and for reference only: editing them does not change the review. Correct associations in Inventory association. In CSV, preserve text_encoding; this marker safely restores text escaped against formulas. XLSX preserves these fields as text.
 
-## Sessions, privacy and preferences
+## Sessions and recovery
 
 File → Save session, or Ctrl+S, writes .pivision with selection, crops, regions, associations and corrections. A dot beside Save session indicates unsaved changes. File → Open session resumes the work; Ctrl+O opens sources.
 
@@ -179,11 +185,17 @@ A session references sources without embedding them. Keep files available at the
 
 File → New session starts another job after a discard confirmation when required. Undo and Redo correct changes. Saving a session does not create the ZIP; exporting does not replace saving the session.
 
-Preferences contains language, theme and Reduce motion. The action waiting for the operator has a pulsing outline; its text stays legible. Reduce motion keeps the highlight steady, including OCR and the selected occurrence. Help follows the selected language: hover over a control or use Tab to focus a question mark; clicking also opens its explanation. Escape dismisses help before leaving the editor. Under Privacy, Disable disk cache (RAM only) avoids automatic disk caching; Clear OCR cache removes stored recognition for regeneration when needed.
+## Preferences and local storage
+
+Preferences contains language, theme and Local storage. Actions waiting for the operator have a pulsing outline while their text stays legible. The OCR indicator and selected occurrence also pulse. Help follows the selected language: hover over a control or use Tab to focus a question mark; clicking also opens its explanation. Escape dismisses help before leaving the editor.
+
+Under Preferences → Local storage, Disable disk cache (RAM only) retains OCR and thumbnail temporaries in memory. These temporaries are lost when the app closes. Clear OCR cache removes recognition stored in RAM and on disk; a later analysis may need to run it again. It does not delete sources, sessions or ZIPs, or undo a saved review.
 
 Guidance below the steps follows the task: add and select, check and confirm crops, review exceptions and save the ZIP. Review issues opens a known blocker directly. Continue to export appears when the current review is already approved. Collapse review enlarges the images; Show review restores the panel without losing context.
 
-Cache actions do not remove explicitly saved sources, sessions or packages. Image processing and text recognition run locally.
+### Document privacy
+
+Image processing and text recognition run locally. Sessions and packages are written to the destinations selected by the operator. Storage controls manage temporary results; they are not document sharing settings.
 
 ## Troubleshooting
 

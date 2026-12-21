@@ -3,6 +3,112 @@ use super::*;
 use crate::model::{Region, ReviewChoice, Source};
 
 #[test]
+fn qa_rejects_a_decimal_prefix_omitted_by_two_agreeing_suffix_reads() {
+    let size = (640, 260);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    for y in 85..155 {
+        for x in 60..530 {
+            source.put_pixel(
+                x,
+                y,
+                Rgb([if x == 60 || x == 529 || y == 85 || y == 154 {
+                    128
+                } else {
+                    221
+                }; 3]),
+            );
+        }
+    }
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 100, 98, 42., &font, "0.01 Barg");
+    let suffix_x = 100 + imageproc::drawing::text_size(42., &font, "0.0").0;
+    let unit_x = 100 + imageproc::drawing::text_size(42., &font, "0.01 ").0;
+    let mut page = Page::new(0, "clipped compound".into(), Source::Image("unused".into()));
+    page.regions = vec![
+        region(Kind::Tag, "PI-1001", bounds(180, 45, 150, 28, size)),
+        region(
+            Kind::Value,
+            "1",
+            bounds(suffix_x, 98, unit_x - suffix_x - 3, 42, size),
+        ),
+        region(Kind::Unit, "Barg", bounds(unit_x, 98, 100, 42, size)),
+    ];
+    let settings = settings();
+    let mut clipped = source.clone();
+    for y in 98..140 {
+        for x in suffix_x..unit_x - 3 {
+            clipped.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    let failed = validation::Audit::capture(&source, &page, &settings, 0).finish(&clipped);
+    assert!(
+        failed.remaining_values > 0,
+        "The remaining 0.0 must block export even though the recognized 1 was removed"
+    );
+    let mut complete = clipped;
+    for y in 98..140 {
+        for x in 99..unit_x - 3 {
+            complete.put_pixel(x, y, Rgb([221; 3]));
+        }
+    }
+    assert_eq!(
+        validation::Audit::capture(&source, &page, &settings, 0)
+            .finish(&complete)
+            .remaining_values,
+        0
+    );
+    assert_rect_equal(&complete, &source, page.regions[2].rect);
+    for x in 60..530 {
+        assert_eq!(complete.get_pixel(x, 154), source.get_pixel(x, 154));
+    }
+}
+
+#[test]
+fn qa_rejects_a_remaining_letter_of_a_qualified_bad_flag() {
+    let size = (600, 260);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 300, 100, 38., &font, "BAD");
+    imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 230, 100, 38., &font, "V");
+    let width = imageproc::drawing::text_size(38., &font, "BAD").0;
+    let last = 300 + imageproc::drawing::text_size(38., &font, "BA").0;
+    let mut page = Page::new(0, "quality flag".into(), Source::Image("unused".into()));
+    let mut flag = region(Kind::Status, "BAD", bounds(300, 100, width, 42, size));
+    flag.remove = true;
+    page.regions = vec![
+        flag,
+        region(Kind::Unit, "V", bounds(230, 100, 28, 42, size)),
+    ];
+    let mut settings = settings();
+    settings.remove_dynamic_status = true;
+    let after = clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings);
+    assert_eq!(
+        validation::Audit::capture(&source, &page, &settings, 0)
+            .finish(&after)
+            .remaining_status,
+        0
+    );
+    assert_rect_equal(&after, &source, page.regions[1].rect);
+    let mut residual = after;
+    for y in 100..142 {
+        for x in last..300 + width {
+            residual.put_pixel(x, y, *source.get_pixel(x, y));
+        }
+    }
+    let report = validation::Audit::capture(&source, &page, &settings, 0).finish(&residual);
+    assert!(report.remaining_status > 0, "A partial D must block export");
+    let mut qa = crate::experion_theme::run_qa_gate(&residual, size, 0);
+    validation::apply(&mut qa, &report);
+    assert!(!qa.passed);
+}
+
+#[test]
 fn duty_and_standby_plates_are_removed_after_loading_old_label_roles_without_touching_a_unit_or_pipe(
 ) {
     let font = ab_glyph::FontRef::try_from_slice(include_bytes!(

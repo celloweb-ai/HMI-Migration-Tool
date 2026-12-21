@@ -11,8 +11,8 @@ A limpeza padrão é automática, preservando geometria, identificadores estáti
 1. Use Adicionar arquivos e marque somente as telas que pretende migrar.
 2. Avance para Delimitar display, confira o recorte de cada tela e inclua o título do sinótico.
 3. Clique em Confirmar recortes. A preparação começa automaticamente; acompanhe o OCR e as comparações prontas.
-4. Em Revisar, confira a normalizada e corrija exceções de análise ou associações indicadas.
-5. Avance para Exportar, clique em Exportar ZIP, escolha o destino e confira o relatório e o pacote.
+4. Em Revisar, confira Original e Normalizada nos dois painéis. Use Mostrar revisão quando precisar conferir ou corrigir uma pendência.
+5. Clique em Validar e continuar. Quando a revisão estiver aprovada, confira a etapa Exportar, clique em Exportar ZIP e escolha o destino.
 
 Os arquivos de origem são preservados. Salve uma sessão antes de encerrar ou iniciar outro trabalho para retomar recortes e correções de análise.
 
@@ -28,7 +28,7 @@ Antes de extrair, abra as Propriedades do ZIP, marque Desbloquear quando essa op
 Unblock-File -LiteralPath '.\pacote.zip'
 ~~~
 
-Extraia o ZIP e execute Desbloquear.cmd na pasta extraída. O auxiliar desbloqueia os arquivos do pacote sem alterar políticas globais do Windows. Downloads com gh run download e distribuição por compartilhamento interno ou Intune são alternativas previstas pela equipe responsável.
+Extraia o ZIP e execute Desbloquear.cmd na pasta extraída. O auxiliar desbloqueia os arquivos do pacote sem alterar políticas globais do Windows.
 
 O instalador cria atalhos no Menu Iniciar e na Área de Trabalho do usuário. Veja a versão em Ajuda → Sobre. Ajuda → Abrir demonstração permite conhecer o fluxo com uma imagem de exemplo.
 
@@ -80,6 +80,8 @@ Se uma tela falhar, leia o erro antes de repetir. Reanalisar recupera uma análi
 
 ## 3. Revisar
 
+Ao entrar nesta etapa, a revisão fica recolhida e Original e Normalizada aparecem em Dois painéis. Isso também vale ao voltar à etapa ou retomar uma sessão na revisão. Use Mostrar revisão para abrir a lateral. Se houver uma pendência, esse comando recebe destaque pulsante; abrir um item mostra seus detalhes e o destaque na imagem original.
+
 Confira cada selecionada na comparação. A limpeza retira leituras confirmadas com prova numérica e modos M/M*/MSUO/ASUO/SBY/DTY. MOS é preservado em retângulo cinza claro. Unidades e alarmes L/LL/H/HH presentes na origem são sempre mantidos, inclusive em sessões antigas. Texto ou caixa genérica sem prova não autoriza apagar outros números estáticos.
 
 Em tabelas identificadas de limites de nível, os números são retirados, mantendo siglas, sinais de igualdade, unidades e grade. Nos painéis TRIP MULTIPLIER e STANDBY SELECTOR identificados, a limpeza esvazia os campos variáveis e mantém títulos, legendas e molduras. Referências de equipamentos reconhecidas nesses campos continuam no inventário de tags.
@@ -108,18 +110,22 @@ A revisão não oferece seleção pela imagem, desenho, criação de regiões ou
 
 ### Corrigir um item
 
-1. Abra a ocorrência na fila ou use Pendência anterior/Próxima pendência. A região pisca na original; não é necessário informar coordenadas.
+1. Use Mostrar revisão, abra a ocorrência na fila ou navegue com Anterior e Próxima. A região pisca na original; não é necessário informar coordenadas.
 2. Confira o texto, a classificação e o tratamento previsto. Corrija apenas quando o reconhecimento estiver errado.
 3. Em um Valor composto, Separar valor e unidade mostra o número a retirar e a unidade a preservar. Sem prova segura, nada é apagado.
 4. Reconhecer texto nesta região atende uma leitura existente com texto vazio e sem confirmação numérica. A resposta entra no rascunho e não substitui uma edição mais recente.
 5. Associação para o inventário permite conferir Tag e Unidade. Um vínculo opcional pode ficar vazio; mudar somente o vínculo não confirma a retirada de pixels.
-6. Aceitar análise confirma conteúdo estático. Remover aplica a retirada prevista para leitura ou estado dinâmico. Remover resíduo neutraliza somente o componente colorido comprovado pela qualidade. Essas ações recalculam a prévia e o QA; não ignoram bloqueios. Itens tratados aparecem em outra cor em Todas as regiões. Desfazer reverte uma decisão.
+6. Aceitar análise confirma conteúdo estático. Remover aplica a retirada prevista para leitura ou estado dinâmico. Remover resíduo neutraliza somente o componente colorido comprovado pela qualidade. Essas ações recalculam a prévia e o QA; não ignoram bloqueios. Use Ver elementos detectados para consultar também os itens já tratados, que aparecem em outra cor. Desfazer reverte uma decisão.
 
 As edições permanecem em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, inventário ou ZIP. Ao sair de uma edição alterada, o app permite confirmar, descartar ou continuar editando. Não existe exclusão de marcação como substituto para remover um resíduo da imagem.
 
 ## Tratamento automático da imagem
 
 A saída normalizada aceita somente branco, preto e tons de cinza. Essa regra é obrigatória na prévia, no PNG e no JPG, inclusive para sessões antigas com fundos coloridos. A imagem original permanece disponível para comparação. MOS e placas UCP/LCP são preservados com letras escuras em retângulo cinza claro. O QA avalia as cores da imagem final e mantém a verificação de resíduos e contornos na origem.
+
+Letras de comando, como A, R, U e O, recebem quadrados individuais com borda preta, fundo cinza claro e a letra original em preto. Placas PSD/ESD/HIPPS conservam seu identificador em preto e fundo cinza claro. Alarmes L, LL, H e HH presentes na origem permanecem na imagem.
+
+Em SET @, o número seguinte é retirado; SET @ e a unidade são preservados. Estados reconhecidos em campos próprios, como NORMAL, ACTVTD, ALARM, STOP, DISABLE e N_AVAILABLE, são esvaziados. As legendas fixas e os contornos dos quadros permanecem. Indicadores de exclamação são retirados por completo, e o seletor CTRL entre estações é removido também quando aparece fora do cabeçalho.
 
 A preparação não exige escolher modos, alarmes ou unidades. Preenchimentos escuros só passam a claros quando o formato e o contexto comprovam o componente; a proximidade de uma tag não autoriza apagar outro símbolo. Contornos, textos, tubulações, unidades e áreas Proteger continuam preservados.
 
@@ -171,7 +177,7 @@ Reimporte por Importar inventário… na mesma revisão. Use o inventário para 
 
 Os campos unit, value e policy_action são derivados e servem somente para consulta: editá-los não muda a revisão. Corrija associações em Associação para o inventário. No CSV, preserve text_encoding; essa marca permite recuperar com segurança o texto escapado contra fórmulas. O XLSX conserva esses campos como texto.
 
-## Sessões, privacidade e preferências
+## Sessões e recuperação
 
 Arquivo → Salvar sessão, ou Ctrl+S, grava .pivision com seleção, recortes, regiões, associações e correções. O ponto ao lado de Salvar sessão indica alterações não salvas. Arquivo → Abrir sessão retoma o trabalho; Ctrl+O abre origens.
 
@@ -179,11 +185,17 @@ A sessão referencia as origens, sem incorporá-las. Mantenha os arquivos dispon
 
 Arquivo → Nova sessão inicia outro trabalho após a confirmação de descarte quando necessária. Desfazer e Refazer corrigem alterações. Salvar a sessão não gera o ZIP; exportar não substitui salvar a sessão.
 
-Preferências reúne idioma, tema e Reduzir movimento. A ação que aguarda o operador recebe um contorno pulsante; o texto permanece legível. Reduzir movimento mantém o destaque estático, inclusive no OCR e na ocorrência selecionada. A ajuda acompanha o idioma escolhido: passe o mouse sobre o controle ou use Tab para focar a interrogação; clique também abre a explicação. Esc fecha a ajuda antes de sair da edição. Em Privacidade, Desativar cache em disco (somente RAM) evita o cache automático em disco; Limpar cache de OCR retira resultados armazenados para refazê-los quando necessário.
+## Preferências e armazenamento local
+
+Preferências reúne idioma, tema e Armazenamento local. Ações que aguardam o operador recebem contorno pulsante; o texto permanece legível. A indicação do OCR e a ocorrência selecionada também pulsam. A ajuda acompanha o idioma escolhido: passe o mouse sobre o controle ou use Tab para focar a interrogação; clique também abre a explicação. Esc fecha a ajuda antes de sair da edição.
+
+Em Preferências → Armazenamento local, Desativar cache em disco (somente RAM) mantém temporários de OCR e miniaturas na memória. Ao encerrar, esses temporários são perdidos. Limpar cache de OCR apaga o reconhecimento armazenado em RAM e no disco; uma próxima análise pode precisar refazê-lo. Essa ação não apaga origens, sessões ou ZIPs e não desfaz a revisão salva.
 
 A orientação abaixo das etapas acompanha o trabalho: adicionar e selecionar, conferir e confirmar os recortes, revisar somente as exceções e salvar o ZIP. Revisar pendências abre diretamente um impedimento conhecido. Continuar para exportação aparece quando a revisão vigente já está aprovada. Recolher revisão amplia as imagens; Mostrar revisão devolve o painel sem perder o contexto.
 
-Essas ações de cache não removem origens, sessões ou pacotes salvos explicitamente. O processamento das imagens e o reconhecimento de texto ocorrem localmente.
+### Privacidade dos documentos
+
+O processamento das imagens e o reconhecimento de texto ocorrem localmente. Sessões e pacotes são gravados nos destinos escolhidos pelo operador. Os controles de armazenamento administram temporários; não são opções de compartilhamento de documentos.
 
 ## Resolver problemas
 

@@ -39,7 +39,6 @@ pub struct Preferences {
     pub language: Language,
     pub theme: Theme,
     pub ram_only_cache: bool,
-    pub reduce_motion: bool,
 }
 impl Preferences {
     pub fn path() -> PathBuf {
@@ -73,12 +72,11 @@ impl Preferences {
         crate::privacy::configure(self.ram_only_cache);
         localization::set_language(self.language);
         THEME.with(|theme| theme.set(self.theme));
-        REDUCE_MOTION.with(|motion| motion.set(self.reduce_motion));
         let colors = palette();
         let mut style = (*ctx.style()).clone();
         style.interaction.show_tooltips_only_when_still = false;
         style.interaction.tooltip_delay = 0.25;
-        style.animation_time = if self.reduce_motion { 0. } else { 0.12 };
+        style.animation_time = 0.12;
         style.visuals = if self.theme == Theme::Dark {
             egui::Visuals::dark()
         } else {
@@ -142,10 +140,6 @@ impl Preferences {
     }
 }
 thread_local! {static THEME:Cell<Theme> = const{Cell::new(Theme::Light)};}
-thread_local! {static REDUCE_MOTION:Cell<bool> = const{Cell::new(false)};}
-pub fn reduce_motion() -> bool {
-    REDUCE_MOTION.with(Cell::get)
-}
 pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
@@ -235,7 +229,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("preferences.json");
         let prefs = Preferences {
-            reduce_motion: true,
             ram_only_cache: false,
             language: Language::English,
             theme: Theme::Dark,
@@ -244,6 +237,11 @@ mod tests {
         assert_eq!(Preferences::load(&path).unwrap(), prefs);
         Preferences::default().save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), Preferences::default());
+        let legacy: Preferences = serde_json::from_str(r#"{"reduce_motion":true}"#).unwrap();
+        assert_eq!(legacy, Preferences::default());
+        assert!(!serde_json::to_string(&legacy)
+            .unwrap()
+            .contains("reduce_motion"));
         std::fs::write(&path, b"not json").unwrap();
         assert!(Preferences::load(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);

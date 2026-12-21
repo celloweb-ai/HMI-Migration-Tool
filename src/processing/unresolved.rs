@@ -91,6 +91,24 @@ fn pending(source: &RgbImage, page: &Page, r: &crate::model::Region) -> Option<(
         return None;
     }
     let text = r.text.trim();
+    // SET @ explicitly identifies a numeric readout, even on the bare canvas.
+    // A compound that could not be safely split must not silently pass QA.
+    if r.kind == Kind::Label && crate::numeric::setpoint_reading(text).is_some() {
+        return Some((false, true));
+    }
+    if r.kind == Kind::Label
+        && crate::numeric::level_table_reading(text).is_some()
+        && page.regions.iter().any(|heading| {
+            heading.confidence.unwrap_or(0.) >= 0.85
+                && crate::numeric::is_level_table_heading(&heading.text)
+                && heading.rect.y < r.rect.y
+                && r.rect.y - heading.rect.y <= r.rect.h.max(heading.rect.h) * 16.
+                && (heading.rect.x + heading.rect.w * 0.5 - r.rect.x - r.rect.w * 0.5).abs()
+                    <= heading.rect.w
+        })
+    {
+        return Some((false, true));
+    }
     if r.kind == Kind::Label
         && text.split_once('-').is_some_and(|(a, b)| {
             a.len() >= 2
@@ -121,10 +139,7 @@ fn pending(source: &RgbImage, page: &Page, r: &crate::model::Region) -> Option<(
         }
     }
     if matches!(r.kind, Kind::Label | Kind::Status)
-        && matches!(
-            text.to_ascii_uppercase().as_str(),
-            "NORMAL" | "TRIP" | "TRIF"
-        )
+        && (crate::numeric::discrete_state_key(text).is_some() || text == "TRIF")
     {
         let rect = r.rect.clipped_local(page.crop)?;
         if crate::ocr::digital_state_field(

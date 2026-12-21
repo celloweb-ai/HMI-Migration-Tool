@@ -429,13 +429,15 @@ fn red_psd_state_is_neutralized_with_its_letters_and_adjacent_valve_preserved() 
     let snapshots = crate::safety::capture(&image, &p);
     let mut out = image.clone();
     let records = crate::safety::restore(&mut out, &snapshots, &Settings::default());
-    assert_eq!(out.get_pixel(35, 45).0, [192; 3]);
+    assert_eq!(out.get_pixel(35, 45).0, [221; 3]);
     assert!(processing::luma(out.get_pixel(45, 45).0) < 45);
-    assert_eq!(out.get_pixel(165, 45), image.get_pixel(165, 45));
+    assert_eq!(out.get_pixel(165, 45).0, [221; 3]);
+    assert!(processing::luma(out.get_pixel(175, 45).0) < 45);
     assert_eq!(out.get_pixel(40, 66), image.get_pixel(40, 66));
     assert_eq!(records[0].action, "color_neutralized");
-    assert_eq!(records[1].action, "preserved");
+    assert_eq!(records[1].action, "color_neutralized");
     p.regions[0].choose(ReviewChoice::Keep);
+    p.regions[1].choose(ReviewChoice::Keep);
     let protected = crate::safety::capture(&image, &p);
     let mut kept = image.clone();
     crate::safety::restore(&mut kept, &protected, &Settings::default());
