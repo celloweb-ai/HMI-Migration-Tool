@@ -29,11 +29,10 @@ pub enum Task {
     Preview(Box<Page>, Settings, u64, bool),
     PreparePage(Box<PreparationJob>),
     PrioritizePreparation(usize),
-    RecognizeManualPatch {
-        request: Option<u64>,
+    RecognizeDraft {
+        request: u64,
         page_id: usize,
         source: Source,
-        region_idx: usize,
         region_uid: u64,
         rect: BoxN,
     },
@@ -45,7 +44,7 @@ pub enum Task {
     ControlCandidates(Vec<Page>, Settings, String),
     ReleaseDocuments,
 }
-pub type ManualPatchResult = Option<(String, BoxN, Option<(String, BoxN)>)>;
+pub type DraftOcrResult = Option<(String, BoxN, Option<(String, BoxN)>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnalysisPhase {
@@ -68,21 +67,21 @@ pub enum Message {
     ZoomLoaded(usize, Source, Result<DynamicImage, String>),
     SearchResults(String, Vec<usize>, u64),
     Preview(u64, Result<Box<PreviewImages>, String>),
-    ManualPatchRecognized {
-        request: Option<u64>,
+    DraftRecognized {
+        request: u64,
         page_id: usize,
-        source: Source,
-        region_idx: usize,
         region_uid: u64,
         rect: BoxN,
         source_version: Option<SourceVersion>,
-        result: Result<ManualPatchResult, String>,
+        result: Result<DraftOcrResult, String>,
     },
     ControlCandidates(String, Result<Vec<(usize, Vec<u64>)>, String>),
     Updated(Box<Page>),
     Prepared(u64, usize, Vec<u8>, Result<Box<PreparedPage>, String>),
     PreparationStarted(u64, usize),
     PreparationPhase(u64, usize, AnalysisPhase),
+    OcrProgress(u64, usize, ocr::progress::Progress),
+    DraftProgress(u64, ocr::progress::Progress),
     ReviewValidated(u64, Result<ValidatedReview, String>),
     Progress(usize, usize, String),
     Finished,
@@ -301,7 +300,7 @@ pub(crate) fn render_preview(
         anyhow::bail!("Não foi possível concluir os preenchimentos: {error}. Tente novamente.");
     }
     for record in &processed.safety_records {
-        if record.action == "color_neutralized" {
+        if record.action == "color_neutralized" && record.kind == crate::model::Kind::Interlock {
             let notice = format!(
                 "Selo {}: cor neutralizada conforme a política de selos ({:.4}, {:.4}).",
                 record.text, record.rect.x, record.rect.y
@@ -605,6 +604,16 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                 }
                 Task::PreparePage(job) => {
                     let (ticket, id, key) = (job.ticket, job.page.id, job.input.clone());
+                    let progress_out = out.clone();
+                    let progress_ctx = ctx.clone();
+                    let token = job.cancel.clone();
+                    let _progress = ocr::progress::observe(move |progress| {
+                        if !token.load(Ordering::Relaxed) {
+                            let _ = progress_out
+                                .send((generation, Message::OcrProgress(ticket, id, progress)));
+                            progress_ctx.request_repaint();
+                        }
+                    });
                     send(Message::PreparationStarted(ticket, id));
                     let result = preparation::prepare_with_progress(
                         *job,
@@ -628,7 +637,9 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                             &page,
                             original,
                             &settings,
-                            full,
+                            // Recognition belongs to the preparation queue.
+                            // A source can change after this preview was queued.
+                            full || page.needs_ocr(),
                             &mut preview_analysis,
                             |phase| send(Message::Progress(0, 1, phase.label().into())),
                         )?;
@@ -670,14 +681,23 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                     .map_err(|e| format!("{e:#}"));
                     send(Message::ControlCandidates(configuration, result));
                 }
-                Task::RecognizeManualPatch {
+                Task::RecognizeDraft {
                     request,
                     page_id,
                     source,
-                    region_idx,
                     region_uid,
                     rect,
                 } => {
+                    let progress_out = out.clone();
+                    let progress_ctx = ctx.clone();
+                    let token = cancel.clone();
+                    let _progress = ocr::progress::observe(move |progress| {
+                        if !token.load(Ordering::Relaxed) {
+                            let _ = progress_out
+                                .send((generation, Message::DraftProgress(request, progress)));
+                            progress_ctx.request_repaint();
+                        }
+                    });
                     let result = (|| -> anyhow::Result<_> {
                         let (original, version) =
                             load_cached_original(&source, &mut original_preview)?;
@@ -700,11 +720,9 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                             None,
                         ),
                     };
-                    send(Message::ManualPatchRecognized {
+                    send(Message::DraftRecognized {
                         request,
                         page_id,
-                        source,
-                        region_idx,
                         region_uid,
                         rect,
                         source_version,

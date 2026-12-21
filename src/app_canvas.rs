@@ -9,6 +9,14 @@ impl App {
                 ui.heading(tr("Original e normalizada"));
             }
             ui.horizontal_wrapped(|ui| {
+                if self.workspace.collapsed {
+                    let show = ui.soft_button(tr("Mostrar revisão"))
+                        .help_on_hover(tr("Abre o estado da tela, as pendências e os detalhes da análise."));
+                    if !self.review_problems(false).is_empty() {
+                        ui_kit::prompt_action(ui, &show);
+                    }
+                    if show.clicked() { self.workspace.collapsed = false; }
+                }
                 if !narrow {
                     ui.heading(tr("Original e normalizada"));
                     ui.add_space(10.);
@@ -35,19 +43,14 @@ impl App {
                     );
                 }
             });
-            self.review_tools(ui);
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.heading(tr("Somente a área do processo"));
                 ui.add_space(10.);
                 ui.label(
-                    RichText::new(tr(if self.draw.is_some() {
-                        "Arraste sobre um valor ou área para marcar. Clique em uma caixa para editar."
-                    } else {
-                        "Arraste na página para recortar apenas o display."
-                    }))
-                    .small()
-                    .color(palette().muted),
+                    RichText::new(tr("Arraste na página para recortar apenas o display."))
+                        .small()
+                        .color(palette().muted),
                 );
             });
         }
@@ -82,7 +85,7 @@ impl App {
                         &original,
                         &mut self.original_view,
                         true,
-                        true,
+                        false,
                     );
                     self.original_interaction(ui, &view, true);
                     return;
@@ -92,14 +95,13 @@ impl App {
             if self.review_comparison {
                 let before = self.comparison_original.clone().unwrap_or(original);
                 ui.label(RichText::new(tr("Arraste a divisória para comparar · Arraste a imagem para mover · Ctrl+roda: zoom")).small().color(palette().muted));
-                let image = crate::viewer::comparison(
+                crate::viewer::comparison(
                     ui,
                     &before,
                     &normalized,
                     &mut self.comparison_view,
                     &mut self.comparison_split,
                 );
-                self.normalized_elements(ui, &image);
                 return;
             }
             ui.columns(2, |columns| {
@@ -110,7 +112,7 @@ impl App {
                     &original,
                     &mut self.original_view,
                     true,
-                    true,
+                    false,
                 );
                 self.original_interaction(&columns[0], &orig_view, review);
                 if orig_view.expand {
@@ -135,7 +137,6 @@ impl App {
                     true,
                     false,
                 );
-                self.normalized_elements(&columns[1], &norm_view);
                 if norm_view.expand {
                     self.expanded = Some(true);
                     self.expanded_view.fit();
@@ -212,12 +213,23 @@ impl App {
                 &texture,
                 &mut self.expanded_view,
                 false,
-                !normalized,
+                !normalized && self.step != 2,
             );
             if !normalized {
                 self.original_interaction(ui, &image, self.step == 2);
             }
         });
+    }
+
+    pub(super) fn cancel_crop_gesture(&mut self) -> bool {
+        let dragged = self.drag.take().is_some();
+        let resizing = self.crop_drag.take();
+        if let Some((_, crop)) = resizing {
+            if let Some(page) = self.focus.and_then(|id| self.pages.get_mut(id)) {
+                page.crop = crop;
+            }
+        }
+        dragged || resizing.is_some()
     }
 
     pub(super) fn original_interaction(
@@ -231,7 +243,6 @@ impl App {
             return;
         };
         let page_crop = self.pages[i].crop;
-        let states = review.then(|| self.element_states());
         let painter = ui.painter().with_clip_rect(image.clip.intersect(rect));
         let crop = box_rect(page_crop, rect);
         if page_crop != BoxN::default() {
@@ -294,497 +305,151 @@ impl App {
                 }
             }
         }
-        let hover_norm = response
-            .hover_pos()
-            .filter(|p| image.clip.contains(*p) && rect.contains(*p))
-            .map(|position| {
-                (
-                    ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.),
-                    ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.),
-                )
-            });
-        let hovered_region = if self.show_boxes
-            || review && self.workspace.tool == app_review_workspace::Tool::Select
-        {
-            hover_norm.and_then(|(x, y)| {
-                self.pages[i]
-                    .regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        (review || matches!(r.kind, Kind::Value | Kind::Protect))
-                            && r.rect.contains(x, y)
-                    })
-                    .min_by(|(_, a), (_, b)| {
-                        (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h))
-                    })
-                    .map(|(j, _)| j)
-            })
-        } else {
-            None
-        };
-        if self.show_boxes || self.selected_region.is_some() {
-            for (j, region) in self.pages[i].regions.iter().enumerate() {
-                if !self.show_boxes && self.selected_region != Some(j) {
-                    continue;
-                }
-                if !review && !matches!(region.kind, Kind::Value | Kind::Protect) {
-                    continue;
-                }
-                let color = if matches!(region.kind, Kind::Value | Kind::Status) && !region.remove {
-                    kind_color(Kind::Protect)
-                } else {
-                    kind_color(region.kind)
-                };
-                let bounds = box_rect(region.rect, rect);
-                if bounds.intersects(rect) {
-                    let is_selected =
-                        self.selected_region == Some(j) || self.elements.selected.contains(&j);
-                    let is_hovered = hovered_region == Some(j);
-                    if is_selected {
-                        painter.rect_filled(bounds, 1., color.gamma_multiply(0.16));
-                    }
-                    if states.as_ref().and_then(|s| s.get(j)) == Some(&ReviewChoice::Pending) {
-                        let points = [
-                            bounds.left_top(),
-                            bounds.right_top(),
-                            bounds.right_bottom(),
-                            bounds.left_bottom(),
-                            bounds.left_top(),
-                        ];
-                        painter.extend(egui::Shape::dashed_line(
-                            &points,
-                            Stroke::new(1.5_f32, color),
-                            4.,
-                            3.,
-                        ));
-                    } else {
-                        painter.rect_stroke(
-                            bounds,
-                            1.,
-                            Stroke::new(
-                                if is_selected {
-                                    3.0_f32
-                                } else if is_hovered {
-                                    2.0_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                color,
-                            ),
-                            StrokeKind::Inside,
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(hl) = self.highlighted_bbox {
-            let bounds = box_rect(hl, rect);
-            if bounds.intersects(rect) {
-                let expanded = bounds.expand(3.);
-                painter.rect_stroke(
-                    expanded,
-                    2.,
-                    Stroke::new(3.0_f32, palette().warning),
-                    StrokeKind::Outside,
-                );
-                painter.rect_stroke(
-                    bounds,
-                    1.,
-                    Stroke::new(2.0_f32, palette().accent),
-                    StrokeKind::Inside,
-                );
-            }
-        }
-        if let Some(d) = self.workspace.draft.as_ref().filter(|d| d.page == i) {
-            for (bounds, label, color) in d.split.as_ref().map_or_else(
-                || vec![(d.value.rect, "", palette().accent)],
-                |split| {
-                    vec![
-                        (split.number_box, "Valor", palette().warning),
-                        (split.unit_box, "Unidade", palette().accent),
-                    ]
-                },
-            ) {
-                let bounds = box_rect(bounds, rect);
-                painter.rect_stroke(
-                    bounds,
-                    0.,
-                    Stroke::new(2.0_f32, palette().text),
-                    StrokeKind::Outside,
-                );
-                painter.rect_stroke(
-                    bounds.shrink(1.),
-                    0.,
-                    Stroke::new(2.0_f32, color),
-                    StrokeKind::Inside,
-                );
-                if !label.is_empty() {
-                    painter.text(
-                        bounds.left_top(),
-                        egui::Align2::LEFT_BOTTOM,
-                        tr(label),
-                        egui::FontId::proportional(12.),
-                        palette().text,
+        if review {
+            if let Some(target) = self.highlighted_bbox {
+                let bounds = box_rect(target, rect);
+                if bounds.intersects(image.clip) {
+                    let visible = Rect::from_center_size(
+                        bounds.center(),
+                        bounds.size().max(Vec2::splat(14.)),
                     );
+                    let alpha = (255. * ui_kit::attention_phase(ui.input(|i| i.time))) as u8;
+                    let color = palette().warning;
+                    let color =
+                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha);
+                    painter.rect_filled(visible.expand(3.), 3., color.gamma_multiply(0.08));
+                    painter.rect_stroke(
+                        visible.expand(3.),
+                        3.,
+                        Stroke::new(3.0_f32, color),
+                        StrokeKind::Outside,
+                    );
+                    if !crate::preferences::reduce_motion() {
+                        ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    }
                 }
             }
+            return;
         }
-        let cropping_mode = !review && self.draw.is_none();
         let handles = crop_handles(crop);
-        let hovered_handle = if cropping_mode && !self.busy {
-            response
-                .hover_pos()
-                .filter(|p| image.clip.contains(*p))
-                .and_then(|pos| {
-                    handles
-                        .iter()
-                        .find(|(_, hp, _)| pos.distance(*hp) <= 10.0)
-                        .map(|(h, _, icon)| (*h, *icon))
-                })
-        } else {
-            None
-        };
-        if cropping_mode {
-            let grip_painter = ui.painter().with_clip_rect(image.clip);
-            for (h, hp, _) in handles {
-                let active_h = self.crop_drag.is_some_and(|(dh, _)| dh == h)
-                    || hovered_handle.is_some_and(|(hh, _)| hh == h);
-                let size = if active_h { 10.0 } else { 8.0 };
-                let grip = Rect::from_center_size(hp, Vec2::splat(size));
-                grip_painter.rect_filled(grip, 1.5, Color32::WHITE);
-                grip_painter.rect_stroke(
-                    grip,
-                    1.5,
-                    Stroke::new(if active_h { 2.0_f32 } else { 1.5_f32 }, palette().accent),
-                    StrokeKind::Outside,
-                );
-            }
-        }
-        if response.hovered() && !image.panning && !self.busy {
-            if let Some((dh, _)) = self.crop_drag {
-                let (_, _, icon) = handles
+        let hovered = response
+            .hover_pos()
+            .filter(|p| image.clip.contains(*p))
+            .and_then(|pos| {
+                handles
                     .iter()
-                    .find(|(h, _, _)| *h == dh)
+                    .find(|(_, point, _)| pos.distance(*point) <= 10.)
                     .copied()
-                    .unwrap_or((dh, Pos2::ZERO, egui::CursorIcon::Crosshair));
-                ui.ctx().set_cursor_icon(icon);
-            } else if let Some((_, icon)) = hovered_handle {
-                ui.ctx().set_cursor_icon(icon);
-            } else if self.draw.is_some()
-                || review && self.workspace.tool != app_review_workspace::Tool::Select
-                || !review && self.draw.is_none()
-            {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-            } else if hovered_region.is_some() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-        }
-        if let Some(j) = hovered_region {
-            if !image.panning && self.drag.is_none() && self.crop_drag.is_none() {
-                let region = self.pages[i].regions[j].clone();
-                response.clone().on_hover_ui(|ui| {
-                    ui.label(RichText::new(tr(region.kind.name())).strong());
-                    if !region.text.is_empty() {
-                        ui.label(&region.text);
-                    }
-                    if region.kind == Kind::Value {
-                        let status = if !region.numeric_only && region.remove {
-                            "Sem confirmação numérica — clique para editar"
-                        } else if region.remove {
-                            "Marcado para remover"
-                        } else if region.numeric_only {
-                            "Aguardando revisão — clique para editar"
-                        } else {
-                            "Preservado"
-                        };
-                        ui.label(RichText::new(tr(status)).small().color(
-                            if !region.numeric_only && region.remove {
-                                palette().warning
-                            } else {
-                                palette().muted
-                            },
-                        ));
-                    } else if region.kind == Kind::Status {
-                        let status = if region.remove {
-                            "Retirada automática do indicador operacional"
-                        } else {
-                            "Status preservado"
-                        };
-                        ui.label(RichText::new(tr(status)).small().color(palette().muted));
-                    } else if region.kind == Kind::Unit {
-                        let status = "Unidade sempre preservada";
-                        ui.label(RichText::new(tr(status)).small().color(palette().muted));
-                    }
-                });
-            }
+            });
+        for (handle, point, _) in handles {
+            let active = self.crop_drag.is_some_and(|(h, _)| h == handle)
+                || hovered.is_some_and(|(h, _, _)| h == handle);
+            let grip = Rect::from_center_size(point, Vec2::splat(if active { 10. } else { 8. }));
+            let p = ui.painter().with_clip_rect(image.clip);
+            p.rect_filled(grip, 1.5, Color32::WHITE);
+            p.rect_stroke(
+                grip,
+                1.5,
+                Stroke::new(1.5_f32, palette().accent),
+                StrokeKind::Inside,
+            );
         }
         if image.panning {
             self.drag = None;
-            if let Some((_, init)) = self.crop_drag.take() {
-                self.pages[i].crop = init;
+            if let Some((_, initial)) = self.crop_drag.take() {
+                self.pages[i].crop = initial;
             }
             return;
+        }
+        if response.hovered() && !self.busy {
+            ui.ctx()
+                .set_cursor_icon(hovered.map_or(egui::CursorIcon::Crosshair, |(_, _, icon)| icon));
         }
         if response.drag_started() && !self.busy {
             if let Some(pos) = response
                 .interact_pointer_pos()
                 .filter(|p| image.clip.contains(*p))
             {
-                if cropping_mode {
-                    if let Some((h, _, _)) =
-                        handles.iter().find(|(_, hp, _)| pos.distance(*hp) <= 10.0)
-                    {
-                        self.crop_drag = Some((*h, page_crop));
-                        self.drag = None;
-                    } else {
-                        self.drag = Some(pos);
-                    }
-                } else if self.draw.is_some()
-                    || (review && self.workspace.tool != app_review_workspace::Tool::Select)
-                {
-                    self.drag = Some(pos);
-                } else {
+                if let Some((handle, _, _)) = hovered {
+                    self.crop_drag = Some((handle, page_crop));
                     self.drag = None;
+                } else {
+                    self.drag = Some(pos);
                 }
             }
         }
-        let pointer_released = !response.dragged()
+        let released = !response.dragged()
             && !response.drag_stopped()
-            && !ui.input(|input| input.pointer.primary_down());
-        if self.crop_drag.is_some() && pointer_released {
-            // The drag ended without a release event reaching us (window focus loss, etc.):
-            // restore the crop so the canvas never stays frozen in drag mode.
-            if let Some((_, init)) = self.crop_drag.take() {
-                self.pages[i].crop = init;
+            && !ui.input(|i| i.pointer.primary_down());
+        if released {
+            if let Some((_, initial)) = self.crop_drag.take() {
+                self.pages[i].crop = initial;
             }
-        }
-        if self.drag.is_some() && pointer_released {
             self.drag = None;
         }
-        if let Some((handle, init)) = self.crop_drag {
+        if let Some((handle, initial)) = self.crop_drag {
             if let Some(pos) = response.interact_pointer_pos() {
                 let nx = ((pos.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
                 let ny = ((pos.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
-                let next = apply_crop_handle(init, handle, nx, ny);
-                if next.valid() {
-                    if response.dragged() && !self.busy {
-                        self.pages[i].crop = next;
-                        if let Some(orig) = &self.original {
-                            paint_crop_loupe(ui, image.clip, rect, orig, pos, next);
-                        }
-                    } else if response.drag_stopped() && !self.busy {
-                        self.crop_drag = None;
-                        self.pages[i].crop = init;
-                        if next != init {
-                            self.snapshot();
-                            self.pages[i].set_crop(next);
-                            self.selected_region = None;
-                            self.highlighted_bbox = None;
-                            self.invalidate();
-                        }
-                    } else if response.drag_stopped() {
-                        self.crop_drag = None;
-                        self.pages[i].crop = init;
+                let next = apply_crop_handle(initial, handle, nx, ny);
+                if response.dragged() && !self.busy && next.valid() {
+                    self.pages[i].crop = next;
+                    if let Some(original) = &self.original {
+                        paint_crop_loupe(ui, image.clip, rect, original, pos, next);
                     }
                 } else if response.drag_stopped() {
                     self.crop_drag = None;
-                    self.pages[i].crop = init;
+                    self.pages[i].crop = initial;
+                    if !self.busy && next.valid() && next != initial {
+                        self.snapshot();
+                        self.pages[i].set_crop(next);
+                        self.selected_region = None;
+                        self.highlighted_bbox = None;
+                        self.invalidate();
+                    }
                 }
             } else if response.drag_stopped() {
                 self.crop_drag = None;
-                self.pages[i].crop = init;
+                self.pages[i].crop = initial;
             }
             return;
         }
         if let (Some(start), Some(end)) = (self.drag, response.interact_pointer_pos()) {
+            let preview = Rect::from_two_pos(start, end)
+                .intersect(rect)
+                .intersect(image.clip);
             if response.dragged() && !self.busy {
-                let preview = Rect::from_two_pos(start, end)
-                    .intersect(rect)
-                    .intersect(image.clip);
-                let accent = palette().accent;
-                painter.rect_filled(
-                    preview,
-                    0.,
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
-                );
+                painter.rect_filled(preview, 0., palette().accent.gamma_multiply(0.12));
                 painter.rect_stroke(
                     preview,
                     0.,
-                    Stroke::new(2.0_f32, accent),
+                    Stroke::new(2.0_f32, palette().accent),
                     StrokeKind::Inside,
                 );
-                if cropping_mode {
-                    let b = BoxN {
-                        x: ((preview.left() - rect.left()) / rect.width().max(1.)).clamp(0., 1.),
-                        y: ((preview.top() - rect.top()) / rect.height().max(1.)).clamp(0., 1.),
-                        w: (preview.width() / rect.width().max(1.)).clamp(0., 1.),
-                        h: (preview.height() / rect.height().max(1.)).clamp(0., 1.),
-                    };
-                    if let Some(orig) = &self.original {
-                        paint_crop_loupe(ui, image.clip, rect, orig, end, b);
-                    }
+                let bounds = BoxN {
+                    x: (preview.left() - rect.left()) / rect.width().max(1.),
+                    y: (preview.top() - rect.top()) / rect.height().max(1.),
+                    w: preview.width() / rect.width().max(1.),
+                    h: preview.height() / rect.height().max(1.),
+                };
+                if let Some(original) = &self.original {
+                    paint_crop_loupe(ui, image.clip, rect, original, end, bounds);
                 }
             }
-        }
-        if response.drag_stopped() && !self.busy {
-            if let (Some(start), Some(end)) = (self.drag.take(), response.interact_pointer_pos()) {
-                if start.distance(end) > 6. {
-                    let selected = Rect::from_two_pos(start, end)
-                        .intersect(rect)
-                        .intersect(image.clip);
-                    let b = BoxN {
-                        x: (selected.left() - rect.left()) / rect.width().max(1.),
-                        y: (selected.top() - rect.top()) / rect.height().max(1.),
-                        w: selected.width() / rect.width().max(1.),
-                        h: selected.height() / rect.height().max(1.),
-                    };
-                    let cropping = !review && self.draw.is_none();
-                    if b.valid() {
-                        if cropping {
-                            self.snapshot();
-                            self.pages[i].set_crop(b);
-                            self.selected_region = None;
-                            self.highlighted_bbox = None;
-                            self.invalidate();
-                        } else if review
-                            && self.workspace.tool == app_review_workspace::Tool::Rectangle
-                        {
-                            self.select_element_rectangle(i, b, ui.input(|i| i.modifiers.ctrl));
-                        } else if review {
-                            if let Some(kind) = self.workspace.tool.kind() {
-                                self.create_region_draft(i, kind, b);
-                            }
-                        } else if let Some(kind) = self.draw {
-                            self.snapshot();
-                            let global_rect = b;
-                            if kind == Kind::Value {
-                                let matched =
-                                    self.pages[i].match_manual_value_area(global_rect, true);
-                                if matched > 0 {
-                                    self.selected_region = self.pages[i]
-                                        .regions
-                                        .iter()
-                                        .position(|r| {
-                                            r.kind == Kind::Value
-                                                && r.numeric_only
-                                                && (global_rect.contains_center(r.rect)
-                                                    || r.rect.contains_center(global_rect))
-                                        })
-                                        .or_else(|| self.pages[i].regions.len().checked_sub(1));
-                                    self.scroll_to_region_editor = true;
-                                    self.highlighted_bbox = Some(global_rect);
-                                    self.invalidate();
-                                    self.set_notice(
-                                        tr(format!(
-                                            "Área resolvida em {} valor(es) numérico(s) do OCR.",
-                                            matched
-                                        )),
-                                        NoticeKind::Success,
-                                    );
-                                } else {
-                                    let existing =
-                                        self.pages[i].regions.iter().enumerate().find_map(
-                                            |(idx, r)| {
-                                                let parsed =
-                                                    crate::numeric::parse_numeric_reading(&r.text)?;
-                                                (global_rect.contains_center(r.rect)
-                                                    || r.rect.contains_center(global_rect)
-                                                    || global_rect.iou(r.rect) >= 0.35)
-                                                    .then_some((idx, r.rect, parsed))
-                                            },
-                                        );
-                                    if let Some((idx, reg_rect, parsed)) = existing {
-                                        if self.promote_existing_numeric_region(
-                                            i, idx, reg_rect, parsed,
-                                        ) {
-                                            self.set_notice(
-                                                tr("Região confirmada como valor numérico para remoção."),
-                                                NoticeKind::Success,
-                                            );
-                                            self.invalidate();
-                                        } else {
-                                            let new_idx =
-                                                self.enqueue_manual_value_patch(i, global_rect);
-                                            self.selected_region = Some(new_idx);
-                                            self.scroll_to_region_editor = true;
-                                            self.highlighted_bbox = Some(global_rect);
-                                            self.invalidate();
-                                        }
-                                    } else {
-                                        let new_idx =
-                                            self.enqueue_manual_value_patch(i, global_rect);
-                                        self.selected_region = Some(new_idx);
-                                        self.scroll_to_region_editor = true;
-                                        self.highlighted_bbox = Some(global_rect);
-                                        self.invalidate();
-                                    }
-                                }
-                            } else {
-                                self.pages[i].regions.push(Region {
-                                    manual: true,
-                                    remove: kind == Kind::Status,
-                                    numeric_only: false,
-                                    number_bbox: None,
-                                    confidence: None,
-                                    independently_confirmed: false,
-                                    uid: crate::model::new_region_id(),
-                                    removal_requested: false,
-                                    review_choice: None,
-                                    text: if kind == Kind::Tag {
-                                        "TAG-000".into()
-                                    } else if kind == Kind::Status {
-                                        "OFF".into()
-                                    } else {
-                                        String::new()
-                                    },
-                                    rect: global_rect,
-                                    kind,
-                                });
-                                self.selected_region = Some(self.pages[i].regions.len() - 1);
-                                self.highlighted_bbox = Some(global_rect);
-                                self.invalidate();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if response.clicked() && !self.busy {
-            if let Some(position) = response
-                .interact_pointer_pos()
-                .filter(|p| image.clip.contains(*p))
-            {
-                let x = ((position.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
-                let y = ((position.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
-                if (!review && self.show_boxes)
-                    || (review && self.workspace.tool == app_review_workspace::Tool::Select)
-                {
-                    let candidates: Vec<_> = self.pages[i]
-                        .regions
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| {
-                            (review || matches!(r.kind, Kind::Value | Kind::Protect))
-                                && r.rect.contains(x, y)
-                        })
-                        .map(|(j, _)| j)
-                        .collect();
-                    if candidates.len() > 1 && review {
-                        self.elements.candidates = Some((position, candidates));
-                    } else if let Some(&index) = candidates.first() {
-                        if review {
-                            self.select_element(i, index, ui.input(|i| i.modifiers.ctrl));
-                        } else {
-                            self.selected_region = Some(index);
-                        }
-                    }
-                    self.highlighted_bbox = self
-                        .selected_region
-                        .and_then(|j| self.pages[i].regions.get(j).map(|r| r.rect));
-                    if self.selected_region.is_some() {
-                        self.scroll_to_region_editor = true;
-                    }
+            if response.drag_stopped() {
+                self.drag = None;
+                let bounds = BoxN {
+                    x: (preview.left() - rect.left()) / rect.width().max(1.),
+                    y: (preview.top() - rect.top()) / rect.height().max(1.),
+                    w: preview.width() / rect.width().max(1.),
+                    h: preview.height() / rect.height().max(1.),
+                };
+                if !self.busy && start.distance(end) > 6. && bounds.valid() {
+                    self.snapshot();
+                    self.pages[i].set_crop(bounds);
+                    self.selected_region = None;
+                    self.highlighted_bbox = None;
+                    self.invalidate();
                 }
             }
         }

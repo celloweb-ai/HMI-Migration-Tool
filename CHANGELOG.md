@@ -1,6 +1,28 @@
 # Histórico — HMI Migration Tool
 
-A versão do código é **4.1.5**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
+A versão do código é **4.1.6**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
+
+## 4.1.6 — fidelidade, revisão guiada e exportação
+
+- MOS e L/LL/H/HH sempre preservados; unidades continuam obrigatórias. MOS e placas UCP/LCP recebem letras escuras em retângulo cinza-claro. Migração de decisões antigas pelo pipeline 24 e reconhecimento v22.
+- Leituras fortes vistas somente na conferência secundária agendam dois novos OCRs, com campo, tag e unidade comprovados. Recortes preservam sinais; células A/R usam os limites reais do quadro cinza antes do preparo de contraste.
+- Compostos com percentual e comando A/M usam as caixas de caracteres reais para localizar a leitura, sem usar o centro da caixa longa nem retirar a unidade ou o comando.
+- QA verifica tinta de leituras não confirmadas e marcadores inválidos mesmo depois da conversão para cinza, amplia a cobertura de arestas e sinaliza limites de auditoria. Cabeçalhos internos não qualificam como barras; sombras de pontuação só são retiradas no CTRL comprovado.
+- Operação guiada pela próxima ação, fila de pendências antes da navegação, painel recolhível e animações suaves com preferência para reduzir movimento. Ajuda alcançável por teclado, clique e hover.
+- Tabelas de limites aceitam cabeçalho singular e separador de dois-pontos, conservando legendas, unidades e grades. Identificadores e votações de tabelas AFDS exigem contexto para serem preservados como conteúdo estático.
+- Análise de preenchimentos usa propostas em fluxo limitado, plano transacional de até 256 regiões e orçamento explícito de memória; os pesos v12 permanecem iguais.
+- Prévia, PNG e JPG obrigatoriamente em branco, preto e tons de cinza, com QA de cores executado sobre os pixels finais.
+- Retirada automática de SBY/DTY e dos números em tabelas identificadas de limites de nível, preservando siglas, unidades e grade.
+- Campos variáveis de TRIP MULTIPLIER e STANDBY SELECTOR identificados são esvaziados; títulos, legendas, molduras e referências OCR no inventário são mantidos.
+- Correção de resíduos numéricos, horários parcialmente protegidos, fragmentos ciano e células vermelhas com glifos pretos.
+- Leitura NaN com unidade adjunta e temporizador com unidade sec; texto explicativo não é tratado como seta de navegação.
+- Limpeza de controles recompõe o cinza do canvas e não usa o creme das setas vizinhas.
+- Quadrados repetidos de status recebem contornos cinza uniformes e interior claro, incluindo molduras muito pálidas. A identificação exige contexto e molduras fechadas compatíveis.
+- Letras de células de comando são conservadas a partir da imagem original; a posição na grade não autoriza inventar uma letra nem corrigir o texto OCR.
+- Recuperação de leituras lph/Iph e da separação de 0.19 mm/s; limpeza contextual de NORMAL/TRIP e marcadores vermelhos de leitura inválida, preservando unidades e traços externos.
+- Pendências somente na tela atual, navegação anterior/próxima, destaque piscante na original e decisões com recálculo obrigatório da qualidade.
+- Retirados os modos e caminhos exclusivos de seleção pela imagem, proteção nova, criação e inspeção retangular. Proteções automáticas e legadas continuam válidas.
+- OCR com progresso de inferência, sem círculo; dois painéis após o reconhecimento. Exportação centralizada e responsiva com uma única ação ZIP, contendo PNG, JPG e Tags.xlsx.
 
 ## 4.1.5 — modelo v12 de preenchimentos integrado
 
@@ -19,7 +41,7 @@ A versão do código é **4.1.5**. O histórico abaixo registra o comportamento 
 - Letras R/U/T/O em quatro quadrados vazados cinza, com correção contextual do reconhecimento de O como L/0.
 - Detecção dos espaçamentos reais entre as quatro células e recuperação da separação entre valor e unidade quando a confirmação OCR sobrepõe suas caixas.
 - Neutralização de preenchimentos cinza comprovados de válvulas e remoção de ponteiros de nível achatados na base.
-- Leituras confirmadas ou solicitadas com prova numérica, BAD, modos MOS/M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados seguem a limpeza automática. Unidades são sempre preservadas, inclusive L/h e %, e áreas Proteger mantêm prioridade.
+- Leituras confirmadas ou solicitadas com prova numérica, BAD, modos M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados seguem a limpeza automática. Unidades são sempre preservadas, inclusive L/h e %, e áreas Proteger mantêm prioridade.
 - Política operacional central para GUI, prévia, revisão, inventário e exportação; decisões antigas conflitantes são migradas. Retirada de unidades por flag legado, inventário ou atalho fica impedida. Compostos exigem separação comprovada para manter o sufixo.
 - Seleções são destacadas na original; a normalizada permanece fiel aos pixels de saída, inclusive durante a interação, evitando marcas ciano de revisão sobre o sinótico.
 - Fluxo Selecionar → Delimitar → Revisar → Exportar, com quarta etapa dedicada ao resumo e à validação do ZIP. Pendências reúne apenas exceções e correções de análise; controles rotineiros Manter/Retirar, categorias em lote e seus atalhos foram retirados.

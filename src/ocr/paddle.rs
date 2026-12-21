@@ -20,7 +20,7 @@ pub(super) const ASSETS: [&str; 3] = [
     "pp-ocrv6_small_rec.onnx",
     "ppocrv6_dict.txt",
 ];
-pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v10";
+pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v22";
 
 struct Backend {
     pages: Vec<OAROCR>,
@@ -249,6 +249,14 @@ pub(super) fn page(
         })
         .collect();
     let infer = |tiles: &[Tile], recover: bool| -> Vec<Result<(Vec<Detection>, Vec<Tile>)>> {
+        let progress = progress::Batch::new(
+            if recover {
+                "Blocos de texto"
+            } else {
+                "Junções entre blocos"
+            },
+            tiles.len(),
+        );
         inference_pool().install(|| {
             tiles
                 .par_iter()
@@ -261,6 +269,7 @@ pub(super) fn page(
                         .predict(vec![tile])
                         .context("Falha na inferência PaddleOCR")?;
                     check_cancel(cancel)?;
+                    progress.complete();
                     let mut detections = Vec::new();
                     let mut seams = Vec::new();
                     for region in predictions
@@ -389,10 +398,12 @@ fn recognition_batches<T, U>(
     mut infer: impl FnMut(&[T]) -> Result<Vec<U>>,
 ) -> Result<Vec<U>> {
     let mut output = Vec::new();
+    let progress = progress::Batch::new("Conferência de leituras", input.len().div_ceil(4));
     for chunk in input.chunks(4) {
         check_cancel(cancel)?;
         output.extend(infer(chunk)?);
         check_cancel(cancel)?;
+        progress.complete();
     }
     Ok(output)
 }
@@ -469,22 +480,47 @@ pub(super) fn lines_cancellable(
     Ok(output)
 }
 
-fn missing_mode_boxes(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
+pub(super) fn missing_mode_boxes(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
+    mode_boxes_filtered(rgb, detections, 32, |_| true)
+}
+
+/// Apply semantic/QA vetoes before counting a result. At most 33 accepted
+/// boxes are retained, including the extra proof needed to report overflow.
+pub(super) fn mode_boxes_filtered(
+    rgb: &RgbImage,
+    detections: &[Detection],
+    limit: usize,
+    mut accept: impl FnMut(BoxN) -> bool,
+) -> Vec<BoxN> {
     let (w, h) = rgb.dimensions();
+    let limit = limit.min(33);
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut boxes: Vec<BoxN> = Vec::new();
     for d in detections.iter().filter(|d| {
         d.confidence >= 0.85
-            && numeric::parse_numeric_reading(&d.text).is_some_and(|p| p.has_unit_suffix)
+            && (numeric::is_known_unit(&d.text)
+                || numeric::parse_numeric_reading(&d.text).is_some_and(|p| p.has_unit_suffix))
     }) {
         let (x0, y0, x1, y1) = d.rect.to_pixel_rect(w, h);
         let glyph = (y1 - y0).max(4);
+        if !(8..=128).contains(&glyph) {
+            continue;
+        }
         // The detector can include the mode square in its parent box while the
         // recognizer omits its white letter. Search both sides of that box end.
         let sx = x1.saturating_sub(glyph * 2).max(x0);
         let sy = y0.saturating_sub(glyph / 3);
-        let ex = (x1 + glyph * 2).min(w);
+        // field_anchor permits a quiet gap of six glyphs. Include the whole
+        // square beyond that gap; a shorter search clips or misses a genuine
+        // mode cell when the unit is placed far from the right field edge.
+        let ex = (x1 + glyph * 8).min(w);
         let ey = (y1 + glyph / 3).min(h);
         let (sw, sh) = ((ex - sx) as usize, (ey - sy) as usize);
+        if sw * sh > 262_144 {
+            continue;
+        }
         let gray = |x: usize, y: usize| {
             let p = rgb.get_pixel(sx + x as u32, sy + y as u32).0;
             processing::px_sat(p) <= 18 && (75..=145).contains(&processing::luma(p))
@@ -501,7 +537,11 @@ fn missing_mode_boxes(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
                 });
                 let (a, b, cx, cy) = c.bounds;
                 let (bw, bh) = ((cx - a + 1) as u32, (cy - b + 1) as u32);
-                if !(glyph / 2..=glyph * 2).contains(&bh)
+                if a == 0
+                    || b == 0
+                    || cx + 1 == sw
+                    || cy + 1 == sh
+                    || !(glyph / 2..=glyph * 2).contains(&bh)
                     || bw * 100 < bh * 55
                     || bw * 100 > bh * 160
                     || c.points.len() * 100 < (bw * bh) as usize * 35
@@ -533,8 +573,11 @@ fn missing_mode_boxes(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
                             && overlaps(d.rect, rect)
                     })
                 {
+                    if !accept(rect) {
+                        continue;
+                    }
                     boxes.push(rect);
-                    if boxes.len() >= 32 {
+                    if boxes.len() >= limit {
                         return boxes;
                     }
                 }
@@ -553,9 +596,21 @@ pub(super) fn confirmations(
 ) -> Result<Vec<Detection>> {
     let mut rectangles = Vec::new();
     for detection in detections {
+        let digital_state = detection.confidence >= 0.85
+            && digital_state_field(
+                rgb,
+                &detection.text,
+                detection.rect,
+                detections
+                    .iter()
+                    .filter(|d| d.confidence >= 0.9 && is_digital_state_tag(&d.text))
+                    .map(|d| d.rect),
+            )
+            .is_some();
         if detection.engine != Engine::PdfNative
             && (numeric::parse_numeric_reading(&detection.text).is_some()
-                || super::recovery::position_reading(&detection.text).is_some())
+                || super::recovery::position_reading(&detection.text).is_some()
+                || digital_state)
             && detection.confidence >= 0.6
         {
             let narrow_digit = detection.text.len() == 1
@@ -595,6 +650,9 @@ pub(super) fn confirmations(
     }
     rectangles.extend(missing_mode_boxes(rgb, detections));
     let mut lines = lines_cancellable(models, rgb, &rectangles, cancel)?;
+    lines.extend(super::side_readings::retry(
+        models, rgb, detections, &lines, cancel,
+    )?);
     // A detected gray cell is a search hint. Require a second localized
     // detector reading before a missed M/A can become an automatic removal.
     let candidates: Vec<_> = lines

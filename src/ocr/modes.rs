@@ -8,6 +8,10 @@ fn mode(text: &str) -> Option<String> {
 }
 
 fn expected_mode(rgb: &RgbImage, d: &Detection) -> Option<String> {
+    let glyph = d.rect.h * rgb.height() as f32;
+    if !(8. ..=128.).contains(&glyph) {
+        return None;
+    }
     if let Some(text) = mode(&d.text) {
         return Some(text);
     }
@@ -27,10 +31,10 @@ fn expected_mode(rgb: &RgbImage, d: &Detection) -> Option<String> {
 pub(super) fn field_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection]) -> bool {
     let (w, h) = rgb.dimensions();
     let glyph = d.rect.h * h as f32;
-    let cell = crate::cv::mode_cell::gray_cell(rgb, d.rect).unwrap_or(d.rect);
-    if glyph < 4. || d.rect.w * w as f32 > glyph * 2.5 {
+    if !(8. ..=128.).contains(&glyph) || d.rect.w * w as f32 > glyph * 2.5 {
         return false;
     }
+    let cell = crate::cv::mode_cell::gray_cell(rgb, d.rect).unwrap_or(d.rect);
     detections
         .iter()
         .filter(|u| u.confidence >= 0.85 && u.rect != d.rect)
@@ -265,11 +269,10 @@ pub(super) fn recover(
         out.push(proof);
         out.push(line);
     }
-    out.extend(super::overrides::recover(models, rgb, detections, cancel)?);
     Ok(out)
 }
 
-fn normalize_gray_cell_for_recognition(image: &mut RgbImage, rect: BoxN) -> bool {
+pub(super) fn normalize_gray_cell_for_recognition(image: &mut RgbImage, rect: BoxN) -> bool {
     let (a, b, c, d) = rect.to_pixel_rect(image.width(), image.height());
     let mut gray = Vec::new();
     let mut white = 0;
@@ -305,6 +308,92 @@ fn normalize_gray_cell_for_recognition(image: &mut RgbImage, rect: BoxN) -> bool
         }
     }
     true
+}
+
+/// Discovery for review QA only. A source-proved cell can remain unread even
+/// when no OCR token names its white letter. This does not create a status,
+/// infer M from position, or grant permission to erase any pixels. Coordinates
+/// of `regions` must already be local to `rgb`, as in the recognition pipeline.
+pub(crate) fn proven_unread_cells(rgb: &RgbImage, regions: &[Region]) -> (Vec<BoxN>, bool) {
+    let detections: Vec<_> = regions
+        .iter()
+        .filter(|r| r.rect.valid())
+        .map(|r| Detection {
+            text: r.text.clone(),
+            rect: r.rect,
+            char_boxes: vec![],
+            confidence: r.confidence.unwrap_or(0.),
+            engine: Engine::Paddle,
+        })
+        .collect();
+    // An unconfirmed M hint must not suppress a missing-cell finding. Confirmed
+    // statuses and explicit interventions are handled below using their roles.
+    let search: Vec<_> = detections
+        .iter()
+        .filter(|d| mode(&d.text).is_none())
+        .cloned()
+        .collect();
+    let mut output = paddle::mode_boxes_filtered(rgb, &search, 33, |cell| {
+        if regions.iter().any(|r| {
+            overlaps(r.rect, cell)
+                && (r.manual
+                    || r.kind == Kind::Protect
+                    || matches!(r.kind, Kind::Tag | Kind::Unit | Kind::Interlock)
+                    || crate::safety::is_safety(r)
+                    || r.review_choice == Some(crate::model::ReviewChoice::Keep)
+                    || (r.kind == Kind::Status
+                        && r.independently_confirmed
+                        && r.confidence.unwrap_or(0.) >= 0.9
+                        && mode(&r.text).is_some()))
+        }) {
+            return false;
+        }
+        let hint = Detection {
+            text: String::new(),
+            rect: cell,
+            char_boxes: vec![],
+            confidence: 1.,
+            engine: Engine::Paddle,
+        };
+        if !field_anchor(rgb, &hint, &detections) {
+            return false;
+        }
+        let anchored = regions.iter().any(|r| {
+            r.kind == Kind::Tag
+                && r.confidence.unwrap_or(0.) >= 0.9
+                && is_measurement_tag(&r.text)
+                && r.rect.y < cell.y
+                && cell.y - r.rect.y <= cell.h.max(r.rect.h) * 4.
+                && r.rect.x + r.rect.w * 0.5 < cell.x + cell.w
+                && detections.iter().any(|u| {
+                    numeric::is_known_unit(&u.text)
+                        && u.confidence >= 0.85
+                        && u.rect.x < cell.x
+                        && r.rect.x + r.rect.w * 0.5 >= u.rect.x
+                        && (u.rect.y + u.rect.h * 0.5 - cell.y - cell.h * 0.5).abs()
+                            <= cell.h.max(u.rect.h) * 0.8
+                })
+        });
+        if !anchored {
+            return false;
+        }
+        let (a, b, c, d) = cell.to_pixel_rect(rgb.width(), rgb.height());
+        let inset = 3;
+        if c - a <= inset * 2 || d - b <= inset * 2 {
+            return false;
+        }
+        let white = (b + inset..d - inset)
+            .flat_map(|y| (a + inset..c - inset).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let p = rgb.get_pixel(x, y).0;
+                processing::px_sat(p) <= 18 && processing::luma(p) >= 200
+            })
+            .count();
+        white >= 5
+    });
+    let overflow = output.len() > 32;
+    output.truncate(32);
+    (output, overflow)
 }
 
 pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &RgbImage) {
@@ -634,6 +723,128 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn missed_mode_cell_beyond_two_glyphs_is_only_a_review_candidate_until_read() {
+        let mut rgb = RgbImage::from_pixel(800, 300, image::Rgb([192; 3]));
+        for y in 130..190 {
+            for x in 100..650 {
+                rgb.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        for y in 138..182 {
+            for x in 420..460 {
+                rgb.put_pixel(x, y, image::Rgb([128; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([255; 3]),
+            425,
+            141,
+            34.,
+            &font,
+            "M",
+        );
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([20; 3]),
+            230,
+            145,
+            26.,
+            &font,
+            "Bar",
+        );
+        let make = |kind, text: &str, x: f32, y: f32, w: f32, h: f32| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: x / 800.,
+                y: y / 300.,
+                w: w / 800.,
+                h: h / 300.,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let unit = make(Kind::Unit, "Bar", 230., 145., 70., 30.);
+        let tag = make(Kind::Tag, "PDRC-1001-01", 260., 90., 240., 25.);
+        let regions = vec![unit.clone(), tag.clone()];
+        let original = regions.clone();
+        let source = rgb.clone();
+        let (candidates, overflow) = proven_unread_cells(&rgb, &regions);
+        assert!(!overflow);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "A real cell four glyphs past the unit cannot be clipped by a two-glyph search"
+        );
+        assert_eq!(regions, original);
+        assert_eq!(rgb, source, "QA discovery never edits source pixels");
+        assert!(
+            proven_unread_cells(&rgb, std::slice::from_ref(&unit))
+                .0
+                .is_empty(),
+            "Measurement tag required"
+        );
+        let mut hint = make(Kind::Label, "M", 420., 138., 40., 44.);
+        let mut unconfirmed = regions.clone();
+        unconfirmed.push(hint.clone());
+        assert_eq!(
+            proven_unread_cells(&rgb, &unconfirmed).0.len(),
+            1,
+            "An unconfirmed token must not hide an unread cell"
+        );
+        for kind in [Kind::Tag, Kind::Unit, Kind::Protect, Kind::Interlock] {
+            let mut guarded = regions.clone();
+            hint.kind = kind;
+            guarded.push(hint.clone());
+            assert!(
+                proven_unread_cells(&rgb, &guarded).0.is_empty(),
+                "Protected {kind:?}"
+            );
+        }
+        hint.kind = Kind::Status;
+        hint.independently_confirmed = true;
+        hint.remove = true;
+        let mut confirmed = regions.clone();
+        confirmed.push(hint.clone());
+        assert!(
+            proven_unread_cells(&rgb, &confirmed).0.is_empty(),
+            "Confirmed modes use the regular review policy"
+        );
+        hint.independently_confirmed = false;
+        hint.remove = false;
+        hint.manual = true;
+        let mut manual = regions.clone();
+        manual.push(hint.clone());
+        assert!(proven_unread_cells(&rgb, &manual).0.is_empty());
+        hint.manual = false;
+        hint.review_choice = Some(crate::model::ReviewChoice::Keep);
+        let mut kept = regions.clone();
+        kept.push(hint);
+        assert!(proven_unread_cells(&rgb, &kept).0.is_empty());
+        for y in 138..182 {
+            for x in 420..460 {
+                rgb.put_pixel(x, y, image::Rgb([128; 3]));
+            }
+        }
+        assert!(
+            proven_unread_cells(&rgb, &regions).0.is_empty(),
+            "A blank gray square is not an unread letter"
+        );
+    }
     #[test]
     #[ignore = "Requires an explicitly supplied local review fixture and OCR runtime"]
     fn local_field_modes() {
@@ -667,5 +878,143 @@ mod tests {
             eprintln!("Verified local mode: {r:?}");
         }
         assert!(!recovered.is_empty());
+    }
+
+    #[test]
+    fn unread_mode_limit_counts_eligible_cells_after_vetoes_and_reports_real_overflow() {
+        let height = 2200u32;
+        let mut rgb = RgbImage::from_pixel(600, height, image::Rgb([192; 3]));
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let make = |kind, text: String, x: f32, y: f32, w: f32, h: f32| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text,
+            rect: BoxN {
+                x: x / 600.,
+                y: y / height as f32,
+                w: w / 600.,
+                h: h / height as f32,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut regions = Vec::new();
+        for i in 0..33u32 {
+            let row = 30 + i * 64;
+            for y in row..row + 40 {
+                for x in 200..500 {
+                    rgb.put_pixel(x, y, image::Rgb([221; 3]));
+                }
+            }
+            for y in row + 7..row + 31 {
+                for x in 370..392 {
+                    rgb.put_pixel(x, y, image::Rgb([128; 3]));
+                }
+            }
+            imageproc::drawing::draw_text_mut(
+                &mut rgb,
+                image::Rgb([20; 3]),
+                250,
+                row as i32 + 10,
+                16.,
+                &font,
+                "Bar",
+            );
+            if i >= 11 {
+                imageproc::drawing::draw_text_mut(
+                    &mut rgb,
+                    image::Rgb([255; 3]),
+                    374,
+                    row as i32 + 8,
+                    18.,
+                    &font,
+                    "M",
+                );
+            }
+            regions.push(make(
+                Kind::Unit,
+                "Bar".into(),
+                250.,
+                row as f32 + 10.,
+                60.,
+                18.,
+            ));
+            regions.push(make(
+                Kind::Tag,
+                format!("PDRC-{}-04", 1400 + i),
+                260.,
+                row as f32 - 20.,
+                160.,
+                16.,
+            ));
+            if (11..22).contains(&i) {
+                regions.push(make(
+                    Kind::Protect,
+                    "protected".into(),
+                    368.,
+                    row as f32 + 5.,
+                    26.,
+                    28.,
+                ));
+            } else if (22..32).contains(&i) {
+                let mut known = make(Kind::Status, "M".into(), 368., row as f32 + 5., 26., 28.);
+                known.independently_confirmed = true;
+                known.remove = true;
+                regions.push(known);
+            }
+        }
+        let (cells, overflow) = proven_unread_cells(&rgb, &regions);
+        assert_eq!(
+            cells.len(),
+            1,
+            "The last unread M must remain visible after 32 empty/protected/confirmed cells"
+        );
+        assert!(!overflow);
+        assert!(
+            cells[0].y * height as f32 > 2000.,
+            "It is the final row, not an earlier false candidate"
+        );
+        regions.retain(|r| matches!(r.kind, Kind::Unit | Kind::Tag));
+        for i in 0..11 {
+            imageproc::drawing::draw_text_mut(
+                &mut rgb,
+                image::Rgb([255; 3]),
+                374,
+                38 + i * 64,
+                18.,
+                &font,
+                "M",
+            );
+        }
+        let (cells, overflow) = proven_unread_cells(&rgb, &regions);
+        assert_eq!(cells.len(), 32);
+        assert!(
+            overflow,
+            "Thirty-three genuinely unread cells cannot silently become a complete 32-cell audit"
+        );
+        let raw: Vec<_> = regions
+            .iter()
+            .map(|r| Detection {
+                text: r.text.clone(),
+                rect: r.rect,
+                char_boxes: vec![],
+                confidence: 0.99,
+                engine: Engine::Paddle,
+            })
+            .collect();
+        assert_eq!(
+            paddle::missing_mode_boxes(&rgb, &raw).len(),
+            32,
+            "The OCR wrapper retains its original budget"
+        );
     }
 }

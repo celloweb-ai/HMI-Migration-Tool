@@ -1,18 +1,245 @@
 use super::*;
 
+/// A clipped compound such as `).01 Bar` must not protect an independently
+/// confirmed `0.01` plus `Bar` at the same occurrence. Only the redundant
+/// automatic label is retired; the recognized number/unit keep their identity.
+fn redundant_compound_label(label: &Region, text: &str, regions: &[Region]) -> bool {
+    if label.independently_confirmed
+        || label.confidence.unwrap_or(0.) < 0.85
+        || !text
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit() || "+-−.,".contains(c))
+    {
+        return false;
+    }
+    let Some(parsed) = numeric::parse_numeric_reading(text) else {
+        return false;
+    };
+    let Some(suffix) = parsed
+        .unit_suffix
+        .as_deref()
+        .filter(|u| numeric::is_known_unit(u))
+    else {
+        return false;
+    };
+    // The general parser also accepts leading alarm icons and trailing mode
+    // badges. Those are independent states, not part of this duplicate rule.
+    if !text
+        .get(text.len().saturating_sub(suffix.len())..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    {
+        return false;
+    }
+    if parsed.is_nan
+        || regions.iter().any(|other| {
+            (other.kind == Kind::Protect || other.manual && !other.remove)
+                && other.rect.iou(label.rect) > 0.
+        })
+    {
+        return false;
+    }
+    regions.iter().any(|number| {
+        number.kind == Kind::Value
+            && !number.manual
+            && number.remove
+            && number.numeric_only
+            && number.number_bbox.is_some()
+            && number.independently_confirmed
+            && number.confidence.unwrap_or(0.) >= 0.9
+            && !matches!(
+                number.review_choice,
+                Some(crate::model::ReviewChoice::Keep | crate::model::ReviewChoice::Pending)
+            )
+            && numeric::parse_numeric_reading(&number.text).is_some_and(|value| {
+                !value.has_unit_suffix && numeric::numbers_agree(&parsed, &value)
+            })
+            && label.rect.contains_center(number.rect)
+            && regions.iter().any(|unit| {
+                if unit.kind != Kind::Unit
+                    || unit.manual
+                    || unit.remove
+                    || !unit.independently_confirmed
+                    || unit.confidence.unwrap_or(0.) < 0.9
+                    || matches!(
+                        unit.review_choice,
+                        Some(
+                            crate::model::ReviewChoice::Remove
+                                | crate::model::ReviewChoice::Pending
+                        )
+                    )
+                    || !unit.text.trim().eq_ignore_ascii_case(suffix)
+                    || !label.rect.contains_center(unit.rect)
+                {
+                    return false;
+                }
+                let (n, u, r) = (number.rect, unit.rect, label.rect);
+                let (left, right) = (n.x.min(u.x), (n.x + n.w).max(u.x + u.w));
+                let (top, bottom) = (n.y.min(u.y), (n.y + n.h).max(u.y + u.h));
+                let width = right - left;
+                let height = bottom - top;
+                u.x >= n.x + n.w * 0.9
+                    && u.x - n.x - n.w <= n.w * 0.75
+                    && (u.y + u.h * 0.5 - n.y - n.h * 0.5).abs() <= n.h.max(u.h) * 0.35
+                    && r.x >= left - width * 0.05
+                    && r.x + r.w <= right + width * 0.05
+                    && r.y >= top - height * 0.15
+                    && r.y + r.h <= bottom + height * 0.15
+                    && r.h >= height * 0.5
+            })
+    })
+}
+
+/// A strict numeric equipment identifier is still a label. A cropped first
+/// group from another OCR pass is redundant, not a four-digit process value.
+fn numeric_identifier_head(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    (bytes.len() == 8
+        && bytes[4] == b'-'
+        && bytes[..4].iter().chain(&bytes[5..]).all(u8::is_ascii_digit))
+    .then(|| &text[..4])
+}
+
+fn numeric_identifier_prefix(part: &Region, regions: &[Region]) -> bool {
+    let prefix = part.text.trim();
+    if part.kind != Kind::Value
+        || part.manual
+        || !part.remove
+        || !part.numeric_only
+        || !part.independently_confirmed
+        || part.confidence.unwrap_or(0.) < 0.9
+        || matches!(
+            part.review_choice,
+            Some(crate::model::ReviewChoice::Keep | crate::model::ReviewChoice::Pending)
+        )
+        || prefix.len() != 4
+        || !prefix.bytes().all(|c| c.is_ascii_digit())
+        || regions.iter().any(|other| {
+            ((other.kind == Kind::Protect || other.manual) && other.rect.iou(part.rect) > 0.)
+                || (other.kind == Kind::Unit
+                    && (other.rect.y + other.rect.h * 0.5 - part.rect.y - part.rect.h * 0.5).abs()
+                        <= other.rect.h.max(part.rect.h) * 0.8
+                    && other.rect.x + other.rect.w >= part.rect.x
+                    && other.rect.x <= part.rect.x + part.rect.w * 1.75)
+        })
+    {
+        return false;
+    }
+    regions.iter().any(|label| {
+        let (a, b) = (part.rect, label.rect);
+        label.kind == Kind::Label
+            && !label.manual
+            && label.confidence.unwrap_or(0.) >= 0.9
+            && numeric_identifier_head(&label.text) == Some(prefix)
+            && a.x >= b.x - b.w * 0.06
+            && a.x <= b.x + b.w * 0.06
+            && a.x + a.w <= b.x + b.w * 0.65
+            && a.y >= b.y - b.h * 0.15
+            && a.y + a.h <= b.y + b.h * 1.2
+            && a.h >= b.h * 0.6
+    })
+}
+
 /// Discard contradictory duplicate boxes, never independent static labels.
 /// A detector can read the last zero as ')' and attach it to a known unit, or
 /// include a neighboring border as '1' before a timer. The narrower semantic
 /// detection remains the protection/removal reference for the same pixels.
 pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
     let semantic = regions.clone();
+    regions.retain(|part| !numeric_identifier_prefix(part, &semantic));
+    // Independent OCR can confirm both a complete reading and a clipped
+    // suffix (10.0 / 0.0). Only the complete occurrence owns those pixels.
+    // Keep explicit interventions and every neighboring or distinct reading.
+    regions.retain(|part| {
+        part.kind != Kind::Value
+            || part.manual
+            || part.review_choice == Some(crate::model::ReviewChoice::Keep)
+            || !part.independently_confirmed
+            || !semantic.iter().any(|whole| {
+                let a = part.rect;
+                let b = whole.rect;
+                whole.uid != part.uid
+                    && whole.kind == Kind::Value
+                    && !whole.manual
+                    && whole.independently_confirmed
+                    && whole.confidence.unwrap_or(0.) >= 0.9
+                    && whole.remove
+                    && whole.numeric_only
+                    && whole.number_bbox.is_some()
+                    && whole.text.trim().len() > part.text.trim().len()
+                    && whole.text.trim().ends_with(part.text.trim())
+                    && numeric::is_standalone_numeric(&whole.text)
+                    && numeric::is_standalone_numeric(&part.text)
+                    && a.x >= b.x
+                    && a.x + a.w <= b.x + b.w
+                    && a.y >= b.y - b.h * 0.05
+                    && a.y + a.h <= b.y + b.h * 1.05
+                    && a.w < b.w * 0.8
+            })
+    });
+    regions.retain(|unit| {
+        unit.kind != Kind::Unit
+            || unit.manual
+            || unit.independently_confirmed
+            || unit.review_choice.is_some()
+            || unit.text.trim().chars().count() != 1
+            || !semantic.iter().any(|tag| {
+                let a = unit.rect;
+                let b = tag.rect;
+                tag.kind == Kind::Tag
+                    && !tag.manual
+                    && tag.independently_confirmed
+                    && tag.confidence.unwrap_or(0.) >= 0.9
+                    && tag
+                        .text
+                        .trim()
+                        .to_ascii_uppercase()
+                        .ends_with(&unit.text.trim().to_ascii_uppercase())
+                    && a.x >= b.x - b.w * 0.02
+                    && a.x + a.w <= b.x + b.w * 1.02
+                    && a.y >= b.y - b.h * 0.05
+                    && a.y + a.h <= b.y + b.h * 1.05
+                    && a.w <= b.w * 0.35
+            })
+    });
+    regions.retain(|r| {
+        r.manual
+            || r.independently_confirmed
+            || r.review_choice.is_some()
+            || r.confidence.unwrap_or(0.) >= 0.7
+            || !matches!(r.kind, Kind::Label | Kind::Unit | Kind::Value)
+            || !semantic.iter().any(|number| {
+                let b = number.rect;
+                number.uid != r.uid
+                    && number.kind == Kind::Value
+                    && number.remove
+                    && number.numeric_only
+                    && number.independently_confirmed
+                    && number.confidence.unwrap_or(0.) >= 0.9
+                    && r.rect.x >= b.x - b.w * 0.02
+                    && r.rect.x + r.rect.w <= b.x + b.w * 1.02
+                    && r.rect.y >= b.y - b.h * 0.02
+                    && r.rect.y + r.rect.h <= b.y + b.h * 1.02
+                    && r.rect.w <= b.w * 0.8
+                    && r.rect.h <= b.h * 0.8
+            })
+    });
     regions.retain(|r| {
         if r.kind != Kind::Label || r.manual || r.review_choice.is_some() {
+            return true;
+        }
+        if numeric_identifier_head(&r.text).is_some() {
+            // A conflicting oversized Value must not retire the full static
+            // identifier through the generic numeric-fragment fallback.
             return true;
         }
         let text = r
             .text
             .trim_matches(|c: char| c.is_whitespace() || "()[]|:;".contains(c));
+        if redundant_compound_label(r, text, &semantic) {
+            return false;
+        }
         !semantic.iter().any(|other| {
             let contained_number = other.kind == Kind::Value
                 && other.remove
@@ -45,10 +272,35 @@ pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
                             && r.rect.contains_center(label.rect)
                     })
             });
+            let clipped_timer = other.kind == Kind::Status
+                && other.remove
+                && numeric::is_dynamic_timer_text(&other.text)
+                && other.rect.contains_center(r.rect)
+                && r.rect.w < other.rect.w
+                && r.text.trim().len() >= 4
+                && r.text.contains(':')
+                && r.text.chars().all(|c| c.is_ascii_digit() || c == ':')
+                && other.text.trim().starts_with(r.text.trim());
+            let mode_shadow = !r.independently_confirmed
+                && other.kind == Kind::Status
+                && other.remove
+                && other.independently_confirmed
+                && matches!(other.text.trim(), "ASUO" | "MSUO")
+                && text.eq_ignore_ascii_case(other.text.trim())
+                && r.rect.contains_center(other.rect)
+                && r.rect.x >= other.rect.x - other.rect.w * 0.3
+                && r.rect.x + r.rect.w <= other.rect.x + other.rect.w * 1.2
+                && r.rect.y >= other.rect.y - other.rect.h * 0.2
+                && r.rect.y + r.rect.h <= other.rect.y + other.rect.h * 1.2
+                && !semantic.iter().any(|guard| {
+                    (guard.kind == Kind::Protect || guard.manual) && guard.rect.iou(r.rect) > 0.
+                });
             (other.kind == Kind::Unit
                 && numeric::is_known_unit(text)
                 && other.text.trim().eq_ignore_ascii_case(text))
                 || (timer && (numeric_prefix || proven_badge_prefix))
+                || clipped_timer
+                || mode_shadow
                 || (contained_number
                     && r.text.chars().any(|c| c.is_ascii_digit())
                     && r.text
@@ -103,6 +355,50 @@ fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
     (has_top_border && has_bot_border) || dark_status_fill
 }
 
+/// Source geometry for a BAD quality flag at the right edge of an instrument
+/// field. Callers supply actual instrument captions, never a guessed value or
+/// unit. This same proof can be used by review QA when the reading is empty.
+pub(crate) fn proven_bad_field(
+    rgb: &RgbImage,
+    bad: BoxN,
+    anchors: impl Iterator<Item = BoxN>,
+) -> Option<BoxN> {
+    let (w, h) = rgb.dimensions();
+    let glyph = bad.h * h as f32;
+    if !(8. ..=128.).contains(&glyph) {
+        return None;
+    }
+    let gx = glyph / w as f32;
+    for tag in anchors.filter(|tag| {
+        tag.y < bad.y
+            && bad.y - tag.y <= bad.h.max(tag.h) * 4.
+            && tag.x + tag.w * 0.5 < bad.x
+            && bad.x - tag.x - tag.w * 0.5 <= gx * 6.
+    }) {
+        let probe = BoxN {
+            x: (tag.x + tag.w * 0.5 - gx * 2.5).max(0.),
+            y: bad.y,
+            w: gx * 5.,
+            h: bad.h,
+        };
+        let Some(field) = super::discrete_fields::bright_frame(rgb, probe) else {
+            continue;
+        };
+        let gap = bad.x - field.x - field.w;
+        if gap >= -gx * 0.25
+            && gap <= gx * 1.5
+            && (bad.y + bad.h * 0.5 - field.y - field.h * 0.5).abs() <= bad.h.max(field.h) * 0.4
+            && tag.x + tag.w * 0.5 >= field.x
+            && tag.x + tag.w * 0.5 <= field.x + field.w
+            && tag.y + tag.h <= field.y + bad.h * 0.5
+            && field.y - tag.y - tag.h <= bad.h * 2.
+        {
+            return Some(field);
+        }
+    }
+    None
+}
+
 pub(super) fn normalize_volume_zeros(
     detections: &mut [Detection],
     rgb: &RgbImage,
@@ -119,7 +415,7 @@ pub(super) fn normalize_volume_zeros(
         };
         if !matches!(
             unit.trim().to_ascii_uppercase().as_str(),
-            "MMSCF" | "MMSCFD" | "SCF" | "SM3" | "M3"
+            "MMSCF" | "MMSCFD" | "MMSCFH" | "SCF" | "SM3" | "M3"
         ) || d.confidence < 0.9
         {
             continue;
@@ -142,7 +438,17 @@ pub(super) fn normalize_volume_zeros(
                 && d.rect.x >= r.rect.x
                 && d.rect.x - r.rect.x < 0.10
         });
-        if chamber && totalizer && row {
+        let flow = evidence.iter().any(|tag| {
+            tag.confidence >= 0.9
+                && normalize_tag(&tag.text)
+                    .is_some_and(|t| t.starts_with("FI-") || t.starts_with("FIC-"))
+                && tag.rect.y < d.rect.y
+                && d.rect.y - tag.rect.y < d.rect.h.max(tag.rect.h) * 5.
+                && (tag.rect.x + tag.rect.w * 0.5 - d.rect.x - d.rect.w * 0.5).abs()
+                    * rgb.width() as f32
+                    <= d.rect.h * rgb.height() as f32 * 5.
+        });
+        if chamber && (totalizer && row || flow) {
             d.text = format!("0 {}", unit.trim());
         }
     }
@@ -160,7 +466,9 @@ fn repair_unit_boundaries(regions: &mut [Region], rgb: &RgbImage) {
                 u.kind == Kind::Unit
                     && !u.manual
                     && u.confidence.unwrap_or(0.) >= 0.85
-                    && value.effective_numeric_rect().iou(u.rect) > 0.
+                    && (value.effective_numeric_rect().iou(u.rect) > 0.
+                        || (u.rect.x - value.rect.x - value.rect.w).abs()
+                            <= value.rect.h.max(u.rect.h) * 0.35)
                     && u.rect.x > value.rect.x
                     && (value.rect.y + value.rect.h * 0.5 - u.rect.y - u.rect.h * 0.5).abs()
                         <= value.rect.h.max(u.rect.h) * 0.6
@@ -181,9 +489,13 @@ fn repair_unit_boundaries(regions: &mut [Region], rgb: &RgbImage) {
         ) else {
             continue;
         };
+        let shift = (unit.rect.x - engineering.x).abs();
+        let independently_located = unit.independently_confirmed
+            && unit.rect.iou(engineering) >= 0.35
+            && shift <= value.rect.h * 1.25;
         if value.rect.contains_center(number)
-            && unit.rect.iou(engineering) >= 0.5
-            && (unit.rect.x - engineering.x).abs() <= value.rect.h * 0.5
+            && (unit.rect.iou(engineering) >= 0.5 && shift <= value.rect.h * 0.5
+                || independently_located)
         {
             regions[i].rect = number;
             regions[i].number_bbox = Some(number);
@@ -198,9 +510,18 @@ pub(super) fn fuse_detections_with_verifier(
     value_pills: &[(usize, usize, usize, usize)],
 ) -> Vec<Region> {
     normalize_volume_zeros(&mut detections, rgb, value_pills);
+    let contextual = super::readouts::verified_context_readings(rgb, &detections, value_pills);
     let mut expanded = Vec::new();
-    for det in &detections {
-        expanded.extend(expand_detection(det, rgb));
+    for (index, det) in detections.iter().enumerate() {
+        if let Some((_, reading)) = contextual.iter().find(|(i, _)| *i == index) {
+            expanded.extend(expand_detection_with_reading(
+                det,
+                rgb,
+                Some(reading.clone()),
+            ));
+        } else {
+            expanded.extend(expand_detection(det, rgb));
+        }
     }
 
     // Native text precedes full-page detection and cropped line confirmation.
@@ -347,6 +668,32 @@ pub(super) fn fuse_detections_with_verifier(
     // Apply contextual qualification and independent-crop confirmation for automatic removal.
     let snapshot = regions.clone();
     for reg in &mut regions {
+        if reg.independently_confirmed && reg.confidence.unwrap_or(0.) >= 0.9 {
+            if let Some(field) = digital_state_field(
+                rgb,
+                &reg.text,
+                reg.rect,
+                snapshot
+                    .iter()
+                    .filter(|r| {
+                        r.kind == Kind::Tag
+                            && r.confidence.unwrap_or(0.) >= 0.9
+                            && is_digital_state_tag(&r.text)
+                    })
+                    .map(|r| r.rect),
+            ) {
+                let other_caption = snapshot.iter().any(|r| {
+                    matches!(r.kind, Kind::Tag | Kind::Label | Kind::Unit)
+                        && !r.text.trim().eq_ignore_ascii_case(reg.text.trim())
+                        && field.contains_center(r.rect)
+                });
+                if !other_caption {
+                    reg.kind = Kind::Status;
+                    reg.remove = true;
+                    continue;
+                }
+            }
+        }
         if reg.kind == Kind::Status {
             let cy = reg.rect.y + reg.rect.h * 0.5;
             let rx0 = reg.rect.x;
@@ -377,24 +724,54 @@ pub(super) fn fuse_detections_with_verifier(
                         && other.rect.x + other.rect.w <= rx0 + reg.rect.h * 0.25
                         && rx0 - other.rect.x - other.rect.w <= reg.rect.h * 3.
                 });
+            let field_quality_flag = norm_up == "BAD"
+                && reg.confidence.unwrap_or(0.) >= 0.9
+                && !reg.manual
+                && reg.review_choice.is_none()
+                && !snapshot.iter().any(|guard| {
+                    (guard.kind == Kind::Protect || guard.manual && !guard.remove)
+                        && guard.rect.iou(reg.rect) > 0.
+                })
+                && proven_bad_field(
+                    rgb,
+                    reg.rect,
+                    snapshot
+                        .iter()
+                        .filter(|tag| {
+                            tag.kind == Kind::Tag
+                                && tag.confidence.unwrap_or(0.) >= 0.9
+                                && [
+                                    "PI-", "PDI-", "PIC-", "PDIC-", "TI-", "TIC-", "FI-", "FIC-",
+                                    "FQI-", "LI-", "LIC-", "AI-", "AIC-", "PY-",
+                                ]
+                                .iter()
+                                .any(|prefix| tag.text.starts_with(prefix))
+                        })
+                        .map(|tag| tag.rect),
+                )
+                .is_some();
             reg.remove = conf_ok
-                && !inline_prose
+                && (!inline_prose || field_quality_flag)
                 && (long_state
                     || is_timer
                     || in_cell
                     || quality_flag
+                    || field_quality_flag
                     || reg.independently_confirmed);
+            if reg.remove && field_quality_flag {
+                reg.removal_requested = true;
+            }
             continue;
         }
         if reg.kind != Kind::Value || !reg.numeric_only {
-            reg.remove = reg.kind == Kind::Alarm
-                && crate::safety::semantic_kind(&reg.text) == Some(Kind::Alarm)
-                && crate::safety::confirmed(reg);
+            reg.remove = false;
             continue;
         }
         let cy = reg.rect.y + reg.rect.h * 0.5;
         let rx0 = reg.rect.x;
         let rx1 = reg.rect.x + reg.rect.w;
+
+        let in_level_table = super::level_tables::proven_cell(rgb, reg, &snapshot);
 
         let preceded_by_nav_or_header = snapshot.iter().any(|other| {
             other.kind == Kind::Label
@@ -412,7 +789,10 @@ pub(super) fn fuse_detections_with_verifier(
         let adjacent_to_pagination_arrow = short_integer
             && snapshot.iter().any(|other| {
                 let t = other.text.trim();
-                (t.contains('<') || t.contains('>'))
+                (!t.is_empty()
+                    && t.chars().count() <= 4
+                    && t.chars()
+                        .all(|c| matches!(c, '<' | '>' | '«' | '»' | '‹' | '›')))
                     && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
                         <= reg.rect.h.max(other.rect.h) * 1.1
                     && ((other.rect.x + other.rect.w <= rx0 + 0.015
@@ -552,13 +932,18 @@ pub(super) fn fuse_detections_with_verifier(
         let context_qualified = !in_top_chrome
             && !preceded_by_nav_or_header
             && !adjacent_to_pagination_arrow
-            && (near_unit || near_tag || near_indicator_cue)
-            && (!short_integer || numeric_row || in_value_pill)
+            && (near_unit || near_tag || near_indicator_cue || in_level_table)
+            && (!short_integer || numeric_row || in_value_pill || in_level_table)
             && !oversized_integer;
         // Cropped recognition has already run once as a batch before fusion.
         let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
         reg.remove =
             reg.numeric_only && reg.independently_confirmed && context_qualified && conf_ok;
+        if reg.remove && in_level_table {
+            // Page policy must retain the request even when engineering units
+            // are supplied by the table heading rather than by each row.
+            reg.removal_requested = true;
+        }
     }
 
     // Promote faceplate-adjacent mode/limit/interlock flags (`B`, `L`, `H`, `LL`, `HH`, `M`, `M*`,
@@ -724,12 +1109,1119 @@ pub(super) fn fuse_detections_with_verifier(
     }
     repair_unit_boundaries(&mut regions, rgb);
     prune_shadow_labels(&mut regions);
+    super::fire_zones::apply(&mut regions, rgb);
+    for r in &mut regions {
+        if !r.manual
+            && r.kind == Kind::Status
+            && r.text.trim() == "B"
+            && !super::modes::field_anchor(
+                rgb,
+                &Detection {
+                    text: r.text.clone(),
+                    rect: r.rect,
+                    char_boxes: vec![],
+                    confidence: r.confidence.unwrap_or(0.),
+                    engine: Engine::Paddle,
+                },
+                &detections,
+            )
+        {
+            r.kind = Kind::Label;
+            r.remove = false;
+            r.removal_requested = false;
+        }
+        if crate::safety::preserved_badge(r) {
+            r.apply_operational_policy();
+        }
+    }
     regions
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_quality_uses_a_real_empty_instrument_field_and_preserves_its_frame() {
+        let mut source = RgbImage::from_pixel(600, 300, image::Rgb([192; 3]));
+        // A wide readout and a right-aligned instrument caption reproduce the
+        // actual PDI/PY fields; a centered caption would miss a clipped probe.
+        for y in 120..158 {
+            for x in 80..359 {
+                source.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            image::Rgb([20; 3]),
+            379,
+            124,
+            28.,
+            &font,
+            "BAD",
+        );
+        let make = |text: &str, x: f32, y: f32, w: f32, h: f32| Detection {
+            text: text.into(),
+            rect: BoxN {
+                x: x / 600.,
+                y: y / 300.,
+                w: w / 600.,
+                h: h / 300.,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let tag = make("PDI-1440-07", 197., 80., 160., 25.);
+        let bad = make("BAD", 379., 124., 55., 32.);
+        let prose = make("sensor", 440., 124., 80., 32.);
+        assert!(proven_bad_field(&source, bad.rect, std::iter::once(tag.rect)).is_some());
+        let regions = fuse_detections_with_verifier(
+            vec![tag.clone(), bad.clone(), prose.clone()],
+            &source,
+            &[],
+        );
+        let flag = regions.iter().find(|r| r.text == "BAD").unwrap();
+        assert!(flag.kind == Kind::Status && flag.remove && flag.removal_requested);
+        for image in [
+            RgbImage::from_pixel(600, 300, image::Rgb([192; 3])),
+            RgbImage::from_pixel(600, 300, image::Rgb([221; 3])),
+        ] {
+            let rs = fuse_detections_with_verifier(
+                vec![tag.clone(), bad.clone(), prose.clone()],
+                &image,
+                &[],
+            );
+            assert!(
+                !rs.iter().find(|r| r.text == "BAD").unwrap().remove,
+                "No actual value chamber"
+            );
+        }
+        let mut equipment = tag.clone();
+        equipment.text = "PBE-1440A".into();
+        let rs = fuse_detections_with_verifier(vec![equipment, bad.clone(), prose], &source, &[]);
+        assert!(!rs.iter().find(|r| r.text == "BAD").unwrap().remove);
+        let mut page = Page::new(
+            0,
+            "BAD field".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions = regions;
+        page.apply_operational_policy();
+        let result = processing::clean(
+            &DynamicImage::ImageRgb8(source.clone()),
+            &page,
+            &crate::model::Settings {
+                trim_system_chrome: false,
+                deskew: false,
+                ..Default::default()
+            },
+        );
+        for y in 120..158 {
+            for x in 80..359 {
+                assert_eq!(
+                    result.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "Empty readout/frame"
+                );
+            }
+        }
+        let (a, b, c, d) = bad.rect.to_pixel_rect(600, 300);
+        assert!((b..d)
+            .flat_map(|y| (a..c).map(move |x| (x, y)))
+            .all(|(x, y)| result.get_pixel(x, y)[0] >= 145));
+    }
+
+    #[test]
+    fn a_strict_numeric_identifier_retires_only_its_automatic_prefix_duplicate() {
+        let label = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Label,
+            text: "7059-039".into(),
+            rect: BoxN {
+                x: 0.3,
+                y: 0.4,
+                w: 0.2,
+                h: 0.04,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let rect = BoxN {
+            x: 0.301,
+            y: 0.399,
+            w: 0.105,
+            h: 0.043,
+        };
+        let prefix = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Value,
+            text: "7059".into(),
+            rect,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(rect),
+            independently_confirmed: true,
+            removal_requested: true,
+            review_choice: Some(crate::model::ReviewChoice::Remove),
+            ..label.clone()
+        };
+        let mut regions = vec![prefix.clone(), label.clone()];
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions, vec![label.clone()]);
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions, vec![label.clone()]);
+        for text in [
+            "7060-039",
+            "7059-039 RANGE",
+            "7059 - 039",
+            "7059-0039",
+            "7059-03",
+            "7059/039",
+        ] {
+            let full = Region {
+                text: text.into(),
+                ..label.clone()
+            };
+            let mut rs = vec![prefix.clone(), full.clone()];
+            prune_shadow_labels(&mut rs);
+            assert_eq!(rs, vec![prefix.clone(), full], "{text}");
+        }
+        for changed in [
+            Region {
+                manual: true,
+                ..prefix.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Keep),
+                ..prefix.clone()
+            },
+            Region {
+                rect: BoxN {
+                    x: 0.6,
+                    ..prefix.rect
+                },
+                ..prefix.clone()
+            },
+            Region {
+                rect: BoxN {
+                    y: 0.6,
+                    ..prefix.rect
+                },
+                ..prefix.clone()
+            },
+            Region {
+                rect: BoxN {
+                    w: 0.19,
+                    ..prefix.rect
+                },
+                ..prefix.clone()
+            },
+            Region {
+                text: "7060".into(),
+                ..prefix.clone()
+            },
+        ] {
+            let mut rs = vec![changed.clone(), label.clone()];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&changed));
+            assert!(rs.contains(&label));
+        }
+        for changed in [
+            Region {
+                confidence: Some(0.7),
+                ..label.clone()
+            },
+            Region {
+                kind: Kind::Tag,
+                ..label.clone()
+            },
+            Region {
+                manual: true,
+                ..label.clone()
+            },
+            Region {
+                rect: BoxN {
+                    y: 0.3,
+                    ..label.rect
+                },
+                ..label.clone()
+            },
+        ] {
+            let mut rs = vec![prefix.clone(), changed];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&prefix));
+        }
+        for guard in [
+            Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Protect,
+                text: "keep".into(),
+                ..label.clone()
+            },
+            Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Unit,
+                text: "Bar".into(),
+                rect: BoxN {
+                    x: 0.42,
+                    y: 0.4,
+                    w: 0.05,
+                    h: 0.04,
+                },
+                ..label.clone()
+            },
+        ] {
+            let mut rs = vec![prefix.clone(), label.clone(), guard.clone()];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&prefix));
+            assert!(rs.contains(&guard));
+        }
+    }
+
+    #[test]
+    fn retiring_a_numeric_identifier_prefix_preserves_every_identifier_and_frame_pixel() {
+        let mut source = RgbImage::from_pixel(800, 300, image::Rgb([192; 3]));
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let (w, h) = imageproc::drawing::text_size(26., &font, "7059-039");
+        let (pw, _) = imageproc::drawing::text_size(26., &font, "7059");
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            image::Rgb([128; 3]),
+            220,
+            120,
+            26.,
+            &font,
+            "7059-039",
+        );
+        for x in 180..500 {
+            for y in [100, 180] {
+                source.put_pixel(x, y, image::Rgb([64; 3]));
+            }
+        }
+        for y in 100..181 {
+            for x in [180, 499] {
+                source.put_pixel(x, y, image::Rgb([64; 3]));
+            }
+        }
+        let rect = BoxN {
+            x: 220. / 800.,
+            y: 120. / 300.,
+            w: w as f32 / 800.,
+            h: h as f32 / 300.,
+        };
+        let label = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Label,
+            text: "7059-039".into(),
+            rect,
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let rect = BoxN {
+            x: 221. / 800.,
+            y: 119. / 300.,
+            w: pw as f32 / 800.,
+            h: (h + 2) as f32 / 300.,
+        };
+        let prefix = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Value,
+            text: "7059".into(),
+            rect,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(rect),
+            independently_confirmed: true,
+            removal_requested: true,
+            ..label.clone()
+        };
+        let mut regions = vec![label.clone(), prefix];
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions, vec![label]);
+        let mut page = Page::new(
+            0,
+            "numeric identifier".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions = regions;
+        let output = crate::processing::clean(
+            &DynamicImage::ImageRgb8(source.clone()),
+            &page,
+            &crate::model::Settings {
+                trim_system_chrome: false,
+                deskew: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            output, source,
+            "Retiring duplicate metadata must preserve the full identifier and its frame"
+        );
+    }
+
+    #[test]
+    fn a_compound_numeric_shadow_requires_the_same_confirmed_number_unit_and_occurrence() {
+        let make = |kind, text: &str, rect| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect,
+            manual: false,
+            remove: kind == Kind::Value,
+            numeric_only: kind == Kind::Value,
+            number_bbox: (kind == Kind::Value).then_some(rect),
+            confidence: Some(0.99),
+            independently_confirmed: kind != Kind::Label,
+            removal_requested: kind == Kind::Value,
+            review_choice: None,
+        };
+        let number = make(
+            Kind::Value,
+            "0.01",
+            BoxN {
+                x: 0.3,
+                y: 0.3,
+                w: 0.08,
+                h: 0.06,
+            },
+        );
+        let unit = make(
+            Kind::Unit,
+            "Bar",
+            BoxN {
+                x: 0.4,
+                y: 0.3,
+                w: 0.05,
+                h: 0.06,
+            },
+        );
+        let shadow = make(
+            Kind::Label,
+            ").01 Bar",
+            BoxN {
+                x: 0.315,
+                y: 0.308,
+                w: 0.14,
+                h: 0.045,
+            },
+        );
+        for text in [").01 Bar", ".01 Bar", "0.01 Bar", "(0.01 Bar)"] {
+            let candidate = Region {
+                text: text.into(),
+                ..shadow.clone()
+            };
+            let mut regions = vec![number.clone(), unit.clone(), candidate];
+            prune_shadow_labels(&mut regions);
+            assert_eq!(regions, vec![number.clone(), unit.clone()], "{text}");
+            prune_shadow_labels(&mut regions);
+            assert_eq!(
+                regions,
+                vec![number.clone(), unit.clone()],
+                "Pruning must be idempotent"
+            );
+        }
+        for text in [
+            "SET @ 0.01 Bar",
+            "PRESSURE 0.01 Bar",
+            "A 0.01 Bar",
+            "V0.01 Bar",
+            "0.01 Bar M",
+            ").02 Bar",
+            ").01 Barg",
+        ] {
+            let candidate = Region {
+                text: text.into(),
+                ..shadow.clone()
+            };
+            let mut regions = vec![number.clone(), unit.clone(), candidate.clone()];
+            prune_shadow_labels(&mut regions);
+            assert!(regions.contains(&candidate), "{text}");
+        }
+        for candidate in [
+            Region {
+                manual: true,
+                ..shadow.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Keep),
+                ..shadow.clone()
+            },
+            Region {
+                independently_confirmed: true,
+                ..shadow.clone()
+            },
+            Region {
+                kind: Kind::Tag,
+                ..shadow.clone()
+            },
+            Region {
+                rect: BoxN {
+                    x: 0.6,
+                    ..shadow.rect
+                },
+                ..shadow.clone()
+            },
+            Region {
+                rect: BoxN {
+                    y: 0.5,
+                    ..shadow.rect
+                },
+                ..shadow.clone()
+            },
+            Region {
+                rect: BoxN {
+                    w: 0.4,
+                    ..shadow.rect
+                },
+                ..shadow.clone()
+            },
+        ] {
+            let mut regions = vec![number.clone(), unit.clone(), candidate.clone()];
+            prune_shadow_labels(&mut regions);
+            assert!(regions.contains(&candidate), "{candidate:?}");
+        }
+        for changed in [
+            Region {
+                independently_confirmed: false,
+                ..number.clone()
+            },
+            Region {
+                confidence: Some(0.7),
+                ..number.clone()
+            },
+            Region {
+                number_bbox: None,
+                ..number.clone()
+            },
+            Region {
+                numeric_only: false,
+                ..number.clone()
+            },
+            Region {
+                remove: false,
+                ..number.clone()
+            },
+            Region {
+                manual: true,
+                ..number.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Keep),
+                ..number.clone()
+            },
+            Region {
+                text: "0.02".into(),
+                ..number.clone()
+            },
+            Region {
+                rect: BoxN {
+                    x: 0.1,
+                    ..number.rect
+                },
+                ..number.clone()
+            },
+        ] {
+            let mut regions = vec![changed, unit.clone(), shadow.clone()];
+            prune_shadow_labels(&mut regions);
+            assert!(regions.contains(&shadow));
+        }
+        for changed in [
+            Region {
+                independently_confirmed: false,
+                ..unit.clone()
+            },
+            Region {
+                confidence: Some(0.7),
+                ..unit.clone()
+            },
+            Region {
+                text: "Barg".into(),
+                ..unit.clone()
+            },
+            Region {
+                manual: true,
+                ..unit.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Pending),
+                ..unit.clone()
+            },
+            Region {
+                rect: BoxN {
+                    x: 0.6,
+                    ..unit.rect
+                },
+                ..unit.clone()
+            },
+            Region {
+                rect: BoxN {
+                    y: 0.5,
+                    ..unit.rect
+                },
+                ..unit.clone()
+            },
+        ] {
+            let mut regions = vec![number.clone(), changed, shadow.clone()];
+            prune_shadow_labels(&mut regions);
+            assert!(regions.contains(&shadow));
+        }
+        for guard in [
+            make(Kind::Protect, "protected", shadow.rect),
+            Region {
+                uid: crate::model::new_region_id(),
+                manual: true,
+                text: "static annotation".into(),
+                ..shadow.clone()
+            },
+        ] {
+            let mut regions = vec![number.clone(), unit.clone(), shadow.clone(), guard.clone()];
+            prune_shadow_labels(&mut regions);
+            assert!(regions.contains(&shadow));
+            assert!(regions.contains(&guard));
+        }
+        for mut incomplete in [
+            vec![number.clone(), shadow.clone()],
+            vec![unit.clone(), shadow.clone()],
+        ] {
+            prune_shadow_labels(&mut incomplete);
+            assert!(incomplete.contains(&shadow));
+        }
+    }
+
+    #[test]
+    fn retiring_a_compound_shadow_cleans_digits_without_changing_units_frame_or_signal() {
+        let mut source = RgbImage::from_pixel(800, 300, image::Rgb([192; 3]));
+        for y in 110..165 {
+            for x in 180..560 {
+                let rim = x == 180 || x == 559 || y == 110 || y == 164;
+                source.put_pixel(x, y, image::Rgb([if rim { 128 } else { 221 }; 3]));
+            }
+        }
+        for y in 25..275 {
+            if y % 22 < 14 && !(110..165).contains(&y) {
+                source.put_pixel(230, y, image::Rgb([96; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let (nw, nh) = imageproc::drawing::text_size(36., &font, "0.01");
+        let (uw, _) = imageproc::drawing::text_size(36., &font, "Bar");
+        let ux = 300 + nw + 12;
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            image::Rgb([20; 3]),
+            300,
+            119,
+            36.,
+            &font,
+            "0.01",
+        );
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            image::Rgb([20; 3]),
+            ux as i32,
+            119,
+            36.,
+            &font,
+            "Bar",
+        );
+        let make = |kind, text: &str, x: u32, width: u32| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: x as f32 / 800.,
+                y: 119. / 300.,
+                w: width as f32 / 800.,
+                h: nh as f32 / 300.,
+            },
+            manual: false,
+            remove: kind == Kind::Value,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: kind != Kind::Label,
+            removal_requested: kind == Kind::Value,
+            review_choice: None,
+        };
+        let mut number = make(Kind::Value, "0.01", 300, nw);
+        number.number_bbox = Some(number.rect);
+        let unit = make(Kind::Unit, "Bar", ux, uw);
+        let shadow = make(Kind::Label, ").01 Bar", 310, ux + uw - 310);
+        let mut page = crate::model::Page::new(
+            0,
+            "compound shadow".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions = vec![number.clone(), unit.clone(), shadow];
+        let settings = crate::model::Settings {
+            trim_system_chrome: false,
+            deskew: false,
+            ..crate::model::Settings::default()
+        };
+        let original = DynamicImage::ImageRgb8(source.clone());
+        let before = crate::processing::clean(&original, &page, &settings);
+        let dark = |img: &RgbImage| {
+            (119..119 + nh)
+                .flat_map(|y| (300..300 + nw).map(move |x| (x, y)))
+                .filter(|&(x, y)| img.get_pixel(x, y)[0] < 145)
+                .count()
+        };
+        assert!(dark(&source) > 20);
+        assert!(
+            dark(&before) > 20,
+            "The duplicate label reproduces the protective conflict"
+        );
+        prune_shadow_labels(&mut page.regions);
+        assert_eq!(page.regions, vec![number, unit.clone()]);
+        let after = crate::processing::clean(&original, &page, &settings);
+        assert_eq!(
+            dark(&after),
+            0,
+            "Retiring only the duplicate must remove the confirmed digits"
+        );
+        let (a, b, c, d) = unit.rect.to_pixel_rect(800, 300);
+        for y in b..d {
+            for x in a..c {
+                assert_eq!(
+                    after.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "Unit at {x},{y}"
+                );
+            }
+        }
+        for x in 180..560 {
+            for y in [110, 164] {
+                assert_eq!(after.get_pixel(x, y), source.get_pixel(x, y), "Field frame");
+            }
+        }
+        for y in 110..165 {
+            for x in [180, 559] {
+                assert_eq!(after.get_pixel(x, y), source.get_pixel(x, y), "Field frame");
+            }
+        }
+        for y in 25..275 {
+            assert_eq!(
+                after.get_pixel(230, y),
+                source.get_pixel(230, y),
+                "Dashed source signal"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirmed_complete_reading_retires_only_its_contained_numeric_suffix() {
+        let whole = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Value,
+            text: "10.0".into(),
+            rect: BoxN {
+                x: 0.4,
+                y: 0.5,
+                w: 0.08,
+                h: 0.04,
+            },
+            manual: false,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(BoxN {
+                x: 0.4,
+                y: 0.5,
+                w: 0.08,
+                h: 0.04,
+            }),
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: true,
+            review_choice: Some(crate::model::ReviewChoice::Remove),
+        };
+        let part = Region {
+            uid: crate::model::new_region_id(),
+            text: "0.0".into(),
+            rect: BoxN {
+                x: 0.44,
+                y: 0.502,
+                w: 0.035,
+                h: 0.035,
+            },
+            ..whole.clone()
+        };
+        let mut regions = vec![whole.clone(), part.clone()];
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].text, "10.0");
+        for changed in [
+            Region {
+                manual: true,
+                ..part.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Keep),
+                ..part.clone()
+            },
+            Region {
+                rect: BoxN {
+                    x: 0.6,
+                    ..part.rect
+                },
+                ..part.clone()
+            },
+            Region {
+                text: "5.0".into(),
+                ..part.clone()
+            },
+        ] {
+            let mut rs = vec![whole.clone(), changed];
+            prune_shadow_labels(&mut rs);
+            assert_eq!(rs.len(), 2);
+        }
+    }
+    #[test]
+    fn a_tag_suffix_is_not_a_second_engineering_unit_but_explicit_units_survive() {
+        let make = |kind, text: &str, rect, confirmed| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect,
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: confirmed,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let tag = make(
+            Kind::Tag,
+            "PBE-1001C",
+            BoxN {
+                x: 0.1,
+                y: 0.2,
+                w: 0.2,
+                h: 0.05,
+            },
+            true,
+        );
+        let unit = make(
+            Kind::Unit,
+            "C",
+            BoxN {
+                x: 0.27,
+                y: 0.205,
+                w: 0.025,
+                h: 0.04,
+            },
+            false,
+        );
+        let mut regions = vec![tag.clone(), unit.clone()];
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions.len(), 1);
+        for (manual, confirmed) in [(true, false), (false, true)] {
+            let mut kept = unit.clone();
+            kept.manual = manual;
+            kept.independently_confirmed = confirmed;
+            let mut regions = vec![tag.clone(), kept];
+            prune_shadow_labels(&mut regions);
+            assert_eq!(regions.len(), 2);
+        }
+    }
+    #[test]
+    fn faint_unit_and_label_fragments_inside_a_verified_number_are_not_protective_units() {
+        let make = |kind, text: &str, x, w, confidence, confirmed, manual| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x,
+                y: 0.4,
+                w,
+                h: 0.1,
+            },
+            manual,
+            remove: kind == Kind::Value,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(confidence),
+            independently_confirmed: confirmed,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let number = make(Kind::Value, "25.49", 0.3, 0.2, 0.99, true, false);
+        let mut fragment = make(Kind::Unit, "C", 0.31, 0.04, 0.43, false, false);
+        fragment.rect.h = 0.02;
+        let mut explicit = fragment.clone();
+        explicit.uid = crate::model::new_region_id();
+        explicit.manual = true;
+        let unit = make(Kind::Unit, "DegC", 0.53, 0.1, 0.99, true, false);
+        let mut regions = vec![number, fragment, unit, explicit.clone()];
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions.len(), 3);
+        assert!(regions.iter().any(|r| r.uid == explicit.uid));
+        assert!(regions.iter().any(|r| r.text == "DegC"));
+    }
+
+    #[test]
+    fn a_flow_field_can_schedule_zero_confirmation_without_totalizer_captions() {
+        let mut source = RgbImage::from_pixel(600, 300, image::Rgb([192; 3]));
+        for y in 120..180 {
+            for x in 100..400 {
+                source.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let make = |text: &str, rect| Detection {
+            text: text.into(),
+            rect,
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let field = BoxN {
+            x: 150. / 600.,
+            y: 130. / 300.,
+            w: 160. / 600.,
+            h: 40. / 300.,
+        };
+        let tag = make(
+            "FIC-1001-22",
+            BoxN {
+                x: 180. / 600.,
+                y: 80. / 300.,
+                w: 150. / 600.,
+                h: 30. / 300.,
+            },
+        );
+        let mut detections = vec![tag, make("OMMSCF", field)];
+        normalize_volume_zeros(&mut detections, &source, &[(100, 120, 400, 180)]);
+        assert_eq!(detections[1].text, "0 MMSCF");
+        detections[0].text = "STATIC LABEL".into();
+        detections[1].text = "OMMSCF".into();
+        normalize_volume_zeros(&mut detections, &source, &[(100, 120, 400, 180)]);
+        assert_eq!(detections[1].text, "OMMSCF");
+    }
+
+    #[test]
+    fn normal_and_trip_require_a_bright_discrete_field_tag_and_two_readings() {
+        for word in ["NORMAL", "TRIP"] {
+            for anchor in ["XY-1001A-99", "XA-6218-01", "XS-7011A-99"] {
+                let mut rgb = RgbImage::from_pixel(800, 400, image::Rgb([192; 3]));
+                for y in 180..240 {
+                    for x in 250..600 {
+                        rgb.put_pixel(x, y, image::Rgb([221; 3]));
+                    }
+                }
+                let number = BoxN {
+                    x: 360. / 800.,
+                    y: 193. / 400.,
+                    w: 180. / 800.,
+                    h: 32. / 400.,
+                };
+                let tag = BoxN {
+                    x: 320. / 800.,
+                    y: 140. / 400.,
+                    w: 210. / 800.,
+                    h: 28. / 400.,
+                };
+                let make = |text: &str, rect, engine| Detection {
+                    text: text.into(),
+                    rect,
+                    char_boxes: vec![],
+                    confidence: 0.99,
+                    engine,
+                };
+                let mut ds = vec![
+                    make(anchor, tag, Engine::Paddle),
+                    make(word, number, Engine::Paddle),
+                ];
+                let incomplete = fuse_detections_with_verifier(ds.clone(), &rgb, &[]);
+                if word == "NORMAL" {
+                    assert!(!incomplete.iter().find(|r| r.text == word).unwrap().remove);
+                }
+                ds.push(make(word, number, Engine::LineRecognition));
+                let complete = fuse_detections_with_verifier(ds.clone(), &rgb, &[]);
+                let state = complete.iter().find(|r| r.text == word).unwrap();
+                assert_eq!(state.kind, Kind::Status);
+                assert!(state.remove && state.independently_confirmed);
+                ds[0].text = "PI-1001".into();
+                let ordinary = fuse_detections_with_verifier(ds, &rgb, &[]);
+                if word == "NORMAL" {
+                    assert_eq!(
+                        ordinary.iter().find(|r| r.text == word).unwrap().kind,
+                        Kind::Label
+                    );
+                }
+                assert!(digital_state_field(
+                    &rgb,
+                    "NORMAL OPERATING RANGE",
+                    number,
+                    std::iter::once(tag)
+                )
+                .is_none());
+            }
+        }
+    }
+    #[test]
+    fn a_comparison_in_timer_prose_is_not_a_pagination_arrow() {
+        let rgb = RgbImage::from_pixel(1000, 600, image::Rgb([192; 3]));
+        let make = |text: &str, rect, engine| Detection {
+            text: text.into(),
+            rect,
+            char_boxes: vec![],
+            confidence: 0.999,
+            engine,
+        };
+        let number = BoxN {
+            x: 0.5,
+            y: 0.4,
+            w: 0.06,
+            h: 0.04,
+        };
+        let detections = vec![
+            make("300", number, Engine::Paddle),
+            make("300", number, Engine::LineRecognition),
+            make(
+                "sec",
+                BoxN {
+                    x: 0.58,
+                    w: 0.05,
+                    ..number
+                },
+                Engine::Paddle,
+            ),
+            make(
+                "Delay Timer in case OIW < 29ppm",
+                BoxN {
+                    x: 0.5,
+                    y: 0.44,
+                    w: 0.38,
+                    h: 0.03,
+                },
+                Engine::Paddle,
+            ),
+            make(
+                "Attention! Oil in Water >= 29ppm",
+                BoxN {
+                    x: 0.45,
+                    y: 0.35,
+                    w: 0.42,
+                    h: 0.03,
+                },
+                Engine::Paddle,
+            ),
+        ];
+        let regions = fuse_detections_with_verifier(detections, &rgb, &[]);
+        let value = regions.iter().find(|r| r.text == "300").unwrap();
+        assert!(value.remove && value.independently_confirmed);
+        assert!(regions
+            .iter()
+            .any(|r| r.text == "sec" && r.kind == Kind::Unit && !r.remove));
+        assert!(regions
+            .iter()
+            .filter(|r| r.text.contains("29ppm"))
+            .all(|r| r.kind == Kind::Label && !r.remove));
+    }
+
+    #[test]
+    fn a_confirmed_nan_with_attached_ppm_keeps_the_unit_and_removes_bad() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([192; 3]));
+        let number = BoxN {
+            x: 0.3,
+            y: 0.4,
+            w: 0.06,
+            h: 0.04,
+        };
+        let unit = BoxN {
+            x: 0.37,
+            y: 0.4,
+            w: 0.06,
+            h: 0.04,
+        };
+        let full = BoxN {
+            x: 0.3,
+            y: 0.4,
+            w: 0.13,
+            h: 0.04,
+        };
+        let make = |engine| Detection {
+            text: "NaNppm".into(),
+            rect: full,
+            char_boxes: vec![
+                BoxN { w: 0.02, ..number },
+                BoxN {
+                    x: 0.32,
+                    w: 0.02,
+                    ..number
+                },
+                BoxN {
+                    x: 0.34,
+                    w: 0.02,
+                    ..number
+                },
+                BoxN { w: 0.02, ..unit },
+                BoxN {
+                    x: 0.39,
+                    w: 0.02,
+                    ..unit
+                },
+                BoxN {
+                    x: 0.41,
+                    w: 0.02,
+                    ..unit
+                },
+            ],
+            confidence: 0.999,
+            engine,
+        };
+        let regions = fuse_detections_with_verifier(
+            vec![
+                make(Engine::Paddle),
+                make(Engine::LineRecognition),
+                Detection {
+                    text: "BAD".into(),
+                    rect: BoxN {
+                        x: 0.46,
+                        y: 0.4,
+                        w: 0.07,
+                        h: 0.04,
+                    },
+                    char_boxes: vec![],
+                    confidence: 0.999,
+                    engine: Engine::Paddle,
+                },
+            ],
+            &rgb,
+            &[],
+        );
+        assert!(regions
+            .iter()
+            .any(|r| r.text.eq_ignore_ascii_case("nan") && r.remove && r.numeric_only));
+        assert!(regions
+            .iter()
+            .any(|r| r.text == "ppm" && r.kind == Kind::Unit && !r.remove));
+        assert!(regions.iter().any(|r| r.text == "BAD" && r.remove));
+    }
     #[test]
     fn overlapping_confirmation_recovers_the_complete_unit_ink_before_final_audit() {
         use ab_glyph::FontRef;
@@ -775,6 +2267,55 @@ mod tests {
         assert_eq!(regions[0].rect.iou(regions[1].rect), 0.);
         assert!(regions[0].rect.x + regions[0].rect.w < regions[1].rect.x);
     }
+    #[test]
+    fn a_one_pixel_gap_can_still_hide_zero_ink_inside_the_percent_unit_box() {
+        use ab_glyph::FontRef;
+        use imageproc::drawing::{draw_text_mut, text_size};
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        let mut rgb = RgbImage::from_pixel(600, 180, image::Rgb([192; 3]));
+        draw_text_mut(&mut rgb, image::Rgb([20; 3]), 100, 65, 42., &font, "0%");
+        let (nw, th) = text_size(42., &font, "0");
+        let (tw, _) = text_size(42., &font, "0%");
+        let make = |kind, text: &str, x, w| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: x / 600.,
+                y: 65. / 180.,
+                w: w / 600.,
+                h: th as f32 / 180.,
+            },
+            manual: false,
+            remove: kind == Kind::Value,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut regions = vec![
+            make(Kind::Value, "0", 100., nw as f32 - 6.),
+            make(
+                Kind::Unit,
+                "%",
+                100. + nw as f32 - 5.,
+                tw as f32 - nw as f32 + 5.,
+            ),
+        ];
+        let old = regions[1].rect;
+        assert_eq!(regions[0].rect.iou(old), 0.);
+        repair_unit_boundaries(&mut regions, &rgb);
+        assert!(
+            regions[1].rect.x > old.x,
+            "The zero's trailing stem must leave the protected unit"
+        );
+        assert!(regions[0].rect.x + regions[0].rect.w < regions[1].rect.x);
+    }
+
     #[test]
     fn bad_beside_a_readout_is_removed_but_bad_prose_is_not() {
         let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
@@ -832,7 +2373,244 @@ mod tests {
             assert!(!inside.remove);
             let outside = r.iter().find(|v| v.text == "H").unwrap();
             assert_eq!(outside.kind, Kind::Alarm);
-            assert!(outside.remove);
+            assert!(
+                !outside.remove,
+                "Alarm annotations are preserved in the source background"
+            );
+        }
+    }
+    #[test]
+    fn clipped_timer_label_does_not_protect_the_prefix_of_a_confirmed_timer() {
+        let make = |kind, text: &str, width| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: 0.3,
+                y: 0.3,
+                w: width,
+                h: 0.02,
+            },
+            manual: false,
+            remove: kind == Kind::Status,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let timer = make(Kind::Status, "00:15", 0.08);
+        let shadow = make(Kind::Label, "00:1", 0.055);
+        let mut other = shadow.clone();
+        other.uid = crate::model::new_region_id();
+        other.rect.y += 0.1;
+        let mut kept = shadow.clone();
+        kept.uid = crate::model::new_region_id();
+        kept.choose(crate::model::ReviewChoice::Keep);
+        let mut regions = vec![timer, shadow, other.clone(), kept.clone()];
+        prune_shadow_labels(&mut regions);
+        assert_eq!(regions.len(), 3);
+        assert!(regions.iter().any(|r| r.uid == other.uid));
+        assert!(regions.iter().any(|r| r.uid == kept.uid));
+    }
+
+    #[test]
+    fn a_punctuated_mode_shadow_needs_the_same_confirmed_removable_occurrence() {
+        let rect = BoxN {
+            x: 0.4,
+            y: 0.4,
+            w: 0.15,
+            h: 0.05,
+        };
+        let status = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Status,
+            text: "ASUO".into(),
+            rect,
+            manual: false,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: true,
+            review_choice: None,
+        };
+        let shadow = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Label,
+            text: ") ASUO".into(),
+            rect: BoxN {
+                x: 0.37,
+                y: 0.402,
+                w: 0.18,
+                h: 0.045,
+            },
+            remove: false,
+            independently_confirmed: false,
+            removal_requested: false,
+            ..status.clone()
+        };
+        let mut rs = vec![status.clone(), shadow.clone()];
+        prune_shadow_labels(&mut rs);
+        assert_eq!(rs, vec![status.clone()]);
+        for changed in [
+            Region {
+                manual: true,
+                ..shadow.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Keep),
+                ..shadow.clone()
+            },
+            Region {
+                independently_confirmed: true,
+                ..shadow.clone()
+            },
+            Region {
+                text: "MODE ASUO".into(),
+                ..shadow.clone()
+            },
+            Region {
+                rect: BoxN {
+                    y: 0.6,
+                    ..shadow.rect
+                },
+                ..shadow.clone()
+            },
+        ] {
+            let mut rs = vec![status.clone(), changed.clone()];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&changed));
+        }
+        for changed in [
+            Region {
+                remove: false,
+                ..status.clone()
+            },
+            Region {
+                independently_confirmed: false,
+                ..status.clone()
+            },
+            Region {
+                confidence: Some(0.7),
+                ..status.clone()
+            },
+            Region {
+                text: "MOS".into(),
+                ..status.clone()
+            },
+        ] {
+            let mut rs = vec![changed, shadow.clone()];
+            prune_shadow_labels(&mut rs);
+            assert!(rs.contains(&shadow));
+        }
+        let guard = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Protect,
+            text: "keep".into(),
+            ..shadow.clone()
+        };
+        let mut rs = vec![status, shadow.clone(), guard.clone()];
+        prune_shadow_labels(&mut rs);
+        assert!(rs.contains(&shadow));
+        assert!(rs.contains(&guard));
+    }
+
+    #[test]
+    fn retiring_a_mode_shadow_clears_its_badge_and_the_actual_adjacent_numeric_ink() {
+        let mut source = RgbImage::from_pixel(800, 300, image::Rgb([192; 3]));
+        for y in 140..176 {
+            for x in 285..385 {
+                source.put_pixel(x, y, image::Rgb([128; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            image::Rgb([20; 3]),
+            200,
+            140,
+            30.,
+            &font,
+            "-0.50",
+        );
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            image::Rgb([255; 3]),
+            285,
+            140,
+            30.,
+            &font,
+            "ASUO",
+        );
+        for x in 180..420 {
+            for y in [125, 190] {
+                source.put_pixel(x, y, image::Rgb([64; 3]));
+            }
+        }
+        let make = |kind, text: &str, x, width| Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: x as f32 / 800.,
+                y: 140. / 300.,
+                w: width as f32 / 800.,
+                h: 36. / 300.,
+            },
+            manual: false,
+            remove: kind != Kind::Label,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: kind != Kind::Label,
+            removal_requested: kind != Kind::Label,
+            review_choice: None,
+        };
+        let mut number = make(Kind::Value, "-0.50", 200, 80);
+        number.number_bbox = Some(number.rect);
+        let status = make(Kind::Status, "ASUO", 285, 100);
+        let shadow = make(Kind::Label, ") ASUO", 258, 127);
+        let mut page = Page::new(
+            0,
+            "mode shadow".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions = vec![number.clone(), status.clone(), shadow];
+        let settings = crate::model::Settings {
+            trim_system_chrome: false,
+            deskew: false,
+            ..Default::default()
+        };
+        let original = DynamicImage::ImageRgb8(source.clone());
+        let before = processing::clean(&original, &page, &settings);
+        assert!((140..176)
+            .flat_map(|y| (258..385).map(move |x| (x, y)))
+            .any(|(x, y)| before.get_pixel(x, y)[0] < 145));
+        prune_shadow_labels(&mut page.regions);
+        assert_eq!(page.regions, vec![number, status]);
+        let after = processing::clean(&original, &page, &settings);
+        assert_eq!(
+            (140..176)
+                .flat_map(|y| (200..385).map(move |x| (x, y)))
+                .filter(|&(x, y)| after.get_pixel(x, y)[0] < 145)
+                .count(),
+            0,
+            "Both real numeric ink and the mode badge clear"
+        );
+        for x in 180..420 {
+            for y in [125, 190] {
+                assert_eq!(
+                    after.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "Static frame"
+                );
+            }
         }
     }
     #[test]

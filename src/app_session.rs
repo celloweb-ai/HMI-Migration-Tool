@@ -88,7 +88,6 @@ impl App {
         self.highlighted_bbox = None;
         self.drag = None;
         self.crop_drag = None;
-        self.draw = None;
 
         self.report = None;
         self.range_error.clear();
@@ -217,7 +216,6 @@ impl App {
         self.highlighted_bbox = None;
         self.drag = None;
         self.crop_drag = None;
-        self.draw = None;
 
         self.range_error.clear();
         self.range = range_text(&self.pages);

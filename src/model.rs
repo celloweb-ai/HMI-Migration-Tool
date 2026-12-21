@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 18;
+pub const PIPELINE_VERSION: u32 = 24;
 
 #[cfg(test)]
 mod operational_policy_tests {
@@ -44,10 +44,7 @@ mod operational_policy_tests {
     }
     #[test]
     fn operational_exact_indicators_migrate_old_keeps_but_static_spellings_do_not() {
-        for (kind, texts) in [
-            (Kind::Status, vec!["M", "M*", "MOS", "MSUO", "ASUO"]),
-            (Kind::Alarm, vec!["L", "LL", "H", "HH"]),
-        ] {
+        for (kind, texts) in [(Kind::Status, vec!["M", "M*", "MSUO", "ASUO", "SBY", "DTY"])] {
             for text in texts {
                 let mut r = region(kind, text);
                 let uid = r.uid;
@@ -60,11 +57,81 @@ mod operational_policy_tests {
             }
         }
         for kind in [Kind::Label, Kind::Tag, Kind::Protect, Kind::Interlock] {
-            let mut r = region(kind, "MOS");
+            let mut r = region(kind, "ASUO");
             let before = r.clone();
             assert!(!r.apply_operational_policy());
             assert_eq!(r, before);
         }
+    }
+    #[test]
+    fn mos_is_kept_even_when_an_old_session_requested_its_removal() {
+        for kind in [Kind::Status, Kind::Label, Kind::Tag] {
+            let mut r = region(kind, "MOS");
+            let uid = r.uid;
+            r.remove = true;
+            r.removal_requested = true;
+            r.review_choice = Some(ReviewChoice::Remove);
+            assert!(r.apply_operational_policy());
+            assert_eq!(r.uid, uid);
+            assert!(!r.remove && !r.removal_requested);
+            assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+            r.choose(ReviewChoice::Remove);
+            assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+        }
+    }
+    #[test]
+    fn legacy_duty_standby_labels_become_automatic_states_without_promoting_prose_or_units() {
+        for text in ["SBY", "DTY"] {
+            let mut r = region(Kind::Label, text);
+            let uid = r.uid;
+            r.review_choice = Some(ReviewChoice::Keep);
+            assert!(r.apply_operational_policy());
+            assert_eq!(r.kind, Kind::Status);
+            assert!(r.remove && r.removal_requested);
+            assert_eq!(r.uid, uid);
+            let mut unit = region(Kind::Unit, text);
+            unit.apply_operational_policy();
+            assert!(!unit.remove);
+            let mut prose = region(Kind::Label, &format!("{text} PUMP DESCRIPTION"));
+            assert!(!prose.apply_operational_policy());
+            assert_eq!(prose.kind, Kind::Label);
+        }
+    }
+    #[test]
+    fn alarm_limits_are_preserved_in_new_and_legacy_sessions_without_changing_units() {
+        for text in ["L", "LL", "H", "HH"] {
+            for choice in [
+                None,
+                Some(ReviewChoice::Remove),
+                Some(ReviewChoice::Pending),
+                Some(ReviewChoice::Keep),
+            ] {
+                let mut r = region(Kind::Alarm, text);
+                r.remove = true;
+                r.removal_requested = true;
+                r.review_choice = choice;
+                let uid = r.uid;
+                let mut page = Page::new(0, "limits".into(), Source::Image("unused.png".into()));
+                page.regions.push(r);
+                page.pipeline_version = PIPELINE_VERSION - 1;
+                page.normalize_loaded_session();
+                let r = &page.regions[0];
+                assert_eq!(r.uid, uid);
+                assert!(!r.remove && !r.removal_requested && !r.automatic_indicator());
+                assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+                assert!(!crate::safety::removable(
+                    r,
+                    &Settings {
+                        preserve_static_labels: false,
+                        ..Settings::default()
+                    }
+                ));
+                assert!(crate::review::issue(&page, 0).is_none());
+            }
+        }
+        let mut liter = region(Kind::Unit, "L");
+        liter.apply_operational_policy();
+        assert!(!liter.remove && !crate::safety::preserved_alarm_limit(&liter));
     }
     #[test]
     fn operational_numeric_policy_does_not_promote_unanchored_static_numbers_or_generic_masks() {
@@ -91,9 +158,15 @@ mod operational_policy_tests {
         let mut raw = Settings::default();
         raw.apply_preset_original();
         raw.remove_units = true;
+        raw.background = Some([200, 100, 50]);
         let operational = raw.operational();
         assert!(operational.remove_values && operational.remove_dynamic_status);
         assert!(!operational.remove_units && operational.preserve_static_labels);
+        assert_eq!(
+            operational.background,
+            Some([crate::processing::luma([200, 100, 50]); 3])
+        );
+        assert_eq!(raw.background, Some([200, 100, 50]));
         assert!(!raw.remove_values && !raw.remove_dynamic_status && raw.remove_units);
     }
     #[test]
@@ -101,7 +174,6 @@ mod operational_policy_tests {
         for (kind, text) in [
             (Kind::Value, "0"),
             (Kind::Status, "M*"),
-            (Kind::Alarm, "HH"),
             (Kind::Label, ") m3/hr"),
         ] {
             let mut r = region(kind, text);
@@ -395,7 +467,7 @@ fn remove_default() -> bool {
 }
 impl Region {
     pub fn choose(&mut self, choice: ReviewChoice) {
-        let choice = if self.kind == Kind::Unit {
+        let choice = if self.kind == Kind::Unit || crate::safety::preserved_badge(self) {
             ReviewChoice::Keep
         } else {
             choice
@@ -481,19 +553,34 @@ impl Region {
             })
     }
     pub fn automatic_indicator(&self) -> bool {
-        (self.kind == Kind::Alarm && crate::safety::semantic_kind(&self.text) == Some(Kind::Alarm))
-            || (self.kind == Kind::Status
-                && matches!(
-                    self.text.trim().to_ascii_uppercase().as_str(),
-                    "M" | "M*" | "MOS" | "ASUO" | "MSUO"
-                ))
+        self.kind == Kind::Status
+            && matches!(
+                self.text.trim().to_ascii_uppercase().as_str(),
+                "M" | "M*" | "ASUO" | "MSUO" | "SBY" | "DTY"
+            )
     }
     /// Product policy, independent of legacy flags and imported decisions.
     /// Kind/confirmed numeric geometry remain evidence; spellings never promote
     /// a static Label/Tag or a generic numeric rectangle into removable ink.
     pub fn apply_operational_policy(&mut self) -> bool {
         let before = (self.remove, self.review_choice, self.removal_requested);
-        if self.review_choice == Some(ReviewChoice::Pending)
+        // Old OCR classified these exact equipment states as static labels.
+        // Reclassify only recognized occurrences, never prose, tags or units.
+        if self.kind == Kind::Label
+            && !self.manual
+            && self.confidence.unwrap_or(0.) >= 0.85
+            && matches!(
+                self.text.trim().to_ascii_uppercase().as_str(),
+                "SBY" | "DTY"
+            )
+        {
+            self.kind = Kind::Status;
+        }
+        if crate::safety::preserved_alarm_limit(self) || crate::safety::preserved_badge(self) {
+            self.remove = false;
+            self.review_choice = Some(ReviewChoice::Keep);
+            self.removal_requested = false;
+        } else if self.review_choice == Some(ReviewChoice::Pending)
             && matches!(
                 self.kind,
                 Kind::Value | Kind::Status | Kind::Alarm | Kind::Label
@@ -543,7 +630,14 @@ impl Region {
                         && crate::numeric::parse_numeric_reading(&self.text).is_some()
                         && self.numeric_unit_is_separated()
                 }
-                Kind::Status | Kind::Alarm => self.automatic_indicator(),
+                Kind::Status => {
+                    self.automatic_indicator()
+                        || crate::safety::preserved_badge(self)
+                        || crate::numeric::is_dynamic_status_text(&self.text)
+                        || (self.independently_confirmed
+                            && self.text.trim().eq_ignore_ascii_case("NORMAL"))
+                }
+                Kind::Alarm => crate::safety::preserved_alarm_limit(self),
                 Kind::Label | Kind::Tag | Kind::Unit | Kind::Interlock | Kind::Protect => true,
             };
         if !valid {
@@ -615,15 +709,25 @@ fn unresolved_readout_unit(text: &str) -> Option<&str> {
     if crate::numeric::parse_numeric_reading(text).is_some() {
         return None;
     }
-    let (prefix, unit) = text.trim().split_once(char::is_whitespace)?;
+    let text = text.trim();
+    let valid_prefix = |prefix: &str| {
+        !prefix.is_empty()
+            && prefix.chars().count() <= 8
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_digit() || "Oo.,+-−()[]'`".contains(c))
+    };
+    let (prefix, unit) = text.split_once(char::is_whitespace).or_else(|| {
+        text.char_indices().skip(1).find_map(|(i, _)| {
+            let (prefix, unit) = text.split_at(i);
+            (valid_prefix(prefix)
+                && (crate::numeric::is_known_unit(unit) || matches!(unit, "m" | "lp")))
+            .then_some((prefix, unit))
+        })
+    })?;
     let unit = unit.trim();
-    (!prefix.is_empty()
-        && prefix.chars().count() <= 8
-        && prefix
-            .chars()
-            .all(|c| c.is_ascii_digit() || "Oo.,+-−()[]'`".contains(c))
-        && crate::numeric::is_known_unit(unit))
-    .then_some(unit)
+    (valid_prefix(prefix) && (crate::numeric::is_known_unit(unit) || matches!(unit, "m" | "lp")))
+        .then_some(unit)
 }
 
 fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBinding> {
@@ -839,6 +943,16 @@ pub struct CropApproval {
     manual_angle: Option<f32>,
 }
 
+/// A decision on a located QA residue, never a freely drawn erase rectangle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PixelCleanup {
+    pub rect: BoxN,
+    pub reason: String,
+    pub source: Source,
+    pub version: SourceVersion,
+    pub crop: BoxN,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page {
     #[serde(skip)]
@@ -852,6 +966,8 @@ pub struct Page {
     pub crop_approval: Option<CropApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub readout_links: Vec<crate::review::ReadoutLink>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pixel_cleanups: Vec<PixelCleanup>,
     pub regions: Vec<Region>,
     pub analyzed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -883,6 +999,7 @@ impl Page {
             crop: BoxN::default(),
             crop_approval: None,
             readout_links: Vec::new(),
+            pixel_cleanups: Vec::new(),
             regions: vec![],
             analyzed: false,
             analysis_recognition: Some(crate::ocr::recognition_identity()),
@@ -1066,25 +1183,10 @@ impl Page {
                 .push("OCR não encontrou texto; revise as áreas manualmente.".into());
         }
     }
-    /// Marks the OCR numeric regions under `rect` for removal WITHOUT creating a placeholder
-    /// region when nothing matches (the caller decides how to handle the miss).
-    pub fn match_manual_value_area(&mut self, rect: BoxN, remove: bool) -> usize {
-        let mut matched = 0usize;
-        for region in &mut self.regions {
-            if matches_manual_value(region, rect) {
-                region.choose(if remove {
-                    ReviewChoice::Remove
-                } else {
-                    ReviewChoice::Keep
-                });
-                matched += 1;
-            }
-        }
-        matched
-    }
     pub fn set_crop(&mut self, crop: BoxN) {
         if crop.valid() && self.crop != crop {
             self.readout_links.clear();
+            self.pixel_cleanups.clear();
             self.crop = crop;
             self.regions.retain(|region| region.manual);
             self.analyzed = false;
@@ -1298,6 +1400,9 @@ impl Settings {
         settings.remove_colored_borders = true;
         settings.trim_system_chrome = true;
         settings.clean_experion_controls = true;
+        settings.background = settings
+            .background
+            .map(|color| [crate::processing::luma(color); 3]);
         settings
     }
     pub fn size(&self) -> (u32, u32) {
@@ -1614,6 +1719,31 @@ mod tests {
         assert!(untouched.remove && !untouched.manual);
         assert_eq!(untouched.review_choice, Some(ReviewChoice::Remove));
         assert_eq!(untouched.rect, neighbor.rect);
+    }
+
+    #[test]
+    fn an_attached_ambiguous_prefix_migrates_only_with_a_unique_proved_number_and_unit() {
+        assert_eq!(unresolved_readout_unit("OBar"), Some("Bar"));
+        assert_eq!(unresolved_readout_unit("1lp"), Some("lp"));
+        assert_eq!(unresolved_readout_unit("O Bar"), Some("Bar"));
+        for text in ["OBAR-PUMP", "NORMAL", "MODULE1", "BAR", "PI-1001-01"] {
+            assert!(unresolved_readout_unit(text).is_none());
+        }
+        for proved in [false, true] {
+            let (mut old, mut value, mut unit) = recovered_unit_fixture(ReviewChoice::Keep);
+            old.text = "OBar".into();
+            unit.text = "Bar".into();
+            value.text = "0".into();
+            value.independently_confirmed = proved;
+            let mut page = Page::new(0, "attached reading".into(), Source::Image("unused".into()));
+            page.regions = vec![old.clone()];
+            page.replace_ocr_regions(vec![value, unit]);
+            let retained = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+            assert_eq!(
+                retained.kind,
+                if proved { Kind::Value } else { Kind::Label }
+            );
+        }
     }
 
     #[test]
@@ -2073,16 +2203,13 @@ mod tests {
         }
     }
     #[test]
-    fn match_manual_value_area_never_adds_placeholder_regions() {
-        let mut page = Page::new(0, "p".into(), Source::Image("x".into()));
+    fn zero_parent_geometry_stays_finite_and_zero_detail_has_no_unsharp_pass() {
         let rect = BoxN {
             x: 0.1,
             y: 0.1,
             w: 0.1,
             h: 0.1,
         };
-        assert_eq!(page.match_manual_value_area(rect, true), 0);
-        assert!(page.regions.is_empty());
         let zero_parent = BoxN {
             x: 0.5,
             y: 0.5,
@@ -2330,19 +2457,11 @@ mod tests {
         assert!(page.regions[0].manual);
         assert!(!page.regions[0].blocks_export());
 
-        // Drawing directly over existing OCR numeric region updates it without creating a generic rectangle.
+        // Legacy area decisions remain recoverable, but the current UI edits
+        // only an already recognized occurrence.
         ocr_num.remove = false;
         page.regions = vec![ocr_num];
-        let hit = page.match_manual_value_area(
-            BoxN {
-                x: 0.24,
-                y: 0.21,
-                w: 0.10,
-                h: 0.06,
-            },
-            true,
-        );
-        assert_eq!(hit, 1);
+        page.regions[0].choose(ReviewChoice::Remove);
         assert_eq!(page.regions.len(), 1);
         assert!(page.regions[0].remove);
     }

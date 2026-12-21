@@ -225,10 +225,9 @@ fn diagonal_connectivity_and_inner_holes_keep_the_source_structure() {
     }
 }
 
-#[test]
-fn excessive_candidate_counts_stop_before_any_pixel_change() {
-    let mut source = RgbImage::from_pixel(420, 400, Rgb([192; 3]));
-    for n in 0..MAX_CANDIDATES + 1 {
+fn repeated_components(count: usize) -> (RgbImage, GrayImage) {
+    let mut source = RgbImage::from_pixel(420, 8 + count.div_ceil(17) as u32 * 24, Rgb([192; 3]));
+    for n in 0..count {
         let left = 4 + (n % 17) as u32 * 24;
         let top = 4 + (n / 17) as u32 * 24;
         for y in top..top + 20 {
@@ -237,5 +236,160 @@ fn excessive_candidate_counts_stop_before_any_pixel_change() {
             }
         }
     }
-    assert!(controller::candidates(&source, &source, &GrayImage::new(420, 400)).is_err());
+    let protected = GrayImage::new(source.width(), source.height());
+    (source, protected)
+}
+
+fn apply_stream(
+    source: &RgbImage,
+    current: &mut RgbImage,
+    protected: &GrayImage,
+    mut score: impl FnMut(&controller::Candidate) -> Result<(f64, bool)>,
+) -> Result<Report> {
+    let mut plan = EditPlan::default();
+    controller::visit_candidates(source, current, protected, |candidate| {
+        plan.examine(candidate, &mut score)
+    })?;
+    Ok(plan.apply(current))
+}
+
+#[test]
+fn rejected_stream_at_the_work_limit_preserves_pixels_and_cache_accounting() {
+    let (source, protected) = repeated_components(MAX_PROPOSALS);
+    let mut current = source.clone();
+    let mut calls: usize = 0;
+    let report = apply_stream(&source, &mut current, &protected, |_| {
+        calls += 1;
+        Ok((THRESHOLD - f64::EPSILON, calls.is_multiple_of(2)))
+    })
+    .unwrap();
+    assert_eq!(calls, MAX_PROPOSALS);
+    assert_eq!(report.eligible, MAX_PROPOSALS);
+    assert_eq!(report.inferences, MAX_PROPOSALS / 2);
+    assert_eq!(report.cache_hits, MAX_PROPOSALS / 2);
+    assert_eq!(report.changed_pixels, 0);
+    assert_eq!(current, source);
+}
+
+#[test]
+fn a_cached_threshold_score_after_many_rejections_keeps_only_the_approved_edit() {
+    let count = MAX_PLAN_REGIONS + 2;
+    let (source, protected) = repeated_components(count);
+    let mut current = source.clone();
+    let mut calls = 0;
+    let report = apply_stream(&source, &mut current, &protected, |_| {
+        calls += 1;
+        Ok(if calls == count {
+            (THRESHOLD, true)
+        } else {
+            (THRESHOLD - f64::EPSILON, false)
+        })
+    })
+    .unwrap();
+    assert_eq!(report.eligible, count);
+    assert_eq!(report.inferences, count - 1);
+    assert_eq!(report.cache_hits, 1);
+    assert_eq!(report.changed_pixels, 18 * 18);
+    let (left, top) = (
+        4 + ((count - 1) % 17) as u32 * 24,
+        4 + ((count - 1) / 17) as u32 * 24,
+    );
+    for (x, y, before) in source.enumerate_pixels() {
+        assert_eq!(
+            current.get_pixel(x, y).0,
+            if (left + 1..left + 19).contains(&x) && (top + 1..top + 19).contains(&y) {
+                [192; 3]
+            } else {
+                before.0
+            }
+        );
+    }
+}
+
+#[test]
+fn work_limit_stops_before_the_1025th_score_and_discards_prior_approvals() {
+    let (source, protected) = repeated_components(MAX_PROPOSALS + 1);
+    let mut current = source.clone();
+    let mut calls = 0;
+    let error = apply_stream(&source, &mut current, &protected, |_| {
+        calls += 1;
+        Ok((if calls == 1 { THRESHOLD } else { 0. }, false))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("limite de propostas"));
+    assert_eq!(calls, MAX_PROPOSALS);
+    assert_eq!(current, source);
+}
+
+#[test]
+fn approved_plan_accepts_256_regions_and_rolls_back_the_257th() {
+    for count in [MAX_PLAN_REGIONS, MAX_PLAN_REGIONS + 1] {
+        let (source, protected) = repeated_components(count);
+        let mut current = source.clone();
+        let mut calls = 0;
+        let result = apply_stream(&source, &mut current, &protected, |_| {
+            calls += 1;
+            Ok((THRESHOLD, false))
+        });
+        assert_eq!(calls, count);
+        if count == MAX_PLAN_REGIONS {
+            let report = result.unwrap();
+            assert_eq!(report.changed_pixels, MAX_PLAN_REGIONS * 18 * 18);
+            assert_eq!(report.eligible, MAX_PLAN_REGIONS);
+            assert_eq!(report.inferences, MAX_PLAN_REGIONS);
+            assert_eq!(
+                source
+                    .pixels()
+                    .zip(current.pixels())
+                    .filter(|(before, after)| before != after)
+                    .count(),
+                report.changed_pixels
+            );
+        } else {
+            let error = result.unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("regiões de preenchimento aprovadas"));
+            assert_eq!(current, source);
+        }
+    }
+}
+
+#[test]
+fn late_error_or_nan_after_many_rejections_discards_the_entire_plan() {
+    let count = MAX_PLAN_REGIONS + 8;
+    let (source, protected) = repeated_components(count);
+    for malformed_output in [false, true] {
+        let mut current = source.clone();
+        let mut calls = 0;
+        let result = apply_stream(&source, &mut current, &protected, |_| {
+            calls += 1;
+            if calls == count {
+                if malformed_output {
+                    return Ok((f64::NAN, false));
+                }
+                anyhow::bail!("late inference failure");
+            }
+            Ok((if calls == 1 { THRESHOLD } else { 0. }, false))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, count);
+        assert_eq!(current, source);
+    }
+}
+
+#[test]
+fn editable_storage_budget_is_checked_before_retaining_or_applying_a_plan() {
+    let (source, _) = fixture();
+    let mut current = source.clone();
+    let candidate = controller::Candidate {
+        bounds: [40, 30, 20, 20],
+        core: vec![0; 4],
+        editable: vec![0; MAX_PLAN_PIXELS + 1],
+        fill: [192; 3],
+    };
+    let error =
+        apply_candidates(&mut current, &[candidate], |_| Ok((THRESHOLD, false))).unwrap_err();
+    assert!(error.to_string().contains("limite de memória"));
+    assert_eq!(current, source);
 }

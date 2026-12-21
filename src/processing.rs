@@ -106,13 +106,19 @@ mod geometry;
 mod placeholders;
 mod positions;
 mod pump_states;
-pub(crate) use pump_states::normalize_mode_labels;
+pub(crate) use pump_states::{mode_letter_ids, normalize_mode_labels};
+mod field_markers;
+mod numeric_geometry;
 mod pumps;
 #[cfg(test)]
 mod regression;
+mod review_cleanup;
+mod selector_fields;
 mod selectors;
 mod signals;
+mod status_boxes;
 mod title;
+mod unresolved;
 mod validation;
 mod valve_alarms;
 mod valve_fills;
@@ -909,7 +915,8 @@ pub(crate) fn render_final(
 ) -> FinalFrame {
     let page = operational_page(original, page);
     let settings = settings.operational();
-    render_reference_with_fill(original, &page, &settings)
+    let cleaned = clean_with_geometry_impl(original, &page, &settings, None, true);
+    render_cleaned(cleaned, &page, &settings, true)
 }
 
 pub(crate) fn render_reference_with_fill(
@@ -918,20 +925,34 @@ pub(crate) fn render_reference_with_fill(
     settings: &Settings,
 ) -> FinalFrame {
     let cleaned = clean_with_geometry_impl(original, page, settings, None, true);
-    render_cleaned(cleaned, page, settings)
+    render_cleaned(cleaned, page, settings, false)
 }
 
-fn render_cleaned(cleaned: Cleaned, page: &Page, settings: &Settings) -> FinalFrame {
+fn render_cleaned(
+    cleaned: Cleaned,
+    page: &Page,
+    settings: &Settings,
+    grayscale: bool,
+) -> FinalFrame {
     let bg = settings
         .background
         .unwrap_or_else(|| dominant(&cleaned.image));
-    let (image, mut report) = filters::fit_with_protection(
+    let (mut image, mut report) = filters::fit_with_protection(
         &cleaned.image,
         settings.size(),
         bg,
         settings,
         cleaned.protected_mask.as_ref(),
     );
+    // QA sees the actual product pixels, after palette conversion and every
+    // restoration/resampling pass. Native numeric and contour audits above
+    // remain independent and retain their original source evidence.
+    if grayscale {
+        for pixel in image.pixels_mut() {
+            *pixel = Rgb([luma(pixel.0); 3]);
+        }
+        report.filters_applied.push("Saída em tons de cinza".into());
+    }
 
     let mut qa = crate::experion_theme::run_qa_gate_for_settings(
         &image,
@@ -1059,6 +1080,16 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
         }
     }
     page.regions.extend(units);
+    if page
+        .regions
+        .iter()
+        .any(|r| !r.manual && r.independently_confirmed && r.authorized_for_removal())
+    {
+        numeric_geometry::refine(
+            rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3])),
+            &mut page,
+        );
+    }
     if page.regions != source.regions {
         page.touch_review();
     }
@@ -1207,14 +1238,43 @@ fn clean_with_geometry_impl(
     }
     let fill_source = (use_model && settings.remove_dynamic_status).then(|| img.clone());
 
+    let cleanup_version = page.source.version().ok();
+    let cleanup_requests: Vec<_> = page
+        .pixel_cleanups
+        .iter()
+        .filter(|r| {
+            r.source == page.source && r.crop == page.crop && cleanup_version == Some(r.version)
+        })
+        .cloned()
+        .collect();
     let mut adjusted_page = std::borrow::Cow::Borrowed(page);
     if geometry.source_crop() != page.crop {
         adjusted_page.to_mut().crop = geometry.source_crop();
     }
+    let selector_fields = settings
+        .remove_dynamic_status
+        .then(|| selector_fields::Plan::capture(&img, adjusted_page.as_ref()));
+    if let Some(fields) = &selector_fields {
+        fields.assign_render_roles(adjusted_page.to_mut());
+    }
+    let command_cells = settings
+        .remove_dynamic_status
+        .then(|| pump_states::CommandCells::capture(&img, adjusted_page.as_ref()));
+    if let Some(cells) = &command_cells {
+        cells.assign_render_roles(adjusted_page.to_mut());
+    }
     let page = adjusted_page.as_ref();
 
+    let status_squares = settings
+        .remove_dynamic_status
+        .then(|| status_boxes::Squares::capture(&img, page));
     let safety_snapshots = crate::safety::capture(&img, page);
-    let mut cleanup_audit = validation::Audit::capture(&img, page, settings, title_height);
+    let field_markers = settings
+        .remove_values
+        .then(|| field_markers::Plan::capture(&img, page));
+    let marker_budget = field_markers.as_ref().map_or(0, |m| m.point_count());
+    let mut cleanup_audit =
+        validation::Audit::capture_reserved(&img, page, settings, title_height, marker_budget);
     let mut source_static_points = cleanup_audit.static_points();
     let source_status_frames: Vec<_> =
         page.regions
@@ -1338,6 +1398,11 @@ fn clean_with_geometry_impl(
     source_static_points.sort_unstable();
     source_static_points.dedup();
     let position_canvas = dominant(&img);
+    let side_glyphs: Vec<_> = page
+        .regions
+        .iter()
+        .map(|r| numeric_geometry::side_glyphs(&img, page, r))
+        .collect();
     let pinned_boxes: Vec<_> = page
         .regions
         .iter()
@@ -1366,9 +1431,20 @@ fn clean_with_geometry_impl(
             );
             continue;
         }
-        if region.kind == Kind::Status
+        let table_number = positions::confirmed_level_number(&img, page, region);
+        let canvas_bad = region.kind == Kind::Status
+            && region.text.trim().eq_ignore_ascii_case("BAD")
+            && region.confidence.unwrap_or(0.) >= 0.9
+            && color_dist(
+                crate::cv::Tone::for_region(&img, target).canvas(),
+                position_canvas,
+            ) <= 12.;
+        if (region.kind == Kind::Status
             && crate::numeric::parse_numeric_reading(&region.text)
-                .is_some_and(|p| p.unit_suffix.as_deref() == Some("%"))
+                .is_some_and(|p| p.unit_suffix.as_deref() == Some("%")))
+            || positions::confirmed_canvas_number(&img, page, region)
+            || table_number
+            || canvas_bad
         {
             positions::clean_canvas_position(
                 &mut img,
@@ -1378,9 +1454,23 @@ fn clean_with_geometry_impl(
                 position_canvas,
                 &source_static_points,
             );
+            if table_number || canvas_bad {
+                positions::clear_confirmed_canvas_ink(
+                    &mut img,
+                    target,
+                    &hard_protected_boxes,
+                    &soft_unit_boxes,
+                    position_canvas,
+                    &source_static_points,
+                );
+            }
             continue;
         }
         let fringes = ((region.kind == Kind::Value && region.authorized_for_removal())
+            || (region.kind == Kind::Status
+                && (region.independently_confirmed
+                    || (region.confidence.unwrap_or(0.) >= 0.85
+                        && crate::numeric::is_dynamic_status_text(&region.text))))
             || crate::review::optional_indicator(region))
         .then(|| {
             let mut captured = if region.kind == Kind::Alarm {
@@ -1415,8 +1505,27 @@ fn clean_with_geometry_impl(
                 source_static_points: &source_static_points,
             },
         );
+        for &(x, y) in &side_glyphs[idx] {
+            if source_static_points.binary_search(&(x, y)).is_err()
+                && !px_protected(
+                    x as usize,
+                    y as usize,
+                    img.width() as usize,
+                    img.height() as usize,
+                    &hard_protected_boxes,
+                    &soft_unit_boxes,
+                )
+            {
+                img.put_pixel(x, y, Rgb(position_canvas));
+            }
+        }
         if let Some(fringes) = fringes {
-            if region.kind == Kind::Alarm {
+            if region.kind == Kind::Alarm
+                || (region.kind == Kind::Status
+                    && (region.independently_confirmed
+                        || (region.confidence.unwrap_or(0.) >= 0.85
+                            && crate::numeric::is_dynamic_status_text(&region.text))))
+            {
                 fringes.erase_confirmed(&mut img);
             } else {
                 fringes.finish(&mut img);
@@ -1436,6 +1545,12 @@ fn clean_with_geometry_impl(
         }
     }
 
+    if let Some(markers) = &field_markers {
+        markers.erase(&mut img);
+    }
+    if let Some(fields) = &selector_fields {
+        fields.erase(&mut img, &source_static_points);
+    }
     emit_trace(&mut trace, "numeric-masks", &img);
     if settings.remove_colored_borders {
         border_reference.apply(&mut img, page);
@@ -1444,7 +1559,9 @@ fn clean_with_geometry_impl(
     emit_trace(&mut trace, "colored-borders", &img);
     if settings.remove_dynamic_status {
         selectors::neutralize(&mut img, page);
-        pump_states::neutralize(&mut img, page);
+        if let Some(cells) = &command_cells {
+            pump_states::neutralize_prepared(&mut img, page, cells);
+        }
         crate::experion_theme::clean_vessel_level_gauges(&mut img, page);
         pumps::neutralize(&mut img, page, &hard_protected_boxes, position_canvas);
         valve_fills::neutralize(&mut img, page);
@@ -1479,12 +1596,24 @@ fn clean_with_geometry_impl(
         .collect();
     crate::experion_theme::apply_station_candidates(&mut img, page, &candidates);
 
+    review_cleanup::apply(&mut img, page, &cleanup_requests);
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
     cleanup_audit.restore_explicit(&mut img);
     if settings.remove_dynamic_status {
         fills::neutralize(&mut img, page);
     }
     let mut protected_mask = image::GrayImage::new(img.width(), img.height());
+    if let Some(cells) = &command_cells {
+        cells.apply(&mut img);
+        cells.protect(&mut protected_mask);
+    }
+    if let Some(fields) = &selector_fields {
+        fields.protect(&mut protected_mask);
+    }
+    if let Some(squares) = status_squares {
+        squares.apply(&mut img);
+        squares.protect(&mut protected_mask);
+    }
     crate::safety::mark_final_protection(&mut protected_mask, &safety_snapshots, settings);
     for r in page.regions.iter().filter(|r| {
         r.kind == Kind::Protect
@@ -1552,7 +1681,13 @@ fn clean_with_geometry_impl(
     });
     // Audit the complete cleanup, including the model, before intentional
     // palette/contrast changes and geometric resampling.
-    let cleanup_validation = cleanup_audit.finish(&img);
+    let mut cleanup_validation = cleanup_audit.finish(&img);
+    if let Some(markers) = &field_markers {
+        cleanup_validation.limited |= markers.limited || markers.point_count() > 65_536;
+        for (rect, count) in markers.remaining(&img) {
+            cleanup_validation.marker_findings.push((rect, count));
+        }
+    }
     let protected_reference = protected_mask
         .pixels()
         .any(|p| p[0] > 0)
@@ -3149,6 +3284,32 @@ pub fn split_number_unit_by_ink_projection(
         }
     }
 
+    // A tightly cropped percentage can contain more ink than background.
+    // Its median then falls on an antialiased glyph instead of the canvas.
+    // Prefer the surrounding surface only when that color is also present
+    // inside the reading; an opposite-polarity faceplate must keep its fill.
+    let tone = crate::cv::Tone::for_region(img, rect);
+    let surface = tone.canvas();
+    let center_luma = luma(center_bg.map(|v| v.round() as u8));
+    let surface_luma = luma(surface);
+    let ink_biased = if surface_luma >= 96 {
+        center_luma.saturating_add(16) < surface_luma
+    } else {
+        center_luma > surface_luma.saturating_add(16)
+    };
+    if ink_biased {
+        let mut support = 0;
+        for dy in cy_lo..cy_hi {
+            for dx in 0..bw {
+                let p = img.get_pixel((x0 + dx) as u32, (y0 + dy) as u32).0;
+                support += usize::from(color_dist(p, surface) <= 12.);
+            }
+        }
+        if support >= 8 && support * 100 >= (cy_hi - cy_lo) * bw * 12 {
+            center_bg = surface.map(f32::from);
+        }
+    }
+
     let mut deltas = vec![0.0_f32; bw * bh];
     let mut max_center_delta = 0.0_f32;
     for dy in 0..bh {
@@ -3166,7 +3327,7 @@ pub fn split_number_unit_by_ink_projection(
     let core_thresh = (max_center_delta * 0.35).clamp(24.0, 64.0);
 
     // Try standard ink threshold first, then stricter threshold to break 1-px AA glyph bridges.
-    let find_split_for_thresh = |ink_t: f32| -> Option<(usize, usize, usize, usize)> {
+    let find_split_for_thresh = |ink_t: f32| -> Option<(usize, usize, usize, usize, bool)> {
         let mut raw_border = vec![false; bh];
         let mut border_row = vec![false; bh];
         for dy in 0..bh {
@@ -3415,42 +3576,41 @@ pub fn split_number_unit_by_ink_projection(
                 };
                 let bal_max = bal_widths.last().copied().unwrap_or(max_gap);
 
-                best_gap_opt = gaps
-                    .iter()
-                    .filter(|&&(g0, g1, gw)| {
-                        let mid = (g0 + g1) as f32 * 0.5;
-                        let frac = (mid - first_col as f32) / ink_span;
-                        let left_ok = g0 > first_col;
-                        let right_ok = g1 < last_col;
-                        let balanced =
-                            (0.06..=0.92).contains(&frac) && (frac - approx_frac).abs() <= 0.30;
-                        let wide_space = gw
-                            >= (bal_med + 2).max(((bal_med as f32) * 1.45).ceil() as usize)
-                            || clusters.len() == 2
-                            || (gw == bal_max
-                                && gw >= 2
-                                && gw > bal_med
-                                && (frac - approx_frac).abs() <= 0.28)
-                            || (gw >= bal_med.max(3) && (frac - approx_frac).abs() <= 0.12);
-                        left_ok && right_ok && balanced && wide_space
-                    })
-                    .max_by(|a, b| {
-                        let fa = (((a.0 + a.1) as f32 * 0.5) - first_col as f32) / ink_span;
-                        let fb = (((b.0 + b.1) as f32 * 0.5) - first_col as f32) / ink_span;
-                        a.2.cmp(&b.2).then_with(|| {
-                            (fb - approx_frac)
-                                .abs()
-                                .total_cmp(&(fa - approx_frac).abs())
+                // Exact projected glyph counts identify the numeric/unit
+                // boundary more strongly than a wide inter-digit space.
+                let exact_gap = (clusters.len() == num_chars + unit_chars
+                    && num_chars <= gaps.len())
+                .then(|| gaps[num_chars - 1]);
+                best_gap_opt = exact_gap.or_else(|| {
+                    gaps.iter()
+                        .filter(|&&(g0, g1, gw)| {
+                            let mid = (g0 + g1) as f32 * 0.5;
+                            let frac = (mid - first_col as f32) / ink_span;
+                            let left_ok = g0 > first_col;
+                            let right_ok = g1 < last_col;
+                            let balanced =
+                                (0.06..=0.92).contains(&frac) && (frac - approx_frac).abs() <= 0.30;
+                            let wide_space = gw
+                                >= (bal_med + 2).max(((bal_med as f32) * 1.45).ceil() as usize)
+                                || clusters.len() == 2
+                                || (gw == bal_max
+                                    && gw >= 2
+                                    && gw > bal_med
+                                    && (frac - approx_frac).abs() <= 0.28)
+                                || (gw >= bal_med.max(3) && (frac - approx_frac).abs() <= 0.12);
+                            left_ok && right_ok && balanced && wide_space
                         })
-                    })
-                    .copied()
-                    .or_else(|| {
-                        if clusters.len() == num_chars + unit_chars && num_chars <= gaps.len() {
-                            Some(gaps[num_chars - 1])
-                        } else {
-                            None
-                        }
-                    });
+                        .max_by(|a, b| {
+                            let fa = (((a.0 + a.1) as f32 * 0.5) - first_col as f32) / ink_span;
+                            let fb = (((b.0 + b.1) as f32 * 0.5) - first_col as f32) / ink_span;
+                            a.2.cmp(&b.2).then_with(|| {
+                                (fb - approx_frac)
+                                    .abs()
+                                    .total_cmp(&(fa - approx_frac).abs())
+                            })
+                        })
+                        .copied()
+                });
             }
         }
 
@@ -3492,16 +3652,43 @@ pub fn split_number_unit_by_ink_projection(
             }
         }
 
-        best_gap_opt.map(|best_gap| (first_col, best_gap.0, best_gap.1, last_col))
+        best_gap_opt.map(|best_gap| {
+            (
+                first_col,
+                best_gap.0,
+                best_gap.1,
+                last_col,
+                clusters.len() == num_chars + unit_chars,
+            )
+        })
     };
 
     let strict_thresh = (core_thresh * 1.38).clamp(55.0, 96.0);
-    let (first_col, gap_left, gap_right, last_col) =
-        find_split_for_thresh(core_thresh).or_else(|| {
-            (strict_thresh > core_thresh + 1.0)
-                .then(|| find_split_for_thresh(strict_thresh))
-                .flatten()
-        })?;
+    let primary = find_split_for_thresh(core_thresh);
+    let resolved = if primary.is_some_and(|result| result.4) {
+        primary
+    } else {
+        let strict = (strict_thresh > core_thresh + 1.0)
+            .then(|| find_split_for_thresh(strict_thresh))
+            .flatten();
+        if strict.is_some_and(|result| result.4) {
+            strict
+        } else {
+            // A faint bridge within an engineering unit can hide one glyph.
+            // Do not let a wide decimal-digit gap move the final digit into
+            // the unit. A stronger pass may win only with exact glyph counts.
+            let stronger_thresh = (core_thresh * 1.65).clamp(72., 120.);
+            let stronger = (stronger_thresh > strict_thresh + 1.)
+                .then(|| find_split_for_thresh(stronger_thresh))
+                .flatten();
+            if stronger.is_some_and(|result| result.4) {
+                stronger
+            } else {
+                primary.or(strict)
+            }
+        }
+    };
+    let (first_col, gap_left, gap_right, last_col, _) = resolved?;
 
     let (box_y, box_h) = (rect.y, rect.h);
     let num_x0 = (x0 + first_col) as f32 / w as f32;
@@ -4682,6 +4869,80 @@ mod tests {
         let (nb1, ub1) = split_number_unit_by_ink_projection(&narrow_num, nrect, 1, 5).unwrap();
         assert!(nb1.x + nb1.w <= 19.0 / 160.0, "nb1={nb1:?}");
         assert!(ub1.x >= 19.5 / 160.0, "ub1={ub1:?}");
+    }
+
+    #[test]
+    fn a_wide_digit_gap_and_antialias_bridge_do_not_move_a_zero_into_the_percent_unit() {
+        for bridge in [false, true] {
+            let mut image = RgbImage::from_pixel(180, 100, Rgb([192; 3]));
+            for (a, b) in [(10, 18), (28, 38), (43, 53), (56, 71)] {
+                for y in 25..45 {
+                    for x in a..b {
+                        image.put_pixel(x, y, Rgb([20; 3]));
+                    }
+                }
+            }
+            if bridge {
+                for x in 38..43 {
+                    image.put_pixel(x, 35, Rgb([150; 3]));
+                }
+            }
+            let rect = BoxN {
+                x: 9. / 180.,
+                y: 23. / 100.,
+                w: 64. / 180.,
+                h: 24. / 100.,
+            };
+            let (number, unit) = split_number_unit_by_ink_projection(&image, rect, 3, 1).unwrap();
+            assert!(
+                number.x + number.w >= 52.5 / 180.,
+                "All three digits: {number:?}"
+            );
+            assert!(
+                number.x + number.w < 56. / 180.,
+                "Preserve percent: {number:?}"
+            );
+            assert!(
+                unit.x >= 55.5 / 180.,
+                "Unit cannot contain the last zero: {unit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dense_zero_percent_uses_source_canvas_instead_of_gray_glyph_antialiasing() {
+        let mut image = RgbImage::from_pixel(180, 100, Rgb([192; 3]));
+        // A tight, independently recognized field has a gray median despite
+        // the actual background being light gray. Thin strokes remain dark.
+        for y in 25..53 {
+            for x in 40..91 {
+                image.put_pixel(x, y, Rgb([126; 3]));
+            }
+            for x in 40..45 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+            for x in 57..62 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+            for x in 64..68 {
+                image.put_pixel(x, y, Rgb([192; 3]));
+            }
+            for x in 68..73 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+            for x in 86..91 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        let rect = BoxN {
+            x: 39. / 180.,
+            y: 23. / 100.,
+            w: 54. / 180.,
+            h: 32. / 100.,
+        };
+        let (number, unit) = split_number_unit_by_ink_projection(&image, rect, 1, 1).unwrap();
+        assert!(number.x + number.w <= 65. / 180., "{number:?}");
+        assert!(unit.x >= 67.5 / 180., "{unit:?}");
     }
 
     #[test]

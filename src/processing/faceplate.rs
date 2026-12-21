@@ -20,7 +20,12 @@ fn px_cleanup_protected(
 /// pixel padding used by cleanup. Source QA can inspect it before any mutation.
 pub(super) fn boxed_footprint(img: &RgbImage, rect: BoxN, text: &str) -> Option<BoxN> {
     let up = text.trim().to_ascii_uppercase();
-    if !rect.valid() || !matches!(up.as_str(), "MOS" | "ASUO" | "MSUO" | "B" | "SI") {
+    if !rect.valid()
+        || !matches!(
+            up.as_str(),
+            "MOS" | "ASUO" | "MSUO" | "SBY" | "DTY" | "B" | "SI"
+        )
+    {
         return None;
     }
     let (w, h) = img.dimensions();
@@ -53,10 +58,13 @@ pub(super) fn clean_status_badge_box(
     soft_units: &[BoxN],
     static_points: &[(u32, u32)],
 ) {
+    if text.trim().eq_ignore_ascii_case("MOS") {
+        return;
+    }
     let up = text.trim().to_ascii_uppercase();
     let is_flag = matches!(
         up.as_str(),
-        "M" | "M*" | "A" | "A*" | "B" | "SI" | "MOS" | "ASUO" | "MSUO"
+        "M" | "M*" | "A" | "A*" | "B" | "SI" | "ASUO" | "MSUO" | "SBY" | "DTY"
     );
     if !is_flag || !local_rect.valid() {
         return;
@@ -261,8 +269,8 @@ pub(super) fn clean_status_badge_box(
         }
     }
 
-    // 2. Boxed dynamic badges on neutral canvas (`MOS`, `ASUO`, `MSUO`, `B`, `SI`).
-    if !matches!(up.as_str(), "MOS" | "ASUO" | "MSUO" | "B" | "SI") {
+    // 2. Removable boxed states; the retained MOS identifier never enters this pass.
+    if !matches!(up.as_str(), "ASUO" | "MSUO" | "SBY" | "DTY" | "B" | "SI") {
         return;
     }
     let tone = crate::cv::Tone::for_region(img, local_rect);
@@ -457,14 +465,14 @@ mod tests {
         }
     }
 
-    fn faint_mos(canvas: u8, ink: u8) -> (RgbImage, BoxN) {
+    fn faint_override(canvas: u8, ink: u8) -> (RgbImage, BoxN) {
         use ab_glyph::FontRef;
         use imageproc::drawing::draw_text_mut;
         let mut image = RgbImage::from_pixel(240, 160, Rgb([canvas; 3]));
         let font =
             FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
                 .unwrap();
-        draw_text_mut(&mut image, Rgb([ink; 3]), 80, 60, 32., &font, "MOS");
+        draw_text_mut(&mut image, Rgb([ink; 3]), 80, 60, 28., &font, "ASUO");
         let rect = BoxN {
             x: 80. / 240.,
             y: 60. / 160.,
@@ -475,18 +483,18 @@ mod tests {
     }
 
     #[test]
-    fn weak_mos_ink_is_removed_without_structural_continuation() {
+    fn weak_override_ink_is_removed_without_structural_continuation() {
         for (canvas, ink) in [(192, 182), (63, 73)] {
-            let (mut image, rect) = faint_mos(canvas, ink);
+            let (mut image, rect) = faint_override(canvas, ink);
             let original = image.clone();
             let original_core = original.pixels().filter(|p| p.0 == [ink; 3]).count();
             assert!(original_core > 30);
-            clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
+            clean_status_badge_box(&mut image, rect, "ASUO", &[], &[], &[]);
             for (x, y, before) in original.enumerate_pixels() {
                 if (80..160).contains(&x) && (60..100).contains(&y) {
                     assert!(
                         color_dist(image.get_pixel(x, y).0, [canvas; 3]) <= 8.,
-                        "residual MOS at {x},{y}, canvas={canvas}"
+                        "residual status at {x},{y}, canvas={canvas}"
                     );
                 } else {
                     assert_eq!(image.get_pixel(x, y), before);
@@ -495,9 +503,9 @@ mod tests {
             for soft in [false, true] {
                 let mut protected = original.clone();
                 if soft {
-                    clean_status_badge_box(&mut protected, rect, "MOS", &[], &[rect], &[]);
+                    clean_status_badge_box(&mut protected, rect, "ASUO", &[], &[rect], &[]);
                 } else {
-                    clean_status_badge_box(&mut protected, rect, "MOS", &[rect], &[], &[]);
+                    clean_status_badge_box(&mut protected, rect, "ASUO", &[rect], &[], &[]);
                 }
                 assert_eq!(protected, original);
             }
@@ -505,10 +513,10 @@ mod tests {
     }
 
     #[test]
-    fn weak_horizontal_and_vertical_pipes_remain_continuous_across_mos() {
+    fn weak_horizontal_and_vertical_pipes_remain_continuous_across_override() {
         for (canvas, ink) in [(192, 182), (63, 73)] {
             for horizontal in [false, true] {
-                let (mut image, rect) = faint_mos(canvas, ink);
+                let (mut image, rect) = faint_override(canvas, ink);
                 if horizontal {
                     for x in 20..225 {
                         image.put_pixel(x, 82, Rgb([ink; 3]));
@@ -519,7 +527,7 @@ mod tests {
                     }
                 }
                 let original = image.clone();
-                clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
+                clean_status_badge_box(&mut image, rect, "ASUO", &[], &[], &[]);
                 let mut erased_glyph = 0;
                 for (x, y, before) in original.enumerate_pixels() {
                     let pipe = if horizontal {
@@ -537,7 +545,7 @@ mod tests {
                         erased_glyph += 1;
                         assert!(
                             color_dist(image.get_pixel(x, y).0, [canvas; 3]) <= 8.,
-                            "MOS must remain removable beside the pipe at {x},{y}"
+                            "Dynamic status must remain removable beside the pipe at {x},{y}"
                         );
                     }
                 }
@@ -547,9 +555,9 @@ mod tests {
     }
 
     #[test]
-    fn bounded_mos_uses_its_field_polarity_instead_of_the_outer_canvas() {
+    fn bounded_override_uses_its_field_polarity_instead_of_the_outer_canvas() {
         for (outer, field, ink) in [(30, 221, 182), (221, 30, 225)] {
-            let (glyphs, rect) = faint_mos(field, ink);
+            let (glyphs, rect) = faint_override(field, ink);
             let mut image = RgbImage::from_pixel(240, 160, Rgb([outer; 3]));
             for y in 40..115 {
                 for x in 60..190 {
@@ -557,7 +565,7 @@ mod tests {
                 }
             }
             let original = image.clone();
-            clean_status_badge_box(&mut image, rect, "MOS", &[], &[], &[]);
+            clean_status_badge_box(&mut image, rect, "ASUO", &[], &[], &[]);
             for (x, y, before) in original.enumerate_pixels() {
                 if (80..160).contains(&x) && (60..100).contains(&y) {
                     assert!(

@@ -1,6 +1,6 @@
 //! Functional regressions for HMS-UX-AUD-003 Rev02 (T01–T32).
 use super::*;
-use app_review_workspace::{Action, Pane, Tool};
+use app_review_workspace::{Action, Pane};
 use std::sync::atomic::AtomicUsize;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -70,6 +70,11 @@ fn fixture(n: usize) -> AppFixture {
     }
     (ctx, app, work, out)
 }
+fn existing_draft(app: &mut App, page: usize, kind: Kind, text: &str) {
+    let index = app.pages[page].regions.len();
+    app.pages[page].regions.push(region(kind, text));
+    app.open_region_draft(page, index);
+}
 fn frame(
     ctx: &egui::Context,
     app: &mut App,
@@ -89,23 +94,104 @@ fn frame(
 }
 
 #[test]
-fn t10_t11_t26_only_applied_regions_reach_session_and_inventory() {
-    let (_, mut app, _, _out) = fixture(1);
-    let initial = app.pages[0].regions.clone();
-    for kind in [Kind::Tag, Kind::Status] {
-        app.create_region_draft(0, kind, rect());
-        assert!(app.workspace.draft.as_ref().unwrap().value.text.is_empty());
-        app.workspace.draft.as_mut().unwrap().value.text = "TAG-000".into();
-        app.discard_review_drafts();
-        assert_eq!(app.pages[0].regions, initial);
+fn guided_review_empty_state_has_no_disabled_navigation_or_duplicate_filter() {
+    let (ctx, mut app, _, _out) = fixture(1);
+    let shapes = frame(&ctx, &mut app, vec![]);
+    assert_eq!(
+        regression::ux_text_centers(&shapes, "Pendências desta tela").len(),
+        1
+    );
+    for absent in [
+        "Anterior",
+        "Próxima",
+        "Pendência anterior",
+        "Próxima pendência",
+        "Pendências",
+        "Todas as regiões",
+    ] {
+        assert!(
+            regression::ux_text_centers(&shapes, absent).is_empty(),
+            "Unexpected {absent}"
+        );
     }
-    app.create_region_draft(0, Kind::Tag, rect());
+    assert_eq!(
+        regression::ux_text_centers(&shapes, "Ver elementos detectados").len(),
+        1
+    );
+    assert_eq!(
+        app.workflow_instruction(),
+        "Confira a imagem normalizada e continue para exportação."
+    );
+    app.review_validation = Some(worker::ValidatedReview {
+        pages: app.selected(),
+        issues: vec![],
+        configuration: export::review_configuration(&app.selected(), &app.settings),
+    });
+    assert_eq!(app.advance_label(), "Continuar para exportação");
+}
+
+#[test]
+fn guided_review_navigation_follows_the_heading_and_preserves_the_new_draft() {
+    let (ctx, mut app, work, _out) = fixture(1);
+    for text in ["12,5 bar", "44,0 bar"] {
+        let mut r = region(Kind::Value, text);
+        r.review_choice = Some(ReviewChoice::Pending);
+        app.pages[0].regions.push(r);
+    }
+    let mut shapes = Vec::new();
+    for _ in 0..3 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    let heading = regression::ux_text_centers(&shapes, "Pendências desta tela")[0];
+    let next = regression::ux_text_centers(&shapes, "Próxima")[0];
+    assert!(heading.y < next.y);
+    assert_eq!(app.advance_label(), "Revisar pendências");
+    app.workspace.collapsed = true;
+    app.advance_workflow();
+    assert!(!app.workspace.collapsed);
+    assert!(
+        work.try_iter()
+            .all(|(_, task)| !matches!(task, Task::PreparePage(_) | Task::ValidateReview(..))),
+        "A known pending item must open directly"
+    );
+    let first = app.workspace.draft.as_ref().unwrap().base.uid;
+    for _ in 0..2 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    let next = regression::ux_text_centers(&shapes, "Próxima")[0];
+    for pressed in [true, false] {
+        frame(&ctx, &mut app, regression::ux_pointer_events(next, pressed));
+    }
+    let second = app.workspace.draft.as_ref().unwrap().base.uid;
+    assert_ne!(
+        first, second,
+        "Rendering the previous editor must not replace the newly selected draft"
+    );
+    for _ in 0..2 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    let previous = regression::ux_text_centers(&shapes, "Anterior")[0];
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut app,
+            regression::ux_pointer_events(previous, pressed),
+        );
+    }
+    assert_eq!(app.workspace.draft.as_ref().unwrap().base.uid, first);
+}
+
+#[test]
+fn t10_t11_t26_only_applied_edits_reach_session_and_inventory() {
+    let (_, mut app, _, _out) = fixture(1);
+    existing_draft(&mut app, 0, Kind::Tag, "OLD-TAG");
+    let uid = app.pages[0].regions[0].uid;
+    app.workspace.draft.as_mut().unwrap().value.text = "IGNORED".into();
+    app.discard_review_drafts();
+    assert_eq!(app.pages[0].regions[0].text, "OLD-TAG");
+    app.open_region_draft(0, 0);
     app.workspace.draft.as_mut().unwrap().value.text = "TAG-000".into();
     assert!(app.apply_region_draft());
-    let uid = app.pages[0].regions[0].uid;
-    app.create_region_draft(0, Kind::Tag, BoxN { x: 0.6, ..rect() });
-    app.workspace.draft.as_mut().unwrap().value.text = "TAG-000".into();
-    app.discard_review_drafts();
     let serialized = serde_json::to_vec(&crate::session::Session {
         version: PIPELINE_VERSION,
         pages: app.pages.clone(),
@@ -294,7 +380,7 @@ fn t16_restoring_appearance_preserves_rules_crops_and_regions() {
 fn t09_t29_global_quality_never_uses_first_region_as_a_destination() {
     let (_, mut app, _, _out) = fixture(1);
     let a = region(Kind::Value, "12");
-    let b = region(Kind::Status, "MOS");
+    let b = region(Kind::Status, "ASUO");
     app.pages[0].regions = vec![a.clone(), b.clone()];
     let mut report = qa();
     report.passed = false;
@@ -351,14 +437,23 @@ fn t18_local_next_and_explicit_batch_return_keep_context() {
     app.next_review_problem(true);
     assert_eq!(app.focus, Some(0));
     app.remember_review_context();
-    app.elements.continue_batch = true;
     app.next_review_problem(true);
+    assert_eq!(
+        app.focus,
+        Some(0),
+        "The pending queue never expands to the batch"
+    );
+    let other = app
+        .review_problems(true)
+        .into_iter()
+        .find(|p| p.page == 1)
+        .unwrap();
+    app.focus_problem(&other);
     assert_eq!(app.focus, Some(1));
     assert!(app.workspace.draft.is_some());
     app.return_to_review_context();
     assert_eq!(app.focus, Some(0));
     assert_eq!(app.original_view.scale, scale);
-    assert!(!app.elements.continue_batch);
     assert!(app.workspace.draft.is_none());
 }
 
@@ -371,7 +466,7 @@ fn t19_t25_dirty_draft_rejects_late_validation_and_preserves_edit() {
     app.validation_request = Some(revision);
     app.workspace.validation_job = Some(revision);
     app.busy = true;
-    app.create_region_draft(0, Kind::Tag, rect());
+    existing_draft(&mut app, 0, Kind::Tag, "OLD-TAG");
     app.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
     app.draft_changed();
     assert!(app.guard_review(Action::Focus(1)));
@@ -394,13 +489,13 @@ fn t19_t25_dirty_draft_rejects_late_validation_and_preserves_edit() {
 #[test]
 fn t25_draft_ocr_cannot_replace_typed_text_or_another_occurrence() {
     let (_, mut app, work, _out) = fixture(1);
-    app.create_region_draft(0, Kind::Value, rect());
+    existing_draft(&mut app, 0, Kind::Value, "");
     app.recognize_draft();
     let (request, uid, bounds) = work
         .try_iter()
         .find_map(|(_, t)| {
-            if let Task::RecognizeManualPatch {
-                request: Some(r),
+            if let Task::RecognizeDraft {
+                request: r,
                 region_uid,
                 rect,
                 ..
@@ -424,9 +519,9 @@ fn t25_draft_ocr_cannot_replace_typed_text_or_another_occurrence() {
         Ok(Some(("12".into(), bounds, None))),
     );
     assert_eq!(app.workspace.draft.as_ref().unwrap().value.text, "99");
-    assert!(app.pages[0].regions.is_empty());
+    assert_eq!(app.pages[0].regions.last().unwrap().text, "");
     app.discard_review_drafts();
-    app.create_region_draft(0, Kind::Value, rect());
+    existing_draft(&mut app, 0, Kind::Value, "");
     app.receive_draft_ocr(
         request,
         0,
@@ -441,13 +536,13 @@ fn t25_draft_ocr_cannot_replace_typed_text_or_another_occurrence() {
 #[test]
 fn t25_discarding_during_local_ocr_releases_busy_on_completion() {
     let (_, mut app, work, _out) = fixture(1);
-    app.create_region_draft(0, Kind::Value, rect());
+    existing_draft(&mut app, 0, Kind::Value, "");
     app.recognize_draft();
     let (request, uid, bounds) = work
         .try_iter()
         .find_map(|(_, t)| {
-            if let Task::RecognizeManualPatch {
-                request: Some(r),
+            if let Task::RecognizeDraft {
+                request: r,
                 region_uid,
                 rect,
                 ..
@@ -464,7 +559,41 @@ fn t25_discarding_during_local_ocr_releases_busy_on_completion() {
     assert!(app.busy);
     app.receive_draft_ocr(request, 0, uid, bounds, version, Ok(None));
     assert!(!app.busy);
-    assert!(app.workspace.draft.is_none() && app.pages[0].regions.is_empty());
+    assert!(app.workspace.draft.is_none());
+    assert_eq!(app.pages[0].regions[0].text, "");
+}
+
+#[test]
+fn a_current_local_ocr_result_also_opens_the_two_panels_without_applying_the_draft() {
+    let (_, mut app, work, _out) = fixture(1);
+    existing_draft(&mut app, 0, Kind::Value, "");
+    app.review_comparison = true;
+    app.expanded = Some(true);
+    app.recognize_draft();
+    let (request, uid, bounds) = work
+        .try_iter()
+        .find_map(|(_, task)| match task {
+            Task::RecognizeDraft {
+                request,
+                region_uid,
+                rect,
+                ..
+            } => Some((request, region_uid, rect)),
+            _ => None,
+        })
+        .unwrap();
+    let version = app.pages[0].source.version().ok();
+    app.receive_draft_ocr(
+        request,
+        0,
+        uid,
+        bounds,
+        version,
+        Ok(Some(("12".into(), bounds, None))),
+    );
+    assert!(!app.review_comparison && app.expanded.is_none());
+    assert_eq!(app.workspace.draft.as_ref().unwrap().value.text, "12");
+    assert_eq!(app.pages[0].regions[0].text, "");
 }
 
 #[test]
@@ -596,8 +725,7 @@ fn t04_t22_t23_queue_and_editor_fit_all_eighteen_logical_layouts() {
                                                 app.review_controls(ui);
                                                 actual = Some(ui.min_rect());
                                             });
-                                        egui::CentralPanel::default()
-                                            .show(ctx, |ui| app.review_tools(ui));
+                                        egui::CentralPanel::default().show(ctx, |_ui| {});
                                     },
                                 );
                                 let actual = actual.unwrap();
@@ -641,28 +769,6 @@ fn t04_queue_click_opens_editor_without_expanding_sections() {
     );
 }
 
-#[test]
-fn t06_t07_tools_are_exclusive_and_a_page_change_disarms_drawing() {
-    let (_, mut app, _work, _out) = fixture(2);
-    for tool in [
-        Tool::Create(Kind::Value),
-        Tool::Protect,
-        Tool::Rectangle,
-        Tool::Select,
-    ] {
-        app.set_review_tool(tool);
-        assert_eq!(app.workspace.tool, tool);
-        assert!(app.draw.is_none());
-        assert!(app.drag.is_none() && app.crop_drag.is_none());
-    }
-    app.set_review_tool(Tool::Protect);
-    app.drag = Some(Pos2::new(10., 10.));
-    app.set_focus(1);
-    assert_eq!(app.workspace.tool, Tool::Select);
-    assert!(app.drag.is_none() && app.selected_region.is_none());
-    assert!(app.pages.iter().all(|p| p.regions.is_empty()));
-}
-
 fn original_frame(
     ctx: &egui::Context,
     app: &mut App,
@@ -701,41 +807,6 @@ fn original_frame(
 }
 
 #[test]
-fn t05_t08_hidden_boxes_keep_hit_testing_and_overlaps_open_candidates() {
-    let (ctx, mut app, _work, _out) = fixture(1);
-    let r = region(Kind::Tag, "PT-101");
-    let uid = r.uid;
-    app.pages[0].regions.push(r);
-    app.show_boxes = false;
-    for _ in 0..2 {
-        original_frame(&ctx, &mut app, vec![]);
-    }
-    let point = Pos2::new(160., 186.);
-    for pressed in [true, false] {
-        original_frame(
-            &ctx,
-            &mut app,
-            regression::ux_pointer_events(point, pressed),
-        );
-    }
-    assert_eq!(app.workspace.draft.as_ref().unwrap().value.uid, uid);
-    assert!(!app.show_boxes);
-    app.workspace.draft = None;
-    app.pages[0].regions.push(region(Kind::Unit, "bar"));
-    app.elements.candidates = None;
-    for pressed in [true, false] {
-        original_frame(
-            &ctx,
-            &mut app,
-            regression::ux_pointer_events(point, pressed),
-        );
-    }
-    assert_eq!(app.elements.candidates.as_ref().unwrap().1.len(), 2);
-    assert!(app.workspace.draft.is_none());
-    assert!(!app.show_boxes);
-}
-
-#[test]
 fn t01_t03_t25_header_distinguishes_screen_quality_and_partial_batch() {
     let (ctx, mut app, _work, _out) = fixture(8);
     app.focus = Some(2);
@@ -764,7 +835,7 @@ fn t01_t03_t25_header_distinguishes_screen_quality_and_partial_batch() {
             "Missing {label}"
         );
     }
-    app.create_region_draft(2, Kind::Tag, rect());
+    existing_draft(&mut app, 2, Kind::Tag, "OLD-TAG");
     app.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
     let shapes = frame(&ctx, &mut app, vec![]);
     assert!(!regression::ux_text_centers(
@@ -975,6 +1046,7 @@ fn t24_editor_returns_focus_to_the_queue_and_enter_reopens_the_same_region() {
 #[test]
 fn t19_t25_discarding_a_draft_reuses_the_unchanged_validated_review() {
     let (_, mut app, _work, _out) = fixture(1);
+    app.pages[0].regions.push(region(Kind::Tag, "OLD-TAG"));
     let pages = app.selected();
     app.review_validation = Some(worker::ValidatedReview {
         configuration: export::review_configuration(&pages, &app.settings),
@@ -983,7 +1055,7 @@ fn t19_t25_discarding_a_draft_reuses_the_unchanged_validated_review() {
     });
     assert_eq!(app.checked_workflow_limit(), 3);
     let revision = app.content_rev;
-    app.create_region_draft(0, Kind::Tag, rect());
+    app.open_region_draft(0, 0);
     app.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
     app.draft_changed();
     assert_eq!(app.checked_workflow_limit(), 2);
@@ -994,24 +1066,124 @@ fn t19_t25_discarding_a_draft_reuses_the_unchanged_validated_review() {
     app.discard_review_drafts();
     assert_eq!(app.content_rev, revision);
     assert_eq!(app.checked_workflow_limit(), 3);
-    assert!(app.pages[0].regions.is_empty());
+    assert_eq!(app.pages[0].regions[0].text, "OLD-TAG");
 }
 
 #[test]
 fn t07_escape_cancels_a_partial_gesture_without_interrupting_ocr() {
     let (_, mut app, _work, _out) = fixture(1);
-    app.set_review_tool(Tool::Protect);
     app.drag = Some(Pos2::new(20., 30.));
     app.busy = true;
-    assert!(app.cancel_review_tool());
-    assert_eq!(app.workspace.tool, Tool::Select);
-    assert!(app.drag.is_none() && app.draw.is_none() && app.workspace.draft.is_none());
+    assert!(app.cancel_crop_gesture());
+    assert!(app.drag.is_none() && app.workspace.draft.is_none());
     assert!(app.pages[0].regions.is_empty());
     assert!(
         app.busy,
         "Local cancellation must not cancel the active OCR job"
     );
-    assert!(!app.cancel_review_tool());
+    assert!(!app.cancel_crop_gesture());
+}
+
+#[test]
+fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_explicit_decision() {
+    let (ctx, mut app, _, _) = fixture(2);
+    let mut qa = qa();
+    qa.passed = false;
+    qa.red_pixels = 40;
+    qa.reasons = vec!["pixels vermelhos residuais: 40".into()];
+    let first = BoxN {
+        x: 0.2,
+        y: 0.3,
+        w: 0.02,
+        h: 0.03,
+    };
+    let second = BoxN {
+        x: 0.6,
+        y: 0.7,
+        ..first
+    };
+    qa.pixel_findings = vec![
+        crate::experion_theme::PixelFinding {
+            reason: "pixels vermelhos residuais".into(),
+            rect: first,
+            pixels: 20,
+        },
+        crate::experion_theme::PixelFinding {
+            reason: "pixels vermelhos residuais".into(),
+            rect: second,
+            pixels: 20,
+        },
+    ];
+    app.fixture_prepared(0, qa.clone());
+    app.fixture_prepared(1, qa);
+    let before = export::review_configuration(&app.selected(), &app.settings);
+    app.next_review_problem(true);
+    assert_eq!(app.highlighted_bbox, Some(first));
+    app.next_review_problem(true);
+    assert_eq!(app.highlighted_bbox, Some(second));
+    app.next_review_problem(false);
+    assert_eq!(app.highlighted_bbox, Some(first));
+    assert_eq!(app.focus, Some(0));
+    assert!(!app.review_comparison);
+    assert!(app.pages[0].regions.is_empty());
+    // Queue buttons are focusable widgets too. egui's generic
+    // wants_keyboard_input() is true here and must not swallow their shortcuts.
+    for (key, expected) in [(egui::Key::ArrowDown, second), (egui::Key::ArrowUp, first)] {
+        app.workspace.focus_queue = true;
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), app.workspace.queue_focus);
+        assert!(ctx.wants_keyboard_input());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(380., 740.))),
+                events: vec![key_event(key, egui::Modifiers::ALT)],
+                ..Default::default()
+            },
+            |ctx| {
+                app.element_shortcuts(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.review_controls(ui));
+            },
+        );
+        assert_eq!(app.highlighted_bbox, Some(expected));
+        assert_eq!(app.focus, Some(0));
+    }
+    app.remove_pixel_problem();
+    assert_eq!(app.pages[0].pixel_cleanups.len(), 1);
+    assert!(app.pages[0].regions.is_empty() && app.pages[1].pixel_cleanups.is_empty());
+    assert_eq!(app.history.len(), 1);
+    assert_ne!(
+        before,
+        export::review_configuration(&app.selected(), &app.settings)
+    );
+    assert_eq!(
+        app.checked_workflow_limit(),
+        2,
+        "A decision cannot waive image QA"
+    );
+}
+
+#[test]
+fn review_source_is_read_only_after_tool_removal_and_only_the_pending_box_is_highlighted() {
+    let (ctx, mut app, _, _) = fixture(1);
+    app.pages[0].regions.push(region(Kind::Tag, "PT-101"));
+    let before = serde_json::to_vec(&app.pages).unwrap();
+    let point = Pos2::new(160., 186.);
+    for pressed in [true, false] {
+        original_frame(
+            &ctx,
+            &mut app,
+            regression::ux_pointer_events(point, pressed),
+        );
+    }
+    assert!(app.workspace.draft.is_none() && app.highlighted_bbox.is_none());
+    app.focus_region(0, 0);
+    let shapes = original_frame(&ctx, &mut app, vec![]);
+    assert!(!shapes.is_empty());
+    assert_eq!(
+        before,
+        serde_json::to_vec(&app.pages).unwrap(),
+        "UI highlight is not image or analysis data"
+    );
 }
 
 #[test]

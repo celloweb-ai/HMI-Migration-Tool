@@ -104,6 +104,10 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
     };
 
     let mut comps: Vec<BorderComp> = Vec::new();
+    // Keep a bounded set of tiny fragments for a later, frame-proved pass.
+    // They cannot establish or merge a frame by themselves.
+    let mut fragments = Vec::new();
+    let mut fragment_points = 0usize;
     let mut vis = vec![false; w * h];
     let mut fill = crate::cv::components::FloodFill::default();
     for y0 in 0..h {
@@ -122,8 +126,9 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
             });
             let (minx, miny, maxx, maxy) = component.bounds;
             let pts = component.points;
-            if pts.len() >= scale.area(18.) {
-                comps.push(BorderComp {
+            let substantial = pts.len() >= scale.area(18.);
+            if substantial || fragment_points + pts.len() <= 65_536 {
+                let component = BorderComp {
                     minx,
                     miny,
                     maxx,
@@ -131,7 +136,13 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
                     hue: seed_hue,
                     pts,
                     alive: true,
-                });
+                };
+                if substantial {
+                    comps.push(component);
+                } else {
+                    fragment_points += component.pts.len();
+                    fragments.push(component);
+                }
             }
         }
     }
@@ -219,6 +230,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
     }
 
     let mut border_mask = vec![false; w * h];
+    let mut confirmed_frames = Vec::new();
     for c in &comps {
         if !c.alive || c.pts.len() < scale.area(35.) {
             continue;
@@ -331,9 +343,48 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
             && left_rows >= 0.65
             && right_rows >= 0.65;
         if closed_rect || three_side_pill || top_tab || partial_readout {
+            confirmed_frames.push((c.minx, c.miny, c.maxx, c.maxy, c.hue, band));
             for &(px, py) in &c.pts {
                 if !is_protected_pixel(px, py, w, h, &protect_boxes) {
                     border_mask[py * w + px] = true;
+                }
+            }
+        }
+    }
+
+    // A neutral signal crossing the rim can split a short colored segment
+    // from an otherwise proven frame. Its matching hue, containment and rim
+    // alignment are additional proof; a free colored line cannot qualify.
+    for c in comps
+        .iter()
+        .chain(&fragments)
+        .filter(|c| c.alive && !c.pts.is_empty())
+    {
+        if explicitly_kept(c) {
+            continue;
+        }
+        let belongs_to_frame = confirmed_frames.iter().any(|&(x0, y0, x1, y1, hue, band)| {
+            let tiny_corner = c.maxx - c.minx < scale.pixels(3.)
+                && c.maxy - c.miny < scale.pixels(3.)
+                && c.pts.iter().any(|&(x, y)| {
+                    (y.saturating_sub(1)..=(y + 1).min(h - 1)).any(|yy| {
+                        (x.saturating_sub(1)..=(x + 1).min(w - 1))
+                            .any(|xx| border_mask[yy * w + xx] && hue_grid[yy * w + xx] == hue)
+                    })
+                });
+            (c.hue == hue || tiny_corner)
+                && c.minx >= x0
+                && c.miny >= y0
+                && c.maxx <= x1
+                && c.maxy <= y1
+                && c.pts.iter().all(|&(x, y)| {
+                    x <= x0 + band || x + band >= x1 || y <= y0 + band || y + band >= y1
+                })
+        });
+        if belongs_to_frame {
+            for &(x, y) in &c.pts {
+                if !is_protected_pixel(x, y, w, h, &protect_boxes) {
+                    border_mask[y * w + x] = true;
                 }
             }
         }
@@ -597,6 +648,82 @@ mod tests {
             assert_eq!(damaged.get_pixel(x, 147), source.get_pixel(x, 147));
         }
         assert_eq!(damaged.get_pixel(160, 120), source.get_pixel(160, 120));
+    }
+
+    #[test]
+    fn a_detached_fragment_on_a_proven_frame_is_removed_but_free_color_is_preserved() {
+        let mut source = two_readout_frames();
+        // Split a thin fragment away from the bottom rim without destroying
+        // the proven three-sided rectangular highlight around the readout.
+        for x in 130..185 {
+            source.put_pixel(x, 150, Rgb([192; 3]));
+        }
+        for x in 140..175 {
+            source.put_pixel(x, 149, Rgb([0, 180, 190]));
+        }
+        for y in 240..246 {
+            for x in 50..56 {
+                source.put_pixel(x, y, Rgb([0, 180, 190]));
+            }
+        }
+        let mut page = Page::new(
+            0,
+            "detached rim".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions.push(kept_region(
+            Kind::Unit,
+            BoxN {
+                x: 230. / 640.,
+                y: 115. / 320.,
+                w: 40. / 640.,
+                h: 20. / 320.,
+            },
+        ));
+        let mut cleaned = source.clone();
+        Reference::capture(&source, &page, &Settings::default()).apply(&mut cleaned, &page);
+        assert!((140..175).all(|x| sat(cleaned.get_pixel(x, 149).0) < 10));
+        assert_eq!(cleaned.get_pixel(52, 242), source.get_pixel(52, 242));
+    }
+
+    #[test]
+    fn a_tiny_different_color_corner_needs_contact_with_a_proven_frame() {
+        let mut source = two_readout_frames();
+        for y in 101..104 {
+            for x in 101..104 {
+                source.put_pixel(x, y, Rgb([235, 25, 25]));
+            }
+        }
+        for (x, y) in [(190, 120), (80, 80)] {
+            source.put_pixel(x, y, Rgb([235, 25, 25]));
+        }
+        let mut page = Page::new(
+            0,
+            "mixed corner".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut cleaned = source.clone();
+        Reference::capture(&source, &page, &Settings::default()).apply(&mut cleaned, &page);
+        for y in 101..104 {
+            for x in 101..104 {
+                assert!(sat(cleaned.get_pixel(x, y).0) < 10, "corner {x},{y}");
+            }
+        }
+        for (x, y) in [(190, 120), (80, 80)] {
+            assert_eq!(cleaned.get_pixel(x, y), source.get_pixel(x, y));
+        }
+        page.regions.push(kept_region(
+            Kind::Protect,
+            BoxN {
+                x: 100. / 640.,
+                y: 100. / 320.,
+                w: 6. / 640.,
+                h: 6. / 320.,
+            },
+        ));
+        let mut protected = source.clone();
+        Reference::capture(&source, &page, &Settings::default()).apply(&mut protected, &page);
+        assert_eq!(protected.get_pixel(102, 102), source.get_pixel(102, 102));
     }
 
     #[test]

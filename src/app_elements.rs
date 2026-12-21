@@ -1,15 +1,13 @@
 //! Synchronized occurrence selection; a selection never edits image pixels.
 use super::*;
-use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(super) struct ElementReview {
-    pub selected: BTreeSet<usize>,
-    pub candidates: Option<(Pos2, Vec<usize>)>,
+    pub selected_uid: Option<u64>,
     pub(super) all: bool,
-    pub(super) continue_batch: bool,
     pub keyboard: bool,
     pub(super) pending_focus: Option<u64>,
+    pub(super) pending_bounds: Option<(usize, BoxN)>,
     anchors: Vec<u64>,
     stamp: Option<(u64, u64, Settings)>,
     states: Arc<Vec<ReviewChoice>>,
@@ -19,7 +17,6 @@ impl ElementReview {
     pub(super) fn for_next_page(&self) -> Self {
         Self {
             all: self.all,
-            continue_batch: self.continue_batch,
             ..Self::default()
         }
     }
@@ -29,22 +26,6 @@ impl App {
     pub(super) fn element_states(&mut self) -> Arc<Vec<ReviewChoice>> {
         self.element_links();
         self.elements.states.clone()
-    }
-    pub(super) fn select_element_rectangle(&mut self, page: usize, rect: BoxN, extend: bool) {
-        if !extend {
-            self.elements.selected.clear();
-        }
-        for (index, r) in self.pages[page].regions.iter().enumerate() {
-            if rect.contains_center(r.rect) && r.rect.clipped_local(self.pages[page].crop).is_some()
-            {
-                self.elements.selected.insert(index);
-            }
-        }
-        self.selected_region = self.elements.selected.first().copied();
-        self.highlighted_bbox = self
-            .selected_region
-            .map(|i| self.pages[page].regions[i].rect);
-        self.elements.keyboard = true;
     }
     fn element_links(&mut self) -> Arc<Vec<crate::review::Occurrence>> {
         let Some(page) = self.focus else {
@@ -86,19 +67,16 @@ impl App {
                 self.settings.clone(),
             ));
             let regions = &self.pages[page].regions;
-            if !self.elements.anchors.is_empty() {
-                self.elements.selected.retain(|&i| {
-                    regions
-                        .get(i)
-                        .is_some_and(|r| self.elements.anchors.get(i) == Some(&r.uid))
-                });
-                if self.selected_region.is_some_and(|i| {
+            if !self.elements.anchors.is_empty()
+                && self.selected_region.is_some_and(|i| {
                     regions
                         .get(i)
                         .is_none_or(|r| self.elements.anchors.get(i) != Some(&r.uid))
-                }) {
-                    self.selected_region = None;
-                }
+                })
+            {
+                self.selected_region = None;
+                self.elements.selected_uid = None;
+                self.highlighted_bbox = None;
             }
             self.elements.anchors = regions.iter().map(|r| r.uid).collect();
             let links = Arc::new(crate::review::occurrences(&self.pages[page]));
@@ -108,45 +86,8 @@ impl App {
         }
         self.elements.cache.as_ref().unwrap().2.clone()
     }
-    pub(super) fn select_element(&mut self, page: usize, index: usize, extend: bool) {
-        let Some(uid) = self
-            .pages
-            .get(page)
-            .and_then(|p| p.regions.get(index))
-            .map(|r| r.uid)
-        else {
-            return;
-        };
-        if (self
-            .workspace
-            .adjustment
-            .as_ref()
-            .is_some_and(|d| d.dirty())
-            || self
-                .workspace
-                .draft
-                .as_ref()
-                .is_some_and(|d| d.page != page || d.value.uid != uid))
-            && self.guard_review(app_review_workspace::Action::Region(page, uid, extend))
-        {
-            return;
-        }
-        let mut selection = if self.focus == Some(page) && extend {
-            self.elements.selected.clone()
-        } else {
-            BTreeSet::new()
-        };
-        if !selection.insert(index) && extend {
-            selection.remove(&index);
-        }
+    pub(super) fn select_element(&mut self, page: usize, index: usize) {
         self.focus_region(page, index);
-        self.elements.selected = selection;
-        if !self.elements.selected.contains(&index) {
-            self.selected_region = self.elements.selected.last().copied();
-            self.highlighted_bbox = self
-                .selected_region
-                .map(|i| self.pages[page].regions[i].rect);
-        }
         self.elements.keyboard = true;
         self.scroll_to_region_editor = false;
     }
@@ -169,7 +110,9 @@ impl App {
             || self.show_help
             || self.show_about
             || self.confirm_close
-            || ctx.wants_keyboard_input()
+            || self.thumb_zoom.is_some()
+            || self.show_errors
+            || self.expanded.is_some()
             || self.workspace.pending.is_some()
         {
             return;
@@ -180,79 +123,6 @@ impl App {
         }
         if ctx.input_mut(|i| i.consume_key(alt, egui::Key::ArrowUp)) {
             self.next_review_problem(false);
-        }
-    }
-}
-
-impl App {
-    pub(super) fn element_candidates(&mut self, ctx: &egui::Context) {
-        let Some((position, indices)) = self.elements.candidates.clone() else {
-            return;
-        };
-        let Some(page) = self.focus else {
-            self.elements.candidates = None;
-            return;
-        };
-        let mut picked = None;
-        let mut close = false;
-        egui::Area::new(egui::Id::new("overlapping-elements"))
-            .fixed_pos(position)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(tr("Escolha o elemento sob o cursor"));
-                    for index in indices {
-                        if let Some(r) = self.pages[page].regions.get(index) {
-                            if ui
-                                .soft_button(format!("{} · {}", tr(r.kind.name()), r.text))
-                                .clicked()
-                            {
-                                picked = Some(index);
-                            }
-                        }
-                    }
-                    close = ui.soft_small_button(tr("Cancelar")).clicked();
-                });
-            });
-        if let Some(index) = picked {
-            self.select_element(page, index, false);
-            self.elements.candidates = None;
-        } else if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.elements.candidates = None;
-        }
-    }
-    pub(super) fn normalized_elements(&mut self, ui: &egui::Ui, image: &crate::viewer::ImageView) {
-        let (Some(page), Some(geometry)) = (self.focus, self.preview_geometry) else {
-            return;
-        };
-        let rect = image.rect;
-        let pointer = image
-            .response
-            .interact_pointer_pos()
-            .filter(|p| image.clip.contains(*p));
-        let mut hits = Vec::new();
-        for (index, r) in self.pages[page].regions.iter().enumerate() {
-            let Some(mapped) = geometry.map_rect(r.rect) else {
-                continue;
-            };
-            let bounds = box_rect(mapped, rect);
-            if pointer.is_some_and(|p| bounds.contains(p)) {
-                hits.push(index);
-            }
-            // Selection is highlighted on the original. The normalized layer
-            // always displays the output pixels, even while hovered: tiny OCR
-            // boxes must never masquerade as residual cyan image noise.
-        }
-        if image.response.clicked()
-            && !self.busy
-            && !image.panning
-            && self.workspace.tool == app_review_workspace::Tool::Select
-        {
-            if hits.len() > 1 {
-                self.elements.candidates = pointer.map(|p| (p, hits));
-            } else if let Some(&index) = hits.first() {
-                self.select_element(page, index, ui.input(|i| i.modifiers.ctrl));
-            }
         }
     }
 }
@@ -271,7 +141,7 @@ mod review_tests {
             p.selected = true;
             for (i, (kind, text)) in [
                 (Kind::Value, "42"),
-                (Kind::Status, "MOS"),
+                (Kind::Status, "ASUO"),
                 (Kind::Alarm, "HH"),
                 (Kind::Unit, "L"),
                 (Kind::Interlock, "PSD"),
@@ -312,17 +182,16 @@ mod review_tests {
             page.regions[0].choose(ReviewChoice::Pending);
         }
         app.selected_region = Some(0);
-        app.elements.selected.insert(0);
+        app.elements.selected_uid = Some(app.pages[0].regions[0].uid);
         app.elements.all = true;
-        app.elements.continue_batch = true;
         app
     }
 
     #[test]
-    fn next_pending_crosses_pages_without_editing_and_preserves_navigation_scope() {
+    fn next_pending_stays_on_this_screen_without_editing_other_pages() {
         let mut app = pending_pages();
         let before = app.pages[0].regions.clone();
-        let target = app.pages[1].regions[0].uid;
+        let other = app.pages[1].regions.clone();
         app.element_states();
         app.preview_geometry = Some(crate::processing::ImageGeometry::new(
             (2400, 1800),
@@ -332,32 +201,24 @@ mod review_tests {
         ));
         app.original_view.scale = Some(1.5);
         app.normalized_view.scale = Some(0.9);
-        app.next_element_issue(true);
-        assert_eq!(app.focus, Some(1));
-        assert_eq!(app.selected_region, Some(0));
-        assert_eq!(app.pages[1].regions[0].uid, target);
-        assert!(
-            app.preview_geometry.is_none(),
-            "Previous page geometry must not be reused"
-        );
-        assert_eq!(app.elements.pending_focus, Some(target));
-        assert!(app.elements.all && app.elements.continue_batch);
+        for forward in [true, true, false, true] {
+            app.next_element_issue(forward);
+            assert_eq!(
+                app.focus,
+                Some(0),
+                "Pending navigation is local even with another pending page"
+            );
+        }
+        assert!(app.elements.all);
         assert_eq!(
             app.pages[0].regions, before,
-            "Cross-page navigation edited the previous screen"
+            "Navigation edited this screen"
         );
         assert_eq!(
             app.pages[1].regions[0].review_choice,
             Some(ReviewChoice::Pending)
         );
-        app.next_element_issue(true);
-        assert_eq!(
-            app.focus,
-            Some(0),
-            "The retained batch scope must allow wrapping back"
-        );
-        assert!(app.elements.all && app.elements.continue_batch);
-        assert_eq!(app.selected_region, Some(0));
+        assert_eq!(app.pages[1].regions, other);
         assert_eq!(
             app.pages[1].regions[0].review_choice,
             Some(ReviewChoice::Pending)
@@ -398,23 +259,28 @@ mod review_tests {
         let ctx = egui::Context::default();
         let mut app = pending_pages();
         let before = app.pages[0].regions.clone();
+        let mut second = app.pages[1].regions[0].clone();
+        second.uid = new_region_id();
+        app.pages[1].regions.push(second);
+        app.elements.all = false;
+        app.set_focus(1);
         let mut shapes = Vec::new();
         for _ in 0..3 {
             shapes = pending_panel_frame(&ctx, &mut app, vec![]);
         }
-        let next = super::super::regression::ux_text_centers(&shapes, "Próxima pendência");
+        let next = super::super::regression::ux_text_centers(&shapes, "Próxima");
         assert_eq!(next.len(), 1);
-        // The release frame changes focus from inside elements_panel. It must
-        // not continue indexing the old page's now-cleared states/groups.
+        // Changing pages explicitly clears the previous cache. Local next
+        // must use the newly focused page and stay there.
         pending_panel_click(&ctx, &mut app, next[0]);
         assert_eq!(app.focus, Some(1));
-        assert!(app.elements.all && app.elements.continue_batch);
+        assert!(!app.elements.all);
         for _ in 0..3 {
             shapes = pending_panel_frame(&ctx, &mut app, vec![]);
         }
         assert!(super::super::regression::ux_text_centers(&shapes, "Manter").is_empty());
         assert!(super::super::regression::ux_text_centers(&shapes, "Retirar").is_empty());
-        let correction = super::super::regression::ux_text_centers(&shapes, "Corrigir região");
+        let correction = super::super::regression::ux_text_centers(&shapes, "Corrigir análise");
         assert_eq!(
             correction.len(),
             1,

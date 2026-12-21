@@ -1,15 +1,23 @@
-//! Local verification of a clipped canvas override badge. An MSU spelling only
-//! schedules recognition; a closed source frame and two MSUO readings prove the
-//! occurrence, including its rim. Rendering never uses the recognition surface.
+//! Local verification of canvas override badges. A clipped spelling or a closed
+//! instrument-adjacent frame schedules recognition; two agreeing canonical
+//! readings prove removal of the occurrence, including its rim.
 use super::*;
 
 const LIMIT: usize = 16;
+const CANDIDATE_LIMIT: usize = 64;
 const MARGIN: u32 = 40;
 
 struct Window {
     frame: BoxN,
-    patch: RgbImage,
-    content: BoxN,
+}
+
+fn canonical(text: &str) -> Option<String> {
+    let text = text.trim().to_ascii_uppercase();
+    matches!(
+        text.as_str(),
+        "MOS" | "UCP" | "LCP" | "ASUO" | "MSUO" | "SBY" | "DTY"
+    )
+    .then_some(text)
 }
 
 fn context(rect: BoxN, detections: &[Detection], (w, h): (u32, u32)) -> bool {
@@ -19,7 +27,10 @@ fn context(rect: BoxN, detections: &[Detection], (w, h): (u32, u32)) -> bool {
             && (d.rect.y + d.rect.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32 <= glyph * 4.
     };
     let tag = detections.iter().any(|d| {
-        d.confidence >= 0.9 && normalize_tag(&d.text).is_some() && d.rect.y < rect.y && near(d)
+        d.confidence >= 0.9
+            && normalize_tag(&d.text).is_some()
+            && d.rect.y <= rect.y + rect.h * 0.75
+            && near(d)
     });
     let reading = detections.iter().any(|d| {
         d.confidence >= 0.9 && near(d) && numeric::parse_numeric_reading(&d.text).is_some()
@@ -37,7 +48,16 @@ fn context(rect: BoxN, detections: &[Detection], (w, h): (u32, u32)) -> bool {
             && d.rect.x >= rect.x + rect.w - rect.h * h as f32 / w as f32 * 0.3
             && (d.rect.x - rect.x - rect.w) * w as f32 <= glyph * 3.
     });
-    tag && ((reading && unit) || timer)
+    let pump_state = detections.iter().any(|d| {
+        d.confidence >= 0.9
+            && ["PBE-", "PBA-", "PBT-", "PBC-", "PBP-"]
+                .iter()
+                .any(|prefix| d.text.trim().starts_with(prefix))
+            && d.rect.y < rect.y
+            && (d.rect.x + d.rect.w * 0.5 - rect.x - rect.w * 0.5).abs() * w as f32 <= glyph * 7.
+            && (d.rect.y + d.rect.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32 <= glyph * 7.
+    });
+    (tag && ((reading && unit) || timer)) || pump_state
 }
 
 fn source_frame(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, [u8; 3])> {
@@ -89,7 +109,6 @@ fn source_frame(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, [u8; 3])> {
                 || bh * 10 < glyph as usize * 6
                 || bh * 10 > glyph as usize * 18
                 || bw as f32 > (c - a) as f32 * 1.65
-                || component.points.len() * 100 > bw * bh * 65
             {
                 continue;
             }
@@ -141,7 +160,7 @@ pub(crate) fn canvas_override_frame(
     target: BoxN,
     text: &str,
 ) -> Option<(BoxN, [u8; 3])> {
-    if !text.trim().eq_ignore_ascii_case("MSUO") || !target.valid() {
+    if canonical(text).is_none() || !target.valid() {
         return None;
     }
     let (frame, background) = source_frame(rgb, target)?;
@@ -163,11 +182,13 @@ fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage, BoxN)> {
     let (frame, background) = source_frame(rgb, seed)?;
     let (w, h) = rgb.dimensions();
     let (left, top, right, bottom) = frame.to_pixel_rect(w, h);
-    let inset = (bottom - top).div_ceil(8).clamp(2, 12);
+    // The white first stem can begin six pixels from a 53px frame edge.
+    // A height/8 inset clipped M into H before either recognizer saw it.
+    let inset = (bottom - top).div_ceil(16).clamp(2, 6);
     if right <= left + inset * 2 || bottom <= top + inset * 2 {
         return None;
     }
-    let body = BoxN {
+    let mut body = BoxN {
         x: inset as f32 / (right - left) as f32,
         y: inset as f32 / (bottom - top) as f32,
         w: (right - left - inset * 2) as f32 / (right - left) as f32,
@@ -177,15 +198,46 @@ fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage, BoxN)> {
         image::imageops::crop_imm(rgb, left, top, right - left, bottom - top).to_image();
     // Recognition-only contrast on this already proved body. Peel the border
     // before component localization so it cannot be read as another letter.
-    let luminance = processing::luma(background) as f32;
     let (a, b, c, d) = body.to_pixel_rect(surface.width(), surface.height());
+    let interior = image::imageops::crop_imm(&surface, a, b, c - a, d - b).to_image();
+    let fill = processing::dominant(&interior);
+    let luminance = processing::luma(fill) as f32;
+    let inverted = luminance < f32::from(processing::luma(background)) - 24.
+        && interior.pixels().any(|p| {
+            processing::px_sat(p.0) <= 18 && f32::from(processing::luma(p.0)) > luminance + 32.
+        });
+    // Filled state plates do not necessarily have a bevel. Their white D/T
+    // caps can touch the first inner pixel; the normal inset cut them into U/I.
+    // Contrast inversion makes a dark outer rim light, so it need not be cut.
+    let (a, b, c, d) = if inverted {
+        body = BoxN {
+            x: 1. / surface.width() as f32,
+            y: 1. / surface.height() as f32,
+            w: (surface.width() - 2) as f32 / surface.width() as f32,
+            h: (surface.height() - 2) as f32 / surface.height() as f32,
+        };
+        body.to_pixel_rect(surface.width(), surface.height())
+    } else {
+        (a, b, c, d)
+    };
     for (x, y, p) in surface.enumerate_pixels_mut() {
         let value = if x >= a && x < c && y >= b && y < d {
-            (235. + (processing::luma(p.0) as f32 - luminance) * 6.).clamp(0., 255.) as u8
+            // Preserve the antialiasing of white letters. A fixed sixfold
+            // inversion merged the diagonal strokes of M into an apparent H.
+            let gain = if inverted {
+                -235. / (255. - luminance).max(32.)
+            } else {
+                6.
+            };
+            let delta = (processing::luma(p.0) as f32 - luminance) * gain;
+            (235. + delta).clamp(0., 255.) as u8
         } else {
             235
         };
         *p = image::Rgb([value; 3]);
+    }
+    if inverted {
+        return Some((frame, surface, body));
     }
     let readout = crate::cv::readout::Readout::new(&surface, body, [235; 3], Some(bottom - top));
     let words = readout.word_boxes(surface.dimensions());
@@ -195,14 +247,94 @@ fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage, BoxN)> {
     Some((frame, surface, *word))
 }
 
+/// Locate bounded neutral frames near instrument tags even when their faint
+/// letters were not detected. Geometry only schedules OCR; it never removes.
+fn unread_frames(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
+    let (w, h) = rgb.dimensions();
+    let canvas = processing::dominant(rgb);
+    let mut frames: Vec<BoxN> = Vec::new();
+    let mut flood = crate::cv::components::FloodFill::default();
+    for tag in detections
+        .iter()
+        .filter(|d| d.confidence >= 0.9 && normalize_tag(&d.text).is_some())
+        .take(128)
+    {
+        let (a, b, c, d) = tag.rect.to_pixel_rect(w, h);
+        let glyph = d - b;
+        if !(8..=96).contains(&glyph) {
+            continue;
+        }
+        let (x0, y0, x1, y1) = (
+            a.saturating_sub(glyph * 4),
+            b.saturating_sub(glyph * 2),
+            (c + glyph * 4).min(w),
+            (d + glyph * 6).min(h),
+        );
+        let (sw, sh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        if sw * sh > 256_000 {
+            continue;
+        }
+        let ink = |x: usize, y: usize| {
+            let p = rgb.get_pixel(x0 + x as u32, y0 + y as u32).0;
+            processing::px_sat(p) <= 18 && p.iter().zip(canvas).any(|(a, b)| a.abs_diff(b) >= 18)
+        };
+        let mut seen = vec![false; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                if seen[y * sw + x] || !ink(x, y) {
+                    continue;
+                }
+                let cc = flood.take((sw, sh), (x, y), &mut seen, 1, |xx, yy, _, _| ink(xx, yy));
+                let (l, t, r, bot) = cc.bounds;
+                let (bw, bh) = (r - l + 1, bot - t + 1);
+                if l == 0
+                    || t == 0
+                    || r + 1 == sw
+                    || bot + 1 == sh
+                    || bw * 10 < bh * 18
+                    || bw > bh * 4
+                    || bh * 10 < glyph as usize * 6
+                    || bh * 10 > glyph as usize * 24
+                {
+                    continue;
+                }
+                let frame = BoxN {
+                    x: (x0 + l as u32) as f32 / w as f32,
+                    y: (y0 + t as u32) as f32 / h as f32,
+                    w: bw as f32 / w as f32,
+                    h: bh as f32 / h as f32,
+                };
+                // Reuse the full four-side proof and reject ambiguous nested frames.
+                if !context(frame, detections, (w, h))
+                    || !source_frame(rgb, frame).is_some_and(|(found, _)| found.iou(frame) >= 0.95)
+                    || frames.iter().any(|previous| previous.iou(frame) > 0.5)
+                {
+                    continue;
+                }
+                frames.push(frame);
+                if frames.len() >= CANDIDATE_LIMIT {
+                    return frames;
+                }
+            }
+        }
+    }
+    frames
+}
+
 fn windows(rgb: &RgbImage, detections: &[Detection]) -> Vec<Window> {
     let mut output: Vec<Window> = Vec::new();
-    for d in detections.iter().filter(|d| {
-        d.engine != Engine::LineRecognition
-            && d.confidence >= 0.85
-            && matches!(d.text.trim().to_ascii_uppercase().as_str(), "MSU" | "MSUO")
-    }) {
-        let Some((frame, surface, word)) = framed_word(rgb, d.rect) else {
+    let seeds = detections
+        .iter()
+        .filter(|d| {
+            d.engine != Engine::LineRecognition
+                && d.confidence >= 0.85
+                && (matches!(d.text.trim().to_ascii_uppercase().as_str(), "MSU" | "OTY")
+                    || canonical(&d.text).is_some())
+        })
+        .map(|d| d.rect)
+        .chain(unread_frames(rgb, detections));
+    for seed in seeds {
+        let Some((frame, _, _)) = framed_word(rgb, seed) else {
             continue;
         };
         if !context(frame, detections, rgb.dimensions())
@@ -212,26 +344,8 @@ fn windows(rgb: &RgbImage, detections: &[Detection]) -> Vec<Window> {
         {
             continue;
         }
-        let (a, b, c, d) = word.to_pixel_rect(surface.width(), surface.height());
-        let (patch, transform) = prepare_clean_ocr_patch(
-            &surface,
-            (a as usize, b as usize, c - a, d - b),
-            3,
-            MARGIN,
-            (960, 360),
-        );
-        let content = BoxN {
-            x: MARGIN as f32 / patch.width() as f32,
-            y: MARGIN as f32 / patch.height() as f32,
-            w: transform.up_w as f32 / patch.width() as f32,
-            h: transform.up_h as f32 / patch.height() as f32,
-        };
-        output.push(Window {
-            frame,
-            patch,
-            content,
-        });
-        if output.len() >= LIMIT {
+        output.push(Window { frame });
+        if output.len() >= CANDIDATE_LIMIT {
             break;
         }
     }
@@ -243,8 +357,8 @@ fn agrees(line: &Detection, proof: &Detection) -> bool {
         && proof.engine == Engine::Paddle
         && line.confidence >= 0.9
         && proof.confidence >= 0.9
-        && line.text.trim().eq_ignore_ascii_case("MSUO")
-        && proof.text.trim().eq_ignore_ascii_case("MSUO")
+        && canonical(&line.text).is_some()
+        && canonical(&line.text) == canonical(&proof.text)
 }
 
 pub(super) fn recover(
@@ -258,58 +372,100 @@ pub(super) fn recover(
     if windows.is_empty() {
         return Ok(vec![]);
     }
-    let width = windows.iter().map(|w| w.patch.width()).max().unwrap_or(1);
-    let height: u32 = windows.iter().map(|w| w.patch.height()).sum();
-    let mut atlas = RgbImage::from_pixel(width, height, image::Rgb([235; 3]));
-    let mut locations = Vec::new();
-    let mut y = 0;
-    for window in &windows {
-        image::imageops::replace(&mut atlas, &window.patch, 0, i64::from(y));
-        let frame = BoxN {
-            x: 0.,
-            y: y as f32 / height as f32,
-            w: window.patch.width() as f32 / width as f32,
-            h: window.patch.height() as f32 / height as f32,
-        };
-        locations.push((frame, window.content.global(frame)));
-        y += window.patch.height();
-    }
-    let rectangles: Vec<_> = locations.iter().map(|(_, content)| *content).collect();
-    let lines = paddle::lines_cancellable(models, &atlas, &rectangles, cancel)?;
-    #[cfg(test)]
-    if std::env::var_os("HMI_DEBUG_FIELD_MODES").is_some() {
-        for line in &lines {
-            eprintln!("CANVAS OVERRIDE LINE {line:?}");
-        }
-    }
     let mut out = Vec::new();
-    for (window, (location, _)) in windows.iter().zip(locations) {
+    // Keep the original resident-patch/atlas limit even when a screen has many
+    // faint badges. Descriptor discovery does not allocate recognition images.
+    for batch in windows.chunks(LIMIT) {
         check_cancel(cancel)?;
-        let Some(line) = lines.iter().find(|line| {
-            location.contains_center(line.rect)
-                && line.confidence >= 0.9
-                && line.text.trim().eq_ignore_ascii_case("MSUO")
-        }) else {
+        let patches: Vec<_> = batch
+            .iter()
+            .filter_map(|window| {
+                let (_, surface, word) = framed_word(rgb, window.frame)?;
+                let (a, b, c, d) = word.to_pixel_rect(surface.width(), surface.height());
+                let (patch, transform) = prepare_clean_ocr_patch(
+                    &surface,
+                    (a as usize, b as usize, c - a, d - b),
+                    3,
+                    MARGIN,
+                    (960, 360),
+                );
+                let content = BoxN {
+                    x: MARGIN as f32 / patch.width() as f32,
+                    y: MARGIN as f32 / patch.height() as f32,
+                    w: transform.up_w as f32 / patch.width() as f32,
+                    h: transform.up_h as f32 / patch.height() as f32,
+                };
+                Some((window.frame, patch, content))
+            })
+            .collect();
+        if patches.is_empty() {
             continue;
-        };
-        let _timing = timing::stage("canvas_override_recovery");
-        for mut proof in paddle::page(models, &window.patch, &[], cancel)? {
-            #[cfg(test)]
-            if std::env::var_os("HMI_DEBUG_FIELD_MODES").is_some() {
-                eprintln!("CANVAS OVERRIDE PAGE {proof:?}");
+        }
+        let width = patches.iter().map(|(_, p, _)| p.width()).max().unwrap_or(1);
+        let height: u32 = patches.iter().map(|(_, p, _)| p.height()).sum();
+        let mut atlas = RgbImage::from_pixel(width, height, image::Rgb([235; 3]));
+        let mut locations = Vec::new();
+        let mut y = 0;
+        for (_, patch, content) in &patches {
+            image::imageops::replace(&mut atlas, patch, 0, i64::from(y));
+            let frame = BoxN {
+                x: 0.,
+                y: y as f32 / height as f32,
+                w: patch.width() as f32 / width as f32,
+                h: patch.height() as f32 / height as f32,
+            };
+            locations.push((frame, content.global(frame)));
+            y += patch.height();
+        }
+        let rectangles: Vec<_> = locations.iter().map(|(_, content)| *content).collect();
+        let lines = paddle::lines_cancellable(models, &atlas, &rectangles, cancel)?;
+        #[cfg(test)]
+        if std::env::var_os("HMI_DEBUG_FIELD_MODES").is_some() {
+            for line in &lines {
+                eprintln!("CANVAS OVERRIDE LINE {line:?}");
             }
-            if !agrees(line, &proof) || !window.content.contains_center(proof.rect) {
-                continue;
+        }
+        for ((frame, patch, content), (location, _)) in patches.iter().zip(locations) {
+            check_cancel(cancel)?;
+            let initial_line = lines.iter().find(|line| {
+                location.contains_center(line.rect)
+                    && line.confidence >= 0.9
+                    && canonical(&line.text).is_some()
+            });
+            let _timing = timing::stage("canvas_override_recovery");
+            for mut proof in paddle::page(models, patch, &[], cancel)? {
+                #[cfg(test)]
+                if std::env::var_os("HMI_DEBUG_FIELD_MODES").is_some() {
+                    eprintln!("CANVAS OVERRIDE PAGE {proof:?}");
+                }
+                if proof.confidence < 0.9
+                    || canonical(&proof.text).is_none()
+                    || !content.contains_center(proof.rect)
+                {
+                    continue;
+                }
+                let mut line = if let Some(line) = initial_line.filter(|line| agrees(line, &proof))
+                {
+                    line.clone()
+                } else {
+                    // A filled plaque can have excess body/bevel padding.
+                    // Its detector-proved word supplies a second, tighter
+                    // line crop; both recognizers must still agree exactly.
+                    let retries = paddle::lines_cancellable(models, patch, &[proof.rect], cancel)?;
+                    let Some(line) = retries.into_iter().find(|line| agrees(line, &proof)) else {
+                        continue;
+                    };
+                    line
+                };
+                line.text = canonical(&line.text).expect("canonical override");
+                line.rect = *frame;
+                line.char_boxes.clear();
+                proof.text = line.text.clone();
+                proof.rect = *frame;
+                proof.char_boxes.clear();
+                out.extend([proof, line]);
+                break;
             }
-            let mut line = line.clone();
-            line.text = "MSUO".into();
-            line.rect = window.frame;
-            line.char_boxes.clear();
-            proof.text = "MSUO".into();
-            proof.rect = window.frame;
-            proof.char_boxes.clear();
-            out.extend([proof, line]);
-            break;
         }
     }
     Ok(out)
@@ -318,9 +474,7 @@ pub(super) fn recover(
 pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &RgbImage) {
     let mut verified: Vec<Region> = Vec::new();
     for line in detections.iter().filter(|d| {
-        d.engine == Engine::LineRecognition
-            && d.confidence >= 0.9
-            && d.text.trim().eq_ignore_ascii_case("MSUO")
+        d.engine == Engine::LineRecognition && d.confidence >= 0.9 && canonical(&d.text).is_some()
     }) {
         let Some((frame, _, _)) = framed_word(rgb, line.rect) else {
             continue;
@@ -338,11 +492,14 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
             continue;
         }
         verified.push(Region {
-            text: "MSUO".into(),
+            text: canonical(&line.text).expect("canonical override"),
             rect: frame,
             kind: Kind::Status,
             manual: false,
-            remove: true,
+            remove: !matches!(
+                line.text.trim().to_ascii_uppercase().as_str(),
+                "MOS" | "UCP" | "LCP"
+            ),
             numeric_only: false,
             number_bbox: None,
             confidence: Some(line.confidence),
@@ -351,19 +508,17 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
             removal_requested: false,
             review_choice: None,
         });
-        if verified.len() >= LIMIT {
+        if verified.len() >= CANDIDATE_LIMIT {
             break;
         }
     }
     regions.retain(|region| {
         region.manual
             || !verified.iter().any(|status| {
-                matches!(region.kind, Kind::Label | Kind::Status)
-                    && matches!(
-                        region.text.trim().to_ascii_uppercase().as_str(),
-                        "MSU" | "MSUO"
-                    )
+                matches!(region.kind, Kind::Label | Kind::Status | Kind::Value)
                     && status.rect.contains_center(region.rect)
+                    && region.rect.w <= status.rect.w * 1.1
+                    && region.rect.h <= status.rect.h * 1.1
             })
     });
     regions.extend(verified);
@@ -458,6 +613,45 @@ mod tests {
     }
 
     #[test]
+    fn white_override_keeps_the_first_stem_next_to_a_narrow_source_bevel() {
+        let (mut rgb, mut detections) = fixture();
+        detections.remove(0);
+        for y in 100..154 {
+            for x in 150..280 {
+                let edge = !(154..276).contains(&x) || !(104..150).contains(&y);
+                rgb.put_pixel(x, y, image::Rgb([if edge { 150 } else { 128 }; 3]));
+            }
+        }
+        for y in 113..143 {
+            for x in 156..160 {
+                rgb.put_pixel(x, y, image::Rgb([255; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([255; 3]),
+            162,
+            110,
+            28.,
+            &font,
+            "MOS",
+        );
+        let agenda = windows(&rgb, &detections);
+        assert_eq!(agenda.len(), 1);
+        let (_, surface, word) = framed_word(&rgb, agenda[0].frame).unwrap();
+        let (a, b, c, d) = word.to_pixel_rect(surface.width(), surface.height());
+        assert!(a <= 6 && b <= 13 && c > 10 && d > 40);
+        assert!(
+            surface.get_pixel(6, 25)[0] < 80,
+            "The first white stem must reach recognition intact"
+        );
+    }
+
+    #[test]
     fn override_agenda_requires_a_closed_source_frame_and_instrument_context() {
         let (mut rgb, detections) = fixture();
         let agenda = windows(&rgb, &detections);
@@ -493,8 +687,93 @@ mod tests {
     fn msu_never_becomes_a_global_spelling_replacement() {
         let (rgb, mut detections) = fixture();
         detections[0].text = "MSU CONTROL".into();
-        assert!(windows(&rgb, &detections).is_empty());
+        // The source frame may still schedule a retry; a prose spelling is
+        // never canonical proof and cannot authorize any removal by itself.
+        assert!(canonical(&detections[0].text).is_none());
         assert_eq!(classify("MSU"), Kind::Label);
+        let mut regions = Vec::new();
+        apply(&mut regions, &detections, &rgb);
+        assert!(regions.is_empty());
+    }
+
+    #[test]
+    fn unread_faint_and_filled_override_frames_only_schedule_independent_recognition() {
+        for (text, fill, ink) in [("MOS", 192, 166), ("MOS", 128, 255), ("MSUO", 192, 166)] {
+            let (mut rgb, mut detections) = fixture();
+            detections.remove(0); // The page detector did not find the badge letters.
+            for y in 100..154 {
+                for x in 150..280 {
+                    let rim = !(154..276).contains(&x) || !(104..150).contains(&y);
+                    rgb.put_pixel(x, y, image::Rgb([if rim { 150 } else { fill }; 3]));
+                }
+            }
+            let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+                "../../runtime/models/NotoSans-Regular.ttf"
+            ))
+            .unwrap();
+            imageproc::drawing::draw_text_mut(
+                &mut rgb,
+                image::Rgb([ink; 3]),
+                162,
+                110,
+                28.,
+                &font,
+                text,
+            );
+            let agenda = windows(&rgb, &detections);
+            assert_eq!(agenda.len(), 1, "Missed {text} on {fill}");
+            let frame = agenda[0].frame;
+            let (_, surface, _) = framed_word(&rgb, frame).unwrap();
+            assert!(
+                surface.pixels().any(|p| processing::luma(p.0) < 80),
+                "Recognition lost low-contrast or white letters"
+            );
+            let mut regions = vec![Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Value,
+                text: "5".into(),
+                rect: BoxN {
+                    x: 200. / 640.,
+                    y: 110. / 320.,
+                    w: 10. / 640.,
+                    h: 25. / 320.,
+                },
+                manual: false,
+                remove: false,
+                numeric_only: true,
+                number_bbox: None,
+                confidence: Some(0.49),
+                independently_confirmed: false,
+                removal_requested: false,
+                review_choice: None,
+            }];
+            apply(&mut regions, &detections, &rgb);
+            assert_eq!(regions.len(), 1, "Geometry alone cannot remove a region");
+            let proof = Detection {
+                text: text.into(),
+                rect: frame,
+                char_boxes: vec![],
+                confidence: 0.99,
+                engine: Engine::Paddle,
+            };
+            let line = Detection {
+                engine: Engine::LineRecognition,
+                ..proof.clone()
+            };
+            detections.extend([proof, line]);
+            apply(&mut regions, &detections, &rgb);
+            assert_eq!(regions.len(), 1);
+            assert_eq!(regions[0].text, text);
+            assert!(regions[0].independently_confirmed);
+            assert_eq!(regions[0].remove, text != "MOS");
+            assert!(canvas_override_frame(&rgb, regions[0].rect, text).is_some());
+            let mut no_context = detections.clone();
+            no_context.retain(|d| normalize_tag(&d.text).is_none());
+            assert!(windows(&rgb, &no_context).is_empty());
+        }
+        for protected in ["LL", "HH", "Barg", "MOS CONTROL"] {
+            assert!(canonical(protected).is_none());
+        }
     }
 
     #[test]
@@ -665,6 +944,20 @@ mod tests {
             "Canvas override windows: {}",
             windows(&rgb, &detections).len()
         );
+        if std::env::var_os("HMI_DEBUG_FIELD_MODES").is_some() {
+            let out = directory.join("ocr-patches");
+            std::fs::create_dir_all(&out).unwrap();
+            for (i, window) in windows(&rgb, &detections).iter().enumerate() {
+                let (_, surface, word) = framed_word(&rgb, window.frame).unwrap();
+                surface.save(out.join(format!("{i}-surface.png"))).unwrap();
+                let (a, b, c, d) = word.to_pixel_rect(surface.width(), surface.height());
+                image::imageops::crop_imm(&surface, a, b, c - a, d - b)
+                    .to_image()
+                    .save(out.join(format!("{i}-word.png")))
+                    .unwrap();
+                eprintln!("FRAME {i}: {:?} word {word:?}", window.frame);
+            }
+        }
         let proofs = recover(
             &models_dir().unwrap(),
             &rgb,
@@ -675,13 +968,21 @@ mod tests {
         for proof in &proofs {
             eprintln!("Verified canvas override: {proof:?}");
         }
-        assert!(proofs
-            .iter()
-            .any(|d| d.engine == Engine::Paddle && d.text == "MSUO"));
-        assert!(proofs
-            .iter()
-            .any(|d| d.engine == Engine::LineRecognition && d.text == "MSUO"));
-        let proof = proofs.iter().find(|d| d.text == "MSUO").unwrap();
+        let expected = directory.join("expected-words.json");
+        let expected: Vec<String> = if expected.is_file() {
+            serde_json::from_slice(&std::fs::read(expected).unwrap()).unwrap()
+        } else {
+            vec!["MSUO".into()]
+        };
+        for word in &expected {
+            for engine in [Engine::Paddle, Engine::LineRecognition] {
+                assert!(
+                    proofs.iter().any(|d| d.engine == engine && d.text == *word),
+                    "Missing independent {engine:?} proof for {word}"
+                );
+            }
+        }
+        let proof = proofs.iter().find(|d| d.text == expected[0]).unwrap();
         let (frame, background) = canvas_override_frame(&rgb, proof.rect, &proof.text).unwrap();
         assert!(frame.iou(proof.rect) >= 0.97);
         eprintln!("Verified source override frame: {frame:?}, background: {background:?}");

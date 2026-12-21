@@ -117,6 +117,7 @@ pub struct App {
     cancel: Arc<AtomicBool>,
     busy: bool,
     foreground_ocr: bool,
+    foreground_ocr_progress: crate::ocr::progress::Progress,
     progress: (usize, usize, String),
     thumbs: HashMap<usize, Option<TextureHandle>>,
     lru: VecDeque<usize>,
@@ -140,11 +141,9 @@ pub struct App {
     normalized_view: crate::viewer::ViewState,
     expanded_view: crate::viewer::ViewState,
     expanded: Option<bool>,
-    show_boxes: bool,
     drag: Option<Pos2>,
     crop_drag: Option<(CropHandle, BoxN)>,
     crop_in_pixels: bool,
-    draw: Option<Kind>,
     selected_region: Option<usize>,
     elements: app_elements::ElementReview,
     workspace: app_review_workspace::Workspace,
@@ -272,6 +271,7 @@ impl App {
             cancel,
             busy: false,
             foreground_ocr: false,
+            foreground_ocr_progress: Default::default(),
             progress: (0, 0, String::new()),
             thumbs: HashMap::new(),
             lru: VecDeque::new(),
@@ -295,11 +295,9 @@ impl App {
             normalized_view: Default::default(),
             expanded_view: Default::default(),
             expanded: None,
-            show_boxes: true,
             drag: None,
             crop_drag: None,
             crop_in_pixels: true,
-            draw: None,
             selected_region: None,
             elements: Default::default(),
             workspace: Default::default(),
@@ -410,6 +408,8 @@ impl App {
             });
         }
         self.privacy_controls(ui);
+        ui.soft_checkbox(&mut self.preferences.reduce_motion, tr("Reduzir movimento"))
+            .help_on_hover(tr("Mantém estáticos os destaques de ação, OCR e pendências. O texto e o progresso continuam visíveis."));
         if before != self.preferences {
             self.preferences.apply(ui.ctx());
             if let Some(path) = &self.preferences_path {
@@ -548,14 +548,12 @@ impl App {
                     .draft
                     .as_ref()
                     .is_some_and(|d| d.value.uid != uid))
-                && self.guard_review(app_review_workspace::Action::Region(page_idx, uid, false))
+                && self.guard_review(app_review_workspace::Action::Region(page_idx, uid))
             {
                 return;
             }
             self.selected_region = Some(reg_idx);
-            self.elements.selected.clear();
-            self.elements.selected.insert(reg_idx);
-            self.elements.candidates = None;
+            self.elements.selected_uid = Some(uid);
             self.highlighted_bbox = Some(rect);
             self.scroll_to_region_editor = true;
             self.open_region_draft(page_idx, reg_idx);
@@ -586,6 +584,11 @@ impl App {
     fn align_pending_region(&mut self) {
         if self.preview_geometry.is_none() {
             return;
+        }
+        if let Some((page, rect)) = self.elements.pending_bounds.take() {
+            if self.focus == Some(page) {
+                self.align_region_views(rect);
+            }
         }
         let Some(uid) = self.elements.pending_focus.take() else {
             return;
@@ -680,141 +683,6 @@ impl App {
         exists
     }
 
-    fn apply_manual_numeric_patch(
-        &mut self,
-        page_id: usize,
-        region_idx: usize,
-        text: String,
-        number_box: BoxN,
-        unit: Option<(String, BoxN)>,
-    ) {
-        let Some(page) = self.pages.get_mut(page_id) else {
-            return;
-        };
-        let Some(region) = page.regions.get_mut(region_idx) else {
-            return;
-        };
-        region.text = text;
-        region.rect = number_box;
-        region.number_bbox = Some(number_box);
-        region.numeric_only = true;
-        region.choose(ReviewChoice::Remove);
-        if let Some((unit_text, unit_rect)) = unit {
-            page.regions.push(Region {
-                manual: true,
-                remove: false,
-                numeric_only: false,
-                number_bbox: None,
-                confidence: None,
-                independently_confirmed: false,
-                uid: crate::model::new_region_id(),
-                removal_requested: false,
-                review_choice: None,
-                text: unit_text,
-                rect: unit_rect,
-                kind: Kind::Unit,
-            });
-        }
-        if self.focus == Some(page_id) {
-            self.highlighted_bbox = Some(number_box);
-            self.invalidate();
-        } else {
-            self.dirty = true;
-            self.bump_content();
-        }
-    }
-    /// Turns an existing OCR region that already parses as a number into a confirmed value.
-    fn promote_existing_numeric_region(
-        &mut self,
-        page_idx: usize,
-        reg_idx: usize,
-        reg_rect: BoxN,
-        parsed: crate::numeric::ParsedNumeric,
-    ) -> bool {
-        if parsed.has_unit_suffix {
-            let (Some(pixels), Some(unit_str)) = (&self.pixels, parsed.unit_suffix.clone()) else {
-                return false;
-            };
-            let count = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
-            let Some((nb, ub)) = crate::processing::split_number_unit_by_ink_projection(
-                pixels,
-                reg_rect,
-                count(&parsed.numeric_text),
-                count(&unit_str),
-            ) else {
-                return false;
-            };
-            let page = &mut self.pages[page_idx];
-            let reg = &mut page.regions[reg_idx];
-            reg.kind = Kind::Value;
-            reg.text = parsed.numeric_text;
-            reg.rect = nb;
-            reg.number_bbox = Some(nb);
-            reg.numeric_only = true;
-            reg.choose(ReviewChoice::Remove);
-            page.regions.push(Region {
-                manual: true,
-                remove: false,
-                numeric_only: false,
-                number_bbox: None,
-                confidence: None,
-                independently_confirmed: false,
-                uid: crate::model::new_region_id(),
-                removal_requested: false,
-                review_choice: None,
-                text: unit_str,
-                rect: ub,
-                kind: Kind::Unit,
-            });
-        } else {
-            let reg = &mut self.pages[page_idx].regions[reg_idx];
-            let rect = reg.rect;
-            reg.kind = Kind::Value;
-            reg.text = parsed.numeric_text;
-            reg.number_bbox = Some(rect);
-            reg.numeric_only = true;
-            reg.choose(ReviewChoice::Remove);
-        }
-        self.selected_region = Some(reg_idx);
-        self.scroll_to_region_editor = true;
-        true
-    }
-    /// Adds an empty manual `Kind::Value` placeholder and asks the worker to recognise it.
-    fn enqueue_manual_value_patch(&mut self, page_idx: usize, rect: BoxN) -> usize {
-        self.pages[page_idx].regions.push(Region {
-            manual: true,
-            remove: true,
-            numeric_only: false,
-            number_bbox: None,
-            confidence: None,
-            independently_confirmed: false,
-            uid: crate::model::new_region_id(),
-            removal_requested: false,
-            review_choice: None,
-            text: String::new(),
-            rect,
-            kind: Kind::Value,
-        });
-        let idx = self.pages[page_idx].regions.len() - 1;
-        self.busy = true;
-        self.cancel.store(false, Ordering::Relaxed);
-        self.progress = (0, 1, tr("Reconhecendo valor…"));
-        if !self.send_task(Task::RecognizeManualPatch {
-            request: None,
-            page_id: self.pages[page_idx].id,
-            source: self.pages[page_idx].source.clone(),
-            region_idx: idx,
-            region_uid: self.pages[page_idx].regions[idx].uid,
-            rect,
-        }) {
-            return idx;
-        }
-        self.set_notice(
-            tr("Reconhecendo o valor da área marcada…"),
-            NoticeKind::Info,
-        );
-        idx
-    }
     fn set_focus(&mut self, i: usize) {
         if self.focus != Some(i) && self.guard_review(app_review_workspace::Action::Focus(i)) {
             return;
@@ -826,8 +694,6 @@ impl App {
             let _ = self.send_task(Task::PrioritizePreparation(i));
             self.elements = self.elements.for_next_page();
             self.workspace.draft = None;
-            self.workspace.tool = app_review_workspace::Tool::Select;
-            self.draw = None;
             self.undo_coalescing.reset();
             self.focus = Some(i);
             self.original = None;
@@ -861,8 +727,6 @@ impl App {
             self.undo_coalescing.reset();
             self.step = step;
             self.workspace.draft = None;
-            self.workspace.tool = app_review_workspace::Tool::Select;
-            self.draw = None;
             self.drag = None;
             self.crop_drag = None;
             self.original_view.fit();
@@ -900,7 +764,8 @@ impl App {
             return;
         }
         self.cancel.store(false, Ordering::Relaxed);
-        self.foreground_ocr = matches!(&task, Task::RecognizeManualPatch { .. });
+        self.foreground_ocr = matches!(&task, Task::RecognizeDraft { .. });
+        self.foreground_ocr_progress = Default::default();
         self.busy = true;
         self.progress = (0, 1, tr("Preparando…"));
         self.send_task(task);
@@ -1273,63 +1138,22 @@ impl App {
                         }
                     }
                 }
-                Message::ManualPatchRecognized {
+                Message::DraftRecognized {
                     request,
                     page_id,
-                    source,
-                    region_idx,
                     region_uid,
                     rect,
                     source_version,
                     result,
                 } => {
-                    if let Some(request) = request {
-                        self.receive_draft_ocr(
-                            request,
-                            page_id,
-                            region_uid,
-                            rect,
-                            source_version,
-                            result,
-                        );
-                        continue;
-                    }
-                    let result = match result {
-                        Ok(result) => result,
-                        Err(error) => {
-                            self.busy = false;
-                            self.error(error);
-                            continue;
-                        }
-                    };
-                    self.busy = false;
-                    let valid = self
-                        .pages
-                        .get(page_id)
-                        .filter(|p| p.source == source)
-                        .and_then(|p| p.regions.get(region_idx))
-                        .is_some_and(|r| {
-                            r.kind == Kind::Value
-                                && r.uid == region_uid
-                                && r.rect == rect
-                                && r.text.trim().is_empty()
-                                && source_version.is_some_and(|v| source.version().ok() == Some(v))
-                        });
-                    if !valid {
-                        continue;
-                    }
-                    if let Some((text, number_box, unit)) = result {
-                        self.apply_manual_numeric_patch(
-                            page_id, region_idx, text, number_box, unit,
-                        );
-                        self.selected_region = Some(region_idx);
-                        self.set_notice(
-                            tr("Área confirmada por OCR local e marcada para remoção."),
-                            NoticeKind::Success,
-                        );
-                    } else {
-                        self.set_notice(tr("Nenhum número reconhecido nessa caixa. Digite o valor manualmente."), NoticeKind::Warning);
-                    }
+                    self.receive_draft_ocr(
+                        request,
+                        page_id,
+                        region_uid,
+                        rect,
+                        source_version,
+                        result,
+                    );
                 }
                 Message::Prepared(ticket, id, input, result) => {
                     self.receive_prepared(ctx, ticket, id, input, result)
@@ -1337,6 +1161,20 @@ impl App {
                 Message::PreparationStarted(ticket, id) => self.preparation_started(ticket, id),
                 Message::PreparationPhase(ticket, id, phase) => {
                     self.preparation_phase(ticket, id, phase)
+                }
+                Message::OcrProgress(ticket, id, detail) => {
+                    self.preparation_progress(ticket, id, detail)
+                }
+                Message::DraftProgress(request, detail) => {
+                    if self
+                        .workspace
+                        .ocr
+                        .as_ref()
+                        .is_some_and(|job| job.request == request)
+                        && !self.cancel.load(Ordering::Relaxed)
+                    {
+                        self.foreground_ocr_progress.update(detail);
+                    }
                 }
                 Message::Updated(page) => {
                     let id = page.id;
@@ -1460,7 +1298,7 @@ impl App {
                             Box::new(p.clone()),
                             self.preview_settings(),
                             self.rev,
-                            self.step < 2 || !self.preparation_ready(i),
+                            self.step < 2 || !self.preparation_ready(i) || p.needs_ocr(),
                         ));
                     }
                 }
@@ -1555,6 +1393,16 @@ impl App {
                                 self.show_help = true;
                                 ui.close();
                             }
+                            for (topic, label) in [
+                                (help_ui::ReviewHelp::Preservation, "O que é preservado?"),
+                                (help_ui::ReviewHelp::Rules, "Regras da estação"),
+                                (help_ui::ReviewHelp::Diagnostics, "Diagnóstico"),
+                            ] {
+                                if ui.soft_button(tr(label)).clicked() {
+                                    self.open_review_help(topic);
+                                    ui.close();
+                                }
+                            }
                             if ui.soft_button(tr("Sobre")).clicked() {
                                 self.show_about = true;
                                 ui.close();
@@ -1601,7 +1449,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(22, 10)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal(|ui| {
                     ui.set_min_height(36.);
                     ui.spacing_mut().item_spacing.x = 9.;
                     ui.spacing_mut().interact_size.y = 34.;
@@ -1657,6 +1505,12 @@ impl App {
                         );
                     });
                 });
+                ui.add_space(6.);
+                ui.label(
+                    RichText::new(tr(self.workflow_instruction()))
+                        .strong()
+                        .color(p.accent),
+                );
             });
     }
     fn footer(&mut self, ctx: &egui::Context) {
@@ -1672,7 +1526,7 @@ impl App {
                 let ocr_active = self.ocr_activity();
                 if let Some((label, completed, total)) = &ocr_active {
                     ui.horizontal(|ui| {
-                        ui_kit::ocr_activity(ui, label, *completed, *total);
+                        ui_kit::ocr_activity(ui, label, *completed, *total, self.ocr_detail());
                         if ui.soft_button(tr("Cancelar análise"))
                             .help_on_hover(tr("Interrompe o reconhecimento em andamento. Os resultados já concluídos são preservados para retomar depois."))
                             .clicked() {
@@ -1699,10 +1553,12 @@ impl App {
                     let problems=self.review_problems(true);
                     if !problems.is_empty(){ui.horizontal_wrapped(|ui|{
                         ui.label(RichText::new(tr(format!("{} impedimentos conhecidos no lote",problems.len()))).strong());
-                        if ui.soft_small_button(tr("Revisar impedimentos")).clicked(){self.remember_review_context();self.elements.continue_batch=true;self.focus_problem(&problems[0]);}
+                        if ui.soft_small_button(tr("Revisar impedimentos")).clicked(){self.remember_review_context();self.focus_problem(&problems[0]);}
                     });}
                 }
                 ui.horizontal(|ui| {
+                    let show_status = ui.available_width() >= 650.;
+                    if show_status {
                     ui.label(
                         RichText::new(tr(format!(
                             "{} selecionadas / {} itens",
@@ -1712,8 +1568,10 @@ impl App {
                         .strong()
                         .color(palette().accent),
                     );
+                    }
                     let actions_width = match self.step {
                         2 => 395.0_f32,
+                        3 => 430.0_f32,
                         _ => 260.0_f32,
                     };
                     let notice_color = match self.notice_kind {
@@ -1721,7 +1579,7 @@ impl App {
                         NoticeKind::Success => palette().accent,
                         NoticeKind::Warning => palette().warning,
                     };
-                    ui.add_sized(
+                    if show_status { ui.add_sized(
                         [(ui.available_width() - actions_width).max(40.), 20.],
                         egui::Label::new(
                             RichText::new(tr(if self.preview_inflight {
@@ -1740,7 +1598,7 @@ impl App {
                             .color(notice_color),
                         )
                         .truncate(),
-                    );
+                    ); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let next_tip = if self.busy {
                             "Aguarde o término do processamento ou cancele a tarefa em andamento."
@@ -1754,24 +1612,30 @@ impl App {
                                 _ => "Escolha onde salvar o ZIP com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx. A revisão precisa continuar válida.",
                             }
                         };
+                        if self.step < 3 {
+                        let action_label = self.advance_label();
+                        let prompt_advance = self.step < 2 || self.workspace.pane == app_review_workspace::Pane::Queue
+                            && self.workspace.draft.is_none() && self.review_problems(false).is_empty()
+                            && self.focus.is_some_and(|id| self.preparation_ready(id));
                         let next_response=ui
                             .soft_add_enabled(
                                 !self.busy && self.count() > 0 && !(self.step==2&&self.validation_waiting()),
                                 egui::Button::new(
-                                    RichText::new(tr(match self.step {
-                                        0 => "Delimitar telas",
-                                        1 => "Confirmar recortes",
-                                        2 => "Validar e continuar",
-                                        _ => "Exportar ZIP",
-                                    }))
+                                    RichText::new(tr(action_label))
                                     .color(ui_kit::contrast_text(palette().accent)),
                                 )
                                 .fill(palette().accent),
                             )
                             .help_on_hover(tr(next_tip));
+                        if prompt_advance {
+                            ui_kit::prompt_action(ui, &next_response);
+                        }
                         if self.step==2&&self.workspace.focus_queue&&self.workspace.draft.is_none()&&self.workspace.pending.is_none()&&!self.queue_contains_rows(){next_response.request_focus();self.workspace.focus_queue=false;}
                         if next_response.clicked() {
                             self.advance_workflow();
+                        }
+                        } else {
+                            self.export_action(ui);
                         }
                         if self.step > 0
                             && ui
@@ -1933,7 +1797,9 @@ impl App {
                                 ui.disable();
                             }
                             ui.add_space(((ui.available_width()-190.)*0.5).max(0.));
-                            if ui.soft_button(tr("Adicionar arquivos")).clicked() {self.dialog_import();}
+                            let add = ui.soft_button(tr("Adicionar arquivos"));
+                            ui_kit::prompt_action(ui, &add);
+                            if add.clicked() {self.dialog_import();}
                         });
                     });
                 });
@@ -2801,29 +2667,6 @@ impl App {
                 });
             }
         });
-        Self::section_card(ui, "Ferramenta do mouse", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [
-                    (None, "Recortar display"),
-                    (Some(Kind::Value), "Marcar valor"),
-                    (Some(Kind::Protect), "Preservar área"),
-                ] {
-                    if ui
-                        .soft_selectable_label(self.draw == mode, tr(label))
-                        .help_on_hover(tr(match mode {
-                            None => "Arraste as alças para delimitar o display ou desenhe um novo recorte sobre a origem.",
-                            Some(Kind::Value) => "Desenhe uma caixa em torno de uma leitura. O número precisa ser reconhecido ou corrigido antes da retirada automática; a unidade é preservada.",
-                            _ => "Desenhe sobre a área que deve ser preservada. Essa proteção impede a limpeza dos pixels e pode ser desfeita com Ctrl+Z.",
-                        }))
-                        .clicked()
-                    {
-                        self.draw = mode;
-                        self.drag = None;
-                    }
-                }
-            });
-            self.region_editor(ui);
-        });
         ui.label(
             RichText::new(tr("AJUSTE PRECISO"))
                 .small()
@@ -2837,15 +2680,6 @@ impl App {
             .small()
             .color(palette().muted),
         );
-    }
-
-    fn region_editor(&mut self, ui: &mut egui::Ui) {
-        if self.workspace.draft.is_none() {
-            if let (Some(p), Some(i)) = (self.focus, self.selected_region) {
-                self.open_region_draft(p, i);
-            }
-        }
-        self.review_region_editor(ui);
     }
 }
 
@@ -2862,7 +2696,6 @@ impl eframe::App for App {
         crate::localization::set_language(self.preferences.language);
         self.receive(ctx);
         self.element_shortcuts(ctx);
-        self.element_candidates(ctx);
         if self.diagnostics.smoke.is_none()
             && ctx.input(|i| i.viewport().close_requested())
             && (self.dirty || self.busy || self.review_draft_dirty())
@@ -2942,23 +2775,6 @@ impl eframe::App for App {
                 }) {
                     self.step_selected_page(1);
                 }
-                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)) {
-                    if let (Some(i), Some(r)) = (self.focus, self.selected_region) {
-                        if self.pages.get(i).is_some_and(|p| r < p.regions.len()) {
-                            if self.step == 2 {
-                                if !self.guard_review(app_review_workspace::Action::RemoveRegion) {
-                                    self.remove_review_region();
-                                }
-                            } else {
-                                self.snapshot();
-                                self.pages[i].regions.remove(r);
-                                self.selected_region = None;
-                                self.highlighted_bbox = None;
-                                self.invalidate();
-                            }
-                        }
-                    }
-                }
             }
             let paths: Vec<_> = ctx.input(|i| {
                 i.raw
@@ -2974,6 +2790,7 @@ impl eframe::App for App {
         if !self.show_about && !self.confirm_close {
             help_ui::handle_shortcuts(ctx, &mut self.show_help);
         }
+        ui_kit::dismiss_help_on_escape(ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             if self.confirm_close {
                 self.confirm_close = false;
@@ -2988,7 +2805,7 @@ impl eframe::App for App {
                 self.expanded = None;
             } else if self.show_errors {
                 self.show_errors = false;
-            } else if self.cancel_review_tool() {
+            } else if self.cancel_crop_gesture() {
                 // A local gesture can be cancelled while a background job continues.
             } else if self.busy {
                 // Escape never interrupts a running job; use the "Cancelar" button.
@@ -3002,9 +2819,9 @@ impl eframe::App for App {
         }
         self.top(ctx);
         self.footer(ctx);
-        if matches!(self.step, 1 | 2) {
+        if self.step == 1 || self.step == 2 && !self.workspace.collapsed {
             egui::SidePanel::left("controls")
-                .default_width(316.)
+                .default_width(300.)
                 .min_width(280.)
                 .max_width(380.)
                 .resizable(true)
@@ -3238,17 +3055,6 @@ fn box_rect(b: BoxN, canvas: Rect) -> Rect {
         ),
         Vec2::new(b.w * canvas.width(), b.h * canvas.height()),
     )
-}
-fn kind_color(k: Kind) -> Color32 {
-    match k {
-        Kind::Tag => palette().accent,
-        Kind::Value => Color32::from_rgb(220, 76, 65),
-        Kind::Unit => Color32::from_rgb(199, 151, 21),
-        Kind::Alarm | Kind::Interlock => palette().accent,
-        Kind::Status => Color32::from_rgb(138, 75, 175),
-        Kind::Protect => Color32::from_rgb(81, 104, 222),
-        Kind::Label => Color32::from_rgb(80, 160, 101),
-    }
 }
 fn classify_import_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, bool, Option<&'static str>) {
     let is_doc_ext = |p: &std::path::Path| {

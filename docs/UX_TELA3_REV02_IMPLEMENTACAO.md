@@ -1,5 +1,8 @@
 # Tela 3 — implementação da revisão UX Rev02
 
+> Registro da implementação Rev02. As decisões posteriores retiraram as ferramentas de seleção/desenho/criação de regiões, fixaram o escopo em Esta tela e determinaram a preservação obrigatória de MOS e L/LL/H/HH. Os controles e testes históricos desta página devem ser lidos nesse contexto; o [guia de uso](GUIA_DE_USO.md) descreve o fluxo vigente.
+
+
 Branch de desenvolvimento: `feat/review-ux-rev02`, baseada na publicação 4.1.4.
 Referência funcional: HMS-UX-AUD-003 Rev02. Esta alteração não é uma nova
 publicação da versão 4.1.4. A implementação e a validação local estão
@@ -42,8 +45,9 @@ as demais são processadas e solicita a validação vigente antes de Exportar.
 
 O fundo representa o sistema em repouso: equipamentos desligados, tanques
 vazios, alarmes inativos, inibições desativadas e comandos não acionados.
-MOS, alarmes exatos L/LL/H/HH e leituras confirmadas seguem a limpeza
-automática; unidades, identificadores, títulos, escalas e contornos permanecem.
+Leituras confirmadas e estados M/M*/MSUO/ASUO seguem a limpeza automática.
+MOS permanece com letras escuras em retângulo cinza-claro; alarmes exatos
+L/LL/H/HH, unidades, identificadores, títulos, escalas e contornos permanecem.
 Preenchimentos dinâmicos cinza-escuros reconhecidos ficam cinza-claros.
 Tinta estrutural, legendas e números de etapas não são apagados apenas por
 serem escuros ou conterem números.

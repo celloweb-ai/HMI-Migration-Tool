@@ -160,7 +160,6 @@ impl ImageGeometry {
         self.transform_box(source, false)
     }
 
-    #[cfg(test)]
     pub fn unmap_rect(&self, rect: BoxN) -> Option<BoxN> {
         if !rect.valid() {
             return None;

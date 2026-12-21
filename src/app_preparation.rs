@@ -17,6 +17,7 @@ struct Entry {
     qa: Option<crate::experion_theme::QaGateReport>,
     message: String,
     phase: Option<worker::AnalysisPhase>,
+    detail: crate::ocr::progress::Progress,
 }
 pub(super) struct Preparation {
     entries: HashMap<usize, Entry>,
@@ -63,6 +64,7 @@ impl App {
                 qa: Some(qa),
                 message: "OCR concluído · comparação pronta".into(),
                 phase: None,
+                detail: Default::default(),
             },
         );
     }
@@ -152,6 +154,43 @@ impl App {
             .filter(|p| p.selected && self.preparation_ready(p.id))
             .count();
         Some((self.pages[*id].label.clone(), ready, self.count()))
+    }
+
+    pub(super) fn ocr_detail(&self) -> crate::ocr::progress::Progress {
+        if self.busy && self.foreground_ocr {
+            return self.foreground_ocr_progress;
+        }
+        self.preparation
+            .entries
+            .iter()
+            .filter(|(id, e)| {
+                e.stage == Stage::Queued
+                    && e.phase == Some(worker::AnalysisPhase::Recognizing)
+                    && !e.token.load(Ordering::Relaxed)
+                    && self.pages.get(**id).is_some_and(|p| p.selected)
+            })
+            .min_by_key(|(id, _)| (Some(**id) != self.focus, **id))
+            .map_or_else(Default::default, |(_, e)| e.detail)
+    }
+
+    pub(super) fn preparation_progress(
+        &mut self,
+        ticket: u64,
+        id: usize,
+        detail: crate::ocr::progress::Progress,
+    ) {
+        if let Some(entry) = self.preparation.entries.get_mut(&id).filter(|e| {
+            e.ticket == ticket
+                && e.stage == Stage::Queued
+                && !e.token.load(Ordering::Relaxed)
+                && self.pages.get(id).is_some_and(|p| {
+                    p.selected
+                        && worker::preparation_key(p, &self.settings).ok().as_ref()
+                            == Some(&e.input)
+                })
+        }) {
+            entry.detail.update(detail);
+        }
     }
 
     fn cancel_preparation(&mut self) {
@@ -295,6 +334,7 @@ impl App {
                     qa: None,
                     message: tr("Na fila"),
                     phase: None,
+                    detail: Default::default(),
                 },
             );
             if !self.send_task(Task::PreparePage(Box::new(job))) {
@@ -334,6 +374,7 @@ impl App {
         });
         match result {
             Ok(prepared) => {
+                let recognized = prepared.ocr_regions.is_some();
                 let current = &mut self.pages[id];
                 if same_review {
                     // Adopt the normalized regions and their stable UIDs together. Raw OCR
@@ -379,6 +420,10 @@ impl App {
                     entry.configuration = configuration;
                     entry.qa = prepared.qa.clone();
                     entry.message = prepared.effective;
+                    if recognized && self.focus == Some(id) && self.step == 2 {
+                        self.review_comparison = false;
+                        self.expanded = None;
+                    }
                     if self.focus == Some(id)
                         && self.step == 2
                         && self.workspace.adjustment.is_none()
@@ -529,6 +574,33 @@ mod tests {
         assert!(app.ocr_activity().is_none());
         app.preparation_phase(job.ticket, 0, worker::AnalysisPhase::Recognizing);
         assert_eq!(app.ocr_activity(), Some(("Tela em análise".into(), 0, 1)));
+        let detail = crate::ocr::progress::Progress {
+            batch: 10,
+            stage: "Blocos de texto",
+            completed: 3,
+            total: 8,
+        };
+        app.preparation_progress(job.ticket + 1, 0, detail);
+        assert_eq!(
+            app.ocr_detail().completed,
+            0,
+            "Late progress must match the active job"
+        );
+        app.preparation_progress(job.ticket, 0, detail);
+        assert_eq!(app.ocr_detail(), detail);
+        app.preparation_progress(
+            job.ticket,
+            0,
+            crate::ocr::progress::Progress {
+                completed: 2,
+                ..detail
+            },
+        );
+        assert_eq!(
+            app.ocr_detail().completed,
+            3,
+            "Parallel reports cannot move progress backwards"
+        );
         app.cancel_analysis();
         assert!(job.cancel.load(Ordering::Relaxed));
         assert!(app.ocr_activity().is_none());
@@ -645,7 +717,12 @@ mod tests {
             let result = normalized_result(&job, &raw, false);
             assert_eq!(result.page.regions.len(), 2);
             let expected = result.page.regions.clone();
+            app.review_comparison = true;
             app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
+            assert_eq!(
+                app.review_comparison, !needs_ocr,
+                "New OCR opens the two panels; cached render preserves a later view choice"
+            );
             assert_eq!(app.pages[0].regions, expected);
             assert!(app.preparation_ready(0));
             assert!(app.preparation.entries[&0].qa.as_ref().unwrap().passed);

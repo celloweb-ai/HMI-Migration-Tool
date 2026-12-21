@@ -25,6 +25,7 @@ pub fn semantic_kind(text: &str) -> Option<Kind> {
 
 pub fn is_safety(region: &Region) -> bool {
     matches!(region.kind, Kind::Interlock | Kind::Alarm)
+        || preserved_badge(region)
         || (region.kind != Kind::Unit && semantic_kind(&region.text).is_some())
 }
 
@@ -32,14 +33,39 @@ pub fn confirmed(region: &Region) -> bool {
     region.manual || region.independently_confirmed || region.confidence.unwrap_or(0.) >= 0.85
 }
 
+/// Alarm limit annotations remain part of the source background. A liter
+/// engineering unit spelled "L" is governed by the unit policy separately.
+pub fn preserved_alarm_limit(region: &Region) -> bool {
+    region.kind != Kind::Unit && semantic_kind(&region.text) == Some(Kind::Alarm)
+}
+
+/// MOS and controller identifiers retain dark lettering on a light plate.
+pub fn preserved_badge(region: &Region) -> bool {
+    !matches!(region.kind, Kind::Unit | Kind::Protect) && {
+        let text = region.text.trim().to_ascii_uppercase();
+        matches!(text.as_str(), "MOS" | "UCP" | "LCP")
+            || text
+                .strip_prefix("UCP-")
+                .or_else(|| text.strip_prefix("LCP-"))
+                .is_some_and(|tail| {
+                    !tail.is_empty()
+                        && tail.len() <= 32
+                        && tail.chars().all(|c| c.is_ascii_alphanumeric())
+                        && tail.chars().any(|c| c.is_ascii_digit())
+                })
+    }
+}
+
 pub fn removable(region: &Region, settings: &Settings) -> bool {
     // A seal identifier is never erased, including under explicit color neutralization.
-    if region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock) {
+    if region.kind == Kind::Interlock
+        || semantic_kind(&region.text) == Some(Kind::Interlock)
+        || preserved_alarm_limit(region)
+        || preserved_badge(region)
+    {
         return false;
     }
-    let requested_limit =
-        region.kind == Kind::Alarm && semantic_kind(&region.text) == Some(Kind::Alarm);
-    (!settings.preserve_static_labels || requested_limit)
+    !settings.preserve_static_labels
         && (settings.remove_dynamic_status
             || region.review_choice == Some(crate::model::ReviewChoice::Remove))
         && region.remove
@@ -66,6 +92,9 @@ pub struct Snapshot {
 
 fn should_neutralize(snapshot: &Snapshot, settings: &Settings, badge: &InactiveBadge) -> bool {
     let region = &snapshot.region;
+    if preserved_badge(region) {
+        return confirmed(region);
+    }
     (region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock))
         && !(region.manual && !region.remove)
         && ((settings.safety_seals == SealPolicy::Neutralize && confirmed(region))
@@ -91,6 +120,77 @@ struct InactiveBadge {
     bounds: (u32, u32, u32, u32),
     spans: Vec<Option<(u32, u32)>>,
     framed: bool,
+    neutral_badge: bool,
+    badge_background: u8,
+    badge_ink: u8,
+    inactive_cells: Vec<(u32, u32, u32, u32)>,
+}
+
+fn inactive_control_cells(
+    snapshot: &Snapshot,
+    bounds: (u32, u32, u32, u32),
+) -> Vec<(u32, u32, u32, u32)> {
+    let name = snapshot.region.text.trim().to_ascii_uppercase();
+    if !["UCP-", "LCP-"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return Vec::new();
+    }
+    let (a, b, c, d) = bounds;
+    let (w, h) = snapshot.pixels.dimensions();
+    let red = |x: usize, y: usize| {
+        let p = snapshot.pixels.get_pixel(x as u32, y as u32).0;
+        p[0] > p[1].saturating_add(40) && p[0] > p[2].saturating_add(40)
+    };
+    let mut seen = vec![false; (w * h) as usize];
+    let mut flood = crate::cv::components::FloodFill::default();
+    let mut out = Vec::new();
+    for y in b..d {
+        for x in a..c {
+            if seen[(y * w + x) as usize] || !red(x as usize, y as usize) {
+                continue;
+            }
+            let cc = flood.take(
+                (w as usize, h as usize),
+                (x as usize, y as usize),
+                &mut seen,
+                1,
+                |xx, yy, _, _| {
+                    xx >= a as usize
+                        && xx < c as usize
+                        && yy >= b as usize
+                        && yy < d as usize
+                        && red(xx, yy)
+                },
+            );
+            let (l, t, r, bot) = cc.bounds;
+            let (bw, bh) = (r - l + 1, bot - t + 1);
+            if bw < 4
+                || bh < 4
+                || bw * 2 < bh
+                || bh * 2 < bw
+                || bw.max(bh) > (d - b) as usize * 2
+                || cc.points.len() * 2 < bw * bh
+            {
+                continue;
+            }
+            let ink = (t + 1..bot)
+                .flat_map(|yy| (l + 1..r).map(move |xx| (xx, yy)))
+                .filter(|&(xx, yy)| {
+                    crate::processing::luma(snapshot.pixels.get_pixel(xx as u32, yy as u32).0) < 60
+                })
+                .take(3)
+                .count();
+            if ink >= 3 {
+                out.push((l as u32, t as u32, r as u32 + 1, bot as u32 + 1));
+                if out.len() >= 8 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Find the smallest closed compartment around this OCR core. The outline may
@@ -252,7 +352,14 @@ impl InactiveBadge {
         } else {
             gray_filled.then(|| median(&mut gray_fill, snapshot.canvas))
         };
-        let frame = fill.and_then(|_| gray_frame.or_else(|| badge_frame(snapshot, surface)));
+        let neutral_badge = preserved_badge(&snapshot.region);
+        let frame = fill
+            .and_then(|_| gray_frame.or_else(|| badge_frame(snapshot, surface)))
+            .or_else(|| {
+                neutral_badge
+                    .then(|| badge_frame(snapshot, surface))
+                    .flatten()
+            });
         let surface = if fill.is_some_and(|p| crate::processing::px_sat(p) <= 18)
             && crate::processing::luma(surface) < 180
         {
@@ -261,6 +368,42 @@ impl InactiveBadge {
             surface
         };
         let bounds = frame.unwrap_or(snapshot.core);
+        let badge_background = if neutral_badge {
+            crate::processing::luma(crate::processing::dominant(
+                &image::imageops::crop_imm(
+                    &snapshot.pixels,
+                    bounds.0,
+                    bounds.1,
+                    bounds.2 - bounds.0,
+                    bounds.3 - bounds.1,
+                )
+                .to_image(),
+            ))
+        } else {
+            crate::processing::luma(surface)
+        };
+        let inset = ((bounds.3 - bounds.1) / 5).max(2);
+        let inactive_cells = inactive_control_cells(snapshot, bounds);
+        let badge_ink = if neutral_badge {
+            snapshot
+                .pixels
+                .enumerate_pixels()
+                .filter(|(x, y, p)| {
+                    *x >= bounds.0 + inset
+                        && *x + inset < bounds.2
+                        && *y >= bounds.1 + inset
+                        && *y + inset < bounds.3
+                        && !inactive_cells
+                            .iter()
+                            .any(|&(a, b, c, d)| *x >= a && *x < c && *y >= b && *y < d)
+                        && crate::processing::px_sat(p.0) <= 18
+                })
+                .map(|(_, _, p)| crate::processing::luma(p.0))
+                .min()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let mut spans = vec![None; snapshot.pixels.height() as usize];
         if let Some(fill) = fill {
             for (x, y, p) in snapshot.pixels.enumerate_pixels() {
@@ -278,11 +421,19 @@ impl InactiveBadge {
             }
         }
         Self {
-            surface,
+            surface: if neutral_badge && frame.is_some() {
+                [221; 3]
+            } else {
+                surface
+            },
             fill,
             bounds,
             spans,
             framed: frame.is_some(),
+            neutral_badge,
+            badge_background,
+            badge_ink,
+            inactive_cells,
         }
     }
 
@@ -353,6 +504,43 @@ impl InactiveBadge {
             }; 3];
         }
         p
+    }
+
+    fn pixel_at(&self, p: [u8; 3], x: u32, y: u32) -> [u8; 3] {
+        if !self.contains(x, y) {
+            return p;
+        }
+        if !self.neutral_badge || !self.framed {
+            return self.pixel(p, self.contains(x, y) && self.interior(x, y));
+        }
+        let (a, b, c, d) = self.bounds;
+        let stroke = ((d - b) / 20).clamp(1, 4);
+        if x < a + stroke || x + stroke >= c || y < b + stroke || y + stroke >= d {
+            return [128; 3];
+        }
+        if self
+            .inactive_cells
+            .iter()
+            .any(|&(a, b, c, d)| x >= a && x < c && y >= b && y < d)
+        {
+            if p[0] > p[1].saturating_add(4) && p[0] > p[2].saturating_add(4) {
+                return [221; 3];
+            }
+            if crate::processing::luma(p) > 225 {
+                return [32; 3];
+            }
+        }
+        if self
+            .fill
+            .is_some_and(|p| crate::processing::px_sat(p) > 18 || crate::processing::luma(p) < 180)
+        {
+            return self.pixel(p, true);
+        }
+        let coverage = f32::from(
+            self.badge_background
+                .saturating_sub(crate::processing::luma(p)),
+        ) / f32::from(self.badge_background.saturating_sub(self.badge_ink).max(1));
+        [((1. - coverage.clamp(0., 1.)) * 221.).round() as u8; 3]
     }
 }
 
@@ -445,9 +633,10 @@ fn capture_region(
 
 pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
     let canvas = crate::processing::dominant(image);
+    let command_letters = crate::processing::mode_letter_ids(image, page);
     page.regions
         .iter()
-        .filter(|r| is_safety(r))
+        .filter(|r| is_safety(r) && !command_letters.contains(&r.uid))
         .filter_map(|r| {
             let rect = r.rect.clipped_local(page.crop)?;
             let (_, top, _, bottom) = rect.to_pixel_rect(image.width(), image.height());
@@ -469,7 +658,7 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                     .count();
                 gray * 2 >= ((c - a) * (d - b)) as usize
             };
-            if badge.fill.is_none() && !gray_dense {
+            if badge.fill.is_none() && !gray_dense && !preserved_badge(r) {
                 return Some(initial);
             }
             // A tight OCR core can clip the enclosing frame beyond the usual
@@ -480,7 +669,7 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                 page,
                 r,
                 canvas,
-                if gray_dense {
+                if gray_dense || preserved_badge(r) {
                     height.saturating_mul(2).clamp(2, 128)
                 } else {
                     height.max(2)
@@ -494,7 +683,8 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                 .all(|(a, b)| a.abs_diff(b) <= 8);
             Some(
                 if expanded_badge.framed
-                    && ((expanded_badge.fill == badge.fill && consistent_surface)
+                    && (preserved_badge(r)
+                        || (expanded_badge.fill == badge.fill && consistent_surface)
                         || (gray_dense
                             && expanded_badge
                                 .fill
@@ -521,7 +711,7 @@ pub(crate) fn mark_final_protection(
             continue;
         }
         let badge = InactiveBadge::from_snapshot(snapshot);
-        let filled = badge.fill.is_some();
+        let filled = badge.fill.is_some() || (badge.neutral_badge && badge.framed);
         for (x, y, _) in snapshot.pixels.enumerate_pixels() {
             let (x0, y0, x1, y1) = snapshot.core;
             if filled && !badge.contains(x, y) {
@@ -530,6 +720,7 @@ pub(crate) fn mark_final_protection(
             if snapshot.mask[(y * snapshot.pixels.width() + x) as usize]
                 || if filled {
                     badge.interior(x, y)
+                        || (badge.neutral_badge && badge.framed && badge.contains(x, y))
                 } else {
                     x >= x0 && x < x1 && y >= y0 && y < y1
                 }
@@ -561,7 +752,7 @@ pub fn restore(
         for (x, y, pixel) in snapshot.pixels.enumerate_pixels() {
             let (x0, y0, x1, y1) = snapshot.core;
             let mask = snapshot.mask[(y * snapshot.pixels.width() + x) as usize];
-            let filled = badge.fill.is_some();
+            let filled = badge.fill.is_some() || (badge.neutral_badge && badge.framed);
             if filled && !badge.contains(x, y) {
                 continue;
             }
@@ -570,7 +761,9 @@ pub fn restore(
             } else {
                 x >= x0 && x < x1 && y >= y0 && y < y1
             };
-            let filled_core = inside && filled && (mask || badge.interior(x, y));
+            let filled_core = inside
+                && filled
+                && (mask || badge.interior(x, y) || (badge.neutral_badge && badge.framed));
             if !mask && !filled_core {
                 continue;
             }
@@ -582,8 +775,14 @@ pub fn restore(
             {
                 continue;
             }
+            // A connected source pipe can reach a different red annunciator
+            // within capture padding. Restoration owns only this identifier's
+            // compartment, not the neighboring active-color indication.
+            if neutralize && crate::processing::px_sat(p) > 24 && !badge.contains(x, y) {
+                continue;
+            }
             if neutralize {
-                let inactive = badge.pixel(p, inside && badge.interior(x, y));
+                let inactive = badge.pixel_at(p, x, y);
                 changed |= inactive != p;
                 p = inactive;
             }
@@ -614,9 +813,10 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
             let badge = InactiveBadge::from_snapshot(&snapshot);
             let neutralized = should_neutralize(&snapshot, settings, &badge)
                 && snapshot.pixels.enumerate_pixels().any(|(x, y, p)| {
-                    snapshot.mask[(y * snapshot.pixels.width() + x) as usize]
+                    (snapshot.mask[(y * snapshot.pixels.width() + x) as usize]
+                        || (badge.neutral_badge && badge.framed && badge.contains(x, y)))
                         && (badge.fill.is_none() || badge.contains(x, y))
-                        && badge.pixel(p.0, badge.contains(x, y) && badge.interior(x, y)) != p.0
+                        && badge.pixel_at(p.0, x, y) != p.0
                 });
             let region = snapshot.region;
             let action = if neutralized {
@@ -641,7 +841,101 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
 mod tests {
     use super::*;
     #[test]
-    fn exact_alarm_limits_are_removable_without_disabling_label_protection() {
+    fn mos_keeps_dark_letters_and_a_uniform_light_rectangle_even_after_legacy_remove() {
+        for (name, fill, ink) in [
+            ("MOS", 128, 255),
+            ("MOS", 192, 166),
+            ("MOS", 221, 0),
+            ("UCP", 128, 255),
+            ("UCP", 192, 166),
+            ("UCP", 221, 0),
+            ("UCP-1002A", 128, 255),
+            ("UCP-1002A", 192, 166),
+            ("UCP-1002A", 221, 0),
+            ("LCP", 128, 255),
+            ("LCP-1002A", 192, 166),
+            ("LCP-1002A", 221, 0),
+        ] {
+            let mut original = RgbImage::from_pixel(360, 180, Rgb([192; 3]));
+            for y in 65..115 {
+                for x in 100..220 {
+                    original.put_pixel(
+                        x,
+                        y,
+                        Rgb([if x == 100 || x == 219 || y == 65 || y == 114 {
+                            160
+                        } else {
+                            fill
+                        }; 3]),
+                    );
+                }
+            }
+            for y in 78..102 {
+                for x in [125, 145, 165, 185] {
+                    original.put_pixel(x, y, Rgb([ink; 3]));
+                }
+            }
+            original.put_pixel(85, 90, Rgb([40; 3]));
+            if name.starts_with("UCP-") || name.starts_with("LCP-") {
+                for y in 84..96 {
+                    for x in 108..118 {
+                        original.put_pixel(x, y, Rgb([255, 0, 0]));
+                    }
+                }
+                for y in 89..93 {
+                    original.put_pixel(112, y, Rgb([0; 3]));
+                }
+            }
+            let mut p = Page::new(
+                0,
+                "MOS policy".into(),
+                crate::model::Source::Image("unused".into()),
+            );
+            p.regions.push(Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Status,
+                text: name.into(),
+                rect: BoxN {
+                    x: 120. / 360.,
+                    y: 76. / 180.,
+                    w: 75. / 360.,
+                    h: 28. / 180.,
+                },
+                manual: true,
+                remove: true,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: Some(0.99),
+                independently_confirmed: true,
+                removal_requested: true,
+                review_choice: Some(crate::model::ReviewChoice::Remove),
+            });
+            let mut out = RgbImage::from_pixel(360, 180, Rgb([192; 3]));
+            let records = restore(&mut out, &capture(&original, &p), &Settings::default());
+            assert_eq!(out.get_pixel(110, 90).0, [221; 3], "fill={fill}");
+            assert!(
+                crate::processing::luma(out.get_pixel(145, 90).0) < 40,
+                "MOS lettering lost on {fill}"
+            );
+            assert_eq!(out.get_pixel(100, 90).0, [128; 3]);
+            if name.starts_with("UCP-") || name.starts_with("LCP-") {
+                assert_eq!(
+                    out.get_pixel(112, 90).0,
+                    [0; 3],
+                    "The internal annunciator keeps its black glyph without red fill"
+                );
+            }
+            assert_eq!(
+                out.get_pixel(85, 90).0,
+                [192; 3],
+                "A neighboring source point was restored"
+            );
+            assert_eq!(records.len(), 1);
+            assert!(!removable(&p.regions[0], &Settings::default()));
+        }
+    }
+    #[test]
+    fn exact_alarm_limits_survive_legacy_removal_and_disabled_label_protection() {
         let mut r = Region {
             uid: crate::model::new_region_id(),
             kind: Kind::Alarm,
@@ -660,13 +954,16 @@ mod tests {
         assert!(settings.preserve_static_labels);
         for text in ["L", "LL", "H", "HH"] {
             r.text = text.into();
-            assert!(removable(&r, &settings));
+            assert!(!removable(&r, &settings));
+            settings.preserve_static_labels = false;
+            assert!(!removable(&r, &settings));
+            settings.preserve_static_labels = true;
         }
         r.choose(crate::model::ReviewChoice::Keep);
         assert!(!removable(&r, &settings));
         r.choose(crate::model::ReviewChoice::Remove);
         settings.remove_dynamic_status = false;
-        assert!(removable(&r, &settings));
+        assert!(!removable(&r, &settings));
         settings.remove_dynamic_status = true;
         r.kind = Kind::Unit;
         r.text = "L".into();
@@ -843,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_follow_status_selection_while_labels_and_seals_stay_protected() {
+    fn limits_remain_protected_regardless_of_status_selection_or_seal_policy() {
         let mut region = Region {
             text: "HH".into(),
             kind: Kind::Alarm,
@@ -860,15 +1157,23 @@ mod tests {
         };
         let mut settings = Settings::default();
         assert!(settings.preserve_static_labels);
-        assert!(removable(&region, &settings));
+        assert!(!removable(&region, &settings));
         settings.safety_seals = SealPolicy::Neutralize;
         let mut page = Page::new(0, "limits".into(), Source::Image("unused.png".into()));
         page.regions.push(region.clone());
-        let original = RgbImage::from_pixel(8, 8, Rgb([255, 0, 0]));
+        let mut original = RgbImage::from_pixel(8, 8, Rgb([192; 3]));
+        for y in 1..7 {
+            for x in [1, 3, 5, 7] {
+                original.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for x in 1..8 {
+            original.put_pixel(x, 4, Rgb([20; 3]));
+        }
         let snapshots = capture(&original, &page);
         let mut blank = RgbImage::from_pixel(8, 8, Rgb([192; 3]));
-        assert!(restore(&mut blank, &snapshots, &settings).is_empty());
-        assert!(blank.pixels().all(|p| p.0 == [192; 3]));
+        assert!(!restore(&mut blank, &snapshots, &settings).is_empty());
+        assert_eq!(blank, original);
         region.confidence = Some(0.3);
         assert!(!removable(&region, &settings));
         region.text = "PSD".into();
@@ -1289,7 +1594,7 @@ mod regression {
         assert_eq!(out.get_pixel(140, 45).0, [235; 3]);
     }
     #[test]
-    fn seal_color_policy_does_not_override_limit_removal() {
+    fn seal_color_policy_never_erases_a_source_alarm_annotation() {
         let mut img = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
         img.put_pixel(106, 55, Rgb([255, 0, 0]));
         let mut p = page("safety-policy");
@@ -1306,7 +1611,7 @@ mod regression {
         s.safety_seals = crate::safety::SealPolicy::Neutralize;
         let mut neutral = blank;
         crate::safety::restore(&mut neutral, &snapshots, &s);
-        assert_eq!(preserve.get_pixel(106, 55).0, [192; 3]);
-        assert_eq!(neutral.get_pixel(106, 55).0, [192; 3]);
+        assert_eq!(preserve.get_pixel(106, 55), img.get_pixel(106, 55));
+        assert_eq!(neutral.get_pixel(106, 55), img.get_pixel(106, 55));
     }
 }

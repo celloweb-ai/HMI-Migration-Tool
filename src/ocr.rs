@@ -17,17 +17,24 @@ use std::{
 
 mod deskew;
 mod device;
+pub(crate) mod discrete_fields;
 mod engine_cache;
+mod fire_zones;
 mod fusion;
 mod paddle;
 use fusion::fuse_detections_with_verifier;
+pub(crate) use fusion::proven_bad_field;
 mod modes;
+pub(crate) use modes::proven_unread_cells;
 mod overrides;
 pub(crate) use overrides::canvas_override_frame;
+mod level_tables;
+pub(crate) mod progress;
 mod readouts;
 mod recognition_cache;
 mod recovery;
 mod safety_badges;
+mod side_readings;
 mod timing;
 pub(crate) use timing::last_report as last_timing_report;
 pub(crate) fn clear_memory_cache() {
@@ -78,6 +85,7 @@ pub(crate) fn recognition_content_identity() -> Vec<u8> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum Engine {
     Paddle,
     LineRecognition,
@@ -85,9 +93,11 @@ pub(crate) enum Engine {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 struct Detection {
     text: String,
     rect: BoxN,
+    #[cfg_attr(test, serde(default))]
     char_boxes: Vec<BoxN>,
     confidence: f32,
     engine: Engine,
@@ -381,7 +391,7 @@ fn prepare_clean_ocr_patch(
     (canvas, xform)
 }
 
-fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, usize, usize)> {
+pub(crate) fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, usize, usize)> {
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let scale = crate::cv::Scale::for_viewport(w, h);
     if w < 120 || h < 80 {
@@ -483,6 +493,106 @@ fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, usize, usiz
     pills
 }
 
+/// A complete discrete readout below an XY/XA/XS tag. Exact words alone never turn
+/// prose into removable status; the source must also prove a bright field.
+pub(crate) fn digital_state_field(
+    rgb: &RgbImage,
+    text: &str,
+    rect: BoxN,
+    anchors: impl Iterator<Item = BoxN>,
+) -> Option<BoxN> {
+    if !matches!(text.trim().to_ascii_uppercase().as_str(), "NORMAL" | "TRIP") {
+        return None;
+    }
+    let (w, h) = rgb.dimensions();
+    let (a, b, c, d) = rect.to_pixel_rect(w, h);
+    let glyph = d - b;
+    if !(8..=128).contains(&glyph) {
+        return None;
+    }
+    let canvas = processing::dominant(rgb);
+    let (left, top, right, bottom) = discrete_fields::bright_frame(rgb, rect)
+        .map(|field| {
+            let (a, b, c, d) = field.to_pixel_rect(w, h);
+            (a as usize, b as usize, c as usize, d as usize)
+        })
+        .or_else(|| {
+            crate::experion_theme::control_frame(
+                rgb,
+                (a as usize, b as usize, c as usize, d as usize),
+                canvas,
+            )
+        })?;
+    let (fw, fh) = (right - left, bottom - top);
+    if fh > glyph as usize * 3 || fw > glyph as usize * 12 || fw < fh * 2 {
+        return None;
+    }
+    let inset = (fh / 6).clamp(2, 12);
+    let samples: Vec<_> = (top + inset..bottom - inset)
+        .flat_map(|y| {
+            [left + inset, right - inset - 1].map(move |x| rgb.get_pixel(x as u32, y as u32).0)
+        })
+        .filter(|p| processing::px_sat(*p) <= 18)
+        .collect();
+    let surface = processing::median_rgb_of(&samples, canvas);
+    if processing::luma(surface) < 180
+        || surface.iter().zip(canvas).all(|(a, b)| a.abs_diff(b) < 10)
+    {
+        return None;
+    }
+    let field = BoxN {
+        x: left as f32 / w as f32,
+        y: top as f32 / h as f32,
+        w: fw as f32 / w as f32,
+        h: fh as f32 / h as f32,
+    };
+    let gap = glyph as f32 / h as f32;
+    anchors
+        .filter(|tag| tag.valid())
+        .any(|tag| {
+            tag.y + tag.h <= field.y + gap * 0.5
+                && field.y - tag.y - tag.h <= gap * 2.
+                && (tag.x + tag.w * 0.5 - field.x - field.w * 0.5).abs()
+                    <= field.w.max(tag.w) * 0.65
+        })
+        .then_some(field)
+}
+
+pub(crate) fn is_digital_state_tag(text: &str) -> bool {
+    normalize_tag(text).is_some_and(|tag| {
+        tag.starts_with("XY-") || tag.starts_with("XA-") || tag.starts_with("XS-")
+    })
+}
+
+pub(crate) fn is_measurement_tag(text: &str) -> bool {
+    normalize_tag(text).is_some_and(|tag| {
+        matches!(
+            tag.split('-').next().unwrap_or(""),
+            "PI" | "PIC"
+                | "PDI"
+                | "PDIC"
+                | "PDRC"
+                | "PRC"
+                | "TI"
+                | "TIC"
+                | "FI"
+                | "FIC"
+                | "FQI"
+                | "LI"
+                | "LIC"
+                | "LIT"
+                | "LT"
+                | "AI"
+                | "AIC"
+                | "VI"
+                | "ZI"
+                | "II"
+                | "SI"
+                | "PY"
+        )
+    })
+}
+
 fn union_boxes(boxes: &[BoxN]) -> Option<BoxN> {
     if boxes.is_empty() {
         return None;
@@ -575,7 +685,11 @@ fn find_non_ws_char_range(
         return None;
     }
     for i in min_start..=(h_nws.len() - n_nws.len()) {
-        if h_nws[i..i + n_nws.len()] == n_nws[..] {
+        if h_nws[i..i + n_nws.len()]
+            .iter()
+            .zip(&n_nws)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
             return Some((i, i + n_nws.len()));
         }
     }
@@ -593,7 +707,14 @@ fn split_number_and_unit_geometry(
     let norm_full = numeric::normalize_minus(det.text.trim());
     let text_non_ws = norm_full.chars().filter(|c| !c.is_whitespace()).count();
     let (num_start, num_end) = find_non_ws_char_range(&norm_full, &parsed.numeric_text, 0)?;
-    let (unit_start, unit_end) = find_non_ws_char_range(&norm_full, unit_text, num_end)?;
+    let (unit_start, unit_end) =
+        find_non_ws_char_range(&norm_full, unit_text, num_end).or_else(|| {
+            if unit_text.eq_ignore_ascii_case("lph") {
+                find_non_ws_char_range(&norm_full, "Iph", num_end)
+            } else {
+                None
+            }
+        })?;
     let num_non_ws = num_end - num_start;
     let unit_non_ws = unit_end - unit_start;
     if num_non_ws == 0 || unit_non_ws == 0 {
@@ -724,13 +845,21 @@ fn trailing_mode_badge(
 }
 
 fn expand_detection(det: &Detection, rgb: &RgbImage) -> Vec<Candidate> {
+    expand_detection_with_reading(det, rgb, numeric::parse_numeric_reading(det.text.trim()))
+}
+
+fn expand_detection_with_reading(
+    det: &Detection,
+    rgb: &RgbImage,
+    reading: Option<ParsedNumeric>,
+) -> Vec<Candidate> {
     let trimmed = det.text.trim();
     if trimmed.is_empty() {
         return vec![];
     }
 
     // Split numeric + unit when possible; otherwise keep for manual review if unprovable.
-    if let Some(parsed) = numeric::parse_numeric_reading(trimmed) {
+    if let Some(parsed) = reading {
         if parsed.has_unit_suffix {
             if let (Some((num_box, unit_box)), Some(unit_str)) = (
                 split_number_and_unit_geometry(det, rgb, &parsed),
@@ -1214,6 +1343,26 @@ pub(crate) fn recognize_with_pdf(
                 check_cancel(cancel)?;
                 complete = false;
                 timing::warning(format!("Revisão de campos numéricos incompleta: {error:#}"));
+            }
+        }
+        if let Err(error) = level_tables::recover(models, &rgb, &mut detections, cancel) {
+            check_cancel(cancel)?;
+            complete = false;
+            timing::warning(format!("Revisão de tabelas de nível incompleta: {error:#}"));
+        }
+        if let Err(error) = discrete_fields::recover(models, &rgb, &mut detections, cancel) {
+            check_cancel(cancel)?;
+            complete = false;
+            timing::warning(format!("Revisão de campos discretos incompleta: {error:#}"));
+        }
+        // Override badges can be absent from page OCR. Recover them after
+        // numeric fields so the independent tag/readout context is available.
+        match overrides::recover(models, &rgb, &detections, cancel) {
+            Ok(readings) => detections.extend(readings),
+            Err(error) => {
+                check_cancel(cancel)?;
+                complete = false;
+                timing::warning(format!("Revisão de inibições incompleta: {error:#}"));
             }
         }
     } else {

@@ -204,6 +204,7 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
                 p.angle,
                 &p.regions,
                 &p.readout_links,
+                &p.pixel_cleanups,
             )
         })
         .collect();

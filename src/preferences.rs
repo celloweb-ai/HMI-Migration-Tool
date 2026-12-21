@@ -39,6 +39,7 @@ pub struct Preferences {
     pub language: Language,
     pub theme: Theme,
     pub ram_only_cache: bool,
+    pub reduce_motion: bool,
 }
 impl Preferences {
     pub fn path() -> PathBuf {
@@ -72,10 +73,12 @@ impl Preferences {
         crate::privacy::configure(self.ram_only_cache);
         localization::set_language(self.language);
         THEME.with(|theme| theme.set(self.theme));
+        REDUCE_MOTION.with(|motion| motion.set(self.reduce_motion));
         let colors = palette();
         let mut style = (*ctx.style()).clone();
         style.interaction.show_tooltips_only_when_still = false;
         style.interaction.tooltip_delay = 0.25;
+        style.animation_time = if self.reduce_motion { 0. } else { 0.12 };
         style.visuals = if self.theme == Theme::Dark {
             egui::Visuals::dark()
         } else {
@@ -107,7 +110,7 @@ impl Preferences {
         };
         style.visuals.selection.bg_fill = colors.active;
         style.visuals.selection.stroke = egui::Stroke::new(1.5_f32, colors.accent);
-        let radius = egui::CornerRadius::same(10);
+        let radius = egui::CornerRadius::same(6);
         style.visuals.widgets.noninteractive.corner_radius = radius;
         style.visuals.widgets.noninteractive.bg_fill = colors.panel;
         style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(0.7_f32, colors.border);
@@ -139,6 +142,10 @@ impl Preferences {
     }
 }
 thread_local! {static THEME:Cell<Theme> = const{Cell::new(Theme::Light)};}
+thread_local! {static REDUCE_MOTION:Cell<bool> = const{Cell::new(false)};}
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.with(Cell::get)
+}
 pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
@@ -160,7 +167,6 @@ pub struct Palette {
     pub success: Color32,
     pub input_bg: Color32,
     pub subtle: Color32,
-    pub shadow_light: Color32,
     pub shadow_dark: Color32,
     pub control_edge: Color32,
 }
@@ -187,7 +193,6 @@ pub fn palette() -> Palette {
             success: rgb(218, 237, 229),
             input_bg: rgb(222, 229, 238),
             subtle: rgb(235, 239, 244),
-            shadow_light: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
             shadow_dark: Color32::from_rgba_unmultiplied(157, 174, 197, 175),
             control_edge: rgb(114, 132, 154),
         },
@@ -212,7 +217,6 @@ pub fn palette() -> Palette {
             success: rgb(32, 67, 58),
             input_bg: rgb(30, 38, 50),
             subtle: rgb(40, 49, 63),
-            shadow_light: Color32::from_rgba_unmultiplied(88, 106, 132, 105),
             shadow_dark: Color32::from_rgba_unmultiplied(4, 9, 17, 180),
             control_edge: rgb(128, 150, 178),
         },
@@ -231,6 +235,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("preferences.json");
         let prefs = Preferences {
+            reduce_motion: true,
             ram_only_cache: false,
             language: Language::English,
             theme: Theme::Dark,

@@ -7,6 +7,32 @@ pub struct ParsedNumeric {
     pub is_nan: bool,
 }
 
+pub(crate) fn is_level_table_heading(text: &str) -> bool {
+    let key: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "LEVELSETTING"
+            | "LEVELSETTINGS"
+            | "LIQUIDLEVEL"
+            | "LIQUIDLEVELS"
+            | "LIQUIDLEVEL(MM)"
+            | "LIQUIDLEVELS(MM)"
+    )
+}
+
+pub(crate) fn is_level_table_caption(text: &str) -> bool {
+    let key: String = text
+        .trim()
+        .trim_end_matches(['=', ':'])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    matches!(
+        key.to_ascii_uppercase().as_str(),
+        "LAHH" | "LAH" | "NLL" | "LAL" | "LALL" | "BOTTOMOFTANK"
+    )
+}
+
 /// Unicode compatibility forms denote the same unit; this never changes numeric text.
 pub fn normalize_ocr_text(text: &str) -> String {
     text.replace('℃', "°C")
@@ -111,6 +137,7 @@ const KNOWN_UNITS: &[&str] = &[
     "ton/h",
     "l/hr",
     "l/h",
+    "lph",
     "l/min",
     "l/s",
     "gpm",
@@ -142,6 +169,7 @@ const KNOWN_UNITS: &[&str] = &[
     "usgal",
     "amp",
     "amps",
+    "a",
     "vdc",
     "vac",
     "deg",
@@ -187,11 +215,19 @@ const OPERATIONAL_STATES: &[&str] = &[
 ];
 
 fn normalize_unit_token(raw: &str) -> String {
-    raw.trim()
+    let normalized = raw
+        .trim()
         .trim_matches(|c: char| matches!(c, ':' | ';' | ',' | '[' | ']' | '{' | '}'))
         .trim()
         .replace('º', "°")
-        .to_lowercase()
+        .to_lowercase();
+    // The source's lower-case l is commonly recognized as upper-case I.
+    // Limit the correction to this complete engineering suffix.
+    if normalized == "iph" {
+        "lph".into()
+    } else {
+        normalized
+    }
 }
 
 pub fn is_known_unit(raw: &str) -> bool {
@@ -309,7 +345,11 @@ pub fn is_scada_mode_badge(tok: &str) -> bool {
 
 fn parse_unit_with_optional_mode_badge(rest_trimmed: &str) -> Option<String> {
     if is_known_unit(rest_trimmed) {
-        return Some(rest_trimmed.to_owned());
+        return Some(if rest_trimmed.eq_ignore_ascii_case("iph") {
+            "lph".into()
+        } else {
+            rest_trimmed.to_owned()
+        });
     }
     if let Some(after_pct) = rest_trimmed.strip_prefix('%') {
         let tail = after_pct.trim();
@@ -325,7 +365,11 @@ fn parse_unit_with_optional_mode_badge(rest_trimmed: &str) -> Option<String> {
             {
                 let unit_candidate = parts[..split_idx].join(" ");
                 if is_known_unit(&unit_candidate) {
-                    return Some(unit_candidate);
+                    return Some(if unit_candidate.eq_ignore_ascii_case("iph") {
+                        "lph".into()
+                    } else {
+                        unit_candidate
+                    });
                 }
             }
         }
@@ -409,6 +453,8 @@ pub fn is_dynamic_status_text(raw: &str) -> bool {
             | "FAILED"
             | "TRIP"
             | "ALARM"
+            | "SBY"
+            | "DTY"
     )
 }
 
@@ -475,19 +521,17 @@ fn parse_numeric_reading_core(trimmed: &str) -> Option<ParsedNumeric> {
                 is_nan: true,
             });
         }
-        let had_ws = rest.starts_with(char::is_whitespace);
         let rest_trimmed = rest.trim();
-        if had_ws || rest_trimmed.starts_with('%') {
-            if let Some(unit) = parse_unit_with_optional_mode_badge(rest_trimmed) {
-                return Some(ParsedNumeric {
-                    numeric_text: tok.to_owned(),
-                    canonical_value: f64::NAN,
-                    unit_suffix: Some(unit),
-                    has_unit_suffix: true,
-                    is_nan: true,
-                });
-            }
-            return None;
+        // OCR often joins NaN directly to a known engineering suffix (NaNppm).
+        // The exact unit grammar still rejects arbitrary words such as NANO.
+        if let Some(unit) = parse_unit_with_optional_mode_badge(rest_trimmed) {
+            return Some(ParsedNumeric {
+                numeric_text: tok.to_owned(),
+                canonical_value: f64::NAN,
+                unit_suffix: Some(unit),
+                has_unit_suffix: true,
+                is_nan: true,
+            });
         }
         // Reject words like "NANO" or "NNN1".
         return None;
@@ -624,6 +668,22 @@ pub fn numbers_agree(a: &ParsedNumeric, b: &ParsedNumeric) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn litre_per_hour_suffix_and_its_ocr_alias_keep_the_original_number() {
+        for (text, number) in [
+            ("-2lph", "-2"),
+            ("-4 Iph", "-4"),
+            ("-9Iph", "-9"),
+            ("0 LPH", "0"),
+        ] {
+            let p = super::parse_numeric_reading(text).unwrap();
+            assert_eq!(p.numeric_text, number);
+            assert!(p.unit_suffix.unwrap().eq_ignore_ascii_case("lph"));
+        }
+        for text in ["ALPHA", "IPH CONTROL", "-2lphXYZ"] {
+            assert!(super::parse_numeric_reading(text).is_none());
+        }
+    }
+    #[test]
     fn compact_water_column_and_leading_decimal_readings_are_numeric() {
         for (raw, value, unit) in [
             ("2774mmWc", 2774., "mmWc"),
@@ -674,6 +734,7 @@ mod tests {
 
         // Numeric prefixes followed by known engineering units
         for (sample, exp_num, exp_unit) in [
+            ("0.00 A", "0.00", "A"),
             ("54.0%", "54.0", "%"),
             ("28 DegC", "28", "DegC"),
             ("-0.00 Bar", "-0.00", "Bar"),
@@ -792,6 +853,8 @@ mod tests {
             "NR",
             "ALM",
             "WRN",
+            "SBY",
+            "DTY",
             "02:00:00",
             "0:05",
             "12:34",

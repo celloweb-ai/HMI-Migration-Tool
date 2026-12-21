@@ -32,9 +32,53 @@ fn show_help(response: &Response, contents: impl FnOnce(&mut egui::Ui)) {
     });
     let hovering =
         response.contains_pointer() && pointer.is_some_and(|p| response.interact_rect.contains(p));
+    let frame = ctx.cumulative_frame_nr();
+    let keyboard_key = egui::Id::new("help-input-mode");
+    let keyboard = ctx.data(|d| d.get_temp::<(u64, bool)>(keyboard_key));
+    let keyboard = if keyboard.is_some_and(|(at, _)| at == frame) {
+        keyboard.unwrap().1
+    } else {
+        let mode = ctx.input(|i| {
+            if i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::Text(_)
+                )
+            }) {
+                false
+            } else {
+                i.key_pressed(egui::Key::Tab) || keyboard.is_some_and(|(_, mode)| mode)
+            }
+        });
+        ctx.data_mut(|d| d.insert_temp(keyboard_key, (frame, mode)));
+        mode
+    };
+    let pinned = response.id.with("help-pinned");
+    if !response.has_focus() || !keyboard && pointer.is_some() && !hovering {
+        ctx.data_mut(|d| d.remove::<bool>(pinned));
+    }
+    let focused = response.enabled()
+        && response.has_focus()
+        && (keyboard || ctx.data(|d| d.get_temp::<bool>(pinned).unwrap_or(false)));
+    // A stationary pointer must not override the help of the control reached
+    // with Tab. Moving the pointer switches back to pointer help above.
+    let hovering =
+        hovering && (!keyboard || ctx.memory(|m| m.focused().is_none_or(|id| id == response.id)));
+    let active = hovering || focused;
+    let dismissed = response.id.with("help-dismissed");
+    if !active {
+        ctx.data_mut(|d| d.remove::<bool>(dismissed));
+    }
     let other_popup =
         egui::Popup::is_any_open(ctx) && response.layer_id.order != egui::Order::Foreground;
-    if !hovering || interacting || other_popup {
+    if !active
+        || interacting
+        || other_popup
+        || ctx.data(|d| d.get_temp::<bool>(dismissed).unwrap_or(false))
+    {
         ctx.data_mut(|d| d.remove::<(f64, u64)>(key));
         return;
     }
@@ -44,7 +88,8 @@ fn show_help(response: &Response, contents: impl FnOnce(&mut egui::Ui)) {
     // above it for clicking. Help follows the click target in that case.
     let hovered: Vec<_> = ctx.interaction_snapshot(|s| s.hovered.iter().copied().collect());
     let area_rect = egui::AreaState::load(ctx, response.layer_id.id).map(|area| area.rect());
-    let covered_drag_target = response.sense.senses_drag()
+    let covered_drag_target = hovering
+        && response.sense.senses_drag()
         && hovered.iter().filter(|&&id| id != response.id).any(|&id| {
             ctx.read_response(id).is_some_and(|other| {
                 other.layer_id == response.layer_id
@@ -63,11 +108,10 @@ fn show_help(response: &Response, contents: impl FnOnce(&mut egui::Ui)) {
                     && pointer.is_some_and(|p| other.interact_rect.contains(p))
             })
         });
-    if (response.enabled() && !hovered.contains(&response.id)) || covered_drag_target {
+    if (hovering && response.enabled() && !hovered.contains(&response.id)) || covered_drag_target {
         ctx.data_mut(|d| d.remove::<(f64, u64)>(key));
         return;
     }
-    let frame = ctx.cumulative_frame_nr();
     let entered = ctx.data_mut(|d| {
         let entered = d
             .get_temp::<(f64, u64)>(key)
@@ -87,6 +131,22 @@ fn show_help(response: &Response, contents: impl FnOnce(&mut egui::Ui)) {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             contents(ui);
         });
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("help-visible"), (frame, response.id)));
+}
+
+/// Let Escape dismiss contextual help before the application closes its editor.
+pub fn dismiss_help_on_escape(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let visible = ctx.data(|d| d.get_temp::<(u64, egui::Id)>(egui::Id::new("help-visible")));
+    if let Some((_, id)) = visible.filter(|(at, _)| at.saturating_add(1) >= frame) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            ctx.data_mut(|d| {
+                d.insert_temp(id.with("help-dismissed"), true);
+                d.remove::<(u64, egui::Id)>(egui::Id::new("help-visible"));
+            });
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        }
+    }
 }
 
 pub fn embedded_fonts() -> egui::FontDefinitions {
@@ -126,6 +186,32 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
         (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
         (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
     )
+}
+
+/// Attention without hiding the command or flashing the entire interface.
+pub fn attention_phase(time: f64) -> f32 {
+    if crate::preferences::reduce_motion() {
+        1.
+    } else {
+        (0.7 + 0.3 * (time * std::f64::consts::TAU / 1.6).cos()) as f32
+    }
+}
+
+pub fn prompt_action(ui: &egui::Ui, response: &Response) {
+    if !response.enabled() || !ui.is_rect_visible(response.rect) {
+        return;
+    }
+    let phase = attention_phase(ui.input(|i| i.time));
+    ui.painter().rect_stroke(
+        response.rect.expand(2.),
+        8.,
+        Stroke::new(2.0_f32, palette().accent.gamma_multiply(phase)),
+        StrokeKind::Outside,
+    );
+    if !crate::preferences::reduce_motion() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
+    }
 }
 
 pub fn anim_button(
@@ -222,10 +308,21 @@ pub fn anim_toggle_pill(
     }
 }
 
-/// Small circular `?` badge displaying a helpful tooltip on hover.
+/// The help badge is reachable by pointer and Tab; native activation opens help.
 pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
     let p = palette();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            tr("Ajuda contextual"),
+        )
+    });
+    if resp.has_focus() {
+        ui.painter()
+            .rect_stroke(rect, 6., Stroke::new(2.0_f32, p.accent), StrokeKind::Inside);
+    }
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(resp.id.with("tip_h"), resp.hovered(), 0.12);
@@ -251,18 +348,37 @@ pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
         ui.label(egui::RichText::new(tr(tooltip)).size(14.));
     };
-    show_help(&resp, contents);
+    if resp.clicked() {
+        resp.request_focus();
+        let entered = (ui.input(|i| i.time) - 1., ui.ctx().cumulative_frame_nr());
+        ui.ctx().data_mut(|d| {
+            d.remove::<bool>(resp.id.with("help-dismissed"));
+            d.insert_temp(resp.id.with("help-entered"), entered);
+            d.insert_temp(resp.id.with("help-pinned"), true);
+        });
+        egui::Tooltip::for_widget(&resp).width(360.).show(contents);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("help-visible"),
+                (ui.ctx().cumulative_frame_nr(), resp.id),
+            )
+        });
+    } else {
+        show_help(&resp, contents);
+    }
     resp
 }
 
 /// Called only while recognition is actually running; cached reuse is a different phase.
-pub fn ocr_activity(ui: &mut egui::Ui, label: &str, completed: usize, total: usize) {
-    let bright = ui.input(|i| (i.time * 2.).floor() as i64 % 2 == 0);
-    let color = if bright {
-        palette().danger
-    } else {
-        lerp_color(palette().danger, Color32::BLACK, 0.12)
-    };
+pub fn ocr_activity(
+    ui: &mut egui::Ui,
+    label: &str,
+    completed: usize,
+    total: usize,
+    detail: crate::ocr::progress::Progress,
+) {
+    let phase = attention_phase(ui.input(|i| i.time));
+    let color = lerp_color(palette().danger, palette().panel, (1. - phase) * 0.65);
     ui.vertical(|ui| {
         ui.set_max_width(ui.available_width().min(600.));
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -272,15 +388,25 @@ pub fn ocr_activity(ui: &mut egui::Ui, label: &str, completed: usize, total: usi
                 .color(color),
         );
         ui.add(
-            egui::ProgressBar::new(completed.min(total) as f32 / total.max(1) as f32)
+            egui::ProgressBar::new(detail.completed as f32 / detail.total.max(1) as f32)
                 .desired_width(ui.available_width().min(460.))
                 .desired_height(18.)
-                .animate(true)
+                .animate(false)
+                .fill(palette().danger)
                 .text(tr(format!(
-                    "{} de {} concluídas",
-                    completed.min(total),
-                    total
+                    "{} · {} / {}",
+                    tr(detail.stage),
+                    detail.completed,
+                    detail.total
                 ))),
+        );
+        ui.label(
+            RichText::new(tr(format!(
+                "{} de {} telas prontas",
+                completed.min(total),
+                total
+            )))
+            .small(),
         );
     });
     ui.ctx()
@@ -417,6 +543,141 @@ pub fn gradient_value_slider(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contextual_help_is_reachable_by_tab_and_escape_keeps_it_dismissed() {
+        fn frame(ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+            ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(440., 240.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    dismiss_help_on_escape(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        help_tip(ui, "Keyboard context help");
+                        let _ = ui.button("Next control");
+                    });
+                },
+            )
+        }
+        let ctx = egui::Context::default();
+        crate::preferences::Preferences::default().apply(&ctx);
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, 0., vec![]);
+        frame(&ctx, 0.1, vec![key(egui::Key::Tab, true)]);
+        frame(&ctx, 0.2, vec![key(egui::Key::Tab, false)]);
+        frame(&ctx, 0.5, vec![]);
+        let output = frame(&ctx, 0.6, vec![]);
+        let centers = help_centers(&output.shapes, "Keyboard context help");
+        assert_eq!(centers.len(), 1);
+        assert!(ctx.content_rect().contains(centers[0]));
+        let output = frame(&ctx, 0.7, vec![key(egui::Key::Escape, true)]);
+        assert!(help_centers(&output.shapes, "Keyboard context help").is_empty());
+        let output = frame(&ctx, 1., vec![key(egui::Key::Escape, false)]);
+        assert!(help_centers(&output.shapes, "Keyboard context help").is_empty());
+        frame(&ctx, 1.1, vec![key(egui::Key::Tab, true)]);
+        frame(&ctx, 1.2, vec![key(egui::Key::Tab, false)]);
+        let output = frame(&ctx, 1.6, vec![]);
+        assert!(help_centers(&output.shapes, "Keyboard context help").is_empty());
+    }
+
+    #[test]
+    fn reduced_motion_keeps_the_action_visible_and_disables_the_pulse() {
+        let ctx = egui::Context::default();
+        crate::preferences::Preferences {
+            reduce_motion: true,
+            ..Default::default()
+        }
+        .apply(&ctx);
+        assert_eq!(attention_phase(0.), 1.);
+        assert_eq!(attention_phase(0.8), 1.);
+        crate::preferences::Preferences::default().apply(&ctx);
+        assert!((attention_phase(0.) - attention_phase(1.6)).abs() < 0.001);
+        assert!(attention_phase(0.8) >= 0.39 && attention_phase(0.8) < 0.41);
+    }
+
+    #[test]
+    fn keyboard_field_help_takes_priority_over_a_stationary_pointer_on_another_button() {
+        fn frame(
+            ctx: &egui::Context,
+            time: f64,
+            events: Vec<egui::Event>,
+        ) -> (egui::FullOutput, Response, Response) {
+            let mut responses = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(440., 240.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut text = String::new();
+                        let field = ui
+                            .text_edit_singleline(&mut text)
+                            .help_on_hover("Keyboard field help");
+                        let button = ui
+                            .button("Another button")
+                            .help_on_hover("Pointer button help");
+                        responses = Some((field, button));
+                    });
+                },
+            );
+            let (field, button) = responses.unwrap();
+            (output, field, button)
+        }
+        let ctx = egui::Context::default();
+        crate::preferences::Preferences::default().apply(&ctx);
+        frame(&ctx, 0., vec![]);
+        let (_, _, button) = frame(&ctx, 0.1, vec![]);
+        frame(
+            &ctx,
+            0.2,
+            vec![egui::Event::PointerMoved(button.rect.center())],
+        );
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, 0.3, vec![key(true)]);
+        let (_, field, _) = frame(&ctx, 0.4, vec![key(false)]);
+        assert!(field.has_focus());
+        frame(&ctx, 0.7, vec![]);
+        let (output, _, _) = frame(&ctx, 0.8, vec![]);
+        assert_eq!(help_centers(&output.shapes, "Keyboard field help").len(), 1);
+        assert!(help_centers(&output.shapes, "Pointer button help").is_empty());
+        frame(
+            &ctx,
+            0.9,
+            vec![egui::Event::PointerMoved(button.rect.center())],
+        );
+        // Let the old tooltip's hit layer disappear before starting the
+        // ordinary hover delay on the button it previously covered.
+        frame(&ctx, 1., vec![]);
+        frame(&ctx, 1.1, vec![]);
+        frame(&ctx, 1.5, vec![]);
+        let (output, _, _) = frame(&ctx, 1.6, vec![]);
+        assert!(help_centers(&output.shapes, "Keyboard field help").is_empty());
+        assert_eq!(help_centers(&output.shapes, "Pointer button help").len(), 1);
+    }
     fn help_centers(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<egui::Pos2> {
         fn collect(shape: &egui::epaint::Shape, label: &str, centers: &mut Vec<egui::Pos2>) {
             match shape {

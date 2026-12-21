@@ -1,6 +1,6 @@
-# HMI Migration Tool 4.1.5 — Manual rápido
+# HMI Migration Tool 4.1.6 — Manual rápido
 
-O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. A distribuição 4.1.4 oferece ZIP portátil, MSI e Setup EXE; use uma das rotas de instalação. A ajuda completa abre por F1 ou Ajuda → Guia de uso, com índice e busca.
+O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. A distribuição 4.1.6 oferece ZIP portátil, MSI e Setup EXE; use uma das rotas de instalação. A ajuda completa abre por F1 ou Ajuda → Guia de uso, com índice e busca.
 
 ## Desbloqueio do pacote no Windows
 
@@ -39,7 +39,9 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 3. **Revisar**: compare origem e resultado. O OCR ativo tem indicador vermelho pulsante e barra de progresso do trabalho real. Pendências permite corrigir somente exceções de análise, regiões e associações.
 4. **Exportar**: confira o lote e use Exportar ZIP. Origem, recortes, preparação e QA são revalidados antes da escolha do destino.
 
-Leituras confirmadas, MOS/M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados são retirados automaticamente. Unidades são sempre mantidas, inclusive `%`, `L` e `h`. Campos compostos exigem separação comprovada entre número e unidade. Tags, números estáticos e áreas Proteger permanecem protegidos. Sessões antigas migram escolhas conflitantes para essa política.
+Leituras confirmadas e estados M/M*/MSUO/ASUO/SBY/DTY são retirados automaticamente. MOS e placas UCP/LCP são mantidos com letras escuras em retângulo cinza-claro. Unidades e alarmes L/LL/H/HH são sempre mantidos, inclusive em sessões antigas. Compostos exigem separação comprovada entre número e unidade. Tabelas identificadas de limites de nível perdem os números, mantendo siglas, unidades e grade. Campos variáveis dos seletores identificados são esvaziados; as referências de equipamentos continuam no inventário. Outras tags, números estáticos e proteções existentes conservam prioridade. A fila de pendências é restrita à tela atual e localiza cada ocorrência na original; não oferece desenho nem criação de regiões.
+
+A prévia e as imagens exportadas usam somente branco, preto e tons de cinza. A imagem original é preservada para comparação.
 
 Preenchimentos escuros comprovados em níveis, válvulas, atuadores e campos circulares passam a claros, mantendo contornos, textos e unidades. A identificação de ESD/PSD/HIPPS é preservada; PSD com preenchimento comprovado usa letras pretas sobre cinza claro.
 

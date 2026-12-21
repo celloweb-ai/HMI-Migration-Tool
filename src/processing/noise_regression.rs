@@ -3,6 +3,197 @@ use super::*;
 use crate::model::{Region, ReviewChoice, Source};
 
 #[test]
+fn duty_and_standby_plates_are_removed_after_loading_old_label_roles_without_touching_a_unit_or_pipe(
+) {
+    let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+        "../../runtime/models/NotoSans-Regular.ttf"
+    ))
+    .unwrap();
+    for text in ["SBY", "DTY"] {
+        let mut source = RgbImage::from_pixel(480, 260, Rgb([192; 3]));
+        for y in 90..130 {
+            for x in 140..230 {
+                source.put_pixel(x, y, Rgb([128; 3]));
+            }
+        }
+        imageproc::drawing::draw_text_mut(&mut source, Rgb([255; 3]), 145, 92, 30., &font, text);
+        for x in 50..420 {
+            source.put_pixel(x, 180, Rgb([80; 3]));
+        }
+        imageproc::drawing::draw_text_mut(&mut source, Rgb([20; 3]), 280, 92, 30., &font, "mm");
+        let mut p = Page::new(0, "equipment state".into(), Source::Image("unused".into()));
+        p.regions = vec![
+            region(Kind::Label, text, bounds(140, 90, 90, 40, (480, 260))),
+            region(Kind::Unit, "mm", bounds(280, 92, 65, 35, (480, 260))),
+        ];
+        p.apply_operational_policy();
+        let mut s = settings();
+        s.remove_dynamic_status = true;
+        let after = clean(&DynamicImage::ImageRgb8(source.clone()), &p, &s);
+        for y in 90..130 {
+            for x in 140..230 {
+                assert_eq!(after.get_pixel(x, y).0, [192; 3], "{text} residue {x},{y}");
+            }
+        }
+        for x in 50..420 {
+            assert_eq!(after.get_pixel(x, 180), source.get_pixel(x, 180));
+        }
+        assert_rect_equal(&after, &source, p.regions[1].rect);
+        let audit = validation::Audit::capture(&source, &p, &s, 0).finish(&after);
+        assert_eq!(
+            audit.remaining_status + audit.damaged_edges + audit.damaged_protected,
+            0
+        );
+    }
+}
+
+#[test]
+fn confirmed_discrete_state_cleans_the_complete_last_letter_below_a_clipped_ocr_box() {
+    let size = (440, 220);
+    let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+    for y in 75..148 {
+        for x in 60..380 {
+            source.put_pixel(
+                x,
+                y,
+                Rgb([if x == 60 || x == 379 || y == 75 || y == 147 {
+                    150
+                } else {
+                    221
+                }; 3]),
+            );
+        }
+    }
+    for x in [100, 140, 180, 220, 260, 300] {
+        for y in 93..133 {
+            for xx in x..x + 4 {
+                source.put_pixel(xx, y, Rgb([0; 3]));
+            }
+        }
+    }
+    for y in 129..134 {
+        for x in 300..322 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    for x in 0..440 {
+        source.put_pixel(x, 180, Rgb([70; 3]));
+    }
+    let mut p = Page::new(0, "discrete state".into(), Source::Image("unused".into()));
+    let mut r = region(Kind::Status, "NORMAL", bounds(95, 92, 230, 37, size));
+    r.remove = true;
+    r.independently_confirmed = true;
+    p.regions.push(r);
+    let mut s = settings();
+    s.remove_dynamic_status = true;
+    let after = clean(&DynamicImage::ImageRgb8(source.clone()), &p, &s);
+    for y in 93..134 {
+        for x in 95..325 {
+            assert_eq!(after.get_pixel(x, y).0, [221; 3], "state residue {x},{y}");
+        }
+    }
+    for x in 0..440 {
+        assert_eq!(after.get_pixel(x, 180), source.get_pixel(x, 180));
+    }
+    let report = validation::Audit::capture(&source, &p, &s, 0).finish(&after);
+    assert_eq!(
+        report.remaining_status + report.damaged_edges + report.damaged_protected,
+        0
+    );
+    let mut residual = after.clone();
+    for x in 305..320 {
+        residual.put_pixel(x, 131, Rgb([0; 3]));
+    }
+    assert!(
+        validation::Audit::capture(&source, &p, &s, 0)
+            .finish(&residual)
+            .remaining_status
+            > 0
+    );
+    p.regions[0].remove = false;
+    let kept = clean(&DynamicImage::ImageRgb8(source.clone()), &p, &s);
+    assert_eq!(kept, source);
+}
+
+#[test]
+fn a_faint_unit_bridge_cannot_move_the_last_decimal_digit_into_the_unit() {
+    let mut image = RgbImage::from_pixel(240, 100, Rgb([221; 3]));
+    for (a, b, c, d) in [
+        (10, 30, 36, 60),
+        (43, 57, 46, 60),
+        (56, 24, 69, 60),
+        (83, 30, 106, 60),
+        (113, 37, 143, 60),
+        (149, 37, 176, 60),
+        (182, 47, 192, 60),
+        (196, 40, 212, 60),
+    ] {
+        for y in b..d {
+            for x in a..c {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+    }
+    for x in 176..182 {
+        image.put_pixel(x, 54, Rgb([170; 3]));
+    }
+    let (number, unit) =
+        split_number_unit_by_ink_projection(&image, BoxN::default(), 4, 4).unwrap();
+    assert_eq!(
+        number.to_pixel_rect(240, 100).2,
+        106,
+        "The 9 must belong to 0.19"
+    );
+    assert_eq!(
+        unit.to_pixel_rect(240, 100).0,
+        113,
+        "The complete mm/s starts after 9"
+    );
+}
+
+#[test]
+fn complete_faint_override_is_erased_and_restoring_its_letters_still_blocks_qa() {
+    let mut original = RgbImage::from_pixel(400, 220, Rgb([192; 3]));
+    for y in 80..122 {
+        for x in 120..210 {
+            if x == 120 || x == 209 || y == 80 || y == 121 {
+                original.put_pixel(x, y, Rgb([150; 3]));
+            }
+        }
+    }
+    for y in 89..113 {
+        for x in [135, 150, 165, 180] {
+            original.put_pixel(x, y, Rgb([166; 3]));
+        }
+    }
+    let rect = bounds(120, 80, 90, 42, original.dimensions());
+    let mut page = Page::new(0, "faint override".into(), Source::Image("unused".into()));
+    let mut status = region(Kind::Status, "ASUO", rect);
+    status.choose(ReviewChoice::Remove);
+    page.regions.push(status);
+    let reference = framed_status::Reference::capture(&original, rect, "ASUO").unwrap();
+    let mut cleaned = original.clone();
+    reference.erase(&mut cleaned, &[], &[], &[]);
+    let result = validation::Audit::capture(&original, &page, &settings(), 0).finish(&cleaned);
+    assert_eq!(result.remaining_status, 0);
+    for y in 80..122 {
+        for x in 120..210 {
+            assert_eq!(cleaned.get_pixel(x, y).0, [192; 3]);
+        }
+    }
+    // These letters are lighter than the generic numeric-ink threshold.
+    // Source-reference QA must still reject their reappearance.
+    for y in 89..113 {
+        cleaned.put_pixel(150, y, Rgb([166; 3]));
+    }
+    let restored = validation::Audit::capture(&original, &page, &settings(), 0).finish(&cleaned);
+    assert!(
+        restored.remaining_status > 0,
+        "Faint status letters escaped final QA"
+    );
+}
+
+#[test]
 fn qa_medium_gray_fields_distinguish_a_clean_surface_from_strong_and_weak_readings() {
     let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
         "../../runtime/models/NotoSans-Regular.ttf"
@@ -163,15 +354,27 @@ fn clipped_signal_dashes_survive_alarm_and_numeric_cleanup_without_false_residua
         "An actual digit still blocks export"
     );
     assert_eq!(
-        remaining.remaining_status, 1,
-        "Actual alarm letters still block export"
+        remaining.remaining_status, 0,
+        "Preserved alarm annotations are not a requested erasure"
     );
     let original = DynamicImage::ImageRgb8(image.clone());
     let cleaned = clean_with_geometry(&original, &page, &settings, None);
     assert_eq!(cleaned.cleanup_validation.remaining_values, 0);
     assert_eq!(cleaned.cleanup_validation.remaining_status, 0);
     assert_eq!(cleaned.cleanup_validation.damaged_edges, 0);
-    assert!(cleaned.cleanup_validation.checked_edges > 500);
+    // LL is now preserved, so its wide box no longer contributes erasure-audit
+    // samples. The numeric target still has audited structural evidence; every
+    // original dash below is checked pixel for pixel independently of the count.
+    assert!(cleaned.cleanup_validation.checked_edges > 0);
+    for y in 100..146 {
+        for x in 330..380 {
+            assert_eq!(
+                cleaned.image.get_pixel(x, y),
+                image.get_pixel(x, y),
+                "The LL annotation must remain exact"
+            );
+        }
+    }
     for (x, y) in signals {
         assert_eq!(
             cleaned.image.get_pixel(x, y),
@@ -377,8 +580,12 @@ fn rn04_explicit_top_overlap_keeps_every_source_pixel_through_final_appearance()
         };
         let final_frame = render_final(&original, &page, &final_settings);
         assert_eq!(final_frame.image.dimensions(), size);
+        let mut neutral_source = source.clone();
+        for p in neutral_source.pixels_mut() {
+            *p = Rgb([luma(p.0); 3]);
+        }
         for &rect in &guards {
-            assert_rect_equal(&final_frame.image, &source, rect);
+            assert_rect_equal(&final_frame.image, &neutral_source, rect);
         }
         assert_eq!(final_frame.qa.damaged_protected_pixels, 0);
         assert!(final_frame.qa.protected_pixels_checked > 0);

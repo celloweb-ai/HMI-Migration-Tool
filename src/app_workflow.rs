@@ -2,6 +2,38 @@
 use super::*;
 
 impl App {
+    pub(super) fn workflow_instruction(&mut self) -> &'static str {
+        let step = self.step;
+        match step {
+            0 if self.pages.is_empty() => "Adicione os arquivos para começar.",
+            0 if self.count() == 0 => "Selecione pelo menos uma tela para delimitar.",
+            0 => "Confira a seleção e avance para delimitar as telas.",
+            1 => "Confira o enquadramento de cada tela e confirme os recortes para iniciar a análise.",
+            2 if self.workspace.pending.is_some() => "Conclua ou descarte a edição para continuar.",
+            2 if self.workspace.draft.is_some() => "Confira a ocorrência destacada e confirme o tratamento previsto.",
+            2 if self.workspace.pane == app_review_workspace::Pane::Tags => "Confira os tags reconhecidos e volte à revisão para continuar.",
+            2 if self.workspace.pane != app_review_workspace::Pane::Queue => "Confira a prévia dos ajustes e aplique ou descarte antes de continuar.",
+            2 if self.validation_waiting() => "Aguarde a validação. O trabalho concluído será reaproveitado.",
+            2 if self.preparation_paused() => "A preparação foi pausada. Retome a análise para continuar.",
+            2 if !self.review_problems(false).is_empty() => "Revise as pendências desta tela. Cada item é destacado na imagem original.",
+            2 if self.focus.is_some_and(|id| !self.preparation_ready(id)) => "A análise é automática. A comparação aparecerá assim que esta tela estiver pronta.",
+            2 if !self.review_problems(true).is_empty() => "Esta tela está sem pendências. Revise os impedimentos nas outras telas do lote.",
+            2 => "Confira a imagem normalizada e continue para exportação.",
+            3 if self.report_matches_current() => "Pacote salvo. Você pode abrir a pasta ou voltar à revisão.",
+            _ => "Confira o conteúdo e escolha onde salvar o pacote ZIP.",
+        }
+    }
+    pub(super) fn advance_label(&mut self) -> &'static str {
+        let step = self.step;
+        match step {
+            0 => "Delimitar telas",
+            1 => "Confirmar recortes",
+            2 if self.checked_workflow_limit() == 3 => "Continuar para exportação",
+            2 if !self.review_problems(true).is_empty() => "Revisar pendências",
+            2 => "Validar e continuar",
+            _ => "Exportar ZIP",
+        }
+    }
     pub(super) fn workflow(&self) -> crate::session::Workflow {
         crate::session::Workflow {
             step: self.step,
@@ -106,6 +138,13 @@ impl App {
                     self.workflow_reached = self.workflow_reached.max(3);
                     self.go(3);
                 } else {
+                    if let Some(problem) = self.review_problems(true).first().cloned() {
+                        if Some(problem.page) != self.focus {
+                            self.remember_review_context();
+                        }
+                        self.focus_problem(&problem);
+                        return;
+                    }
                     self.validate_preparation();
                 }
             }

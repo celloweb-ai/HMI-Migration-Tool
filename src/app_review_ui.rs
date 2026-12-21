@@ -1,6 +1,6 @@
 //! Fixed header, one queue/editor body, and temporary contextual views.
 use super::*;
-use app_review_workspace::{Action, Pane, Tool};
+use app_review_workspace::{Action, Pane};
 
 impl App {
     pub(super) fn review_footer_status(&mut self) -> String {
@@ -32,19 +32,18 @@ impl App {
         }
     }
     pub(super) fn queue_contains_rows(&mut self) -> bool {
-        !self
-            .review_problems(self.elements.continue_batch)
-            .is_empty()
+        !self.review_problems(false).is_empty()
             || self.elements.all
                 && self.pages.iter().enumerate().any(|(id, p)| {
                     p.selected
-                        && (self.elements.continue_batch || Some(id) == self.focus)
+                        && Some(id) == self.focus
                         && p.regions
                             .iter()
                             .any(|r| r.rect.clipped_local(p.crop).is_some())
                 })
     }
     pub(super) fn review_controls(&mut self, ui: &mut egui::Ui) {
+        self.element_states();
         self.review_header(ui);
         ui.separator();
         if self.workspace.pane != Pane::Queue {
@@ -55,19 +54,86 @@ impl App {
             self.review_region_editor(ui);
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.soft_selectable_value(&mut self.elements.all, false, tr("Pendências"));
-            ui.soft_selectable_value(&mut self.elements.all, true, tr("Todas as regiões"));
-        });
-        ui.horizontal_wrapped(|ui|{
-            ui.label(tr("Escopo"));let mut batch=self.elements.continue_batch;
-            egui::ComboBox::from_id_salt("review-scope").selected_text(tr(if batch{"Telas selecionadas"}else{"Esta tela"})).soft_show_ui(ui,|ui|{
-                ui.soft_selectable_value(&mut batch,false,tr("Esta tela"));ui.soft_selectable_value(&mut batch,true,tr("Telas selecionadas"));
-            }).response.help_on_hover(tr("A próxima pendência respeita este alcance. Esta tela nunca muda automaticamente para outro sinótico."));
-            if batch!=self.elements.continue_batch {if batch {self.remember_review_context();}self.elements.continue_batch=batch;}
-            if ui.soft_small_button(tr("Próxima pendência")).help_on_hover(tr("Abre o próximo impedimento do escopo atual. Atalho: Alt+seta para baixo.")).clicked(){self.next_review_problem(true);}
-        });
+        let problems = self.review_problems(false);
+        ui.label(
+            RichText::new(tr(if self.elements.all {
+                "Elementos detectados"
+            } else {
+                "Pendências desta tela"
+            }))
+            .strong(),
+        );
+        if self.elements.all {
+            if ui.link(tr("Voltar às pendências")).clicked() {
+                self.elements.all = false;
+                self.workspace.list_scroll = 0.;
+                self.workspace.restore_scroll = true;
+            }
+        } else if problems.is_empty() {
+            ui.label(tr(if self.focus.is_some_and(|id| self.preparation_ready(id)) {
+                "Não há pendências identificadas nesta tela. Confira a imagem normalizada e continue."
+            } else {
+                "A análise está preparando esta tela. A comparação será liberada assim que estiver pronta."
+            }));
+            if ui.link(tr("Ver elementos detectados")).clicked() {
+                self.elements.all = true;
+            }
+        } else {
+            ui.label(tr(
+                "Selecione um item para conferir o destaque na imagem original.",
+            ));
+            self.review_problem_navigation(ui);
+            if ui.link(tr("Ver elementos detectados")).clicked() {
+                self.elements.all = true;
+                self.workspace.list_scroll = 0.;
+                self.workspace.restore_scroll = true;
+            }
+        }
+        if self
+            .workspace
+            .pixel_problem
+            .as_ref()
+            .is_some_and(|p| Some(p.page) == self.focus && p.rect.is_some())
+        {
+            ui.label(tr("O resíduo selecionado pisca na imagem original."));
+            let remove = ui.soft_button(tr("Remover resíduo")).help_on_hover(tr("Neutraliza somente os pixels coloridos do ponto identificado pela qualidade. Preserva texto, unidades e contornos. A verificação continua obrigatória; Ctrl+Z desfaz."));
+            ui_kit::prompt_action(ui, &remove);
+            if remove.clicked() {
+                self.remove_pixel_problem();
+            }
+        }
         self.review_queue(ui);
+    }
+    pub(super) fn review_problem_navigation(&mut self, ui: &mut egui::Ui) {
+        let rows = self.review_problems(false);
+        if rows.len() < 2 {
+            return;
+        }
+        let current = self.review_problem_position(&rows);
+        ui.horizontal(|ui| {
+            if ui
+                .soft_small_button(tr("Anterior"))
+                .help_on_hover(tr(
+                    "Mostra a pendência anterior desta tela. Atalho: Alt+seta para cima.",
+                ))
+                .clicked()
+            {
+                self.next_review_problem(false);
+            }
+            ui.label(current.map_or_else(
+                || tr(format!("{} pendências", rows.len())),
+                |index| format!("{} / {}", index + 1, rows.len()),
+            ));
+            if ui
+                .soft_small_button(tr("Próxima"))
+                .help_on_hover(tr(
+                    "Mostra a próxima pendência desta tela. Atalho: Alt+seta para baixo.",
+                ))
+                .clicked()
+            {
+                self.next_review_problem(true);
+            }
+        });
     }
     fn review_header(&mut self, ui: &mut egui::Ui) {
         let ids: Vec<_> = self
@@ -92,6 +158,10 @@ impl App {
             return;
         }
         ui.label(RichText::new(&self.pages[id].label).strong());
+        if ui.link(tr("Recolher revisão")).help_on_hover(tr("Amplia a área das imagens. Mostrar revisão reabre este painel sem perder a posição ou as decisões."))
+            .clicked() {
+            self.workspace.collapsed = true;
+        }
         ui.label(self.preparation_label(id));
         let editing = self.review_draft_dirty();
         let qa = self.prepared_quality(id);
@@ -129,12 +199,9 @@ impl App {
                     external.len()
                 )
             }));
-            if ui.soft_small_button(tr("Ver no lote")).clicked() {
-                self.remember_review_context();
-                self.elements.continue_batch = true;
-                self.workspace.pane = Pane::Queue;
-                self.next_review_problem(true);
-            }
+            ui.label(tr(
+                "Use as setas de telas para conferir os outros sinóticos.",
+            ));
         }
         if self.workspace.returning.is_some()
             && ui
@@ -167,18 +234,6 @@ impl App {
             if ui.soft_small_button(tr("Ajustes do lote")).clicked() {
                 self.open_review_pane(Pane::Adjustments);
             }
-            ui.menu_button(tr("Mais"), |ui| {
-                for (pane, label) in [
-                    (Pane::Preservation, "O que é preservado?"),
-                    (Pane::Rules, "Regras da estação"),
-                    (Pane::Diagnostics, "Diagnóstico"),
-                ] {
-                    if ui.soft_button(tr(label)).clicked() {
-                        ui.close();
-                        self.open_review_pane(pane);
-                    }
-                }
-            });
         });
         if !self.settings.legacy_effects().is_empty() {
             ui.label(
@@ -190,10 +245,8 @@ impl App {
         let Some(page) = self.focus else {
             return;
         };
-        let problems = self.review_problems(self.elements.continue_batch);
-        if !self.elements.all && problems.is_empty() {
-            ui.label(tr(if self.preparation_ready(page){"Sem bloqueios conhecidos neste escopo. Confira a imagem e solicite a validação do lote."}else{"Sem pendências de reconhecimento registradas. Preparação e qualidade ainda pendentes."}));
-        }
+        let problems = self.review_problems(false);
+        let states = self.element_states();
         let mut rows: Vec<(
             usize,
             Option<u64>,
@@ -203,12 +256,28 @@ impl App {
             .into_iter()
             .map(|p| (p.page, p.uid, p.message.clone(), Some(p)))
             .collect();
+        if !self.elements.all {
+            if let Some((id, uid)) = self.workspace.last_treatment.filter(|(id, _)| *id == page) {
+                if !rows.iter().any(|(_, u, _, _)| *u == Some(uid)) {
+                    if let Some(r) = self.pages[id].regions.iter().find(|r| {
+                        r.uid == uid && r.manual && r.review_choice != Some(ReviewChoice::Pending)
+                    }) {
+                        rows.push((
+                            id,
+                            Some(uid),
+                            format!("{} · {}", tr(r.kind.name()), r.text),
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
         if self.elements.all {
             for (id, p) in self
                 .pages
                 .iter()
                 .enumerate()
-                .filter(|(id, p)| p.selected && (self.elements.continue_batch || *id == page))
+                .filter(|(id, p)| p.selected && *id == page)
             {
                 for r in p
                     .regions
@@ -236,11 +305,7 @@ impl App {
             scroll = scroll.vertical_scroll_offset(self.workspace.list_scroll);
             self.workspace.restore_scroll = false;
         }
-        let row_height = if self.elements.continue_batch {
-            112.
-        } else {
-            96.
-        };
+        let row_height = 96.;
         let focus_row = self
             .workspace
             .queue_anchor
@@ -262,21 +327,26 @@ impl App {
         }
         let area=scroll.show_rows(ui,row_height,rows.len(),|ui,range|{for row_index in range{let (id,uid,label,problem)=&rows[row_index];
             let target=egui::Id::new(("review-row",id,uid,label));
-            let selected=Some(*id)==self.focus&&uid.is_some_and(|uid|self.selected_region.is_some_and(|i|self.pages[*id].regions.get(i).is_some_and(|r|r.uid==uid)));
+            let selected=Some(*id)==self.focus&&(uid.is_some_and(|uid|self.selected_region.is_some_and(|i|self.pages[*id].regions.get(i).is_some_and(|r|r.uid==uid))) || uid.is_none() && self.workspace.problem.as_ref().is_some_and(|(p,u,m)|p==id && u==uid && m==label));
             let description=problem.as_ref().and(uid.as_ref()).copied().and_then(|uid|self.pages[*id].regions.iter().position(|r|r.uid==uid)).map(|i|{
                 let region=&self.pages[*id].regions[i];
                 let tag=crate::review::occurrences(&self.pages[*id]).into_iter().find(|o|o.value==i).and_then(|o|o.tag).map(|i|self.pages[*id].regions[i].text.as_str()).unwrap_or("");
                 format!("{} · {}",tr(region.kind.name()),if tag.is_empty(){region.text.clone()}else{format!("{tag} {}",region.text)})
             });
             let title=if let Some(description)=description {format!("{description}\n{}",tr(label))}else{tr(label)};
-            let title=if self.elements.continue_batch{format!("{} · {}",self.pages[*id].label,title)}else{title};
-            let response=ui.push_id(target,|ui|ui.soft_add_sized([ui.available_width(),0.],egui::Button::new(RichText::new(title).color(palette().text)).wrap().selected(selected))).inner;
-            response.clone().help_on_hover(format!("{}\n{}",tr(label),tr(if uid.is_some(){"Ver região: abre o editor e destaca a ocorrência na imagem original."}else{"Comparar tela: esta causa não possui uma região comprovada. O destaque anterior será retirado."})));
+            let treated=problem.is_none() && uid.and_then(|uid|self.pages[*id].regions.iter().position(|r|r.uid==uid)).is_some_and(|i| self.pages[*id].regions[i].manual && states.get(i).is_some_and(|s|*s!=ReviewChoice::Pending));
+            let color=if treated {palette().accent}else{palette().text};
+            let title=if treated {format!("{} · {title}",tr("Tratado"))}else{title};
+            let response=ui.push_id(target,|ui|ui.soft_add_sized([ui.available_width(),0.],egui::Button::new(RichText::new(title).color(color)).wrap().selected(selected))).inner;
+            if row_index == 0 && problem.is_some() && self.workspace.pixel_problem.is_none() && self.workspace.draft.is_none() && !self.elements.all {
+                ui_kit::prompt_action(ui, &response);
+            }
+            response.clone().help_on_hover(format!("{}\n{}",tr(label),tr(if uid.is_some(){"Ver região: abre o editor e destaca a ocorrência na imagem original."}else if problem.as_ref().is_some_and(|p|p.rect.is_some()) {"Mostra o resíduo localizado pela qualidade, com destaque piscante na imagem original."}else{"Comparar tela: esta causa não possui uma região comprovada. O destaque anterior será retirado."})));
             if self.workspace.focus_queue&&row_index==focus_row{response.request_focus();self.workspace.queue_focus=Some(response.id);self.workspace.focus_queue=false;}
             if response.has_focus(){self.workspace.queue_focus=Some(response.id);self.elements.keyboard=true;}
             if response.clicked()||response.has_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){
                 self.workspace.queue_position=row_index;
-                if let Some(problem)=problem{self.focus_problem(problem);}else if let Some(index)=uid.and_then(|uid|self.pages[*id].regions.iter().position(|r|r.uid==uid)){self.select_element(*id,index,false);}
+                if let Some(problem)=problem{self.focus_problem(problem);}else if let Some(index)=uid.and_then(|uid|self.pages[*id].regions.iter().position(|r|r.uid==uid)){self.select_element(*id,index);}
                 self.elements.keyboard=true;
             }
             if self.workspace.draft.is_some(){break;}
@@ -303,40 +373,57 @@ impl App {
         }
         let pane = self.workspace.pane;
         let adjustment = matches!(pane, Pane::Adjustments | Pane::Rules);
-        let height = (ui.available_height() - if adjustment { 120. } else { 0. }).max(0.);
-        egui::ScrollArea::vertical().id_salt("review-context-body").max_height(height).auto_shrink([false,false]).show(ui,|ui|{match pane{
-            Pane::Adjustments=>self.review_appearance(ui),Pane::Rules=>self.review_rules(ui),Pane::Tags=>self.review_tags(ui),Pane::Diagnostics=>self.review_diagnostics(ui),
-            Pane::Preservation=>{
-                ui.heading(tr("O que é preservado?"));ui.label(tr("O fundo representa o sistema em repouso: equipamentos desligados, tanques vazios, alarmes inativos, inibições desativadas e comandos não acionados."));
-                ui.label(tr("Leituras confirmadas, MOS e alarmes L / LL / H / HH são retirados automaticamente. As unidades, tags, títulos e contornos são preservados."));
-                ui.label(tr("Preenchimentos dinâmicos cinza-escuros reconhecidos ficam cinza-claros. Linhas, símbolos, números de etapas e legendas estáticas não são apagados por sua cor."));
-                ui.label(tr("Proteger área conserva os pixels selecionados. A imagem normalizada exibe apenas os pixels de saída; as marcações aparecem na original."));
-                ui.label(tr("O inventário e Tags.xlsx mantêm os textos originais e os vínculos inequívocos. Uma associação opcional vazia não autoriza limpeza nem impede exportação."));
-            },Pane::Queue=>{}
-        }});
         if adjustment {
-            ui.separator();
-            ui.label(tr(
-                "Prévia desta tela · alterações ainda não aplicadas ao lote",
-            ));
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .soft_add_enabled(
-                        !self.busy,
-                        egui::Button::new(tr(format!("Aplicar ao lote ({})", self.count()))),
-                    )
-                    .clicked()
-                {
-                    self.apply_adjustment();
-                }
-                if ui.soft_button(tr("Descartar prévia")).clicked() {
-                    self.workspace.adjustment = None;
-                    self.workspace.rule_preview = None;
-                    self.workspace.pane = Pane::Queue;
-                    self.preview_only();
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                self.review_adjustment_actions(ui);
+                if self.workspace.pane == pane {
+                    let size = ui.available_size();
+                    ui.allocate_ui_with_layout(
+                        size,
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| self.review_context_body(ui, pane),
+                    );
                 }
             });
+        } else {
+            self.review_context_body(ui, pane);
         }
+    }
+    fn review_context_body(&mut self, ui: &mut egui::Ui, pane: Pane) {
+        egui::ScrollArea::vertical()
+            .id_salt("review-context-body")
+            .max_height(ui.available_height().max(0.))
+            .auto_shrink([false, false])
+            .show(ui, |ui| match pane {
+                Pane::Adjustments => self.review_appearance(ui),
+                Pane::Rules => self.review_rules(ui),
+                Pane::Tags => self.review_tags(ui),
+                Pane::Queue => {}
+            });
+    }
+    fn review_adjustment_actions(&mut self, ui: &mut egui::Ui) {
+        // Separate measured rows keep the actions inside a narrow sidebar,
+        // including in a bottom-up layout and at higher UI scaling.
+        if ui.soft_button(tr("Descartar prévia")).clicked() {
+            self.workspace.adjustment = None;
+            self.workspace.rule_preview = None;
+            self.workspace.pane = Pane::Queue;
+            self.preview_only();
+        }
+        let apply = ui.soft_add_enabled(
+            !self.busy,
+            egui::Button::new(tr(format!("Aplicar ao lote ({})", self.count()))),
+        );
+        if self.review_draft_dirty() {
+            ui_kit::prompt_action(ui, &apply);
+        }
+        if apply.clicked() {
+            self.apply_adjustment();
+        }
+        ui.label(tr(
+            "Prévia desta tela · alterações ainda não aplicadas ao lote",
+        ));
+        ui.separator();
     }
     fn review_appearance(&mut self, ui: &mut egui::Ui) {
         self.open_adjustment();
@@ -349,19 +436,21 @@ impl App {
         if ui.soft_checkbox(&mut d.value.denoise,tr("Tratar imagem degradada · 15%")).help_on_hover(tr("Reduz granulação e compressão com intensidade conservadora. Mantenha desligado para uma origem nítida.")).changed()&&d.value.denoise{d.value.denoise_strength=15;}
         let mut custom = d.value.background.is_some();
         if ui
-            .soft_checkbox(&mut custom, tr("Personalizar cor do fundo"))
+            .soft_checkbox(&mut custom, tr("Personalizar tom do fundo"))
             .changed()
         {
             d.value.background = custom.then_some([192; 3]);
             d.value.contrast = Settings::default().contrast;
         }
         if let Some(color) = &mut d.value.background {
-            ui.color_edit_button_srgb(color).help_on_hover(tr(
-                "Prévia restrita a esta tela. Confira textos e contornos antes de aplicar ao lote.",
+            let mut gray = crate::processing::luma(*color);
+            ui.add(egui::Slider::new(&mut gray,0..=255).text(tr("Tom de cinza"))).help_on_hover(tr(
+                "A saída aceita apenas branco, preto e tons de cinza. Confira textos e contornos na prévia antes de aplicar ao lote.",
             ));
+            *color = [gray; 3];
             ui.label(format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]));
         } else {
-            ui.label(tr("Cor do fundo: original"));
+            ui.label(tr("Tom do fundo: original em cinza"));
         }
         ui.separator();
         ui.label(tr("Restaurar aparência afeta filtros e fundo. Preserva regras da estação, recortes, OCR e correções manuais."));
@@ -426,7 +515,7 @@ impl App {
                             .find(|(_, r)| r.uid == uid)
                         {
                             let label = r.text.clone();
-                            if ui.soft_button(label).help_on_hover(tr("Confira este candidato na original. Descarte ou aplique o rascunho de regras antes de editar sua classificação.")).clicked(){self.select_element(page,i,false);}
+                            if ui.soft_button(label).help_on_hover(tr("Confira este candidato na original. Descarte ou aplique o rascunho de regras antes de editar sua classificação.")).clicked(){self.select_element(page,i);}
                         }
                     }
                 }
@@ -468,7 +557,7 @@ impl App {
         ui.label(tr("Tags literais podem aparecer na planilha mesmo sem corresponder ao padrão de normalização."));
         for row in rows.iter() {
             if ui.soft_button(&row.tag).clicked() {
-                self.select_element(id, row.region_id, false);
+                self.select_element(id, row.region_id);
             }
             ui.label(format!(
                 "{} · {} · {:.3}, {:.3}",
@@ -477,7 +566,7 @@ impl App {
         }
         ui.label(tr("O ZIP inclui Tags.xlsx automaticamente. Inventários CSV, XLSX e JSON ficam em Arquivo → Inventário."));
     }
-    fn review_diagnostics(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn review_diagnostics(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Diagnóstico"));
         if !self.preview_error.is_empty() {
             ui.label(tr(&self.preview_error));
@@ -503,15 +592,5 @@ impl App {
                 ui.label(tr(reason));
             }
         }
-    }
-    pub(super) fn review_tools(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui|{
-            for (tool,label,tip) in [(Tool::Select,"Selecionar","Clique numa região, mesmo com caixas ocultas. Sobreposições abrem uma lista de candidatos."),(Tool::Protect,"Proteger área","Arraste na original para criar uma proteção. Confira e aplique a região; os pixels protegidos são preservados.")]{if ui.soft_selectable_label(self.workspace.tool==tool,tr(label)).help_on_hover(tr(tip)).clicked(){self.set_review_tool(tool);}}
-            ui.menu_button(tr("Adicionar região"),|ui|{for kind in [Kind::Value,Kind::Tag,Kind::Unit,Kind::Status]{if ui.soft_button(tr(kind.name())).clicked(){ui.close();self.set_review_tool(Tool::Create(kind));}}});
-            ui.menu_button(tr("Mais ferramentas"),|ui|{if ui.soft_selectable_label(self.workspace.tool==Tool::Rectangle,tr("Inspecionar por retângulo")).clicked(){ui.close();self.set_review_tool(Tool::Rectangle);}ui.soft_checkbox(&mut self.show_boxes,tr("Mostrar regiões OCR")).help_on_hover(tr("Oculta apenas as caixas gerais. Selecionar por clique continua disponível e destaca somente a ocorrência escolhida."));ui.label(tr("Selecionar várias regiões permite inspecionar; não executa alterações coletivas."));});
-            if self.workspace.tool!=Tool::Select{ui.label(RichText::new(tr(match self.workspace.tool{Tool::Protect=>"Modo: proteger área",Tool::Rectangle=>"Modo: inspeção por retângulo",_=>"Modo: adicionar região"})).strong());if ui.soft_button(tr("Sair do modo (Esc)")).clicked(){self.set_review_tool(Tool::Select);}}
-            if self.elements.selected.len()>1{ui.label(tr(format!("{} regiões destacadas · apenas a ocorrência aberta será editada",self.elements.selected.len())));}
-            if self.review_comparison&&ui.soft_button(tr("Voltar à original para desenhar")).clicked(){self.review_comparison=false;}
-        });
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 
+#[cfg_attr(test, derive(Clone))]
 pub(super) struct Candidate {
     pub bounds: [u32; 4],
     pub core: Vec<u16>,
@@ -101,12 +102,14 @@ fn light_surface(source: &RgbImage, bounds: [u32; 4]) -> [u8; 3] {
 }
 
 /// Eight-connected source components with a one-bit visited map. No full-frame
-/// f32 probability map or u32 label image is retained by the application.
-pub(super) fn candidates(
+/// f32 probability map or u32 label image is retained by the application. Only
+/// one candidate exists at a time; the visitor owns the bounded edit plan.
+pub(super) fn visit_candidates(
     source: &RgbImage,
     current: &RgbImage,
     protected: &GrayImage,
-) -> Result<Vec<Candidate>> {
+    mut visit: impl FnMut(&Candidate) -> Result<()>,
+) -> Result<()> {
     let (width, height) = source.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     ensure!(
@@ -114,13 +117,12 @@ pub(super) fn candidates(
         "Imagem excede o limite de preenchimentos"
     );
     if pixels == 0 {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let count = pixels as usize;
     let mut visited = vec![0u64; count.div_ceil(64)];
     let mut queue = VecDeque::new();
     let mut points = Vec::new();
-    let mut result = Vec::new();
     let raw = source.as_raw();
     for seed in 0..count {
         if visited[seed / 64] & (1 << (seed % 64)) != 0 || !neutral(&raw[seed * 3..seed * 3 + 3]) {
@@ -138,7 +140,8 @@ pub(super) fn candidates(
             right = right.max(x);
             bottom = bottom.max(y);
             area += 1;
-            bounded &= right - left < 100 && bottom - top < 160;
+            bounded &= right - left < MAX_COMPONENT_WIDTH as u32
+                && bottom - top < MAX_COMPONENT_HEIGHT as u32;
             if bounded {
                 points.push(index);
             } else {
@@ -184,18 +187,28 @@ pub(super) fn candidates(
         if core.len() < 4 || core.len() * 100 < area * 4 || editable.is_empty() {
             continue;
         }
-        ensure!(
-            result.len() < MAX_CANDIDATES,
-            "A imagem excede o limite de regiões de preenchimento; revise uma área menor"
-        );
         let bounds = [left, top, w as u32, h as u32];
-        result.push(Candidate {
+        visit(&Candidate {
             bounds,
             core,
             editable,
             fill: light_surface(source, bounds),
-        });
+        })?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn candidates(
+    source: &RgbImage,
+    current: &RgbImage,
+    protected: &GrayImage,
+) -> Result<Vec<Candidate>> {
+    let mut result = Vec::new();
+    visit_candidates(source, current, protected, |candidate| {
+        result.push(candidate.clone());
+        Ok(())
+    })?;
     Ok(result)
 }
 

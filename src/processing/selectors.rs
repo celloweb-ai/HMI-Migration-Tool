@@ -2,6 +2,7 @@
 use super::*;
 
 pub(super) fn neutralize(image: &mut RgbImage, page: &Page) {
+    neutralize_mode_buttons(image, page);
     let (w, h) = image.dimensions();
     let background = dominant(image);
     let lum = luma(background);
@@ -142,9 +143,243 @@ pub(super) fn neutralize(image: &mut RgbImage, page: &Page) {
     }
 }
 
+fn neutralize_mode_buttons(image: &mut RgbImage, page: &Page) {
+    let (w, h) = image.dimensions();
+    let background = dominant(image);
+    let source = image.clone();
+    let modes: Vec<_> = page
+        .regions
+        .iter()
+        .filter(|r| {
+            r.confidence.unwrap_or(0.) >= 0.85
+                && matches!(
+                    r.text.trim().to_ascii_uppercase().as_str(),
+                    "AUTO" | "MANUAL"
+                )
+        })
+        .filter_map(|r| {
+            let rect = r.rect.clipped_local(page.crop)?;
+            let (a, b, c, d) = rect.to_pixel_rect(w, h);
+            crate::experion_theme::control_frame(
+                &source,
+                (a as usize, b as usize, c as usize, d as usize),
+                background,
+            )
+            .map(|frame| {
+                (
+                    r.text.trim().to_ascii_uppercase(),
+                    frame,
+                    (a as usize, b as usize, c as usize, d as usize),
+                )
+            })
+        })
+        .collect();
+    for (text, (a, b, c, d), letters) in &modes {
+        let height = d - b;
+        if height < 8
+            || c - a > height * 8
+            || !modes.iter().any(|(other, (x, y, z, e), _)| {
+                text != other
+                    && b.abs_diff(*y) <= height / 3
+                    && height.abs_diff(e - y) <= height / 3
+                    && ((*x >= *c && x - c <= height * 2) || (*a >= *z && a - z <= height * 2))
+            })
+        {
+            continue;
+        }
+        let rect = BoxN {
+            x: *a as f32 / w as f32,
+            y: *b as f32 / h as f32,
+            w: (c - a) as f32 / w as f32,
+            h: height as f32 / h as f32,
+        };
+        if page.regions.iter().any(|r| {
+            (r.kind == Kind::Protect || r.manual && !r.remove)
+                && r.rect
+                    .clipped_local(page.crop)
+                    .is_some_and(|r| r.iou(rect) > 0.)
+        }) {
+            continue;
+        }
+        // Native Experion bevels can be six pixels wide. Sampling their edge
+        // mistakes the bevel shade for the button surface and only changes a
+        // small plaque behind the letters. Sample beyond that bevel instead.
+        let inset = (height / 6).clamp(2, 24);
+        let samples: Vec<_> = (*b + inset..*d - inset)
+            .flat_map(|y| [*a + inset, *c - inset - 1].map(move |x| (x, y)))
+            .map(|(x, y)| source.get_pixel(x as u32, y as u32).0)
+            .filter(|p| px_sat(*p) < 16)
+            .collect();
+        let fill = median_rgb_of(&samples, background);
+        let lum = luma(fill);
+        if !(45..160).contains(&lum) {
+            continue;
+        }
+        let light = fills::light_surface(
+            &source,
+            (*a as u32, *b as u32, *c as u32, *d as u32),
+            background,
+        );
+        let letter_pad = ((letters.3 - letters.1) / 6).max(1);
+        for y in *b + 1..*d - 1 {
+            for x in *a + 1..*c - 1 {
+                let p = source.get_pixel(x as u32, y as u32).0;
+                if px_sat(p) > 18 {
+                    continue;
+                }
+                let value = luma(p);
+                if value.abs_diff(lum) <= 14 {
+                    image.put_pixel(x as u32, y as u32, Rgb(light));
+                } else if value > lum + 14
+                    && x >= letters.0.saturating_sub(letter_pad)
+                    && x < letters.2 + letter_pad
+                    && y >= letters.1.saturating_sub(letter_pad)
+                    && y < letters.3 + letter_pad
+                {
+                    let alpha = f32::from(value.saturating_sub(lum)) / f32::from(255 - lum);
+                    image.put_pixel(
+                        x as u32,
+                        y as u32,
+                        Rgb(light.map(|c| (f32::from(c) * (1. - alpha)).round() as u8)),
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_thick_bevel_is_not_mistaken_for_the_manual_button_fill() {
+        let mut image = RgbImage::from_pixel(1000, 300, Rgb([192; 3]));
+        for (a, c, fill) in [(20, 376, 173), (389, 748, 105)] {
+            for y in 50..140 {
+                for x in a..c {
+                    let value = if x == a || x == c - 1 || y == 50 || y == 139 {
+                        26
+                    } else if x < a + 7 || x >= c - 7 || !(57..133).contains(&y) {
+                        78
+                    } else {
+                        fill
+                    };
+                    image.put_pixel(x, y, Rgb([value; 3]));
+                }
+            }
+        }
+        for y in 85..111 {
+            for x in 500..505 {
+                image.put_pixel(x, y, Rgb([255; 3]));
+            }
+        }
+        let original = image.clone();
+        let mut page = Page::new(
+            0,
+            "beveled selectors".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        for (text, a, b, width, height) in [
+            ("AUTO", 128., 73., 125., 48.),
+            ("MANUAL", 472., 79., 173., 36.),
+        ] {
+            page.regions.push(crate::model::Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Label,
+                text: text.into(),
+                rect: BoxN {
+                    x: a / 1000.,
+                    y: b / 300.,
+                    w: width / 1000.,
+                    h: height / 300.,
+                },
+                manual: false,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: Some(0.99),
+                independently_confirmed: false,
+                removal_requested: false,
+                review_choice: None,
+            });
+        }
+        neutralize_mode_buttons(&mut image, &page);
+        for (x, y) in [(400, 90), (737, 90), (450, 60), (450, 130)] {
+            assert_eq!(
+                image.get_pixel(x, y).0,
+                [192; 3],
+                "Active fill remains at {x},{y}"
+            );
+        }
+        assert!(luma(image.get_pixel(502, 95).0) < 40);
+        for x in 389..748 {
+            assert_eq!(image.get_pixel(x, 50), original.get_pixel(x, 50));
+        }
+        let mut guarded = original.clone();
+        page.regions[1].manual = true;
+        neutralize_mode_buttons(&mut guarded, &page);
+        assert_eq!(guarded, original, "An explicit legacy keep still wins");
+    }
+
+    #[test]
+    fn paired_auto_manual_buttons_have_light_fill_dark_letters_and_original_frames() {
+        let mut image = RgbImage::from_pixel(500, 220, Rgb([192; 3]));
+        for (a, fill) in [(70, 192), (230, 102)] {
+            for y in 80..122 {
+                for x in a..a + 145 {
+                    let rim = x == a || x == a + 144 || y == 80 || y == 121;
+                    image.put_pixel(x, y, Rgb([if rim { 45 } else { fill }; 3]));
+                }
+            }
+        }
+        for y in 92..110 {
+            for x in 270..275 {
+                image.put_pixel(x, y, Rgb([255; 3]));
+            }
+        }
+        let original = image.clone();
+        let mut page = Page::new(
+            0,
+            "mode selector".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        for (text, x, width) in [("AUTO", 105., 70.), ("MANUAL", 265., 80.)] {
+            page.regions.push(crate::model::Region {
+                uid: crate::model::new_region_id(),
+                kind: Kind::Label,
+                text: text.into(),
+                rect: BoxN {
+                    x: x / 500.,
+                    y: 90. / 220.,
+                    w: width / 500.,
+                    h: 22. / 220.,
+                },
+                manual: false,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: Some(0.99),
+                independently_confirmed: false,
+                removal_requested: false,
+                review_choice: None,
+            });
+        }
+        neutralize_mode_buttons(&mut image, &page);
+        assert_eq!(image.get_pixel(250, 100).0, [192; 3]);
+        assert_eq!(
+            image.get_pixel(232, 82).0,
+            [192; 3],
+            "No active fill strip remains inside the frame"
+        );
+        assert!(luma(image.get_pixel(272, 100).0) < 40);
+        for x in 230..375 {
+            assert_eq!(image.get_pixel(x, 80), original.get_pixel(x, 80));
+        }
+        let mut unpaired = original.clone();
+        page.regions.remove(0);
+        neutralize_mode_buttons(&mut unpaired, &page);
+        assert_eq!(unpaired, original);
+    }
     #[test]
     fn selected_level_indication_is_cleared_only_with_panel_context_and_a_matching_empty_box() {
         let mut original = RgbImage::from_pixel(400, 240, Rgb([192; 3]));

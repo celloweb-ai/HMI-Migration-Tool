@@ -80,7 +80,11 @@ If a screen fails, read its error before retrying. Reanalyze recovers missing, s
 
 ## 3. Review
 
-Inspect every selected comparison. Cleanup automatically removes confirmed readings or previously requested readings with numeric proof, modes MOS/M/M*/MSUO/ASUO and confirmed exact alarms L/LL/H/HH. Units are always retained, including `%`, L and h. Unproved text or a generic box does not authorize erasing static numbers.
+Inspect each selected comparison. Cleanup removes readings with confirmed numeric proof and M/M*/MSUO/ASUO/SBY/DTY modes. MOS is retained in a light gray rectangle. Units and L/LL/H/HH annotations from the original are always retained, including in older sessions. Unproved text or generic boxes do not authorize erasing other static numbers.
+
+In identified level-limit tables, numbers are removed while row identifiers, equality signs, units and grid lines remain. Identified TRIP MULTIPLIER and STANDBY SELECTOR panels have their variable fields cleared while headings, captions and frames remain. Recognized equipment references in these fields remain in the tag inventory.
+
+A/R command cells and other source-proved groups receive gray outlines and light interiors while retaining their actual source letters. Station-control removal preserves neighboring static labels, including the module designation.
 
 Compound fields require proven numeric geometry or source-ink separation. When safe separation is unavailable, removal is blocked for analysis correction. Tags, static identifiers and Protect regions retain priority.
 
@@ -88,32 +92,34 @@ Compound fields require proven numeric geometry or source-ink separation. When s
 
 The header identifies the current screen, its preparation, current quality and batch progress. Review a ready screen while others continue preparing. Known blockers in other screens are reported separately; remaining analysis can reveal further problems. Outdated quality is not an approval.
 
-- Pending issues combines source, preparation, recognition and quality problems. All regions includes other occurrences eligible under crop validation.
-- Scope starts at This screen. Next issue and Alt+Up/Down respect that scope without automatically leaving the screen. View in batch explicitly broadens the search; Return to previous position restores focus and framing while source and crop remain compatible.
-- One click in the queue or on the original opens the editor directly. Overlaps provide a candidate list. Proven local failures open their corresponding region; Compare screen clears old highlights for global causes.
+- This screen's issues combines source, preparation, recognition and quality problems. Guidance appears before the items and explains what to check. With no issues, issue navigation disappears: check the normalized image and continue. View detected elements is a secondary inspection; Back to issues returns to the exceptions.
+- The scope is always This screen. Previous and Next, with the item counter, appear only when there is more than one issue. Alt+Up/Down works while the queue has focus. Use the screen arrows to review another display. Batch validation still checks all selected screens.
+- Click the queue to open an existing occurrence. It blinks on the original and is framed automatically. Pixel findings without OCR occurrences also have a destination when evidence is available. A global cause without a location opens the comparison; no arbitrary box is invented.
 - An uncertain optional association can remain blank. It neither blocks export by itself nor authorizes pixel removal.
-- View tags opens a temporary view. Back to review preserves context. Diagnostics and What is preserved? are under More.
+- View tags opens a temporary view. Back to review preserves context. Diagnostics, What is preserved? and Station rules are under Help.
 
-There are no routine Keep/Remove choices or category removal batches. Correct analysis or protect static content. The prepared background represents the idle system: equipment off, tanks empty, alarms inactive, inhibitions disabled and commands not actuated. Recognized dark dynamic fills become light gray; text, outlines, graduations and units remain. A PSD uses black lettering on light gray with proven fill geometry; ESD/PSD/HIPPS retain their identifiers.
+There are no routine Keep/Remove choices or category removal batches. Correct only analysis exceptions. Automatic protections and protections from older sessions remain effective. The prepared background represents the idle system: equipment off, tanks empty, alarms inactive, inhibitions disabled and commands not actuated. Recognized dark dynamic fills become light gray; text, outlines, graduations and units remain. A PSD uses black lettering on light gray with proven fill geometry; ESD/PSD/HIPPS retain their identifiers.
 
 ## Compare and edit regions
 
 Two panels shows original and normalized images side by side. Comparison aligns the layers and provides an in-image divider. Sync zoom is the default; percentages can differ because the original page and output canvas have different dimensions. Use + and −, 100%, Fit and enlarge. Ctrl+wheel zooms at the cursor; Space+drag or the middle button pans. In Comparison, drag the background to pan and the divider to reveal before/after.
 
-The toolbar is outside the image. Select, Protect area, Add region and Inspect with rectangle are exclusive modes. More tools contains rectangle inspection and Show OCR regions. Hiding general boxes retains click selection; only the chosen occurrence receives a temporary highlight. The normalized image displays output pixels only. Return to original to draw lets you create a region on the source while in Comparison.
+Review has no image selection, drawing, region creation or new manual protection tools. Use the issue navigator to locate and correct existing analysis. The blinking highlight is a UI overlay and never enters normalized or exported pixels. OCR completion opens the two panels automatically; Comparison remains available.
 
 ### Correct an item
 
-1. Select an occurrence in the queue or image. Its editor displays text, classification, planned treatment, cause and boundaries.
-2. Correct text or type. To create, choose Add region → Value, Tag, Unit or Status and drag on the original. New tags and statuses start empty. Protect area retains the selected pixels after confirmation.
-3. For a compound Value, Split value and unit previews the number to remove and unit to preserve. It requires proven geometry or source pixels; failure removes nothing. For a label, apply its Value classification separately before splitting.
-4. Recognize text in this region supports a Value with empty text and no numeric confirmation. The result goes to the draft for checking. Recognized text is not equivalent to confirmed numeric boundaries.
-5. Inventory association offers Tag and Unit, including No association. Changing only the link preserves the existing cleanup decision.
-6. Apply confirms the correction as one undo operation and updates image and quality. Discard edit cancels the draft. Back to list returns to the queue. Delete annotation removes the analysis occurrence while preserving the source.
+1. Open an occurrence from the queue or use Previous issue/Next issue. The original blinks at its location; coordinate entry is unnecessary.
+2. Check the text, classification and planned treatment. Correct recognition only when needed.
+3. Split value and unit previews the number to remove and the unit to preserve. Without safe proof, no pixels are erased.
+4. Recognize text in this region supports an existing reading with empty text and no numeric confirmation. Its result enters the draft and cannot replace a newer edit.
+5. Inventory association links Tag and Unit. Optional uncertain links may stay blank; changing a link alone does not confirm pixel removal.
+6. Accept analysis confirms static content. Remove applies the planned treatment to a reading or dynamic status. Remove residue neutralizes only the proven chromatic component located by QA. These actions recalculate preview and quality; they cannot waive blockers. Treated items have a different color in All regions. Undo reverses a decision.
 
-Additions and edits remain drafts until Apply. Drafts are excluded from sessions, inventories and the ZIP. When saving, validating, navigating or closing a changed edit, choose Apply and continue, Discard and continue or Keep editing. A real tag named TAG-000 can be confirmed normally; its text alone does not make an occurrence provisional. Old OCR and validation replies cannot replace a current edit.
+Edits stay in a draft until confirmed. Discard edit cancels it and Back to list returns to the queue. Drafts do not enter sessions, inventories or the ZIP. Leaving an altered draft offers confirmation, discard or continued editing. Deleting an annotation is not offered as a substitute for removing image residue.
 
 ## Automatic image treatment
+
+Normalized output accepts only white, black and shades of gray. This mandatory rule applies to the preview, PNG and JPG, including older sessions with colored backgrounds. The original remains available for comparison. MOS and UCP/LCP plates retain dark lettering inside a light gray rectangle. Palette QA evaluates the final image; source-based residue and contour checks remain active.
 
 Preparation does not require choosing modes, alarms or units. Dark fills become light only when shape and context prove the component; proximity to a tag does not authorize erasing another symbol. Outlines, text, pipes, units and Protect regions remain preserved.
 
@@ -123,11 +129,11 @@ Older sessions revalidate analysis under the current pipeline version. Preferenc
 
 ### Batch adjustments and station rules
 
-Under Batch adjustments, Treat degraded image uses a conservative 15% strength. The background can be customized. Experiment on the focused screen: moving the color picker does not reprocess the batch. Apply to batch (N) shows the scope and confirms one revision and one undo operation. Discard preview restores confirmed background, contrast and adjustments.
+Under Batch adjustments, Treat degraded image uses a conservative 15% strength. The background gray shade can be customized. Experiment on the focused screen: moving the shade control does not reprocess the batch. Apply to batch (N) shows the scope and confirms one revision and one undo operation. Discard preview restores confirmed background, contrast and adjustments.
 
 Restore appearance affects draft filters and background while preserving crops, OCR, corrections and station rules. Confirm it to apply. Active legacy adjustments are identified; inspect appearance when resuming an older session.
 
-Under More → Station rules, enter exact text or a prefix with a trailing asterisk, one rule per line. A wildcard alone, more than 64 rules or more than 4,096 characters are rejected in full. Check candidates in batch uses the processing engine's identification conditions and lets you inspect candidates. Check an identifier misclassified as a label before confirming; tags, protections and preserved manual annotations are excluded by the engine. Rules belong to this project. Restore station rules is separate from Restore appearance.
+Under Help → Station rules, enter exact text or a prefix with a trailing asterisk, one rule per line. A wildcard alone, more than 64 rules or more than 4,096 characters are rejected in full. Check candidates in batch uses the processing engine's identification conditions and lets you inspect candidates. Check an identifier misclassified as a label before confirming; tags, protections and preserved manual annotations are excluded by the engine. Rules belong to this project. Restore station rules is separate from Restore appearance.
 
 Hover over buttons, icons and fields for contextual help. Disabled controls also explain their function and prerequisites. F1 opens the guide with its index and search.
 
@@ -173,7 +179,9 @@ A session references sources without embedding them. Keep files available at the
 
 File → New session starts another job after a discard confirmation when required. Undo and Redo correct changes. Saving a session does not create the ZIP; exporting does not replace saving the session.
 
-Preferences contains language and theme. Help follows the selected language. Under Privacy, Disable disk cache (RAM only) avoids automatic disk caching; Clear OCR cache removes stored recognition for regeneration when needed.
+Preferences contains language, theme and Reduce motion. The action waiting for the operator has a pulsing outline; its text stays legible. Reduce motion keeps the highlight steady, including OCR and the selected occurrence. Help follows the selected language: hover over a control or use Tab to focus a question mark; clicking also opens its explanation. Escape dismisses help before leaving the editor. Under Privacy, Disable disk cache (RAM only) avoids automatic disk caching; Clear OCR cache removes stored recognition for regeneration when needed.
+
+Guidance below the steps follows the task: add and select, check and confirm crops, review exceptions and save the ZIP. Review issues opens a known blocker directly. Continue to export appears when the current review is already approved. Collapse review enlarges the images; Show review restores the panel without losing context.
 
 Cache actions do not remove explicitly saved sources, sessions or packages. Image processing and text recognition run locally.
 
@@ -189,7 +197,7 @@ Select only necessary screens and follow the focused screen. Read progress befor
 
 ### A reading, color or triangle remains, or a symbol was cut
 
-Compare with the source at 100%. Check box, type, confirmation and associations. Correct or rerun local OCR for the reading. For static content, use Protect area over everything that must remain intact. Undo an incorrect correction and check the new preview.
+Compare with the source at 100%. Check box, type, confirmation and associations. Correct or rerun local OCR for the reading. For static content, check its existing classification; automatic and legacy protections remain effective. Undo an incorrect correction and check the new preview.
 
 ### Blocked export, empty workbook or old result
 
@@ -216,5 +224,3 @@ Shortcuts follow focus and operation availability. While typing, check focus bef
 - Alt+↑ / Alt+↓ with the queue focused: navigate issues within the current scope.
 - Enter in the queue: open the occurrence. Tab: move between fields without applying.
 - Esc: cancel a drag or exit the mode; decide about a changed draft before closing it.
-- Ctrl or Shift when selecting regions: extend selection.
-- Delete outside text fields: delete an analysis annotation; Ctrl+Z undoes the confirmed operation. While typing, Delete edits text only and Enter does not trigger the global action.

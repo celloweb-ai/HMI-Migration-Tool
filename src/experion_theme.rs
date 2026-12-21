@@ -5,6 +5,8 @@ use crate::{
 mod borders;
 mod gauges;
 mod palette;
+mod qa_locations;
+mod station_controls;
 mod title_toolbar;
 pub use borders::remove_colored_borders;
 pub(crate) use borders::Reference as BorderReference;
@@ -160,9 +162,42 @@ pub fn detect_experion_chrome_top(img: &RgbImage) -> usize {
     detect_experion_chrome_top_from(img, 0)
 }
 
+// Large pale panels can dominate a synoptic without being its canvas. Station
+// bands meet the display edges, so sample the neutral outer process margins.
+// Keep this local to chrome; other image operations retain their own palettes.
+fn station_canvas(img: &RgbImage) -> [u8; 3] {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    if w < 32 || h < 32 {
+        return crate::processing::dominant(img);
+    }
+    let scale = crate::cv::Scale::for_viewport(w, h);
+    let inset = scale.pixels(2.).max(2).min(w / 8);
+    let band = scale.pixels(3.).max(1).min(w / 8);
+    let mut bins = [[0u64; 4]; 32];
+    for y in (h / 5..h * 9 / 10).step_by((h / 200).max(1)) {
+        for x in (inset..inset + band).step_by((band / 6).max(1)) {
+            for x in [x, w - 1 - x] {
+                let p = img.get_pixel(x as u32, y as u32).0;
+                if sat(p) <= 24 {
+                    let bin = &mut bins[(luma(p) / 8) as usize];
+                    for (sum, value) in bin.iter_mut().zip(p) {
+                        *sum += u64::from(value);
+                    }
+                    bin[3] += 1;
+                }
+            }
+        }
+    }
+    let bin = bins.iter().max_by_key(|bin| bin[3]).unwrap();
+    if bin[3] < 8 {
+        return crate::processing::dominant(img);
+    }
+    [0, 1, 2].map(|channel| ((bin[channel] + bin[3] / 2) / bin[3]) as u8)
+}
+
 fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
     let w = img.width() as usize;
-    let canvas = crate::processing::dominant(img);
+    let canvas = station_canvas(img);
     let h = (img.height() as usize).saturating_sub(y_offset);
     if w < 200 || h < 200 {
         return 0;
@@ -172,11 +207,14 @@ fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
     let step_x = (w / 320).max(1);
     let mut c0_frac = vec![0.0_f32; scan_h];
     let mut banner_frac = vec![0.0_f32; scan_h];
+    let mut banner_edges = vec![false; scan_h];
+    let edge_width = (w * 3 / 100).max(1);
 
     for y in 0..scan_h {
         let mut total = 0usize;
         let mut c0 = 0usize;
         let mut ban = 0usize;
+        let mut edges = [[0usize; 2]; 2];
         let mut x = 0usize;
         while x < w {
             let p = img.get_pixel(x as u32, (y_offset + y) as u32).0;
@@ -188,14 +226,27 @@ fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
                 c0 += 1;
             }
             let lum = luma(p);
-            if sat(p) <= 12 && (204..=240).contains(&lum) {
+            let light = sat(p) <= 12 && (204..=240).contains(&lum);
+            if light {
                 ban += 1;
+            }
+            for (side, is_edge) in [x < edge_width, x >= w - edge_width]
+                .into_iter()
+                .enumerate()
+            {
+                if is_edge {
+                    edges[side][0] += 1;
+                    edges[side][1] += usize::from(light);
+                }
             }
             x += step_x;
         }
         let denom = total.max(1) as f32;
         c0_frac[y] = c0 as f32 / denom;
         banner_frac[y] = ban as f32 / denom;
+        banner_edges[y] = edges
+            .iter()
+            .all(|counts| counts[1] * 100 >= counts[0].max(1) * 55);
     }
 
     let min_banner_h = (h * 22 / 1000).max(scale.pixels(16.));
@@ -208,7 +259,11 @@ fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
             while y < scan_h && banner_frac[y] >= 0.45 && c0_frac[y] < 0.80 {
                 y += 1;
             }
-            if y - b_start >= min_banner_h {
+            // Toolbar glyphs can interrupt either edge for a few rows. The
+            // coherent band must reach both display margins on most rows;
+            // an internal process table cannot supply that evidence.
+            let supported = banner_edges[b_start..y].iter().filter(|&&v| v).count();
+            if y - b_start >= min_banner_h && supported * 100 >= (y - b_start) * 70 {
                 for cand_y in y..scan_h {
                     if c0_frac[cand_y] >= 0.80 {
                         let check_end = (cand_y + scale.pixels(6.)).min(scan_h);
@@ -233,7 +288,7 @@ fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
 pub(crate) fn station_chrome_bounds(img: &RgbImage) -> (u32, u32, u32, u32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let scale = crate::cv::Scale::for_viewport(w, h);
-    let canvas = crate::processing::dominant(img);
+    let canvas = station_canvas(img);
     if w < 100 || h < 120 {
         return (0, 0, img.width(), img.height());
     }
@@ -1247,6 +1302,14 @@ pub struct QualityFinding {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
+pub struct PixelFinding {
+    pub reason: String,
+    /// Original source coordinates, before crop, rotation and letterbox.
+    pub rect: BoxN,
+    pub pixels: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct QaGateReport {
     pub station_candidates: Vec<u64>,
     pub passed: bool,
@@ -1269,6 +1332,7 @@ pub struct QaGateReport {
     pub review_regions: Vec<usize>,
     pub reasons: Vec<String>,
     pub findings: Vec<QualityFinding>,
+    pub pixel_findings: Vec<PixelFinding>,
 }
 
 /// Validate normalized output dimensions, residual saturated pixels (red/yellow/cyan), and
@@ -1336,6 +1400,60 @@ pub(crate) fn run_qa_gate_for_settings(
                 .unwrap_or_else(|| crate::processing::dominant(img)),
         ),
     );
+    report.pixel_findings = qa_locations::locate(
+        img,
+        &report,
+        geometry,
+        &protect,
+        semantic_mask,
+        title_height,
+        settings
+            .background
+            .unwrap_or_else(|| crate::processing::dominant(img)),
+    );
+    if settings.clean_experion_controls {
+        let mut mapped = page.clone();
+        mapped.crop = BoxN::default();
+        let mut source_indices = Vec::new();
+        mapped.regions = page
+            .regions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, region)| {
+                let rect = geometry.map_rect(region.rect)?;
+                let mut region = region.clone();
+                region.rect = rect;
+                source_indices.push(index);
+                Some(region)
+            })
+            .collect();
+        let residuals = station_controls::evidence(img, &mapped, &settings.interactive_controls);
+        if !residuals.is_empty() {
+            let reason = "controles da estação ainda detectados";
+            report.experion_chrome_detected = true;
+            if !report.reasons.iter().any(|r| r == reason) {
+                report.reasons.push(reason.into());
+            }
+            for (index, rect, pixels) in residuals {
+                let source = source_indices[index];
+                let uid = page.regions[source].uid;
+                report.findings.push(QualityFinding {
+                    reason: reason.into(),
+                    region_uid: Some(uid),
+                });
+                if !report.review_regions.contains(&source) {
+                    report.review_regions.push(source);
+                }
+                if let Some(rect) = geometry.unmap_rect(rect) {
+                    report.pixel_findings.push(PixelFinding {
+                        reason: reason.into(),
+                        rect,
+                        pixels,
+                    });
+                }
+            }
+        }
+    }
     // Kept colors and navigation are intentional in the Original preset.
     // Keep their counts visible without reporting a requested preservation as failure.
     if !settings.remove_dynamic_status && !settings.experion_monochrome {
@@ -1508,6 +1626,7 @@ fn run_qa_gate_with_mask(
         review_regions: Vec::new(),
         reasons,
         findings: Vec::new(),
+        pixel_findings: Vec::new(),
     }
 }
 
@@ -1605,7 +1724,7 @@ pub(crate) fn validate_control_rules(text: &str) -> Result<Vec<String>, &'static
     Ok(rules)
 }
 
-fn control_frame(
+pub(crate) fn control_frame(
     img: &RgbImage,
     text: (usize, usize, usize, usize),
     canvas: [u8; 3],
@@ -1635,7 +1754,6 @@ pub(crate) fn station_control_candidates(
     patterns: &[String],
 ) -> Vec<(usize, BoxN)> {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let tone = crate::cv::Tone::new(img);
     if w < 64 || h < 64 {
         return Vec::new();
     }
@@ -1643,6 +1761,62 @@ pub(crate) fn station_control_candidates(
     if validate_control_rules(&patterns.join("\n")).is_err() {
         return Vec::new();
     }
+    let canvas = station_canvas(img);
+    let raster_rows = station_controls::rows(img, page);
+
+    // OCR may merge CTRL and a short button name, then also return a partial
+    // prefix of that name. Their observed text must agree; the partial reading
+    // only anchors a source-proved frame and never estimates character bounds.
+    let composed_controls: Vec<_> = page
+        .regions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, r)| {
+            let rect = r.rect.clipped_local(page.crop)?;
+            let text = r
+                .text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let (prefix, button) = text.split_once(':')?;
+            if prefix != "CTRL"
+                || !(3..=8).contains(&button.len())
+                || !button.chars().all(|c| c.is_ascii_uppercase())
+                || rect.x < 0.70
+                || rect.y > 0.30
+            {
+                return None;
+            }
+            let mut button_region = r.clone();
+            button_region.kind = Kind::Label;
+            button_region.text = button.to_owned();
+            let blocked = r.kind != Kind::Label
+                || r.manual
+                || r.review_choice == Some(crate::model::ReviewChoice::Keep)
+                || crate::safety::is_safety(&button_region)
+                || button == "SIS"
+                || station_controls::command_name(button)
+                || page.regions.iter().enumerate().any(|(other_index, other)| {
+                    other_index != index
+                        && (matches!(other.kind, Kind::Protect | Kind::Tag | Kind::Unit)
+                            || crate::safety::is_safety(other)
+                            || other.text.trim().eq_ignore_ascii_case("SIS")
+                            || other.manual
+                            || other.review_choice == Some(crate::model::ReviewChoice::Keep))
+                        && other
+                            .rect
+                            .clipped_local(page.crop)
+                            .is_some_and(|other| other.iou(rect) > 0.)
+                });
+            (blocked || r.confidence.unwrap_or(0.) >= 0.85).then_some((
+                index,
+                rect,
+                button.to_owned(),
+                blocked,
+            ))
+        })
+        .collect();
 
     // Paired station selectors may have either a module caption or a CTRL:
     // caption on the same row. Never match installation-specific button names.
@@ -1655,11 +1829,57 @@ pub(crate) fn station_control_candidates(
             let rect = r.rect.clipped_local(page.crop)?;
             if r.kind != Kind::Label
                 || (r.manual && !r.remove)
+                || r.review_choice == Some(crate::model::ReviewChoice::Keep)
+                || crate::safety::is_safety(r)
+                || text.eq_ignore_ascii_case("SIS")
+                || station_controls::command_name(text)
                 || r.confidence.unwrap_or(0.) < 0.8
-                || !(3..=4).contains(&text.len())
-                || !text.chars().all(|c| c.is_ascii_uppercase())
                 || rect.x < 0.70
                 || rect.y > 0.30
+            {
+                return None;
+            }
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
+            let contains_reading = |full: BoxN| {
+                let (a, b, c, d) = full.to_pixel_rect(w as u32, h as u32);
+                x0 + 1 >= a && y0 + 1 >= b && x1 <= c.saturating_add(1) && y1 <= d.saturating_add(1)
+            };
+            if composed_controls
+                .iter()
+                .any(|(_, full, _, blocked)| *blocked && contains_reading(*full))
+            {
+                return None;
+            }
+            let partial = text.to_ascii_uppercase();
+            let shadow_compound = (!r.manual
+                && partial.len() >= 2
+                && partial.chars().all(|c| c.is_ascii_uppercase()))
+            .then(|| {
+                composed_controls
+                    .iter()
+                    .find_map(|(index, full, button, _)| {
+                        let (a, b, c, d) = full.to_pixel_rect(w as u32, h as u32);
+                        // A full button reading is valid too. A partial one
+                        // requires at least two letters and a strictly longer
+                        // observed suffix with the identical leading text.
+                        ((button == &partial
+                            || (partial.len() < button.len()
+                                && button.starts_with(partial.as_str())))
+                            && contains_reading(*full)
+                            && d - b <= (y1 - y0).max(4) * 2)
+                            .then_some((*index, (a, b, c, d)))
+                    })
+            })
+            .flatten();
+            if shadow_compound.is_none()
+                && composed_controls
+                    .iter()
+                    .any(|(_, full, _, _)| contains_reading(*full))
+            {
+                return None;
+            }
+            if shadow_compound.is_none()
+                && (!(3..=4).contains(&text.len()) || !text.chars().all(|c| c.is_ascii_uppercase()))
             {
                 return None;
             }
@@ -1676,22 +1896,36 @@ pub(crate) fn station_control_candidates(
                         .filter(|c| !c.is_whitespace())
                         .collect::<String>()
                         .to_ascii_uppercase()
-                        .starts_with("CTRL:")
+                        .split(':')
+                        .next()
+                        .is_some_and(|prefix| prefix == "CTRL")
                     && m.rect.clipped_local(page.crop).is_some_and(|m| {
                         m.x < rect.x
-                            && rect.x - m.x < 0.12
+                            && (rect.x - m.x - m.w).max(0.) < 0.12
                             && (m.y - rect.y).abs() < m.h.max(rect.h)
                     })
             });
             if !module && !selector {
                 return None;
             }
-            let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
             let frame = control_frame(
                 img,
                 (x0 as usize, y0 as usize, x1 as usize, y1 as usize),
-                tone.canvas(),
+                canvas,
             )?;
+            if let Some((_, (a, b, c, d))) = shadow_compound {
+                let glyph = (y1 - y0).max(4) as usize;
+                // These are observed source edges, never a character-ratio
+                // estimate of where a button starts in the merged reading.
+                if frame.0 < a as usize
+                    || frame.0 >= c as usize
+                    || frame.2 > c as usize + glyph
+                    || frame.1 + glyph < b as usize
+                    || frame.3 > d as usize + glyph
+                {
+                    return None;
+                }
+            }
             let frame_rect = BoxN {
                 x: frame.0 as f32 / w as f32,
                 y: frame.1 as f32 / h as f32,
@@ -1699,27 +1933,87 @@ pub(crate) fn station_control_candidates(
                 h: (frame.3 - frame.1) as f32 / h as f32,
             };
             if page.regions.iter().any(|r| {
-                (r.kind == Kind::Protect || (r.manual && !r.remove))
+                (matches!(r.kind, Kind::Protect | Kind::Tag | Kind::Unit)
+                    || crate::safety::is_safety(r)
+                    || r.text.trim().eq_ignore_ascii_case("SIS")
+                    || (r.manual && (!r.remove || shadow_compound.is_some()))
+                    || r.review_choice == Some(crate::model::ReviewChoice::Keep))
                     && r.rect
                         .clipped_local(page.crop)
                         .is_some_and(|r| r.iou(frame_rect) > 0.)
             }) {
                 return None;
             }
-            Some((index, rect, frame))
+            Some((index, rect, frame, shadow_compound.map(|(index, _)| index)))
         })
         .collect();
-    let navigation: Vec<_> = framed_navigation
+    let mut navigation: Vec<_> = framed_navigation
         .iter()
-        .filter(|(i, a, fa)| {
-            framed_navigation.iter().any(|(j, b, fb)| {
+        .filter(|(i, a, fa, shadow)| {
+            framed_navigation.iter().any(|(j, b, fb, other_shadow)| {
+                let shadow_pair = if shadow.is_some() {
+                    other_shadow.is_none() && !page.regions[*j].manual
+                } else if other_shadow.is_some() {
+                    !page.regions[*i].manual
+                } else {
+                    true
+                };
+                let gap = if fa.2 <= fb.0 {
+                    fb.0 - fa.2
+                } else if fb.2 <= fa.0 {
+                    fa.0 - fb.2
+                } else {
+                    usize::MAX
+                };
                 i != j
+                    && shadow_pair
+                    && ((shadow.is_none() && other_shadow.is_none())
+                        || gap <= (fa.3 - fa.1).max(fb.3 - fb.1))
                     && (fa.2 <= fb.0 || fb.2 <= fa.0)
                     && (a.y - b.y).abs() < a.h.max(b.h)
                     && (a.x - b.x).abs() < 0.12
             })
         })
-        .map(|&(i, r, _)| (i, r))
+        .map(|&(i, r, _, _)| (i, r))
+        .collect();
+    // These are actual closed source frames, rather than fabricated OCR
+    // occurrences. The caption remains the only public candidate when OCR
+    // missed both button names.
+    for row in &raster_rows {
+        navigation.extend(row.buttons.map(|rect| (row.prefix_index, rect)));
+    }
+    let proved_compounds: Vec<_> = framed_navigation
+        .iter()
+        .filter(|(index, _, _, _)| navigation.iter().any(|(i, _)| i == index))
+        .filter_map(|(_, _, _, compound)| *compound)
+        .collect();
+    // OCR can drop ':' or read one dot as '1'. Bare CTRL is station chrome
+    // only when two separate source-framed buttons prove the selector row.
+    let controller_prefixes: Vec<_> = page
+        .regions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let text = r
+                .text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let rect = r.rect.clipped_local(page.crop)?;
+            (r.kind == Kind::Label
+                && !(r.manual && !r.remove)
+                && r.confidence.unwrap_or(0.) >= 0.85
+                && (text.trim_end_matches(':') == "CTRL" || proved_compounds.contains(&i))
+                && rect.x >= 0.70
+                && rect.y <= 0.30
+                && navigation.iter().any(|(_, n)| {
+                    (n.y + n.h * 0.5 - rect.y - rect.h * 0.5).abs() <= rect.h.max(n.h)
+                        && n.x >= rect.x + rect.w
+                        && n.x - rect.x - rect.w <= rect.h * h as f32 / w as f32 * 3.
+                }))
+            .then_some((i, rect))
+        })
         .collect();
     let is_control_text = |raw: &str| -> bool {
         let up = raw
@@ -1743,19 +2037,71 @@ pub(crate) fn station_control_candidates(
         .iter()
         .enumerate()
         .filter_map(|(idx, r)| {
-            if r.kind == Kind::Protect || r.kind == Kind::Tag || (r.manual && !r.remove) {
+            if matches!(r.kind, Kind::Protect | Kind::Tag | Kind::Unit)
+                || crate::safety::is_safety(r)
+                || r.text.trim().eq_ignore_ascii_case("SIS")
+                || (r.manual && !r.remove)
+                || r.review_choice == Some(crate::model::ReviewChoice::Keep)
+            {
                 return None;
             }
             let lr = r.rect.local(page.crop);
-            let navigation_caption = r.text.trim().to_ascii_uppercase().starts_with("MODULE")
-                && navigation.iter().any(|(_, o)| {
-                    (o.x - lr.x).abs() < 0.12 && (o.y - lr.y).abs() < o.h.max(lr.h) * 5.
+            if composed_controls
+                .iter()
+                .any(|(_, full, _, blocked)| *blocked && full.iou(lr) > 0.)
+            {
+                return None;
+            }
+            let hull_caption = r.kind == Kind::Label
+                && r.text.trim().eq_ignore_ascii_case("HULL")
+                && controller_prefixes.iter().any(|(_, p)| {
+                    lr.x + lr.w <= p.x
+                        && p.x - lr.x - lr.w <= 0.08
+                        && (lr.y + lr.h * 0.5 - p.y - p.h * 0.5).abs() <= p.h
+                });
+            let controller_prefix = controller_prefixes.iter().any(|(i, _)| *i == idx);
+            let delimiter = matches!(r.kind, Kind::Label | Kind::Value)
+                && matches!(r.text.trim(), ":" | "1" | "I" | "|")
+                && controller_prefixes.iter().any(|(_, p)| {
+                    lr.h <= p.h * 0.5
+                        && lr.w * w as f32 <= p.h * h as f32 * 0.4
+                        && lr.y >= p.y
+                        && lr.y + lr.h <= p.y + p.h
+                        && lr.x >= p.x + p.w - p.h * h as f32 / w as f32 * 0.1
+                        && navigation.iter().any(|(_, n)| {
+                            n.x >= lr.x + lr.w
+                                && n.x - lr.x - lr.w <= p.h * h as f32 / w as f32 * 3.
+                                && (n.y - p.y).abs() <= p.h
+                        })
                 });
             let navigation_button = navigation.iter().any(|(i, _)| *i == idx);
+            let caption_shadow = controller_prefixes.iter().any(|(index, caption)| {
+                station_controls::colon_shadow(
+                    &page.regions[*index],
+                    *caption,
+                    r,
+                    lr,
+                    (w as u32, h as u32),
+                )
+            });
+            let geometric_button = r.kind == Kind::Label
+                && !r.manual
+                && r.review_choice != Some(crate::model::ReviewChoice::Keep)
+                && raster_rows.iter().any(|row| {
+                    row.buttons
+                        .iter()
+                        .any(|&button| station_controls::contains(button, lr, (w as u32, h as u32)))
+                });
             if lr.valid()
                 && lr.x >= 0.70
                 && lr.y <= 0.30
-                && (is_control_text(&r.text) || navigation_caption || navigation_button)
+                && (is_control_text(&r.text)
+                    || navigation_button
+                    || geometric_button
+                    || controller_prefix
+                    || delimiter
+                    || caption_shadow
+                    || hull_caption)
             {
                 Some((idx, lr))
             } else {
@@ -1778,11 +2124,12 @@ pub(crate) fn apply_station_candidates(
     candidates: &[(usize, BoxN)],
 ) {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let tone = crate::cv::Tone::new(img);
     let scale = crate::cv::Scale::for_page(w, h, page);
     if candidates.is_empty() {
         return;
     }
+    let canvas_bg = station_canvas(img);
+    let raster_rows = station_controls::rows(img, page);
 
     // Group horizontally adjacent control tokens on the same row (e.g. `CTRL:LOCAL` + `REMOTE`).
     let mut matched_indices = vec![false; page.regions.len()];
@@ -1807,16 +2154,33 @@ pub(crate) fn apply_station_candidates(
         }
         used[i] = true;
         let mut group_boxes = vec![candidates[i].1];
-        for j in (i + 1)..candidates.len() {
-            if used[j] {
-                continue;
+        let mut group_regions = vec![candidates[i].0];
+        // Merge overlapping OCR and adjacent tokens transitively. A fused
+        // A fused prefix starts farther left than either button, so comparing only
+        // its left edge would incorrectly split the other button into a one-frame group.
+        loop {
+            let mut added = false;
+            for j in 0..candidates.len() {
+                if used[j] {
+                    continue;
+                }
+                let b = candidates[j].1;
+                let joins = group_boxes.iter().any(|a| {
+                    let dy = ((a.y + a.h * 0.5) - (b.y + b.h * 0.5)).abs();
+                    let gap = (a.x - b.x - b.w).max(b.x - a.x - a.w).max(0.);
+                    dy <= a.h.max(b.h) * 1.1
+                        && ((a.x - b.x).abs() <= 0.14
+                            || gap <= a.h.max(b.h) * h as f32 / w as f32 * 3.)
+                });
+                if joins {
+                    used[j] = true;
+                    group_boxes.push(b);
+                    group_regions.push(candidates[j].0);
+                    added = true;
+                }
             }
-            let a = group_boxes[0];
-            let b = candidates[j].1;
-            let dy = ((a.y + a.h * 0.5) - (b.y + b.h * 0.5)).abs();
-            if dy <= a.h.max(b.h) * 1.1 && (a.x - b.x).abs() <= 0.14 {
-                used[j] = true;
-                group_boxes.push(b);
+            if !added {
+                break;
             }
         }
 
@@ -1834,15 +2198,14 @@ pub(crate) fn apply_station_candidates(
         if sx1 <= sx0 || sy1 <= sy0 {
             continue;
         }
-
-        let frames: Vec<_> = group_boxes
+        let mut frames: Vec<_> = group_boxes
             .iter()
             .filter_map(|rect| {
                 let (a, b, c, d) = rect.to_pixel_rect(w as u32, h as u32);
                 control_frame(
                     img,
                     (a as usize, b as usize, c as usize, d as usize),
-                    tone.canvas(),
+                    canvas_bg,
                 )
                 .map(|(a, b, c, d)| {
                     (
@@ -1854,6 +2217,54 @@ pub(crate) fn apply_station_candidates(
                 })
             })
             .collect();
+        let raster_group: Vec<_> = raster_rows
+            .iter()
+            .filter(|row| group_regions.contains(&row.prefix_index))
+            .collect();
+        for row in &raster_group {
+            for button in row.buttons {
+                let (a, b, c, d) = button.to_pixel_rect(w as u32, h as u32);
+                frames.push((
+                    (a as usize).saturating_sub(1),
+                    (b as usize).saturating_sub(1),
+                    (c as usize + 1).min(w),
+                    (d as usize + 1).min(h),
+                ));
+            }
+        }
+        let proved_row = frames.iter().any(|a| {
+            frames.iter().any(|b| {
+                (a.2 <= b.0 || b.2 <= a.0)
+                    && (a.1 + a.3).abs_diff(b.1 + b.3) <= (a.3 - a.1).max(b.3 - b.1)
+            })
+        });
+        // A two-frame station row proves the matching CTRL prefix as well as
+        // its buttons. Clear its OCR bounds completely, including faint AA
+        // that is below the ordinary ink threshold. Protected neighbors still
+        // veto every individual pixel; no prefix is widened or split by text.
+        let mut proved_prefixes: Vec<_> = if proved_row {
+            group_regions
+                .iter()
+                .zip(&group_boxes)
+                .filter_map(|(&index, rect)| {
+                    let text = page.regions[index]
+                        .text
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                        .to_ascii_uppercase();
+                    (text == "CTRL" || text.starts_with("CTRL:"))
+                        .then(|| rect.to_pixel_rect(w as u32, h as u32))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        proved_prefixes.extend(
+            raster_group
+                .iter()
+                .map(|row| row.caption.to_pixel_rect(w as u32, h as u32)),
+        );
 
         let mut wx0 = sx0.saturating_sub(scale.pixels(28.));
         let mut wy0 = sy0.saturating_sub(scale.pixels(10.));
@@ -1861,9 +2272,7 @@ pub(crate) fn apply_station_candidates(
         let mut wy1 = (sy1 + scale.pixels(10.)).min(h);
         // Follow a closed bevel/frame, rather than clipping a wide control to
         // an arbitrary margin around its text. Neighbors remain outside it.
-        if let Some((a, b, c, d)) =
-            enclosing_control_frame(img, (sx0, sy0, sx1, sy1), tone.canvas())
-        {
+        if let Some((a, b, c, d)) = enclosing_control_frame(img, (sx0, sy0, sx1, sy1), canvas_bg) {
             (wx0, wy0, wx1, wy1) = (a, b, c, d);
         }
         for &(a, b, c, d) in &frames {
@@ -1872,7 +2281,15 @@ pub(crate) fn apply_station_candidates(
             wx1 = wx1.max(c);
             wy1 = wy1.max(d);
         }
+        for &(a, b, c, d) in &proved_prefixes {
+            wx0 = wx0.min(a as usize);
+            wy0 = wy0.min(b as usize);
+            wx1 = wx1.max(c as usize);
+            wy1 = wy1.max(d as usize);
+        }
         // Clip window against any non-matching nearby label/tag (`MODULE 4P`, pipes below, etc.).
+        // Use the same native-pixel guard as is_protected_pt below: a glyph-scaled
+        // gap can cut through a proved button's bevel before a nearby caption.
         for &(px0, py0, px1, py1) in &protect_boxes {
             let x_overlap = px0 < wx1 && px1 > wx0;
             let y_overlap = py0 < wy1 && py1 > wy0;
@@ -1880,41 +2297,21 @@ pub(crate) fn apply_station_candidates(
                 continue;
             }
             if py0 >= sy1.saturating_sub(scale.pixels(2.)) {
-                wy1 = wy1.min(py0.saturating_sub(scale.pixels(2.)));
+                wy1 = wy1.min(py0.saturating_sub(1));
             } else if py1 <= sy0 + scale.pixels(2.) {
-                wy0 = wy0.max(py1 + scale.pixels(2.));
+                wy0 = wy0.max(py1 + 1);
             } else if px1 <= sx0 + scale.pixels(2.) {
-                wx0 = wx0.max(px1 + scale.pixels(2.));
+                wx0 = wx0.max(px1 + 1);
             } else if px0 >= sx1.saturating_sub(scale.pixels(2.)) {
-                wx1 = wx1.min(px0.saturating_sub(scale.pixels(2.)));
+                wx1 = wx1.min(px0.saturating_sub(1));
             }
         }
         if wx1 <= wx0 + scale.pixels(4.) || wy1 <= wy0 + scale.pixels(4.) {
             continue;
         }
 
-        // Sample quiet canvas color from 3..=10px ring outside window.
-        let mut samples = Vec::new();
-        let rx0 = wx0.saturating_sub(scale.pixels(10.));
-        let ry0 = wy0.saturating_sub(scale.pixels(10.));
-        let rx1 = (wx1 + scale.pixels(10.)).min(w);
-        let ry1 = (wy1 + scale.pixels(10.)).min(h);
-        for gy in ry0..ry1 {
-            for gx in rx0..rx1 {
-                if gx >= wx0 && gx < wx1 && gy >= wy0 && gy < wy1 {
-                    continue;
-                }
-                let p = img.get_pixel(gx as u32, gy as u32).0;
-                if sat(p) <= 16 && tone.luma(p) >= 155 {
-                    samples.push(p);
-                }
-            }
-        }
-        let canvas_bg = if samples.len() >= scale.area(12.) {
-            median_rgb_of(&samples, tone.canvas())
-        } else {
-            tone.canvas()
-        };
+        // Station controls sit on the canvas. A neighboring destination arrow
+        // has a cream surface and must never determine the erased area's fill.
         let bg_lum = luma(canvas_bg);
 
         let is_protected_pt = |gx: usize, gy: usize| -> bool {
@@ -1980,7 +2377,10 @@ pub(crate) fn apply_station_candidates(
                 let framed = frames
                     .iter()
                     .any(|&(a, b, c, d)| (a..c).contains(&gx) && (b..d).contains(&gy));
-                if (framed || dilated.get_pixel(lx as u32, ly as u32)[0] == 255)
+                let prefix = proved_prefixes.iter().any(|&(a, b, c, d)| {
+                    (a as usize..c as usize).contains(&gx) && (b as usize..d as usize).contains(&gy)
+                });
+                if (framed || prefix || dilated.get_pixel(lx as u32, ly as u32)[0] == 255)
                     && !is_protected_pt(gx, gy)
                 {
                     img.put_pixel(gx as u32, gy as u32, Rgb(canvas_bg));
@@ -2089,8 +2489,297 @@ mod tests {
         clean_experion_top_right_controls(&mut cleaned, &page, &[]);
         assert_eq!(cleaned, source, "Explicit protection breaks the pair proof");
         page.regions.remove(1);
+        let mut one_frame = source.clone();
+        for y in 60..86 {
+            for x in 900..970 {
+                one_frame.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        cleaned = one_frame.clone();
         clean_experion_top_right_controls(&mut cleaned, &page, &[]);
-        assert_eq!(cleaned, source, "A lone label is not station navigation");
+        assert_eq!(
+            cleaned, one_frame,
+            "One physical frame does not prove a pair"
+        );
+    }
+
+    #[test]
+    fn bare_ctrl_and_a_colon_misread_as_one_require_a_paired_station_selector() {
+        let size = (1000, 500);
+        let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));
+        for a in [820, 900] {
+            for y in 60..86 {
+                for x in a..a + 70 {
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb([if x == a || x == a + 69 || y == 60 || y == 85 {
+                            60
+                        } else {
+                            128
+                        }; 3]),
+                    );
+                }
+            }
+        }
+        for (x, y) in [
+            (780, 70),
+            (815, 68),
+            (815, 76),
+            (720, 70),
+            (500, 40),
+            (850, 110),
+        ] {
+            source.put_pixel(x, y, Rgb([30; 3]));
+        }
+        let mut p = Page::new(
+            0,
+            "selector punctuation".into(),
+            Source::Image("unused".into()),
+        );
+        let mut colon = navigation_label_for_audit("1", [813, 71, 3, 3], size);
+        colon.kind = Kind::Value;
+        colon.confidence = Some(0.74);
+        p.regions = vec![
+            navigation_label_for_audit("AREA", [825, 64, 60, 18], size),
+            navigation_label_for_audit("SITE", [905, 64, 60, 18], size),
+            navigation_label_for_audit("CTRL", [768, 64, 44, 18], size),
+            colon,
+            navigation_label_for_audit("HULL", [700, 64, 40, 18], size),
+            navigation_label_for_audit("TITLE", [490, 30, 60, 18], size),
+            navigation_label_for_audit("SW OUTLET", [840, 105, 90, 18], size),
+        ];
+        let mut out = source.clone();
+        clean_experion_top_right_controls(&mut out, &p, &[]);
+        for (x, y) in [
+            (780, 70),
+            (815, 68),
+            (815, 76),
+            (720, 70),
+            (840, 70),
+            (925, 70),
+        ] {
+            assert_eq!(out.get_pixel(x, y).0, [192; 3], "station remnant at{x},{y}");
+        }
+        for (x, y) in [(500, 40), (850, 110)] {
+            assert_eq!(out.get_pixel(x, y), source.get_pixel(x, y));
+        }
+        p.regions.remove(2);
+        let mut no_ctrl = source.clone();
+        clean_experion_top_right_controls(&mut no_ctrl, &p, &[]);
+        assert_eq!(no_ctrl, source);
+    }
+
+    #[test]
+    fn merged_station_reading_retires_only_its_proved_partial_shadow_and_physical_pair() {
+        let size = (1000, 500);
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+        for left in [820, 900] {
+            for y in 60..86 {
+                for x in left..left + 70 {
+                    let border = x == left || x == left + 69 || y == 60 || y == 85;
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb([if border {
+                            60
+                        } else if left == 820 {
+                            128
+                        } else {
+                            192
+                        }; 3]),
+                    );
+                }
+            }
+        }
+        for (text, x, y, color) in [
+            ("CTRL:", 754, 64, 0),
+            ("MAIN", 828, 64, 255),
+            ("SIDE", 905, 64, 0),
+            ("MODULE 1", 850, 92, 140),
+            ("PI-1234-01", 735, 115, 40),
+            ("Barg", 930, 115, 40),
+        ] {
+            imageproc::drawing::draw_text_mut(&mut source, Rgb([color; 3]), x, y, 16., &font, text);
+        }
+        for x in 720..980 {
+            source.put_pixel(x, 145, Rgb([30; 3]));
+        }
+        let mut page = Page::new(
+            0,
+            "merged station reading".into(),
+            Source::Image("unused.png".into()),
+        );
+        page.regions = vec![
+            navigation_label_for_audit("CTRL :MAIN", [748, 64, 138, 18], size),
+            navigation_label_for_audit("CTRL :", [748, 64, 68, 18], size),
+            navigation_label_for_audit("MA", [828, 64, 24, 18], size),
+            navigation_label_for_audit("SIDE", [905, 64, 60, 18], size),
+            navigation_label_for_audit("MODULE 1", [850, 92, 110, 20], size),
+            navigation_label_for_audit("PI-1234-01", [730, 112, 110, 20], size),
+            navigation_label_for_audit("Barg", [925, 112, 60, 20], size),
+        ];
+        page.regions[5].kind = Kind::Tag;
+        page.regions[6].kind = Kind::Unit;
+        let candidates = station_control_candidates(&source, &page, &[]);
+        assert_eq!(
+            candidates.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        // The duplicated CTRL may precede its peer while the compound and partial
+        // appear later. Source proof and complete erasure cannot depend on
+        // OCR result ordering; every pixel outside the controls stays exact.
+        for order in [[0, 1, 2, 3], [1, 3, 0, 2]] {
+            let reordered: Vec<_> = order.into_iter().map(|index| candidates[index]).collect();
+            let mut cleaned = source.clone();
+            apply_station_candidates(&mut cleaned, &page, &reordered);
+            for (x, y, before) in source.enumerate_pixels() {
+                let control = ((748..816).contains(&x) && (60..86).contains(&y))
+                    || ((820..890).contains(&x) && (60..86).contains(&y))
+                    || ((900..970).contains(&x) && (60..86).contains(&y));
+                assert_eq!(
+                    cleaned.get_pixel(x, y).0,
+                    if control { [192; 3] } else { before.0 },
+                    "merged station at{x},{y}, control={control}, order={order:?}"
+                );
+            }
+        }
+
+        let unchanged = |source: &RgbImage, page: &Page| {
+            let mut output = source.clone();
+            clean_experion_top_right_controls(&mut output, page, &[]);
+            assert_eq!(output, *source);
+        };
+        for index in [0, 2] {
+            for kind in [Kind::Tag, Kind::Unit, Kind::Interlock, Kind::Protect] {
+                let mut protected = page.clone();
+                protected.regions[index].kind = kind;
+                unchanged(&source, &protected);
+            }
+        }
+        for index in [0, 2, 3] {
+            for (manual, remove, choice) in [
+                (true, false, None),
+                (true, true, None),
+                (false, false, Some(crate::model::ReviewChoice::Keep)),
+            ] {
+                let mut protected = page.clone();
+                protected.regions[index].manual = manual;
+                protected.regions[index].remove = remove;
+                protected.regions[index].review_choice = choice;
+                unchanged(&source, &protected);
+            }
+        }
+        // A second recognized protected object inside the same frame also
+        // prevents using the partial reading as evidence, rather than merely
+        // sparing its glyphs.
+        for kind in [Kind::Tag, Kind::Unit, Kind::Protect, Kind::Interlock] {
+            let mut protected = page.clone();
+            let mut veto = navigation_label_for_audit("STATIC", [855, 64, 20, 18], size);
+            veto.kind = kind;
+            protected.regions.push(veto);
+            unchanged(&source, &protected);
+        }
+        let mut safety = page.clone();
+        safety
+            .regions
+            .push(navigation_label_for_audit("PSD", [855, 64, 20, 18], size));
+        unchanged(&source, &safety);
+        // Safety text on the other button also vetoes the entire physical
+        // pair, even if an automatic duplicate supplies a harmless name.
+        let mut counterpart_safety = page.clone();
+        counterpart_safety
+            .regions
+            .push(navigation_label_for_audit("SIS", [915, 64, 20, 18], size));
+        unchanged(&source, &counterpart_safety);
+        for rect in [[748, 64, 68, 18], [100, 64, 786, 18], [748, 200, 138, 18]] {
+            let mut outside = page.clone();
+            outside.regions[0] = navigation_label_for_audit("CTRL:MAIN", rect, size);
+            unchanged(&source, &outside);
+        }
+        let mut incomplete = page.clone();
+        incomplete.regions[0].text = "CTRL:MA".into();
+        unchanged(&source, &incomplete);
+        for partial in ["M", "MZ", "ZZZ", "MAINS"] {
+            let mut mismatch = page.clone();
+            mismatch.regions[2].text = partial.into();
+            unchanged(&source, &mismatch);
+        }
+        for name in ["PSD", "ESD", "HIPPS", "SIS", "MOS", "UCP", "LCP"] {
+            let mut safety_name = page.clone();
+            safety_name.regions[0].text = format!("CTRL:{name}");
+            safety_name.regions[2].text = name[..2].into();
+            unchanged(&source, &safety_name);
+            let mut output = source.clone();
+            clean_experion_top_right_controls(&mut output, &safety_name, &["CTRL:*".into()]);
+            assert_eq!(output, source, "Safety name survives even the prefix rule");
+        }
+        for kind in [Kind::Tag, Kind::Unit, Kind::Protect, Kind::Interlock] {
+            let mut protected_prefix = page.clone();
+            let mut veto = navigation_label_for_audit("STATIC", [760, 64, 20, 18], size);
+            veto.kind = kind;
+            protected_prefix.regions.push(veto);
+            unchanged(&source, &protected_prefix);
+        }
+        let mut kept_compound = page.clone();
+        kept_compound.regions[0].choose(crate::model::ReviewChoice::Keep);
+        unchanged(&source, &kept_compound);
+        let mut same_frame = page.clone();
+        same_frame.regions[3] = navigation_label_for_audit("SIDE", [833, 64, 38, 18], size);
+        unchanged(&source, &same_frame);
+        let mut no_second_frame = source.clone();
+        for y in 60..86 {
+            for x in 900..970 {
+                no_second_frame.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        unchanged(&no_second_frame, &page);
+    }
+
+    #[test]
+    fn station_cleanup_uses_canvas_gray_when_neighboring_surfaces_are_cream() {
+        let size = (1000, 500);
+        let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));
+        for y in 38..109 {
+            for x in 775..1000 {
+                source.put_pixel(x, y, Rgb([216, 212, 204]));
+            }
+        }
+        for y in 50..95 {
+            for x in 790..990 {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        for a in [820, 900] {
+            for y in 60..86 {
+                for x in a..a + 70 {
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb([if x == a || x == a + 69 || y == 60 || y == 85 {
+                            60
+                        } else {
+                            128
+                        }; 3]),
+                    );
+                }
+            }
+        }
+        let mut page = Page::new(0, "neighbor surface".into(), Source::Image("unused".into()));
+        page.regions = vec![
+            navigation_label_for_audit("AREA", [825, 64, 60, 18], size),
+            navigation_label_for_audit("SITE", [905, 64, 60, 18], size),
+            navigation_label_for_audit("CTRL :", [790, 64, 25, 18], size),
+        ];
+        let mut cleaned = source.clone();
+        clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+        assert_eq!(cleaned.get_pixel(840, 70).0, [192; 3]);
+        assert_eq!(cleaned.get_pixel(925, 70).0, [192; 3]);
+        assert_eq!(cleaned.get_pixel(995, 105), source.get_pixel(995, 105));
     }
 
     #[test]
@@ -2185,6 +2874,19 @@ mod tests {
         for x in 750..980 {
             source.put_pixel(x, 175, Rgb([30; 3]));
         }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            Rgb([140; 3]),
+            850,
+            132,
+            16.,
+            &font,
+            "MODULE 1",
+        );
         let mut page = Page::new(0, "navigation".into(), Source::Image("unused.png".into()));
         for (text, x, y, w, h) in [
             ("AREA", 820., 100., 70., 26.),
@@ -2223,6 +2925,15 @@ mod tests {
         for x in 750..980 {
             assert_eq!(cleaned.get_pixel(x, 175), source.get_pixel(x, 175));
         }
+        for y in 130..151 {
+            for x in 845..955 {
+                assert_eq!(
+                    cleaned.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "Module caption at {x},{y}"
+                );
+            }
+        }
         page.regions[0].choose(crate::model::ReviewChoice::Keep);
         let mut kept = source.clone();
         clean_experion_top_right_controls(&mut kept, &page, &[]);
@@ -2230,6 +2941,119 @@ mod tests {
             kept, source,
             "A manually preserved button breaks the pair proof"
         );
+    }
+    #[test]
+    fn station_bevel_next_to_module_clears_at_native_scale_without_changing_neighbors() {
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        for factor in [1, 3] {
+            let size = (1000 * factor, 500 * factor);
+            let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+            let mut page = Page::new(
+                0,
+                "station bevel".into(),
+                Source::Image("unused.png".into()),
+            );
+            for (text, left) in [("AREA", 820 * factor), ("SITE", 900 * factor)] {
+                let (top, right, bottom) = (100 * factor, left + 70 * factor, 126 * factor);
+                for y in top..bottom {
+                    for x in left..right {
+                        let border = x == left || x + 1 == right || y == top || y + 1 == bottom;
+                        source.put_pixel(x, y, Rgb(if border { [60; 3] } else { [128; 3] }));
+                    }
+                }
+                page.regions.push(navigation_label_for_audit(
+                    text,
+                    [left, top, right - left, bottom - top],
+                    size,
+                ));
+            }
+            // A five-native-pixel gap matches the tightly stacked station
+            // controls and MODULE caption in a high-resolution PDF raster.
+            let module_top = 126 * factor + 5;
+            for (text, x, y, width, height, font_size) in [
+                (
+                    "MODULE 1",
+                    850 * factor,
+                    module_top,
+                    110 * factor,
+                    20 * factor,
+                    16.,
+                ),
+                (
+                    "ATMOSPHERIC VENT",
+                    790 * factor,
+                    module_top + 22 * factor,
+                    180 * factor,
+                    16 * factor,
+                    12.,
+                ),
+            ] {
+                imageproc::drawing::draw_text_mut(
+                    &mut source,
+                    Rgb([140; 3]),
+                    x as i32,
+                    y as i32,
+                    font_size * factor as f32,
+                    &font,
+                    text,
+                );
+                page.regions.push(navigation_label_for_audit(
+                    text,
+                    [x, y, width, height],
+                    size,
+                ));
+            }
+            // The identical guard applies above and beside the button row.
+            // Static tags on those sides must survive without truncating any
+            // of the source-proved frame edges.
+            for (text, x, y, width) in [
+                ("PI-1234-01", 710 * factor - 5, 103 * factor, 110 * factor),
+                ("PI-1", 970 * factor + 5, 103 * factor, 25 * factor),
+                ("PI-1234-02", 840 * factor, 80 * factor - 5, 110 * factor),
+            ] {
+                imageproc::drawing::draw_text_mut(
+                    &mut source,
+                    Rgb([140; 3]),
+                    x as i32,
+                    y as i32,
+                    12. * factor as f32,
+                    &font,
+                    text,
+                );
+                let mut tag = navigation_label_for_audit(text, [x, y, width, 20 * factor], size);
+                tag.kind = Kind::Tag;
+                page.regions.push(tag);
+            }
+            for x in 750 * factor..980 * factor {
+                source.put_pixel(x, 190 * factor, Rgb([30; 3]));
+            }
+            for y in 155 * factor..191 * factor {
+                source.put_pixel(975 * factor, y, Rgb([30; 3]));
+            }
+
+            let candidates = station_control_candidates(&source, &page, &[]);
+            assert_eq!(
+                candidates.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+                vec![0, 1],
+                "MODULE and neighboring labels are never removal candidates"
+            );
+            let mut cleaned = source.clone();
+            apply_station_candidates(&mut cleaned, &page, &candidates);
+            for (x, y, before) in source.enumerate_pixels() {
+                let in_button = (100 * factor..126 * factor).contains(&y)
+                    && [(820 * factor..890 * factor), (900 * factor..970 * factor)]
+                        .iter()
+                        .any(|range| range.contains(&x));
+                assert_eq!(
+                    cleaned.get_pixel(x, y).0,
+                    if in_button { [192; 3] } else { before.0 },
+                    "factor={factor}, pixel={x},{y}, button={in_button}"
+                );
+            }
+        }
     }
     #[test]
     fn zero_level_pointer_and_detached_underline_at_native_scale_leave_no_ghost() {
@@ -2952,6 +3776,110 @@ mod tests {
                     "joined tag at {x},{y}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn table_headers_inside_the_process_canvas_are_not_station_banners() {
+        for factor in [1, 2] {
+            let mut image = RgbImage::from_pixel(1000 * factor, 600 * factor, Rgb([192; 3]));
+            for y in 0..30 * factor {
+                for x in 0..1000 * factor {
+                    image.put_pixel(x, y, Rgb([221; 3]));
+                }
+            }
+            for y in 70 * factor..100 * factor {
+                for x in 80 * factor..920 * factor {
+                    image.put_pixel(x, y, Rgb([221; 3]));
+                }
+            }
+            for x in [80, 290, 500, 710, 920] {
+                for y in 70 * factor..550 * factor {
+                    image.put_pixel(x * factor, y, Rgb([20; 3]));
+                }
+            }
+            let source = image.clone();
+            let qa = run_qa_gate(&image, image.dimensions(), 30 * factor);
+            assert!(
+                !qa.experion_chrome_detected,
+                "process table at factor{factor}"
+            );
+            assert!(qa.passed);
+            assert_eq!(image, source);
+        }
+    }
+
+    #[test]
+    fn toolbar_glyphs_may_interrupt_a_small_part_of_a_proved_header_edge() {
+        let mut image = RgbImage::from_pixel(1000, 600, Rgb([192; 3]));
+        for y in 40..75 {
+            for x in 0..1000 {
+                image.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        // Neither uninterrupted fragment is tall enough on its own. The
+        // source still proves one full-width band around these toolbar glyphs.
+        for y in 54..61 {
+            for x in 960..1000 {
+                image.put_pixel(x, y, Rgb([160, 180, 210]));
+            }
+        }
+        assert_eq!(detect_experion_chrome_top(&image), 75);
+        assert!(!run_qa_gate(&image, image.dimensions(), 0).passed);
+    }
+
+    #[test]
+    fn station_canvas_and_header_ignore_the_majority_panel_surface() {
+        let mut image = RgbImage::from_pixel(1000, 600, Rgb([192; 3]));
+        for y in 100..590 {
+            for x in 25..975 {
+                image.put_pixel(x, y, Rgb([210; 3]));
+            }
+        }
+        for y in 0..60 {
+            for x in 0..1000 {
+                image.put_pixel(x, y, Rgb([if y < 24 { 210 } else { 221 }; 3]));
+            }
+        }
+        assert_eq!(crate::processing::dominant(&image), [210; 3]);
+        assert_eq!(station_canvas(&image), [192; 3]);
+        assert_eq!(detect_experion_chrome_top(&image), 60);
+        assert!(!run_qa_gate(&image, image.dimensions(), 0).passed);
+    }
+
+    #[test]
+    fn selector_cleanup_uses_its_actual_canvas_beside_a_large_pale_panel() {
+        let size = (1000, 500);
+        let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
+        for y in 100..495 {
+            for x in 20..980 {
+                source.put_pixel(x, y, Rgb([210; 3]));
+            }
+        }
+        for left in [820, 900] {
+            for y in 60..86 {
+                for x in left..left + 70 {
+                    let border = x == left || x == left + 69 || y == 60 || y == 85;
+                    source.put_pixel(x, y, Rgb([if border { 60 } else { 128 }; 3]));
+                }
+            }
+        }
+        let mut page = Page::new(0, "panel".into(), Source::Image("unused.png".into()));
+        page.regions = vec![
+            navigation_label_for_audit("AREA", [825, 64, 60, 18], size),
+            navigation_label_for_audit("SITE", [905, 64, 60, 18], size),
+            navigation_label_for_audit("CTRL:", [760, 64, 50, 18], size),
+        ];
+        assert_eq!(crate::processing::dominant(&source), [210; 3]);
+        let mut cleaned = source.clone();
+        clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+        for (x, y, before) in source.enumerate_pixels() {
+            let button =
+                (60..86).contains(&y) && ((820..890).contains(&x) || (900..970).contains(&x));
+            assert_eq!(
+                cleaned.get_pixel(x, y).0,
+                if button { [192; 3] } else { before.0 }
+            );
         }
     }
 

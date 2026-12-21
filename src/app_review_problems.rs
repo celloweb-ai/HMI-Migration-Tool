@@ -19,6 +19,7 @@ pub(super) struct Problem {
     pub crop: BoxN,
     pub origin: Origin,
     pub uid: Option<u64>,
+    pub rect: Option<BoxN>,
     pub message: String,
 }
 pub(super) struct ProblemCache {
@@ -61,32 +62,34 @@ impl App {
             let path = self.pages[id].source.path().to_path_buf();
             let missing = !self.source_exists_cached(&path);
             let page = &self.pages[id];
-            let mut add = |origin: Origin, uid: Option<u64>, message: String| {
-                if !problems
-                    .iter()
-                    .any(|p: &Problem| p.page == id && p.uid == uid && p.message == message)
-                {
-                    problems.push(Problem {
-                        page: id,
-                        epoch: page.review_epoch,
-                        source: page.source.clone(),
-                        version: page.source.version().ok(),
-                        crop: page.crop,
-                        origin,
-                        uid,
-                        message,
-                    });
-                }
-            };
+            let mut add =
+                |origin: Origin, uid: Option<u64>, message: String, rect: Option<BoxN>| {
+                    if !problems.iter().any(|p: &Problem| {
+                        p.page == id && p.uid == uid && p.message == message && p.rect == rect
+                    }) {
+                        problems.push(Problem {
+                            page: id,
+                            epoch: page.review_epoch,
+                            source: page.source.clone(),
+                            version: page.source.version().ok(),
+                            crop: page.crop,
+                            origin,
+                            uid,
+                            rect,
+                            message,
+                        });
+                    }
+                };
             if missing {
                 add(
                     Origin::Source,
                     None,
                     tr("Arquivo de origem não encontrado. Confira o caminho desta tela."),
+                    None,
                 );
             }
             if let Some(error) = self.preparation_failure(id) {
-                add(Origin::Preparation, None, error);
+                add(Origin::Preparation, None, error, None);
             }
             let regional = worker::regional_issues(page, &self.settings);
             for issue in &regional {
@@ -94,6 +97,7 @@ impl App {
                     Origin::Region,
                     issue.region.map(|i| page.regions[i].uid),
                     issue.message.clone(),
+                    None,
                 );
             }
             if let Some(qa) = self.prepared_quality(id) {
@@ -106,10 +110,34 @@ impl App {
                     {
                         continue;
                     }
+                    let locations: Vec<_> = qa
+                        .pixel_findings
+                        .iter()
+                        .filter(|p| issue.region.is_none() && issue.message.starts_with(&p.reason))
+                        .collect();
+                    if !locations.is_empty() {
+                        for (index, finding) in locations.iter().enumerate() {
+                            add(
+                                Origin::Quality,
+                                None,
+                                format!(
+                                    "{}: {} · {} {}/{}",
+                                    finding.reason,
+                                    finding.pixels,
+                                    tr("Ponto"),
+                                    index + 1,
+                                    locations.len()
+                                ),
+                                Some(finding.rect),
+                            );
+                        }
+                        continue;
+                    }
                     add(
                         Origin::Quality,
                         issue.region.map(|i| page.regions[i].uid),
                         issue.message,
+                        None,
                     );
                 }
             }
@@ -127,7 +155,18 @@ impl App {
                         .and_then(|i| page.regions.get(i))
                         .filter(|r| r.rect.clipped_local(page.crop).is_some())
                         .map(|r| r.uid);
-                    add(Origin::Validation, uid, issue.message.clone());
+                    // The prepared pixel findings above already locate this
+                    // aggregate quality cause; do not append a global duplicate.
+                    if uid.is_none()
+                        && self.prepared_quality(id).is_some_and(|q| {
+                            q.pixel_findings
+                                .iter()
+                                .any(|p| issue.message.starts_with(&p.reason))
+                        })
+                    {
+                        continue;
+                    }
+                    add(Origin::Validation, uid, issue.message.clone(), None);
                 }
             }
         }
@@ -176,7 +215,6 @@ impl App {
         let Some(saved) = self.workspace.returning.take() else {
             return;
         };
-        self.elements.continue_batch = false;
         let valid = self.pages.get(saved.page).is_some_and(|p| {
             p.source == saved.source
                 && p.crop == saved.crop
@@ -221,13 +259,16 @@ impl App {
         }) {
             return;
         }
+        self.workspace.collapsed = false;
+        self.expanded = None;
+        self.workspace.pixel_problem = None;
         if let Some(uid) = problem.uid {
             if let Some(i) = self.pages[problem.page]
                 .regions
                 .iter()
                 .position(|r| r.uid == uid)
             {
-                self.select_element(problem.page, i, false);
+                self.select_element(problem.page, i);
             }
         } else {
             if self.guard_review(Action::Problem(Box::new(problem.clone()))) {
@@ -236,25 +277,33 @@ impl App {
             self.set_focus(problem.page);
             self.workspace.draft = None;
             self.selected_region = None;
-            self.elements.selected.clear();
+            self.elements.selected_uid = None;
             self.elements.pending_focus = None;
-            self.highlighted_bbox = None;
+            self.elements.pending_bounds = None;
+            self.highlighted_bbox = problem.rect;
             self.workspace.problem = Some((problem.page, problem.uid, problem.message.clone()));
-            self.review_comparison = true;
-            self.comparison_view.fit();
+            if let Some(rect) = problem.rect {
+                self.workspace.pixel_problem = Some(problem.clone());
+                self.review_comparison = false;
+                self.align_region_views(rect);
+                if self.preview_geometry.is_none() {
+                    self.elements.pending_bounds = Some((problem.page, rect));
+                }
+            } else {
+                self.review_comparison = true;
+                self.comparison_view.fit();
+            }
         }
         if self.workspace.pending.is_none() {
             self.workspace.problem = Some((problem.page, problem.uid, problem.message.clone()));
+            if problem.uid.is_some() {
+                self.review_comparison = false;
+            }
         }
         self.set_notice(tr(&problem.message), NoticeKind::Warning);
     }
-    pub(super) fn next_review_problem(&mut self, forward: bool) {
-        let rows = self.review_problems(self.elements.continue_batch);
-        if rows.is_empty() {
-            return;
-        }
-        let current = self
-            .workspace
+    pub(super) fn review_problem_position(&self, rows: &[Problem]) -> Option<usize> {
+        self.workspace
             .problem
             .as_ref()
             .and_then(|(page, uid, cause)| {
@@ -263,13 +312,21 @@ impl App {
             })
             .or_else(|| {
                 rows.iter().position(|p| {
-                    Some(p.page) == self.focus
+                    p.uid.is_some()
+                        && Some(p.page) == self.focus
                         && p.uid
                             == self
                                 .selected_region
                                 .and_then(|i| self.focus.map(|id| self.pages[id].regions[i].uid))
                 })
-            });
+            })
+    }
+    pub(super) fn next_review_problem(&mut self, forward: bool) {
+        let rows = self.review_problems(false);
+        if rows.is_empty() {
+            return;
+        }
+        let current = self.review_problem_position(&rows);
         let index = current.map_or(if forward { 0 } else { rows.len() - 1 }, |i| {
             if forward {
                 (i + 1) % rows.len()
@@ -282,5 +339,54 @@ impl App {
         if self.workspace.pending.is_none() {
             self.workspace.problem = Some((problem.page, problem.uid, problem.message.clone()));
         }
+    }
+
+    pub(super) fn remove_pixel_problem(&mut self) {
+        let Some(problem) = self.workspace.pixel_problem.clone() else {
+            return;
+        };
+        let Some(version) = problem.version else {
+            return;
+        };
+        let Some(page) = self.pages.get(problem.page) else {
+            return;
+        };
+        if page.review_epoch != problem.epoch
+            || page.source != problem.source
+            || page.crop != problem.crop
+            || page.source.version().ok() != Some(version)
+        {
+            return;
+        }
+        let finding = self
+            .prepared_quality(problem.page)
+            .and_then(|qa| {
+                qa.pixel_findings.iter().find(|f| {
+                    Some(f.rect) == problem.rect && problem.message.starts_with(&f.reason)
+                })
+            })
+            .cloned();
+        let Some(finding) = finding else {
+            return;
+        };
+        let request = PixelCleanup {
+            rect: finding.rect,
+            reason: finding.reason,
+            source: problem.source,
+            version,
+            crop: problem.crop,
+        };
+        if page.pixel_cleanups.contains(&request) || page.pixel_cleanups.len() >= 1000 {
+            return;
+        }
+        self.snapshot();
+        self.pages[problem.page].pixel_cleanups.push(request);
+        self.workspace.pixel_problem = None;
+        self.workspace.problem = None;
+        self.review_committed(Some(problem.page));
+        self.set_notice(
+            tr("Remoção solicitada. Conferindo o resultado e preservando unidades e contornos."),
+            NoticeKind::Info,
+        );
     }
 }

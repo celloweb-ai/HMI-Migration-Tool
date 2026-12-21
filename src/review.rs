@@ -9,12 +9,11 @@ use std::collections::HashMap;
 mod regression;
 
 pub fn optional_indicator(region: &Region) -> bool {
-    (region.kind == Kind::Alarm && crate::safety::semantic_kind(&region.text) == Some(Kind::Alarm))
-        || (region.kind == Kind::Status
-            && matches!(
-                region.text.trim().to_ascii_uppercase().as_str(),
-                "M" | "M*" | "MOS" | "ASUO" | "MSUO"
-            ))
+    region.kind == Kind::Status
+        && matches!(
+            region.text.trim().to_ascii_uppercase().as_str(),
+            "M" | "M*" | "ASUO" | "MSUO"
+        )
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
-# Sessões e inventários — 4.1.5
+# Sessões e inventários — 4.1.6
 
-- `session.example.pivision`: schema/pipeline **18**, sem OCR persistido; limpeza automática, unidades sempre preservadas, pacote PNG+JPG+Excel e perfil 3072 × 1806. Ajuste o caminho da origem.
+- `session.example.pivision`: schema/pipeline **24**, sem OCR persistido; limpeza automática, unidades e alarmes L/LL/H/HH preservados, pacote PNG+JPG+Excel e perfil 3072 × 1806. Ajuste o caminho da origem.
 - `preferences.example.json`: idioma e tema.
 - `tag_map.example.csv`: estrutura do inventário de revisão; o hash de exemplo não corresponde a uma origem real.
 

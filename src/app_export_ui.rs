@@ -2,33 +2,56 @@ use super::*;
 
 impl App {
     pub(super) fn export_page(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("export-package-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let width = ui.available_width().min(1120.);
+                let gutter = ((ui.available_width() - width) * 0.5).max(0.);
+                ui.add_space(18.);
+                ui.horizontal(|ui| {
+                    ui.add_space(gutter);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, 0.),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            self.export_summary(ui);
+                        },
+                    );
+                });
+            });
+    }
+
+    fn export_summary(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Exportar pacote"));
         ui.label(tr(
-            "Confira o conteúdo e clique em Exportar ZIP para escolher onde salvar.",
+            "Imagens normalizadas e inventário de tags em um único ZIP.",
         ));
         ui.add_space(16.);
         ui.label(
-            RichText::new(tr(format!(
-                "{} telas selecionadas · 3072 × 1806 px",
-                self.count()
-            )))
+            RichText::new(tr(if self.count() == 1 {
+                "1 tela selecionada · 3072 × 1806 px".to_owned()
+            } else {
+                format!("{} telas selecionadas · 3072 × 1806 px", self.count())
+            }))
             .strong(),
         );
-        ui.add_space(12.);
+        ui.add_space(20.);
         let cards = [
-            ("PNG sem perdas", "Uma imagem normalizada por tela, com os mesmos pixels da prévia aprovada."),
-            ("JPG de qualidade 100", "Uma cópia JPG de cada tela acompanha o PNG. O PNG é a referência de maior fidelidade."),
-            ("Tags.xlsx", "Planilha obrigatória com todos os tags lidos por OCR, leituras originais e unidades associadas, além das coordenadas. As leituras retiradas da imagem continuam na planilha quando associadas ao tag."),
+            ("PNG", "Sem perdas", "Uma imagem por tela, com os mesmos pixels da prévia aprovada. Referência de maior fidelidade."),
+            ("JPG", "Qualidade 100", "Uma cópia de cada tela para uso em sistemas que exigem JPG."),
+            ("XLSX", "Inventário de tags", "Tags.xlsx com os tags lidos por OCR, leituras originais, unidades associadas e coordenadas."),
         ];
         if ui.available_width() >= 780. {
             ui.columns(3, |columns| {
-                for (column, (title, tip)) in columns.iter_mut().zip(cards) {
-                    Self::export_content_card(column, title, tip);
+                for (column, (format, title, tip)) in columns.iter_mut().zip(cards) {
+                    Self::export_content_card(column, format, title, tip, 190.);
                 }
             });
         } else {
-            for (title, tip) in cards {
-                Self::export_content_card(ui, title, tip);
+            for (format, title, tip) in cards {
+                Self::export_content_card(ui, format, title, tip, 118.);
                 ui.add_space(8.);
             }
         }
@@ -38,23 +61,53 @@ impl App {
                 palette().warning,
                 tr("A revisão precisa ser validada antes de salvar o pacote."),
             );
-            if ui.soft_button(tr("Voltar à revisão")).clicked() {
-                self.go(2);
-            }
         } else {
-            ui.label(tr("Revisão aprovada. O ZIP reúne as imagens e a planilha de tags; as unidades permanecem no sinótico."));
+            ui.label(
+                RichText::new(tr("Revisão aprovada para exportação"))
+                    .strong()
+                    .color(palette().accent),
+            );
         }
+        ui.add_space(10.);
+        ui.label(tr("As unidades e os alarmes L/LL/H/HH permanecem no sinótico. As leituras retiradas continuam no inventário quando associadas ao tag."));
+        ui.add_space(18.);
+        ui.label(
+            RichText::new(tr("Escolha o destino na janela de salvamento."))
+                .small()
+                .color(palette().muted),
+        );
         ui.add_space(16.);
         self.export_report_panel(ui);
     }
 
-    fn export_content_card(ui: &mut egui::Ui, title: &str, tip: &str) {
+    pub(super) fn export_action(&mut self, ui: &mut egui::Ui) {
+        let ready = self.checked_workflow_limit() == 3 && self.count() > 0 && !self.busy;
+        let export = ui.soft_add_enabled(ready,egui::Button::new(RichText::new(tr("Exportar ZIP")).strong().color(ui_kit::contrast_text(palette().accent))).fill(palette().accent).min_size(Vec2::new(210.,44.)))
+            .help_on_hover(tr("Escolha onde salvar o pacote. Todas as telas selecionadas incluem PNG, JPG e a planilha Tags.xlsx; não é necessário exportar a planilha separadamente."));
+        if !self.report_matches_current() {
+            ui_kit::prompt_action(ui, &export);
+        }
+        if export.clicked() {
+            self.choose_export();
+        }
+    }
+
+    fn export_content_card(ui: &mut egui::Ui, format: &str, title: &str, tip: &str, height: f32) {
         egui::Frame::new()
             .fill(palette().panel)
             .stroke(Stroke::new(1.0_f32, palette().border))
             .corner_radius(14.)
             .inner_margin(18.)
             .soft_show(ui, |ui| {
+                ui.set_min_height(height - 36.);
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format)
+                        .strong()
+                        .size(24.)
+                        .color(palette().accent),
+                );
+                ui.add_space(8.);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(tr(title))
@@ -68,7 +121,7 @@ impl App {
             });
     }
 
-    fn report_matches_current(&mut self) -> bool {
+    pub(super) fn report_matches_current(&mut self) -> bool {
         if let Some((rev, current)) = self
             .cached_export_current
             .filter(|(rev, _)| *rev == self.content_rev)

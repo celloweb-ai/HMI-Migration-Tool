@@ -5,6 +5,14 @@ use std::sync::OnceLock;
 pub(super) struct HelpState {
     topic: usize,
     query: String,
+    review: Option<ReviewHelp>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ReviewHelp {
+    Preservation,
+    Rules,
+    Diagnostics,
 }
 
 struct Chapter {
@@ -191,9 +199,56 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, open: &mut bool) {
 }
 
 impl App {
+    pub(super) fn open_review_help(&mut self, topic: ReviewHelp) {
+        self.help.review = Some(topic);
+        self.show_help = true;
+    }
+
     pub(super) fn help_window(&mut self, ctx: &egui::Context) {
         if self.show_help && !self.confirm_close {
-            show_guide(ctx, &mut self.show_help, &mut self.help);
+            if let Some(topic) = self.help.review {
+                let response = egui::Modal::new(egui::Id::new("review-help-modal"))
+                    .show(ctx, |ui| {
+                        ui.set_width((ctx.content_rect().width() - 64.).clamp(280., 700.));
+                        let mut edit_rules = false;
+                        egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 180.).max(100.)).show(ui, |ui| {
+                            match topic {
+                                ReviewHelp::Preservation => {
+                                    ui.heading(tr("O que é preservado?"));
+                                    ui.label(tr("Leituras confirmadas são retiradas automaticamente. MOS permanece em retângulo cinza claro. Alarmes L / LL / H / HH, unidades, tags, títulos e contornos são sempre preservados."));
+                                    ui.label(tr("O fundo representa o sistema em repouso: equipamentos desligados, tanques vazios, alarmes inativos, inibições desativadas e comandos não acionados."));
+                                    ui.label(tr("Preenchimentos dinâmicos cinza-escuros reconhecidos ficam cinza-claros. Linhas, símbolos, números de etapas e legendas estáticas não são apagados por sua cor."));
+                                    ui.label(tr("As proteções automáticas e as proteções de sessões antigas continuam válidas. A pendência selecionada pisca somente na original; a normalizada exibe os pixels de saída."));
+                                    ui.label(tr("O inventário e Tags.xlsx mantêm os textos originais e os vínculos inequívocos. Uma associação opcional vazia não autoriza limpeza nem impede exportação."));
+                                }
+                                ReviewHelp::Rules => {
+                                    ui.heading(tr("Regras da estação"));
+                                    ui.label(tr("As regras identificam controles da estação que não pertencem ao sinótico. O título, as tags, os contornos e as áreas protegidas são preservados."));
+                                    ui.label(tr("Use um texto exato ou um prefixo com asterisco final, uma regra por linha. Confira os candidatos antes de aplicar ao lote."));
+                                    if self.step == 2 && self.focus.is_some() {
+                                        edit_rules = ui.soft_button(tr("Editar regras da estação")).clicked();
+                                    }
+                                }
+                                ReviewHelp::Diagnostics => self.review_diagnostics(ui),
+                            }
+                        });
+                        let guide = ui.soft_button(tr("Guia de uso")).clicked();
+                        let close = ui.soft_button(tr("Fechar")).clicked();
+                        (edit_rules, guide, close)
+                    });
+                if response.inner.0 {
+                    self.show_help = false;
+                    self.help.review = None;
+                    self.open_review_pane(app_review_workspace::Pane::Rules);
+                } else if response.inner.1 {
+                    self.help.review = None;
+                } else if response.inner.2 || response.should_close() {
+                    self.show_help = false;
+                    self.help.review = None;
+                }
+            } else {
+                show_guide(ctx, &mut self.show_help, &mut self.help);
+            }
         }
     }
 }

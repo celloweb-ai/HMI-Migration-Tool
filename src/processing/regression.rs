@@ -7,7 +7,7 @@ fn font() -> FontRef<'static> {
 }
 
 #[test]
-fn optional_mos_and_alarm_decisions_change_only_the_selected_glyphs() {
+fn legacy_mos_and_alarm_removals_keep_their_source_identifiers() {
     let mut image = RgbImage::from_pixel(800, 240, Rgb([221; 3]));
     let mut page = Page::new(
         0,
@@ -71,21 +71,11 @@ fn optional_mos_and_alarm_decisions_change_only_the_selected_glyphs() {
             let (x0, y0, x1, y1) = r.rect.to_pixel_rect(800, 240);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    if i == selected {
-                        // The local infill can differ by four RGB levels;
-                        // dark letters and their faint ink must be absent.
-                        assert!(
-                            color_dist(out.get_pixel(x, y).0, [221; 3]) <= 8.,
-                            "selected={selected}, pixel={x},{y}: {:?}",
-                            out.get_pixel(x, y).0
-                        );
-                    } else {
-                        assert_eq!(
-                            out.get_pixel(x, y),
-                            image.get_pixel(x, y),
-                            "Kept region {i} changed at {x},{y}"
-                        );
-                    }
+                    assert_eq!(
+                        out.get_pixel(x, y),
+                        image.get_pixel(x, y),
+                        "Kept region {i} changed at {x},{y}"
+                    );
                 }
             }
         }
@@ -509,7 +499,11 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
                 "Confirmed HH and LL follow automatic cleanup"
             );
             assert_eq!(frame.qa.damaged_protected_pixels, 0);
-            assert_eq!(frame.image.get_pixel(0, 0).0, background, "Letterbox tone");
+            assert_eq!(
+                frame.image.get_pixel(0, 0).0,
+                [luma(background); 3],
+                "Letterbox tone"
+            );
             let canvas = frame
                 .geometry
                 .map_rect(BoxN {
@@ -523,7 +517,7 @@ fn safety_identifiers_and_manual_keep_survive_every_final_pass_and_dark_backgrou
             let y = (canvas.y * frame.image.height() as f32) as u32;
             assert_eq!(
                 frame.image.get_pixel(x, y).0,
-                background,
+                [luma(background); 3],
                 "Interior and margins disagree"
             );
         }
@@ -600,7 +594,7 @@ fn a_wide_number_unit_space_never_discards_the_number_or_splits_the_unit() {
 }
 
 #[test]
-fn identified_static_color_and_an_intentional_saturated_canvas_do_not_fail_qa() {
+fn product_output_converts_static_color_and_legacy_saturated_background_to_gray() {
     let mut source = RgbImage::from_pixel(300, 120, Rgb([192; 3]));
     for y in 40..65 {
         for x in 60..120 {
@@ -651,8 +645,14 @@ fn identified_static_color_and_an_intentional_saturated_canvas_do_not_fail_qa() 
     let rect = frame.geometry.map_rect(page.regions[0].rect).unwrap();
     let x = ((rect.x + rect.w / 2.) * frame.image.width() as f32) as u32;
     let y = ((rect.y + rect.h / 2.) * frame.image.height() as f32) as u32;
-    assert_eq!(frame.image.get_pixel(x, y).0, [20, 175, 45]);
-    assert_eq!(frame.image.get_pixel(0, 0).0, [180, 30, 30]);
+    assert_eq!(frame.image.get_pixel(x, y).0, [luma([20, 175, 45]); 3]);
+    assert_eq!(frame.image.get_pixel(0, 0).0, [luma([180, 30, 30]); 3]);
+    assert!(frame.image.pixels().all(|p| p[0] == p[1] && p[1] == p[2]));
+    assert_eq!(
+        frame.qa.red_pixels + frame.qa.yellow_pixels + frame.qa.cyan_pixels,
+        0,
+        "Palette QA must inspect the actual grayscale product pixels"
+    );
     assert!(
         frame.qa.passed,
         "Intentional protected colors/canvas: {:?}",

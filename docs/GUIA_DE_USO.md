@@ -80,7 +80,11 @@ Se uma tela falhar, leia o erro antes de repetir. Reanalisar recupera uma análi
 
 ## 3. Revisar
 
-Confira cada selecionada na comparação. A limpeza retira automaticamente leituras confirmadas ou já solicitadas com prova numérica, modos MOS/M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados. Unidades são sempre mantidas, inclusive `%`, L e h. Texto ou caixa genérica sem prova não autoriza apagar números estáticos.
+Confira cada selecionada na comparação. A limpeza retira leituras confirmadas com prova numérica e modos M/M*/MSUO/ASUO/SBY/DTY. MOS é preservado em retângulo cinza claro. Unidades e alarmes L/LL/H/HH presentes na origem são sempre mantidos, inclusive em sessões antigas. Texto ou caixa genérica sem prova não autoriza apagar outros números estáticos.
+
+Em tabelas identificadas de limites de nível, os números são retirados, mantendo siglas, sinais de igualdade, unidades e grade. Nos painéis TRIP MULTIPLIER e STANDBY SELECTOR identificados, a limpeza esvazia os campos variáveis e mantém títulos, legendas e molduras. Referências de equipamentos reconhecidas nesses campos continuam no inventário de tags.
+
+As células de comando A/R e os demais grupos comprovados recebem contorno cinza e interior claro, conservando as letras da origem. A retirada dos controles da estação preserva os rótulos estáticos próximos, incluindo a indicação de módulo.
 
 Campos compostos são separados por geometria numérica comprovada ou pela tinta da origem. Se não houver separação segura, a retirada fica bloqueada para corrigir a análise. Tags, identificadores estáticos e áreas Proteger conservam prioridade.
 
@@ -88,32 +92,34 @@ Campos compostos são separados por geometria numérica comprovada ou pela tinta
 
 O cabeçalho identifica a tela atual, sua preparação, a qualidade vigente e o progresso do lote. Uma tela pronta pode ser revisada enquanto outras continuam em preparação. Bloqueios conhecidos em outras telas aparecem separadamente; a análise restante pode revelar novos problemas. Qualidade desatualizada não equivale a aprovação.
 
-- Pendências reúne problemas de origem, preparação, reconhecimento e qualidade. Todas as regiões inclui as demais ocorrências elegíveis pelo recorte.
-- Escopo começa em Esta tela. Próxima pendência e Alt+↑/↓ respeitam esse alcance, sem sair automaticamente da tela atual. Ver no lote amplia explicitamente a busca; Retornar ao ponto anterior recupera o foco e o enquadramento quando origem e recorte continuam compatíveis.
-- Um clique na fila ou numa região da original abre diretamente o editor. Sobreposições oferecem uma lista de candidatos. Falhas com localização comprovada abrem a região correspondente; Comparar tela limpa destaques antigos quando o motivo é global.
+- Pendências desta tela reúne problemas de origem, preparação, reconhecimento e qualidade. A orientação vem antes dos itens e indica o que conferir. Sem pendências, a navegação desaparece: confira a imagem normalizada e continue. Ver elementos detectados é uma consulta secundária; Voltar às pendências retoma a revisão das exceções.
+- O escopo é sempre Esta tela. Anterior e Próxima, com o contador da ocorrência, aparecem somente quando há mais de uma pendência. Alt+↑/↓ funciona com a fila focada. Use as setas de telas para outro sinótico. A validação do lote continua verificando todas as selecionadas.
+- Clique na fila para abrir a ocorrência. Ela pisca na imagem original, com enquadramento automático. Problemas de pixels sem caixa OCR também são localizados quando há prova. Uma causa global sem localização abre a comparação da tela; nenhum destaque arbitrário é criado.
 - Uma associação opcional incerta pode ficar em branco. Ela não bloqueia, por si só, a exportação nem autoriza apagar pixels.
-- Ver tags abre uma consulta temporária. Voltar à revisão preserva o contexto. Diagnóstico e O que é preservado? ficam em Mais.
+- Ver tags abre uma consulta temporária. Voltar à revisão preserva o contexto. Diagnóstico, O que é preservado? e Regras da estação ficam em Ajuda.
 
-Não há escolhas rotineiras de Manter/Retirar nem remoção coletiva por categoria. Corrija a análise ou proteja conteúdo estático. A imagem preparada representa o sistema em repouso: equipamentos desligados, tanques vazios, alarmes inativos, inibições desativadas e comandos não acionados. Preenchimentos dinâmicos escuros reconhecidos ficam cinza-claros; textos, contornos, graduações e unidades permanecem. PSD usa letras pretas sobre cinza claro quando o preenchimento é comprovado; ESD/PSD/HIPPS mantêm sua identificação.
+Não há escolhas rotineiras de Manter/Retirar nem remoção coletiva por categoria. Corrija somente as exceções apontadas pela análise. As proteções automáticas e de sessões antigas continuam válidas. A imagem preparada representa o sistema em repouso: equipamentos desligados, tanques vazios, alarmes inativos, inibições desativadas e comandos não acionados. Preenchimentos dinâmicos escuros reconhecidos ficam cinza-claros; textos, contornos, graduações e unidades permanecem. PSD usa letras pretas sobre cinza claro quando o preenchimento é comprovado; ESD/PSD/HIPPS mantêm sua identificação.
 
 ## Comparar e editar regiões
 
 Dois painéis mostra origem e normalizada lado a lado. Comparação alinha as camadas e permite arrastar a divisória na imagem. Sincronizar zoom é o padrão; percentuais podem diferir pelas dimensões distintas da página original e do canvas final. Use + e −, 100%, Ajustar e ampliar. Ctrl+roda aproxima no cursor; Space+arrastar ou botão do meio move. Na comparação, arraste o fundo para navegar e a divisória para revelar antes/depois.
 
-A barra fica fora da imagem. Selecionar, Proteger área, Adicionar região e Inspecionar por retângulo são modos exclusivos. Mais ferramentas contém a inspeção retangular e Mostrar regiões OCR. Ocultar as caixas mantém a localização por clique; somente a ocorrência escolhida recebe destaque temporário. A normalizada mostra apenas os pixels de saída. No modo Comparação, Voltar à original para desenhar permite criar a região na origem.
+A revisão não oferece seleção pela imagem, desenho, criação de regiões ou nova proteção manual. Use o Navegador de Pendências para localizar e corrigir análises existentes. O destaque piscante é apenas visual e nunca entra nos pixels normalizados ou no ZIP. Ao terminar o OCR, os dois painéis são exibidos automaticamente; o modo Comparação continua disponível.
 
 ### Corrigir um item
 
-1. Selecione a ocorrência na fila ou na imagem. O editor mostra texto, classificação, tratamento previsto, motivo e limites.
-2. Corrija o texto ou o tipo. Para criar, escolha Adicionar região → Valor, Tag, Unidade ou Status e arraste sobre a original. Novas tags e status começam vazios. Proteger área cria uma proteção que conserva os pixels após confirmação.
-3. Em um Valor composto, Separar valor e unidade mostra a prévia do número a retirar e da unidade a preservar. A ação exige geometria comprovada ou pixels da origem; se falhar, nada é removido. Um rótulo exige aplicar separadamente a classificação Valor antes de tentar separar.
-4. Reconhecer texto nesta região atende Valor com campo vazio e sem confirmação numérica. O retorno vai ao rascunho; confira antes de aplicar. Texto reconhecido não equivale a limites numéricos confirmados.
-5. Associação para o inventário oferece Tag e Unidade, inclusive Sem associação. Mudar somente o vínculo conserva a decisão de limpeza existente.
-6. Aplicar confirma a correção em um único passo de desfazer e atualiza imagem e qualidade. Descartar edição cancela o rascunho. Voltar à lista retorna à fila. Excluir marcação remove somente a ocorrência da análise, preservando a origem.
+1. Abra a ocorrência na fila ou use Pendência anterior/Próxima pendência. A região pisca na original; não é necessário informar coordenadas.
+2. Confira o texto, a classificação e o tratamento previsto. Corrija apenas quando o reconhecimento estiver errado.
+3. Em um Valor composto, Separar valor e unidade mostra o número a retirar e a unidade a preservar. Sem prova segura, nada é apagado.
+4. Reconhecer texto nesta região atende uma leitura existente com texto vazio e sem confirmação numérica. A resposta entra no rascunho e não substitui uma edição mais recente.
+5. Associação para o inventário permite conferir Tag e Unidade. Um vínculo opcional pode ficar vazio; mudar somente o vínculo não confirma a retirada de pixels.
+6. Aceitar análise confirma conteúdo estático. Remover aplica a retirada prevista para leitura ou estado dinâmico. Remover resíduo neutraliza somente o componente colorido comprovado pela qualidade. Essas ações recalculam a prévia e o QA; não ignoram bloqueios. Itens tratados aparecem em outra cor em Todas as regiões. Desfazer reverte uma decisão.
 
-Inclusões e edições ficam em rascunho até Aplicar. Rascunhos não entram na sessão, inventário ou ZIP. Ao salvar, validar, navegar ou fechar uma edição alterada, escolha Aplicar e prosseguir, Descartar e prosseguir ou Continuar editando. Uma tag real chamada TAG-000 pode ser confirmada normalmente; o texto isolado não torna uma ocorrência provisória. Respostas antigas de OCR e validação não substituem uma edição atual.
+As edições permanecem em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, inventário ou ZIP. Ao sair de uma edição alterada, o app permite confirmar, descartar ou continuar editando. Não existe exclusão de marcação como substituto para remover um resíduo da imagem.
 
 ## Tratamento automático da imagem
+
+A saída normalizada aceita somente branco, preto e tons de cinza. Essa regra é obrigatória na prévia, no PNG e no JPG, inclusive para sessões antigas com fundos coloridos. A imagem original permanece disponível para comparação. MOS e placas UCP/LCP são preservados com letras escuras em retângulo cinza claro. O QA avalia as cores da imagem final e mantém a verificação de resíduos e contornos na origem.
 
 A preparação não exige escolher modos, alarmes ou unidades. Preenchimentos escuros só passam a claros quando o formato e o contexto comprovam o componente; a proximidade de uma tag não autoriza apagar outro símbolo. Contornos, textos, tubulações, unidades e áreas Proteger continuam preservados.
 
@@ -123,11 +129,11 @@ Sessões antigas revalidam a análise na versão vigente do pipeline. Preferênc
 
 ### Ajustes do lote e regras da estação
 
-Em Ajustes do lote, Tratar imagem degradada usa intensidade conservadora de 15%. O fundo pode ser personalizado. Experimente na tela em foco: mover o seletor de cor não reaplica o lote. Aplicar ao lote (N) informa o alcance, confirma uma revisão e uma operação de desfazer. Descartar prévia recompõe fundo, contraste e ajustes confirmados.
+Em Ajustes do lote, Tratar imagem degradada usa intensidade conservadora de 15%. O tom de cinza do fundo pode ser personalizado. Experimente na tela em foco: mover o controle de tom não reaplica o lote. Aplicar ao lote (N) informa o alcance, confirma uma revisão e uma operação de desfazer. Descartar prévia recompõe fundo, contraste e ajustes confirmados.
 
 Restaurar aparência afeta os filtros e o fundo do rascunho, mantendo recortes, OCR, correções e regras da estação. Confirme o resultado para aplicar. Ajustes antigos que ainda influenciam a imagem são identificados; confira a aparência ao retomar uma sessão legada.
 
-Em Mais → Regras da estação, use uma regra por linha: texto exato ou prefixo com asterisco final. O curinga isolado, mais de 64 regras ou mais de 4.096 caracteres são rejeitados integralmente. Verificar candidatos no lote executa as mesmas condições de identificação do processamento e permite inspecionar cada candidato. Confira um identificador mal classificado como rótulo antes de confirmar; tags, proteções e marcações manuais preservadas são excluídas pelo motor. As regras pertencem ao projeto. Restaurar regras da estação é uma operação separada de Restaurar aparência.
+Em Ajuda → Regras da estação, use uma regra por linha: texto exato ou prefixo com asterisco final. O curinga isolado, mais de 64 regras ou mais de 4.096 caracteres são rejeitados integralmente. Verificar candidatos no lote executa as mesmas condições de identificação do processamento e permite inspecionar cada candidato. Confira um identificador mal classificado como rótulo antes de confirmar; tags, proteções e marcações manuais preservadas são excluídas pelo motor. As regras pertencem ao projeto. Restaurar regras da estação é uma operação separada de Restaurar aparência.
 
 Passe o cursor sobre botões, ícones e campos para obter ajuda contextual. Controles desabilitados também explicam sua função e os pré-requisitos. F1 abre o guia com índice e busca.
 
@@ -173,7 +179,9 @@ A sessão referencia as origens, sem incorporá-las. Mantenha os arquivos dispon
 
 Arquivo → Nova sessão inicia outro trabalho após a confirmação de descarte quando necessária. Desfazer e Refazer corrigem alterações. Salvar a sessão não gera o ZIP; exportar não substitui salvar a sessão.
 
-Preferências reúne idioma e tema. A ajuda acompanha o idioma escolhido. Em Privacidade, Desativar cache em disco (somente RAM) evita o cache automático em disco; Limpar cache de OCR retira resultados armazenados para refazê-los quando necessário.
+Preferências reúne idioma, tema e Reduzir movimento. A ação que aguarda o operador recebe um contorno pulsante; o texto permanece legível. Reduzir movimento mantém o destaque estático, inclusive no OCR e na ocorrência selecionada. A ajuda acompanha o idioma escolhido: passe o mouse sobre o controle ou use Tab para focar a interrogação; clique também abre a explicação. Esc fecha a ajuda antes de sair da edição. Em Privacidade, Desativar cache em disco (somente RAM) evita o cache automático em disco; Limpar cache de OCR retira resultados armazenados para refazê-los quando necessário.
+
+A orientação abaixo das etapas acompanha o trabalho: adicionar e selecionar, conferir e confirmar os recortes, revisar somente as exceções e salvar o ZIP. Revisar pendências abre diretamente um impedimento conhecido. Continuar para exportação aparece quando a revisão vigente já está aprovada. Recolher revisão amplia as imagens; Mostrar revisão devolve o painel sem perder o contexto.
 
 Essas ações de cache não removem origens, sessões ou pacotes salvos explicitamente. O processamento das imagens e o reconhecimento de texto ocorrem localmente.
 
@@ -189,7 +197,7 @@ Marque somente as telas necessárias e acompanhe a tela em foco. Leia o progress
 
 ### Sobrou valor, cor, triângulo ou houve corte
 
-Compare em 100% com a origem. Confira caixa, tipo, confirmação e associações. Corrija ou reexecute o OCR local da leitura. Para conteúdo estático, use Proteger área abrangendo o que precisa ficar intacto. Desfaça uma correção incorreta e confira a nova prévia.
+Compare em 100% com a origem. Confira caixa, tipo, confirmação e associações. Corrija ou reexecute o OCR local da leitura. Para conteúdo estático, confira sua classificação na análise existente; as proteções existentes continuam válidas. Desfaça uma correção incorreta e confira a nova prévia.
 
 ### Exportação bloqueada, Excel vazio ou resultado antigo
 
@@ -213,8 +221,6 @@ Os atalhos seguem o foco e a disponibilidade da operação. Enquanto digita, con
 - Ctrl+roda: ampliar ou reduzir no cursor.
 - Space+arrastar ou botão do meio: mover a imagem.
 - Alt+← / Alt+→ ou PgUp / PgDn: percorrer selecionadas em Delimitar/Revisar.
-- Alt+↑ / Alt+↓ com a fila focada: percorrer pendências no escopo atual.
+- Alt+↑ / Alt+↓ com a fila focada: percorrer pendências somente na tela atual.
 - Enter na fila: abrir a ocorrência. Tab: percorrer campos sem aplicar.
 - Esc: cancelar o arrasto ou sair do modo; ao fechar uma edição alterada, decidir sobre o rascunho.
-- Ctrl ou Shift ao selecionar regiões: ampliar a seleção.
-- Delete fora de campos de texto: excluir marcação da análise; Ctrl+Z desfaz a operação confirmada. Ao digitar, Delete edita somente o texto e Enter não aciona a ação global.

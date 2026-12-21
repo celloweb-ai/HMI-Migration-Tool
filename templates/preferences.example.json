@@ -1,5 +1,6 @@
 {
   "language": "pt-BR",
   "theme": "light",
-  "ram_only_cache": false
+  "ram_only_cache": false,
+  "reduce_motion": false
 }

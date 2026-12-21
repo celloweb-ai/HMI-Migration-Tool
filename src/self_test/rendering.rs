@@ -64,10 +64,13 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
     original.resolution = OutputResolution::FullHd1920x1080;
     let image = DynamicImage::ImageRgb8(source.clone());
     let untouched = processing::render_final(&image, &page, &original);
-    let expected = processing::fit_with_report(&source, original.size(), [192; 3], &original).0;
+    let mut expected = processing::fit_with_report(&source, original.size(), [192; 3], &original).0;
+    for p in expected.pixels_mut() {
+        *p = Rgb([processing::luma(p.0); 3]);
+    }
     ensure!(
         untouched.image == expected,
-        "A aparência original alterou pixels além do enquadramento"
+        "O enquadramento em cinza alterou a geometria ou a luminância da origem"
     );
     ensure!(
         untouched.qa.passed,
@@ -128,7 +131,7 @@ pub(super) fn verify(directory: &Path) -> Result<()> {
     let center_x = ((final_box.x + final_box.w / 2.) * rotated.image.width() as f32) as u32;
     let center_y = ((final_box.y + final_box.h / 2.) * rotated.image.height() as f32) as u32;
     ensure!(
-        rotated.image.get_pixel(center_x, center_y).0 == [15, 180, 190],
+        rotated.image.get_pixel(center_x, center_y).0 == [processing::luma([15, 180, 190]); 3],
         "Coordenadas finais divergiram dos pixels"
     );
     ensure!(

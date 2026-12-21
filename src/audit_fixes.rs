@@ -310,17 +310,17 @@ fn a08_shared_split_keeps_unit_across_session_reopen_and_gives_it_a_distinct_id(
     assert_eq!(loaded.regions[1].review_choice, Some(ReviewChoice::Keep));
 }
 #[test]
-fn a09_manual_area_is_an_explicit_choice_that_overrides_previous_keep() {
+fn a09_existing_occurrence_decision_overrides_previous_keep() {
     let mut p = Page::new(0, "choice".into(), Source::Image("unused.png".into()));
     let mut r = region(Kind::Value, "12.5", BoxN::default());
     r.choose(ReviewChoice::Keep);
     p.regions.push(r);
-    assert_eq!(p.match_manual_value_area(BoxN::default(), true), 1);
+    p.regions[0].choose(ReviewChoice::Remove);
     assert_eq!(
         processing::removal_action(&p.regions[0], &p, &settings()),
         "remove_value"
     );
-    p.match_manual_value_area(BoxN::default(), false);
+    p.regions[0].choose(ReviewChoice::Keep);
     assert_eq!(
         processing::removal_action(&p.regions[0], &p, &settings()),
         "preserved"
@@ -507,18 +507,33 @@ fn a02_final_qa_failure_never_counts_as_a_successful_image() {
     let f = Fixture::new();
     let img = RgbImage::from_fn(400, 220, |x, y| {
         if (140..260).contains(&x) && (60..160).contains(&y) {
-            Rgb([230, 20, 20])
+            Rgb([20; 3])
         } else {
             Rgb([192; 3])
         }
     });
-    let p = f.ready("qa", &img);
+    let mut p = f.ready("qa", &img);
+    // Palette conversion legitimately removes color-only failures. Exercise
+    // a real final cleanup-audit failure instead: valid overlapping readings
+    // exceed the bounded source-reference budget, so export must stay atomic.
+    p.regions = (0..160)
+        .map(|_| {
+            region(
+                Kind::Value,
+                "1",
+                BoxN {
+                    x: 0.35,
+                    y: 60. / 220.,
+                    w: 0.30,
+                    h: 100. / 220.,
+                },
+            )
+        })
+        .collect();
     let s = settings();
-    assert!(
-        !processing::render_final(&image::DynamicImage::ImageRgb8(img), &p, &s)
-            .qa
-            .passed
-    );
+    let frame = processing::render_final(&image::DynamicImage::ImageRgb8(img), &p, &s);
+    assert!(!frame.qa.passed);
+    assert!(frame.qa.cleanup_audit_limited);
     let zip = f.0.join("qa.zip");
     assert!(export::export(
         vec![p],

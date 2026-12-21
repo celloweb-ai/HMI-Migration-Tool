@@ -112,6 +112,16 @@ impl Readout {
     /// Group bounded glyph components into short rows. This localizes a reading
     /// before OCR sees the surrounding valve, which can resemble extra letters.
     pub fn word_boxes(&self, size: (u32, u32)) -> Vec<BoxN> {
+        self.word_boxes_with_aspect(size, 45)
+    }
+
+    /// Wider words are allowed only after a field tag, known unit and bright
+    /// chamber have been independently identified by the OCR recovery caller.
+    pub fn field_word_boxes(&self, size: (u32, u32)) -> Vec<BoxN> {
+        self.word_boxes_with_aspect(size, 100)
+    }
+
+    fn word_boxes_with_aspect(&self, size: (u32, u32), max_aspect_tenths: usize) -> Vec<BoxN> {
         let (w, h) = (self.source.width() as usize, self.source.height() as usize);
         let mut seen = vec![false; w * h];
         let mut fill = super::components::FloodFill::default();
@@ -154,7 +164,7 @@ impl Readout {
             .filter(|&(a, b, c, d)| {
                 let bw = c - a + 1;
                 let bh = d - b + 1;
-                bw * 10 >= bh * 11 && bw * 10 <= bh * 45
+                bw * 10 >= bh * 11 && bw * 10 <= bh * max_aspect_tenths
             })
             .map(|(a, b, c, d)| {
                 let x0 = (self.origin.0 + a as u32).saturating_sub(2);

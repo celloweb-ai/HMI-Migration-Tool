@@ -1,5 +1,5 @@
 {
-  "version": 18,
+  "version": 24,
   "pages": [
     {
       "id": 0,
@@ -16,7 +16,7 @@
       },
       "regions": [],
       "analyzed": false,
-      "pipeline_version": 18,
+      "pipeline_version": 24,
       "angle": 0.0,
       "warnings": []
     }

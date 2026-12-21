@@ -7,6 +7,7 @@ const MAX_POINTS: usize = 200_000;
 pub(super) struct Audit {
     edges: Vec<(u32, u32, [u8; 3])>,
     readouts: Vec<Readout>,
+    frames: Vec<(u64, framed_status::Reference)>,
     pending: usize,
     position_ink: Vec<(u64, Vec<(u32, u32)>)>,
     pending_positions: usize,
@@ -14,6 +15,7 @@ pub(super) struct Audit {
     limited: bool,
     alarm_icons: Vec<valve_alarms::Icon>,
     explicit: Option<protection::Reference>,
+    unresolved: unresolved::Reference,
 }
 struct Readout {
     uid: Option<u64>,
@@ -25,6 +27,10 @@ struct Readout {
 }
 #[derive(Default)]
 pub(super) struct Report {
+    pub marker_findings: Vec<(BoxN, usize)>,
+    pub mode_findings: Vec<(BoxN, usize)>,
+    pub pending_regions: Vec<(u64, bool, bool)>,
+    pub pending_status: usize,
     pub residuals: Vec<(u64, bool)>,
     pub checked_edges: usize,
     pub damaged_edges: usize,
@@ -54,14 +60,27 @@ impl Audit {
     pub(super) fn track_alarm_icons(&mut self, icons: &[valve_alarms::Icon]) {
         self.alarm_icons = icons.to_vec();
     }
+    #[cfg(test)]
     pub fn capture(img: &RgbImage, page: &Page, s: &Settings, title_height: u32) -> Self {
+        Self::capture_reserved(img, page, s, title_height, 0)
+    }
+    pub fn capture_reserved(
+        img: &RgbImage,
+        page: &Page,
+        s: &Settings,
+        title_height: u32,
+        reserved: usize,
+    ) -> Self {
         let (w, h) = img.dimensions();
+        let max_points = MAX_POINTS.saturating_sub(reserved);
         let mut audit = Self {
             explicit: protection::Reference::capture(img, page),
+            unresolved: unresolved::Reference::capture(img, page, s, max_points / 4),
             ..Self::default()
         };
         let mut seen = HashSet::new();
-        let mut points = 0;
+        let mut points: usize = audit.unresolved.points;
+        audit.limited |= audit.unresolved.limited;
         // Use the same soft Unit guard as numeric cleanup, including its one
         // source-pixel AA margin. A hard-only reference can join a removed
         // number to the preserved fringe of its adjacent engineering unit.
@@ -141,6 +160,7 @@ impl Audit {
             let top = y0.saturating_sub(glyph / 2);
             let bottom = (y1 + glyph / 2).min(h);
             let gap = (glyph / 5).max(2);
+            let table_number = numeric && positions::confirmed_level_number(img, page, r);
             // Long, thin neutral runs beside a readout are static frames/pipes.
             // Filled mode squares and individual letter strokes cannot qualify.
             for y in top..bottom {
@@ -172,13 +192,40 @@ impl Audit {
                     if quiet * 100 < ((x - start) as usize) * 75 {
                         continue;
                     }
-                    for xx in start..x {
-                        if seen.len() >= MAX_POINTS {
-                            audit.limited = true;
-                            break;
+                    let mut rows = vec![y];
+                    if table_number {
+                        // A thick table rule may have one quiet flank row,
+                        // while nearby caption glyphs reject the others.
+                        // Grow only the same nearly solid, narrow rule band.
+                        for direction in [-1_i64, 1] {
+                            for offset in 1..=(glyph / 6).max(1) {
+                                let yy = i64::from(y) + direction * i64::from(offset);
+                                if yy < 0 || yy >= i64::from(h) {
+                                    break;
+                                }
+                                let yy = yy as u32;
+                                let solid = (start..x)
+                                    .filter(|&xx| {
+                                        let p = img.get_pixel(xx, yy).0;
+                                        tone.luma(p) <= 175 && px_sat(p) <= 18
+                                    })
+                                    .count();
+                                if solid * 10 < (x - start) as usize * 9 {
+                                    break;
+                                }
+                                rows.push(yy);
+                            }
                         }
-                        if seen.insert((xx, y)) {
-                            audit.edges.push((xx, y, img.get_pixel(xx, y).0));
+                    }
+                    for yy in rows {
+                        for xx in start..x {
+                            if seen.len() >= max_points {
+                                audit.limited = true;
+                                break;
+                            }
+                            if seen.insert((xx, yy)) {
+                                audit.edges.push((xx, yy, img.get_pixel(xx, yy).0));
+                            }
                         }
                     }
                 }
@@ -234,6 +281,7 @@ impl Audit {
                 &line_exclusions,
             ));
             if numeric {
+                source_signals.extend(numeric_geometry::canvas_contours(img, page, r));
                 let hard_exclusions: Vec<_> = page
                     .regions
                     .iter()
@@ -270,12 +318,34 @@ impl Audit {
                 ));
             }
             for (x, y) in source_signals {
-                if seen.len() >= MAX_POINTS {
+                if seen.len() >= max_points {
                     audit.limited = true;
                     break;
                 }
                 if seen.insert((x, y)) {
                     audit.edges.push((x, y, img.get_pixel(x, y).0));
+                }
+            }
+            if status {
+                if let Some(mut frame) = framed_status::Reference::capture(img, target, &r.text) {
+                    frame.exclude(|x, y| {
+                        px_protected(
+                            x as usize,
+                            y as usize,
+                            w as usize,
+                            h as usize,
+                            &protect,
+                            &soft_units,
+                        )
+                    });
+                    let cost = frame.storage_points();
+                    if points.saturating_add(cost) > max_points {
+                        audit.limited = true;
+                    } else {
+                        points += cost;
+                        audit.frames.push((r.uid, frame));
+                    }
+                    continue;
                 }
             }
             let step = (((x1 - x0) as usize * (y1 - y0) as usize) / 4096).max(1);
@@ -288,7 +358,7 @@ impl Audit {
                 if offset % step != 0 {
                     continue;
                 }
-                if points >= MAX_POINTS {
+                if points >= max_points {
                     audit.limited = true;
                     break;
                 }
@@ -318,7 +388,7 @@ impl Audit {
             // Count both stored references, including their overlap, so the
             // memory budget remains a hard bound rather than assuming a subset.
             let extra = reference.point_count();
-            let expected = if points.saturating_add(extra) > MAX_POINTS {
+            let expected = if points.saturating_add(extra) > max_points {
                 audit.limited = true;
                 None
             } else {
@@ -334,6 +404,138 @@ impl Audit {
                     min_span: (glyph as usize / 8).max(3),
                     tone,
                 });
+            }
+        }
+        // Independently sample long thin source rules across the process
+        // canvas, including screens with no removable numeric regions. Do
+        // not claim static-edge coverage merely because no damage was counted.
+        // At most 48 points per segment and 32768 extra points, within the
+        // existing edge-reference budget; no new full-page mask is retained.
+        let exclusions: Vec<_> = page
+            .regions
+            .iter()
+            .filter(|r| region_is_removable(r, page, s))
+            .filter_map(|r| r.rect.clipped_local(page.crop))
+            .map(|r| {
+                let pad = r.h * 2.;
+                BoxN {
+                    x: (r.x - pad).max(0.),
+                    y: (r.y - pad).max(0.),
+                    w: (r.w + pad * 2.).min(1. - (r.x - pad).max(0.)),
+                    h: (r.h + pad * 2.).min(1. - (r.y - pad).max(0.)),
+                }
+            })
+            .collect();
+        let start = title_height.max(h * 14 / 100).min(h);
+        let dark = |x: u32, y: u32| {
+            let p = img.get_pixel(x, y).0;
+            px_sat(p) <= 18 && luma(p) <= 175
+        };
+        let mut added = 0;
+        for vertical in [false, true] {
+            let (outer, inner, minimum) = if vertical {
+                (w, h, (h / 20).max(80))
+            } else {
+                (h, w, (w / 20).max(128))
+            };
+            for row in 0..outer {
+                if !vertical && row < start {
+                    continue;
+                }
+                let mut column = if vertical { start } else { 0 };
+                while column < inner {
+                    let (x, y) = if vertical {
+                        (row, column)
+                    } else {
+                        (column, row)
+                    };
+                    if !dark(x, y) {
+                        column += 1;
+                        continue;
+                    }
+                    let first = column;
+                    while column < inner && {
+                        let (x, y) = if vertical {
+                            (row, column)
+                        } else {
+                            (column, row)
+                        };
+                        dark(x, y)
+                    } {
+                        column += 1;
+                    }
+                    if column - first < minimum {
+                        continue;
+                    }
+                    let quiet = (first..column)
+                        .step_by(4)
+                        .filter(|&k| {
+                            [-3_i64, 3].into_iter().all(|delta| {
+                                let flank = i64::from(row) + delta;
+                                if flank < 0 || flank >= i64::from(outer) {
+                                    return false;
+                                }
+                                let p = if vertical {
+                                    img.get_pixel(flank as u32, k).0
+                                } else {
+                                    img.get_pixel(k, flank as u32).0
+                                };
+                                luma(p) >= 180
+                            })
+                        })
+                        .count();
+                    if quiet * 100 < ((column - first).div_ceil(4)) as usize * 80 {
+                        continue;
+                    }
+                    for k in (first..column).step_by(((column - first) / 48).max(1) as usize) {
+                        if added >= 32768 || seen.len() >= max_points {
+                            break;
+                        }
+                        let (x, y) = if vertical { (row, k) } else { (k, row) };
+                        if exclusions.iter().any(|r| {
+                            r.contains((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32)
+                        }) {
+                            continue;
+                        }
+                        if seen.insert((x, y)) {
+                            audit.edges.push((x, y, img.get_pixel(x, y).0));
+                            added += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (_, frame) in &mut audit.frames {
+            frame.exclude(|x, y| seen.contains(&(x, y)));
+        }
+        // A proven equipment fill may lie beside a reading and be sampled as
+        // a gray rule. Check its intended light tone, rather than requiring
+        // its old active shade. Black contours and unproved lines retain their
+        // exact source references.
+        if s.remove_dynamic_status
+            && audit
+                .edges
+                .iter()
+                .any(|&(_, _, p)| px_sat(p) <= 18 && (75..180).contains(&luma(p)))
+        {
+            let mut neutral = img.clone();
+            let hard: Vec<_> = page
+                .regions
+                .iter()
+                .filter(|r| region_is_hard_protected(r, s))
+                .filter_map(|r| r.rect.clipped_local(page.crop))
+                .collect();
+            pumps::neutralize(&mut neutral, page, &hard, dominant(img));
+            fills::neutralize(&mut neutral, page);
+            for (x, y, reference) in &mut audit.edges {
+                let expected = neutral.get_pixel(*x, *y).0;
+                if px_sat(*reference) <= 18
+                    && (75..180).contains(&luma(*reference))
+                    && px_sat(expected) <= 18
+                    && luma(expected) >= 180
+                {
+                    *reference = expected;
+                }
             }
         }
         audit.refresh_positions(img, page, s, title_height);
@@ -392,6 +594,7 @@ impl Audit {
     pub fn finish(self, img: &RgbImage) -> Report {
         let tone = crate::cv::Tone::new(img);
         let mut result = Report {
+            mode_findings: self.unresolved.unread_cells_remaining(img),
             checked_protected: self.explicit.as_ref().map_or(0, |r| r.checked()),
             damaged_protected: self.explicit.as_ref().map_or(0, |r| r.damaged(img)),
             checked_edges: self.edges.len(),
@@ -400,6 +603,16 @@ impl Audit {
             limited: self.limited,
             ..Report::default()
         };
+        for (uid, status, label) in self.unresolved.remaining(img) {
+            if status {
+                result.pending_status += 1;
+            } else if label {
+                result.labels += 1;
+            } else {
+                result.pending += 1;
+            }
+            result.pending_regions.push((uid, status, label));
+        }
         result.remaining_status += self
             .alarm_icons
             .iter()
@@ -485,11 +698,60 @@ impl Audit {
                 }
             }
         }
+        for (uid, frame) in self.frames {
+            if frame.remaining(img) {
+                result.remaining_status += 1;
+                result.residuals.push((uid, true));
+            }
+        }
         result
     }
 }
 
 pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &Report) {
+    for &(uid, status, label) in &cleanup.pending_regions {
+        report.findings.push(crate::experion_theme::QualityFinding {
+            reason: if status {
+                "status sem confirmação"
+            } else if label {
+                "rótulos com leitura numérica por revisar"
+            } else {
+                "leituras numéricas sem confirmação"
+            }
+            .into(),
+            region_uid: Some(uid),
+        });
+    }
+    if !cleanup.mode_findings.is_empty() {
+        let reason = "modo de operação sem confirmação";
+        report
+            .reasons
+            .push(format!("{reason}: {}", cleanup.mode_findings.len()));
+        for &(rect, pixels) in &cleanup.mode_findings {
+            report
+                .pixel_findings
+                .push(crate::experion_theme::PixelFinding {
+                    reason: reason.into(),
+                    rect,
+                    pixels,
+                });
+        }
+    }
+    if !cleanup.marker_findings.is_empty() {
+        let reason = "marcador de leitura inválida residual";
+        report
+            .reasons
+            .push(format!("{reason}: {}", cleanup.marker_findings.len()));
+        for &(rect, pixels) in &cleanup.marker_findings {
+            report
+                .pixel_findings
+                .push(crate::experion_theme::PixelFinding {
+                    reason: reason.into(),
+                    rect,
+                    pixels,
+                });
+        }
+    }
     for &(uid, status) in &cleanup.residuals {
         let label = if status {
             "status com tinta residual"
@@ -506,7 +768,8 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
     report.static_edge_pixels_checked = cleanup.checked_edges;
     report.damaged_static_edge_pixels = cleanup.damaged_edges;
     report.remaining_numeric_regions = cleanup.remaining_values;
-    report.remaining_dynamic_regions = cleanup.remaining_status;
+    report.remaining_dynamic_regions =
+        cleanup.remaining_status + cleanup.pending_status + cleanup.mode_findings.len();
     report.unreviewed_numeric_regions = cleanup.pending;
     report.numeric_labels_for_review = cleanup.labels;
     report.cleanup_audit_limited = cleanup.limited;
@@ -525,6 +788,8 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
         ),
         (cleanup.remaining_status, "status com tinta residual"),
         (cleanup.pending, "leituras numéricas sem confirmação"),
+        (cleanup.pending_status, "status sem confirmação"),
+        (cleanup.labels, "rótulos com leitura numérica por revisar"),
     ] {
         if count > 0 {
             report.reasons.push(format!("{label}: {count}"));

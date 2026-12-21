@@ -48,18 +48,24 @@ fn automatic_mos_and_alarm_policy_is_persisted_with_units_and_identifiers_preser
     }
     a.settings.remove_dynamic_status = false;
     let states = a.element_states();
-    assert!(states[..5]
+    assert_eq!(states[0], ReviewChoice::Keep);
+    assert!(states[1..5]
         .iter()
-        .all(|state| *state == ReviewChoice::Remove));
+        .all(|state| *state == ReviewChoice::Keep));
     assert_eq!(states[5], ReviewChoice::Keep);
     assert_eq!(states[6], ReviewChoice::Keep);
     let path = session("automatic-indicators");
     crate::session::write_session_file(&path, &a.pages, &a.settings).unwrap();
     let saved = crate::session::load_validated_session(&path).unwrap();
     assert!(saved.settings.remove_dynamic_status && !saved.settings.remove_units);
-    for region in &saved.pages[0].regions[..5] {
-        assert_eq!(region.review_choice, Some(ReviewChoice::Remove));
-        assert!(region.remove);
+    assert!(!saved.pages[0].regions[0].remove);
+    assert_eq!(
+        saved.pages[0].regions[0].review_choice,
+        Some(ReviewChoice::Keep)
+    );
+    for region in &saved.pages[0].regions[1..5] {
+        assert_eq!(region.review_choice, Some(ReviewChoice::Keep));
+        assert!(!region.remove);
     }
     assert!(!saved.pages[0].regions[5].remove);
     assert!(!saved.pages[0].regions[6].remove);
@@ -91,12 +97,12 @@ fn a04_selection_does_not_move_to_an_equal_bounds_protection_after_deletion() {
     }
     a.pages = vec![p];
     a.set_focus(0);
-    a.select_element(0, 0, false);
+    a.select_element(0, 0);
     a.element_states();
     a.pages[0].regions.remove(0);
     a.invalidate();
     a.element_states();
-    assert!(a.elements.selected.is_empty());
+    assert!(a.elements.selected_uid.is_none());
     assert!(a.selected_region.is_none());
     std::fs::remove_file(src.path()).unwrap();
 }
@@ -417,38 +423,6 @@ fn identity_fixture_region() -> Region {
         removal_requested: true,
         review_choice: Some(ReviewChoice::Pending),
     }
-}
-#[test]
-fn a04_delayed_local_ocr_does_not_modify_a_replacement_value_with_identical_bounds() {
-    let ctx = egui::Context::default();
-    let (mut app, out, _work) = app(&ctx);
-    let src = source("delayed-local-identity");
-    let original = identity_fixture_region();
-    let mut replacement = original.clone();
-    replacement.uid = new_region_id();
-    let mut page = Page::new(0, "current".into(), src.clone());
-    page.regions = vec![replacement.clone()];
-    app.pages = vec![page];
-    app.busy = true;
-    out.send((
-        app.project_generation,
-        Message::ManualPatchRecognized {
-            request: None,
-            page_id: 0,
-            source: src.clone(),
-            region_idx: 0,
-            region_uid: original.uid,
-            rect: original.rect,
-            source_version: src.version().ok(),
-            result: Ok(Some(("12.5".into(), original.rect, None))),
-        },
-    ))
-    .unwrap();
-    app.receive(&ctx);
-    assert_eq!(app.pages[0].regions, vec![replacement]);
-    assert!(!app.busy);
-    assert!(!app.dirty);
-    std::fs::remove_file(src.path()).unwrap();
 }
 #[test]
 fn a19_background_page_completion_reuses_focused_associations_but_focused_edits_invalidate_them() {
@@ -999,7 +973,7 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
                 ..Default::default()
             },
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| app.region_editor(ui));
+                egui::CentralPanel::default().show(ctx, |ui| app.review_region_editor(ui));
             },
         )
         .shapes
@@ -1036,6 +1010,7 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
     app.pages = vec![page];
     app.focus = Some(0);
     app.selected_region = Some(0);
+    app.open_region_draft(0, 0);
     for _ in 0..3 {
         frame(&ctx, &mut app, vec![]);
     }
@@ -1050,7 +1025,7 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
     for _ in 0..3 {
         shapes = frame(&ctx, &mut app, vec![]);
     }
-    let position = ux_text_centers(&shapes, "Aplicar")[0];
+    let position = ux_text_centers(&shapes, "Remover")[0];
     frame(&ctx, &mut app, ux_pointer_events(position, true));
     frame(&ctx, &mut app, ux_pointer_events(position, false));
     assert_eq!(
@@ -1069,4 +1044,159 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
         Some(ReviewChoice::Pending)
     );
     assert!(!app.pages[0].regions[1].remove);
+}
+
+#[test]
+fn ocr_progress_shows_completed_work_without_a_circle_or_spinner() {
+    fn circular(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Circle(_) => true,
+            egui::Shape::Vec(shapes) => shapes.iter().any(circular),
+            _ => false,
+        }
+    }
+    crate::localization::set_language(Language::Portuguese);
+    let ctx = egui::Context::default();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 160.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui_kit::ocr_activity(
+                    ui,
+                    "Screen",
+                    0,
+                    1,
+                    crate::ocr::progress::Progress {
+                        batch: 1,
+                        stage: "Blocos de texto",
+                        completed: 3,
+                        total: 8,
+                    },
+                )
+            });
+        },
+    );
+    assert!(output.shapes.iter().all(|s| !circular(&s.shape)));
+    assert_eq!(
+        ux_text_centers(&output.shapes, "Blocos de texto · 3 / 8").len(),
+        1
+    );
+    assert_eq!(
+        ux_text_centers(&output.shapes, "0 de 1 telas prontas").len(),
+        1
+    );
+}
+
+#[test]
+fn workflow_chrome_leaves_room_for_content_and_the_export_action() {
+    for language in [Language::Portuguese, Language::English] {
+        crate::localization::set_language(language);
+        for theme in [
+            crate::preferences::Theme::Light,
+            crate::preferences::Theme::Dark,
+        ] {
+            for size in [Vec2::new(1120., 740.), Vec2::new(3440., 1440.)] {
+                for step in 0..4 {
+                    let ctx = egui::Context::default();
+                    let (mut app, _, _) = app(&ctx);
+                    app.preferences.theme = theme;
+                    app.preferences.apply(&ctx);
+                    app.step = step;
+                    let mut bounds = Rect::NOTHING;
+                    let mut output = None;
+                    for _ in 0..3 {
+                        output = Some(ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                app.top(ctx);
+                                app.footer(ctx);
+                                bounds = ctx.available_rect();
+                                egui::CentralPanel::default().show(ctx, |ui| {
+                                    ui.label("Workflow content remains visible");
+                                    if step == 3 {
+                                        app.export_page(ui);
+                                    }
+                                });
+                            },
+                        ));
+                    }
+                    assert!(
+                        bounds.height() > size.y * 0.55 && bounds.top() < 240.,
+                        "{language:?}/{theme:?}/step{step}/{size:?}: chrome consumed {bounds:?}"
+                    );
+                    let shapes = output.unwrap().shapes;
+                    let markers = ux_text_centers(&shapes, "Workflow content remains visible");
+                    assert_eq!(markers.len(), 1);
+                    assert!(bounds.contains(markers[0]));
+                    if step == 3 {
+                        let actions = ux_text_centers(&shapes, &tr("Exportar ZIP"));
+                        assert_eq!(actions.len(), 1);
+                        assert!(Rect::from_min_size(Pos2::ZERO, size).contains(actions[0]));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn export_summary_centers_content_stacks_on_narrow_windows_and_has_one_zip_action() {
+    crate::localization::set_language(Language::Portuguese);
+    for size in [
+        Vec2::new(460., 740.),
+        Vec2::new(960., 740.),
+        Vec2::new(1920., 1080.),
+        Vec2::new(3440., 1440.),
+    ] {
+        let ctx = egui::Context::default();
+        let (mut app, _, _) = app(&ctx);
+        let src = source(&format!("export-layout-{}", new_region_id()));
+        app.demo_temp_paths.push(src.path().to_path_buf());
+        let mut page = Page::new(0, "Selected screen".into(), src);
+        page.selected = true;
+        app.pages = vec![page];
+        app.step = 3;
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = ctx
+                .run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.footer(ctx);
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            app.export_page(ui);
+                        });
+                    },
+                )
+                .shapes;
+        }
+        assert_eq!(
+            ux_text_centers(&shapes, "Exportar ZIP").len(),
+            1,
+            "{size:?}"
+        );
+        let png = ux_text_centers(&shapes, "PNG")[0];
+        let jpg = ux_text_centers(&shapes, "JPG")[0];
+        let xlsx = ux_text_centers(&shapes, "XLSX")[0];
+        if size.x < 780. {
+            assert!(png.y < jpg.y && jpg.y < xlsx.y);
+        } else {
+            assert!((png.y - jpg.y).abs() < 1. && (jpg.y - xlsx.y).abs() < 1.);
+        }
+        if size.x > 1200. {
+            assert!(
+                png.x > (size.x - 1120.) * 0.4,
+                "Content must not stretch across an ultrawide window"
+            );
+        }
+    }
 }

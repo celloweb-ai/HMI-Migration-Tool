@@ -40,9 +40,14 @@ inter-operação. Uma trava serializa inferências entre workers. Até 1.024 esc
 escalares ficam em cache LRU, identificados pela fonte preparada, geometria do
 componente, modelo e política. Não são armazenadas imagens nem decisões de
 remoção nesse cache. A geração de privacidade invalida os escores; as máscaras
-e decisões são reconstruídas em cada render. Cada imagem admite até 256
-candidatos elegíveis. O orçamento de memória da exportação inclui as cópias e
-máscaras adicionais e mantém os limites de concorrência existentes.
+e decisões são reconstruídas em cada render. A política v3 examina até 1.024
+propostas por imagem, uma por vez, e conserva até 256 regiões aprovadas no plano.
+Somente os índices editáveis ficam retidos, com orçamento de 4.096.000 índices
+de dois bytes (8.192.000 bytes). O núcleo de inferência é transitório. O limite
+de propostas aumenta o trabalho possível em até quatro vezes; os limites de
+memória retida e de concorrência não aumentam. Excesso de propostas, regiões
+aprovadas ou memória invalida todo o plano antes de qualquer pintura. O
+orçamento da exportação inclui as cópias e máscaras adicionais.
 
 Prévia, QA e PNG do ZIP usam `render_final`. O JPG é codificado da mesma imagem
 RGB com qualidade 100. `Tags.xlsx` continua contendo o texto original do OCR,

@@ -35,6 +35,17 @@ fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
         && pages.len() <= MAX_PAGES
         && pages.iter().all(|page| {
             page.crop.valid()
+                && page.pixel_cleanups.len() <= 1000
+                && page.pixel_cleanups.iter().all(|r| {
+                    r.rect.valid()
+                        && r.crop.valid()
+                        && matches!(
+                            r.reason.as_str(),
+                            "pixels vermelhos residuais"
+                                | "pixels amarelos residuais"
+                                | "pixels ciano residuais"
+                        )
+                })
                 && page.readout_links.len() <= page.regions.len()
                 && page.readout_links.iter().all(|link| {
                     link.value.valid()

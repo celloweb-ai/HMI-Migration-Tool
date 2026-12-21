@@ -8,6 +8,36 @@ pub(super) struct Reference {
 }
 
 impl Reference {
+    /// Account bytes as eight-byte reference points, preserving the existing
+    /// audit budget without storing every cell pixel as (x,y,RGB) twice.
+    pub(super) fn storage_points(&self) -> usize {
+        self.external_color.len().div_ceil(8) + 8
+    }
+
+    pub(super) fn exclude(&mut self, mut protected: impl FnMut(u32, u32) -> bool) {
+        let (a, b, c, d) = self.bounds;
+        for y in b..d {
+            for x in a..c {
+                if protected(x, y) {
+                    self.external_color[((y - b) * (c - a) + x - a) as usize] = true;
+                }
+            }
+        }
+    }
+
+    pub(super) fn remaining(&self, image: &RgbImage) -> bool {
+        let (a, b, c, d) = self.bounds;
+        fringes::coherent(
+            (b..d)
+                .flat_map(|y| (a..c).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    !self.external_color[((y - b) * (c - a) + x - a) as usize]
+                        && color_dist(image.get_pixel(x, y).0, self.background) >= 12.
+                }),
+            ((d - b) / 8).max(3) as usize,
+        )
+    }
+
     pub(super) fn capture(source: &RgbImage, rect: BoxN, text: &str) -> Option<Self> {
         let (frame, background) = crate::ocr::canvas_override_frame(source, rect, text)?;
         let bounds = frame.to_pixel_rect(source.width(), source.height());

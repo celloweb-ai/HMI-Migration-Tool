@@ -1,10 +1,22 @@
 # Estado atual — HMI Migration Tool
 
-Código **4.1.5**, pipeline interno **18**, reconhecimento **v10**. O modelo v12 de preenchimentos neutros está incorporado ao executável, preservando as mudanças de interface em andamento. Veja [contrato e validação](INTEGRACAO_MODELO_V12.md). A última distribuição publicada permanece **4.1.4**; atualizar o código não substitui seus pacotes. A base inclui as correções dos [21 achados](CORRECOES_AUDITORIA_4.1.3.md) e o [registro anterior de interface e proteção](REVISAO_FINAL_4.1.4.md).
+**Versão 4.1.6:** pipeline 24 e reconhecimento v22. Na validação local anterior à promoção, passaram 525 testes unitários, um CLI, 17 testes Python, as dez telas da amostra corrigida e cinco referências adicionais, com OCR e exportação reais. Os 407 oráculos da amostra passaram. Veja [correções, comandos, achados e limites](CORRECOES_REVISAO_E_FIDELIDADE.md) e as [notas da distribuição](RELEASE_4.1.6.md).
+
+Código **4.1.6**, com pipeline **24** e reconhecimento **v22**. A versão anterior 4.1.5 usava pipeline 18 e reconhecimento v10. O modelo v12 continua incorporado ao executável, sem mudança de pesos. Veja o [contrato do modelo](INTEGRACAO_MODELO_V12.md).
+
+## Amostra aleatória dos documentos de referência
+
+Foram sorteadas cinco telas por documento, sem reposição, excluindo previamente as amostras conhecidas do conjunto anterior e as quatorze referências dirigidas. Após confirmar o título FUTURE, o operador excluiu uma página e solicitou outro sorteio. A substituta foi conferida antes da análise; as outras nove entradas foram mantidas. O sorteio original, a exclusão, a nova semente, as imagens comparativas e os logs permanecem em diretório local privado, ignorado pelo Git.
+
+O diagnóstico anterior produziu oito ZIPs e revelou resíduos adicionais, inclusive em casos aprovados pelo QA. As correções posteriores abrangem leituras secundárias, campos curtos, limites de tabelas, células A/R, modos não lidos e controles superiores. A amostra ativa agora gera dez ZIPs aprovados, com PNG idêntico à prévia, JPG e Excel de quatorze colunas, totalizando 343 tags. Os dez PNGs são idênticos aos arquivos da inspeção visual dirigida; os contratos e 407 oráculos foram repetidos no executável final. A página FUTURE excluída não conta como conversão aprovada nem como bloqueio corrigido. A repetição mede regressões nesses casos; não representa validação inédita nem treinamento do modelo.
+
+O QA guarda referências de tinta antes da limpeza, verifica também leituras obrigatórias não confirmadas e localiza células ainda não lidas. A amostragem de arestas tem cobertura efetiva nos desenhos examinados e mantém seu limite de memória. Cabeçalhos internos são distinguidos das barras da estação. Os oráculos independentes conferem tinta, unidades, molduras e identificadores na fonte; aprovação automática isolada continua sem certificar todos os detalhes semânticos de um documento novo.
+
+A revisão guiada, a exportação e a janela mínima foram conferidas em 23 capturas nativas concluídas, além das regressões de composição. O corpo da aplicação e a ação de exportar permanecem visíveis. Não foram medidos preferência dos operadores, desempenho em GPU/DirectML ou funcionamento com Narrador.
 
 ## Desenvolvimento da revisão UX Rev02
 
-A branch `feat/review-ux-rev02`, no [PR #5](https://github.com/celloweb-ai/HMI-Migration-Tool/pull/5), usa pipeline interno **18**. Ela reúne fila única, editor direto, rascunhos transitórios, escopo explícito, causas de qualidade localizadas e ajustes de lote com prévia local. A separação entre número e unidade passa a compartilhar o contrato de geometria e a excluir espaços da contagem de tinta.
+O [PR #5](https://github.com/celloweb-ai/HMI-Migration-Tool/pull/5), integrado à main, estabeleceu a base da revisão com pipeline **18**. Essa implementação reuniu fila única, editor direto, rascunhos transitórios, escopo explícito, causas de qualidade localizadas e ajustes de lote com prévia local. A separação entre número e unidade passa a compartilhar o contrato de geometria e a excluir espaços da contagem de tinta.
 
 A validação anterior da UX passou com **408 testes unitários**, **1 teste CLI**, **17 testes Python**, dois contratos de OCR executados separadamente e **23 capturas nativas**. Consulte [arquivos, comandos, resultados e limites](UX_TELA3_REV02_IMPLEMENTACAO.md). A integração v12 conserva essas mudanças. O [treinamento posterior](AVALIACAO_SEGMENTACAO_RESIDUAL.md) altera apenas a cabeça de preenchimentos; não retreina o OCR.
 
@@ -36,7 +48,7 @@ Sessões antigas revalidam análises e migram decisões conflitantes para a pol�
 
 ## Política operacional atual
 
-Leituras confirmadas ou já solicitadas com prova numérica, modos MOS/M/M*/MSUO/ASUO e alarmes exatos L/LL/H/HH confirmados são retirados automaticamente. Unidades, inclusive % e L/h, são sempre preservadas; flags legados e inventários não autorizam apagá-las. Compostos exigem geometria ou separação de tinta comprovada. Números estáticos, tags, identificadores e regiões Proteger conservam prioridade.
+Leituras confirmadas com prova numérica e modos M/M*/MSUO/ASUO seguem a retirada automática. MOS é preservado em retângulo cinza claro. Unidades e L/LL/H/HH são sempre preservados, inclusive em sessões antigas. Compostos exigem separação comprovada. Números estáticos, tags, identificadores, contornos e proteções existentes conservam prioridade.
 
 Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros. Textos, unidades, contornos e graduações são preservados. Pendências trata exceções e correções da análise; opções rotineiras por ocorrência ou categoria foram retiradas. Ajuda por hover alcança botões, ícones e campos, inclusive desabilitados.
 
@@ -46,7 +58,7 @@ O aceite da política automática e da interface de quatro etapas do pipeline 17
 
 O Help foi substituído por um guia completo em português e inglês, incorporado dos mesmos arquivos Markdown do pacote. São 13 assuntos com índice adaptável, busca sem distinção de acentos, comandos de exemplo, solução de problemas e atalhos F1/Esc/Ctrl+F. As instruções distinguem a planilha Tags.xlsx do inventário editável e explicam seus campos de consulta. Os testes cobrem os dois idiomas e os 13 assuntos em duas dimensões de janela; a inspeção visual usa o executável portátil.
 
-A rodada 4.1.4 acrescenta regressões para alertas quadrados junto a válvulas, R/U/T/O vazados, ponteiro de nível achatado, preenchimentos cinza de válvulas, BAD, limites L/LL/H/HH e franjas numéricas. Essa rodada anterior validou limites confirmados selecionados. Na política vigente, sua retirada é automática; unidades e áreas Proteger permanecem protegidas. Consulte o [registro das correções gráficas](CORRECOES_GRAFICAS_4.1.4.md).
+A rodada 4.1.4 acrescenta regressões para alertas quadrados junto a válvulas, R/U/T/O vazados, ponteiro de nível achatado, preenchimentos cinza de válvulas, BAD, limites L/LL/H/HH e franjas numéricas. Essa rodada anterior validou limites confirmados selecionados. Na revisão atual, L/LL/H/HH voltaram a ser sempre preservados; os testes históricos descrevem a política da respectiva rodada. Consulte o [registro das correções gráficas](CORRECOES_GRAFICAS_4.1.4.md).
 
 A suíte completa da base anterior à revisão final passou com **322 testes Rust**, **1 teste CLI** e **17 testes Python**, sem falhas. Os 14 testes Rust ignorados requerem execução explícita com assets, fixtures locais ou diagnóstico e não são contados nesses 322. A aceitação de preparação com OCR real foi executada separadamente e passou, verificando reaproveitamento e igualdade entre prévia e PNG exportado. `cargo fmt --all -- --check`, Clippy com `-D warnings` e a checagem de neutralidade passaram. A base de dependências não mudou; o CI mantém audit e deny com sua própria base atualizada. A [auditoria de ruídos](AUDITORIA_RUIDOS_4.1.4.md) registra 14 achados corrigidos e a verificação independente dos patches.
 
@@ -62,6 +74,6 @@ MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Men
 
 ## Distribuição e limites
 
-A distribuição [4.1.4](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.4) reúne ZIP portátil, MSI e Setup EXE produzidos pelo mesmo CI Windows. Checksums e relatórios acompanham os pacotes. O GitHub, a pasta local de distribuição e o Google Drive devem conter os mesmos bytes verificados; as versões anteriores são preservadas. As notas da versão identificam o commit, a execução de CI e a origem dos binários.
+A distribuição [4.1.6](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.6) reúne ZIP portátil, MSI e Setup EXE produzidos pelo CI Windows a partir do pipeline 24 e reconhecimento v22. Checksums e relatórios acompanham os pacotes. GitHub, distribuição local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas. As notas e o manifesto de publicação identificam o commit, a execução de CI e a origem dos binários.
 
 O CI Windows mantém Rust 1.99.1, fmt, Clippy, testes Rust/Python, aceitação com OCR real, audit, deny, neutralidade, portátil e instaladores. Não foram adicionadas dependências Rust/Python. GPU/DirectML, hardware diferente e uso com operadores não foram certificados nesta rodada. Fixtures de cliente não integram o repositório.

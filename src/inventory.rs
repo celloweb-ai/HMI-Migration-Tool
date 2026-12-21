@@ -1,4 +1,4 @@
-//! Separate, round-trippable review inventory. Image ZIPs never contain this metadata.
+//! Round-trippable review inventory, separate from the mandatory Tags.xlsx in image ZIPs.
 use crate::{
     export, ingest,
     model::{BoxN, Kind, Page, Settings},
