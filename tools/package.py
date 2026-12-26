@@ -144,6 +144,15 @@ def main():
     evidence_root.mkdir(exist_ok=True)
     acceptance_parent = Path(tempfile.mkdtemp(prefix=f"portable-{VERSION}-", dir=evidence_root))
     acceptance = acceptance_parent / "acceptance"
+    # Newly copied files can receive delayed Windows metadata updates. Preserve
+    # the OCR revision guard: verify bytes and settle inputs before the original
+    # self-test, without retrying, suppressing or changing its result.
+    try:
+        from .asset_readiness import wait_for_assets
+    except ImportError:
+        from asset_readiness import wait_for_assets
+    readiness = wait_for_assets(DEST / "models")
+    (acceptance_parent / "asset-readiness.json").write_text(json.dumps(readiness, indent=2), encoding="utf-8")
     result = subprocess.run([str(packaged_executable), "--self-test", str(acceptance)],
                             cwd=DEST, capture_output=True, text=True, errors="replace",
                             env={**os.environ,
