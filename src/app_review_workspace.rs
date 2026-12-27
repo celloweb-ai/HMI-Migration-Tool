@@ -45,6 +45,9 @@ pub(super) struct Draft {
     pub value: Region,
     pub tag: Option<u64>,
     pub unit: Option<u64>,
+    pub(super) role: crate::review::ReadoutRole,
+    pub(super) initial_role: crate::review::ReadoutRole,
+    pub(super) association_filter: [String; 2],
     pub(super) initial_link: Option<(Option<u64>, Option<u64>)>,
     pub association_changed: bool,
     pub split: Option<Split>,
@@ -53,6 +56,21 @@ pub(super) struct Draft {
 impl Draft {
     pub fn dirty(&self) -> bool {
         self.base != self.value || self.association_changed || self.split.is_some()
+    }
+    /// The button and the saved transaction must describe the same operation.
+    /// An explicit action may restore removal of a proved active alarm that was
+    /// kept earlier. Static alarm limits never acquire that proof by editing.
+    pub(super) fn requests_removal(&self) -> bool {
+        (crate::safety::proven_active_alarm(&self.base)
+            && crate::safety::proven_active_alarm(&self.value)
+            && self.value.text == self.base.text
+            && self.value.rect == self.base.rect)
+            || (!crate::safety::preserved_alarm_limit(&self.value)
+                && !crate::safety::preserved_badge(&self.value)
+                && crate::safety::semantic_kind(&self.value.text) != Some(Kind::Interlock)
+                && (matches!(self.value.kind, Kind::Value | Kind::Status)
+                    || (self.value.kind == Kind::Alarm
+                        && crate::numeric::is_dynamic_status_text(&self.value.text))))
     }
     pub(super) fn valid_data(&self) -> bool {
         self.value.rect.valid()
@@ -161,11 +179,20 @@ impl App {
         self.workflow_cache.set(None);
         self.invalidate_preparation_validation();
     }
-    pub(super) fn preview_only(&mut self) {
-        self.rev = self.rev.wrapping_add(1);
-        self.preview_due = Some(Instant::now() + Duration::from_millis(120));
+    pub(super) fn clear_normalized(&mut self) {
+        self.cleaned = None;
+        self.comparison_original = None;
         self.preview_qa = None;
         self.preview_filters.clear();
+        self.set_preview_geometry(None);
+        if self.expanded == Some(true) {
+            self.expanded = None;
+        }
+    }
+    pub(super) fn preview_only(&mut self) {
+        self.clear_normalized();
+        self.rev = self.rev.wrapping_add(1);
+        self.preview_due = Some(Instant::now() + Duration::from_millis(120));
     }
     pub(super) fn review_committed(&mut self, page: Option<usize>) {
         if let Some(page) = page.and_then(|id| self.pages.get_mut(id)) {
@@ -176,9 +203,7 @@ impl App {
         }
         self.workspace.problem_cache = None;
         self.preparation.dirty = true;
-        self.rev = self.rev.wrapping_add(1);
-        self.preview_due = Some(Instant::now() + Duration::from_millis(120));
-        self.preview_qa = None;
+        self.preview_only();
         self.review_validation = None;
         self.validation_request = None;
         self.workflow_cache.set(None);
@@ -225,16 +250,24 @@ impl App {
             .into_iter()
             .find(|o| o.value == index);
         let tag = link.as_ref().and_then(|o| o.tag).map(|i| p.regions[i].uid);
+        let role = link.as_ref().map(|o| o.role).unwrap_or_default();
         let unit = link.and_then(|o| o.unit).map(|i| p.regions[i].uid);
+        let mut value = r.clone();
+        if value.kind == Kind::ActiveAlarm && p.needs_ocr() {
+            value.independently_confirmed = false;
+        }
         self.workspace.draft = Some(Draft {
             page,
             source: p.source.clone(),
             version: p.source.version().ok(),
             crop: p.crop,
             base: r.clone(),
-            value: r,
+            value,
             tag,
             unit,
+            role,
+            initial_role: role,
+            association_filter: Default::default(),
             initial_link: Some((tag, unit)),
             association_changed: false,
             split: None,
@@ -286,9 +319,15 @@ impl App {
         true
     }
     pub(super) fn apply_region_draft(&mut self) -> bool {
-        let Some(d) = self.workspace.draft.clone() else {
+        let Some(mut d) = self.workspace.draft.clone() else {
             return true;
         };
+        if d.value.text != d.base.text || d.value.kind != d.base.kind || d.value.rect != d.base.rect
+        {
+            // Also enforce the editor's evidence invalidation at the transaction
+            // boundary, so a non-UI caller cannot carry proof onto a new glyph.
+            d.value.independently_confirmed = false;
+        }
         if !d.valid_data() {
             self.set_notice(
                 tr("Confira o texto, o tipo e os limites antes de aplicar."),
@@ -299,6 +338,9 @@ impl App {
         let Some(p) = self.pages.get(d.page) else {
             return false;
         };
+        if d.value.kind == Kind::ActiveAlarm && p.needs_ocr() {
+            d.value.independently_confirmed = false;
+        }
         let index = p.regions.iter().position(|r| r.uid == d.base.uid);
         if p.source != d.source
             || p.crop != d.crop
@@ -308,7 +350,12 @@ impl App {
             self.set_notice(tr("A ocorrência ou a origem mudou. O rascunho foi preservado; confira a análise atual."),NoticeKind::Warning);
             return false;
         }
-        if !d.dirty() && d.base.manual && d.base.review_choice != Some(ReviewChoice::Pending) {
+        if !d.dirty()
+            && d.base.manual
+            && d.base.review_choice != Some(ReviewChoice::Pending)
+            && !(crate::safety::proven_active_alarm(&d.value)
+                && !crate::safety::active_alarm(&d.base))
+        {
             self.workspace.draft = None;
             return true;
         }
@@ -341,7 +388,10 @@ impl App {
                 }
             } else {
                 value.review_choice = None;
-                if matches!(value.kind, Kind::Status | Kind::Alarm) {
+                if d.requests_removal() {
+                    if value.kind == Kind::Alarm {
+                        value.kind = Kind::Status;
+                    }
                     value.choose(ReviewChoice::Remove);
                 } else {
                     value.choose(ReviewChoice::Keep);
@@ -384,6 +434,7 @@ impl App {
             let tag = resolve(d.tag, Kind::Tag);
             let unit = resolve(unit_id, Kind::Unit);
             page.readout_links.push(crate::review::ReadoutLink {
+                role: d.role,
                 value: value.rect,
                 value_uid: Some(value.uid),
                 tag_uid: tag.map(|r| r.uid),
@@ -421,6 +472,8 @@ impl App {
         true
     }
     pub(super) fn close_review_editor(&mut self) {
+        self.workspace.pixel_problem = None;
+        self.workspace.problem = None;
         if let Some(d) = &self.workspace.draft {
             self.workspace.queue_anchor = Some((d.page, d.value.uid));
         }

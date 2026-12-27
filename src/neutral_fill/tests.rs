@@ -323,7 +323,7 @@ fn work_limit_stops_before_the_1025th_score_and_discards_prior_approvals() {
 
 #[test]
 fn approved_plan_accepts_256_regions_and_rolls_back_the_257th() {
-    for count in [MAX_PLAN_REGIONS, MAX_PLAN_REGIONS + 1] {
+    for count in [MAX_PLAN_REGIONS, MAX_PLAN_REGIONS + 1, 260] {
         let (source, protected) = repeated_components(count);
         let mut current = source.clone();
         let mut calls = 0;
@@ -331,7 +331,7 @@ fn approved_plan_accepts_256_regions_and_rolls_back_the_257th() {
             calls += 1;
             Ok((THRESHOLD, false))
         });
-        assert_eq!(calls, count);
+        assert_eq!(calls, count.min(MAX_PLAN_REGIONS + 1));
         if count == MAX_PLAN_REGIONS {
             let report = result.unwrap();
             assert_eq!(report.changed_pixels, MAX_PLAN_REGIONS * 18 * 18);
@@ -392,4 +392,122 @@ fn editable_storage_budget_is_checked_before_retaining_or_applying_a_plan() {
         apply_candidates(&mut current, &[candidate], |_| Ok((THRESHOLD, false))).unwrap_err();
     assert!(error.to_string().contains("limite de memória"));
     assert_eq!(current, source);
+}
+
+#[test]
+fn scan_unchanged_grid_strokes_are_never_fill_proposals() {
+    let mut source = RgbImage::from_pixel(550, 420, Rgb([192; 3]));
+    for y in 30..378 {
+        for x in 20..27 {
+            source.put_pixel(x, y, Rgb([95; 3]));
+        }
+    }
+    for y in 100..106 {
+        for x in 80..524 {
+            source.put_pixel(x, y, Rgb([95; 3]));
+        }
+    }
+    let mask = GrayImage::new(550, 420);
+    controller::visit_candidates(&source, &source, &mask, |_| panic!("structural stroke")).unwrap();
+    let mut changed = source.clone();
+    changed.put_pixel(21, 50, Rgb([192; 3]));
+    assert!(controller::visit_candidates(&source, &changed, &mask, |_| Ok(())).is_err());
+    source.put_pixel(80, 102, Rgb([192; 3]));
+    assert!(controller::visit_candidates(&source, &source, &mask, |_| Ok(())).is_err());
+}
+
+#[test]
+fn rule_tick_and_corner_must_be_regular_unchanged_and_reported() {
+    let mut source = RgbImage::from_pixel(300, 80, Rgb([192; 3]));
+    let mask = GrayImage::new(300, 80);
+    for x in 20..280 {
+        for y in 20..26 {
+            if x >= 23 || y >= 23 {
+                source.put_pixel(x, y, Rgb([95; 3]));
+            }
+            source.put_pixel(x, y + 30, Rgb([95; 3]));
+        }
+    }
+    for x in 96..99 {
+        for y in 56..63 {
+            source.put_pixel(x, y, Rgb([95; 3]));
+        }
+    }
+    let obs = controller::visit_candidates(&source, &source, &mask, |_| panic!()).unwrap();
+    assert_eq!(obs.intact_rules, [[20, 20, 260, 6], [20, 50, 260, 13]]);
+    for (x, y) in [(96, 59), (95, 52), (25, 20), (150, 25), (20, 54), (279, 51)] {
+        let mut broken = source.clone();
+        broken.put_pixel(x, y, Rgb([192; 3]));
+        assert!(controller::visit_candidates(&broken, &broken, &mask, |_| Ok(())).is_err());
+    }
+}
+
+#[test]
+fn cleared_bar_requires_intact_rails_and_a_complete_uniform_surface() {
+    let mut source = RgbImage::from_pixel(80, 260, Rgb([192; 3]));
+    let mask = GrayImage::new(80, 260);
+    for y in 10..250 {
+        for x in 19..41 {
+            source.put_pixel(
+                x,
+                y,
+                if x == 19 || x == 40 {
+                    Rgb([0; 3])
+                } else {
+                    Rgb([128; 3])
+                },
+            );
+        }
+    }
+    let mut current = source.clone();
+    for y in 10..250 {
+        for x in 20..40 {
+            current.put_pixel(x, y, Rgb([210; 3]));
+        }
+    }
+    let check = |img: &RgbImage| controller::visit_candidates(&source, img, &mask, |_| panic!());
+    assert_eq!(
+        check(&current).unwrap().neutralized_bars,
+        [[20, 10, 20, 240]]
+    );
+    assert!(check(&source).is_err());
+    for (x, tone) in [(30, 128), (30, 212), (19, 210), (40, 210)] {
+        let mut broken = current.clone();
+        broken.put_pixel(x, 60, Rgb([tone; 3]));
+        assert!(check(&broken).is_err());
+    }
+}
+
+#[test]
+fn oversized_enclosed_fill_blocks_approval_unless_protected() {
+    let mut source = RgbImage::from_pixel(140, 80, Rgb([240; 3]));
+    for y in 10..70 {
+        for x in 10..130 {
+            source.put_pixel(x, y, Rgb([128; 3]));
+        }
+    }
+    let mut mask = GrayImage::new(140, 80);
+    let error = controller::visit_candidates(&source, &source, &mask, |_| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("120 × 60"));
+    mask.put_pixel(100, 60, Luma([255]));
+    controller::visit_candidates(&source, &source, &mask, |_| panic!()).unwrap();
+}
+
+#[test]
+fn process_rule_with_longer_branch_preserves_every_junction_pixel() {
+    let mut src = RgbImage::from_pixel(610, 60, Rgb([192; 3]));
+    let mask = GrayImage::new(610, 60);
+    for x in 16..594 {
+        for y in 14..31 {
+            if y >= 24 || (317..320).contains(&x) {
+                src.put_pixel(x, y, Rgb([95; 3]));
+            }
+        }
+    }
+    let proof = controller::visit_candidates(&src, &src, &mask, |_| panic!()).unwrap();
+    assert_eq!(proof.intact_rules, [[16, 14, 578, 17]]);
+    let mut broken = src.clone();
+    broken.put_pixel(318, 23, Rgb([192; 3]));
+    assert!(controller::visit_candidates(&src, &broken, &mask, |_| Ok(())).is_err());
+    assert!(controller::visit_candidates(&broken, &broken, &mask, |_| Ok(())).is_err());
 }

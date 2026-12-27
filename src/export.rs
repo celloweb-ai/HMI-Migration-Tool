@@ -25,6 +25,10 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 #[derive(Clone, Debug, Serialize)]
 pub struct TagRow {
     pub region_id: usize,
+    pub tag_uid: u64,
+    pub unit_uid: Option<u64>,
+    pub role: crate::review::ReadoutRole,
+    pub value_uid: Option<u64>,
     pub screen: String,
     pub tag: String,
     pub unit: String,
@@ -42,40 +46,47 @@ pub fn tag_names(page: &Page) -> impl Iterator<Item = String> + '_ {
 }
 pub fn tags(page: &Page) -> Vec<TagRow> {
     let occurrences = crate::review::occurrences(page);
-    let mut links: HashMap<usize, Option<&crate::review::Occurrence>> = HashMap::new();
+    let mut links: HashMap<usize, Vec<&crate::review::Occurrence>> = HashMap::new();
     for occurrence in &occurrences {
         if let Some(tag) = occurrence.tag {
-            links
-                .entry(tag)
-                .and_modify(|link| *link = None)
-                .or_insert(Some(occurrence));
+            links.entry(tag).or_default().push(occurrence);
         }
     }
-    page.regions
+    let mut rows = Vec::new();
+    for (region_id, r) in page
+        .regions
         .iter()
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Tag)
-        .map(|(region_id, r)| {
-            let tag = ocr::normalize_tag(&r.text).unwrap_or_else(|| r.text.trim().to_owned());
-            let link = links.get(&region_id).copied().flatten();
-            TagRow {
-                region_id,
-                screen: page.label.clone(),
-                tag,
-                unit: link
-                    .and_then(|o| o.unit)
-                    .map(|i| page.regions[i].text.clone())
-                    .unwrap_or_default(),
-                value: link
-                    .map(|o| page.regions[o.value].text.clone())
-                    .unwrap_or_default(),
-                x: r.rect.x,
-                y: r.rect.y,
-                w: r.rect.w,
-                h: r.rect.h,
-            }
-        })
-        .collect()
+    {
+        let tag = ocr::normalize_tag(&r.text).unwrap_or_else(|| r.text.trim().to_owned());
+        let row = |link: Option<&crate::review::Occurrence>| TagRow {
+            region_id,
+            tag_uid: r.uid,
+            unit_uid: link.and_then(|o| o.unit).map(|i| page.regions[i].uid),
+            role: link.map(|o| o.role).unwrap_or_default(),
+            value_uid: link.map(|o| page.regions[o.value].uid),
+            screen: page.label.clone(),
+            tag: tag.clone(),
+            unit: link
+                .and_then(|o| o.unit)
+                .map(|i| page.regions[i].text.clone())
+                .unwrap_or_default(),
+            value: link
+                .map(|o| page.regions[o.value].text.clone())
+                .unwrap_or_default(),
+            x: r.rect.x,
+            y: r.rect.y,
+            w: r.rect.w,
+            h: r.rect.h,
+        };
+        if let Some(linked) = links.get(&region_id) {
+            rows.extend(linked.iter().map(|link| row(Some(link))));
+        } else {
+            rows.push(row(None));
+        }
+    }
+    rows
 }
 
 /// The tag view and the mandatory workbook share this exact geometry filter.
@@ -99,7 +110,11 @@ pub(crate) fn output_tags(page: &Page, geometry: &processing::ImageGeometry) -> 
     rows
 }
 
-fn tag_workbook(rows: &[(TagRow, String)], dimensions: (u32, u32)) -> Result<Vec<u8>> {
+fn tag_workbook(
+    rows: &[(TagRow, String)],
+    dimensions: (u32, u32),
+    png_only: bool,
+) -> Result<Vec<u8>> {
     anyhow::ensure!(
         rows.len() <= 100_000,
         "A planilha excede 100.000 ocorrências; exporte um lote menor"
@@ -134,6 +149,10 @@ fn tag_workbook(rows: &[(TagRow, String)], dimensions: (u32, u32)) -> Result<Vec
             .into_iter()
             .enumerate()
         {
+            anyhow::ensure!(
+                text.encode_utf16().count() <= 32767,
+                "Texto excede o limite de célula XLSX"
+            );
             sheet.write_string(row, c as u16, text)?;
         }
         for (c, value) in [tag.x, tag.y, tag.w, tag.h].into_iter().enumerate() {
@@ -150,13 +169,52 @@ fn tag_workbook(rows: &[(TagRow, String)], dimensions: (u32, u32)) -> Result<Vec
             sheet.write_number(row, c as u16 + 8, value)?;
         }
         sheet.write_string(row, 12, format!("displays/{stem}.png"))?;
-        sheet.write_string(row, 13, format!("displays/{stem}.jpg"))?;
+        if !png_only {
+            sheet.write_string(row, 13, format!("displays/{stem}.jpg"))?;
+        }
     }
     sheet.autofilter(0, 0, rows.len() as u32, headers.len() as u16 - 1)?;
     sheet.set_column_range_width(0, headers.len() as u16 - 1, 19.)?;
     sheet.set_column_width(0, 32.)?;
     sheet.set_column_width(1, 24.)?;
-    workbook.save_to_buffer().map_err(Into::into)
+    // Keep Tags at fourteen columns for existing consumers. The companion
+    // sheet uses text for UIDs so Excel cannot round a 64-bit identifier.
+    let ids = workbook.add_worksheet();
+    ids.set_name("Ocorrências")?;
+    ids.set_freeze_panes(1, 0)?;
+    for (i, name) in [
+        "Linha em Tags",
+        "Arquivo PNG",
+        "UID tag",
+        "UID leitura",
+        "UID unidade",
+        "Função",
+    ]
+    .iter()
+    .enumerate()
+    {
+        ids.write_string_with_format(0, i as u16, *name, &header)?;
+    }
+    for (i, (tag, stem)) in rows.iter().enumerate() {
+        let row = i as u32 + 1;
+        ids.write_number(row, 0, row + 1)?;
+        ids.write_string(row, 1, format!("displays/{stem}.png"))?;
+        ids.write_string(row, 2, tag.tag_uid.to_string())?;
+        if let Some(uid) = tag.value_uid {
+            ids.write_string(row, 3, uid.to_string())?;
+        }
+        if let Some(uid) = tag.unit_uid {
+            ids.write_string(row, 4, uid.to_string())?;
+        }
+        if !tag.role.code().is_empty() {
+            ids.write_string(row, 5, tag.role.code())?;
+        }
+    }
+    ids.set_column_range_width(0, 5, 25.)?;
+    let mut output =
+        crate::bounded_io::LimitedWriter::new(std::io::Cursor::new(Vec::new()), 32 * 1024 * 1024);
+    workbook.save_to_writer(&mut output)?;
+    Ok(output.into_inner().into_inner())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -169,6 +227,9 @@ pub struct ExportReport {
     pub exported: usize,
     pub failed: usize,
     pub tags: usize,
+    pub occurrences: usize,
+    /// Exported pages with QA findings or pending regions, counted once per page.
+    pub qa_warning_screens: usize,
     pub warnings: Vec<String>,
     pub filters_applied: Vec<String>,
     pub bytes: u64,
@@ -195,9 +256,15 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
     let settings = settings.operational();
     let sources: Vec<_> = normalized
         .iter()
-        .filter(|p| p.selected)
         .map(|p| {
             (
+                p.id,
+                p.selected,
+                &p.label,
+                p.manual_angle,
+                &p.crop_approval,
+                p.pipeline_version,
+                &p.analysis_recognition,
                 &p.source,
                 p.source.version().ok(),
                 p.crop,
@@ -208,7 +275,16 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
             )
         })
         .collect();
-    let bytes = serde_json::to_vec(&(sources, settings, model)).expect("validated export snapshot");
+    let bytes = serde_json::to_vec(&(
+        sources,
+        settings,
+        model,
+        crate::model::PIPELINE_VERSION,
+        ocr::recognition_identity(),
+        ocr::recognition_content_identity(),
+        crate::privacy::generation(),
+    ))
+    .expect("validated export snapshot");
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -229,7 +305,7 @@ pub(crate) fn blocking_regions(page: &Page) -> usize {
         .count()
 }
 
-pub fn validate_for_export(pages: &[Page], settings: &Settings) -> Vec<String> {
+pub fn validate_for_export(pages: &[Page], _settings: &Settings) -> Vec<String> {
     pages
         .iter()
         .filter_map(|p| {
@@ -239,13 +315,30 @@ pub fn validate_for_export(pages: &[Page], settings: &Settings) -> Vec<String> {
                 .iter()
                 .enumerate()
                 .filter(|(i, r)| {
-                    r.rect.clipped_local(p.crop).is_some()
-                        && policy.requested_issue(*i, settings).is_some()
+                    r.rect.clipped_local(p.crop).is_some() && policy.invalid_removal(*i)
                 })
                 .count();
             (blocked > 0).then(|| format!("{} ({blocked})", p.label))
         })
         .collect()
+}
+
+/// Keep one summary per display even when hundreds of pixels or regions were
+/// located. The complete findings remain available in review and --inspect.
+fn qa_warning(
+    page: &Page,
+    settings: &Settings,
+    qa: &crate::experion_theme::QaGateReport,
+) -> Option<String> {
+    let mut reasons = qa.reasons.clone();
+    if !qa.passed && reasons.is_empty() {
+        reasons.push("Verificação de qualidade reprovada".to_owned());
+    }
+    let pending = crate::worker::regional_issues(page, settings).len();
+    if pending > 0 {
+        reasons.push(format!("Ocorrências aguardando confirmação: {pending}"));
+    }
+    (!reasons.is_empty()).then(|| format!("QA · {} · {}", page.label, reasons.join(" | ")))
 }
 
 fn sanitize_title_token(raw: &str) -> String {
@@ -376,7 +469,11 @@ fn export_impl(
     for page in &mut pages {
         page.apply_operational_policy();
     }
-    settings.output_format = crate::model::OutputFormat::Both;
+    settings.output_format = if settings.png_only {
+        crate::model::OutputFormat::Png
+    } else {
+        crate::model::OutputFormat::Both
+    };
     settings.quality = 100;
     let approved_pages = approved.map(|_| pages.clone());
     let check_approval = || -> Result<()> {
@@ -415,6 +512,7 @@ fn export_impl(
     let mut tag_rows = Vec::new();
     let mut warnings = vec![];
     let mut exported = 0;
+    let mut qa_warning_screens = 0;
     let mut used_stems = HashSet::new();
     let mut filters_seen = std::collections::BTreeSet::new();
     let total = pages.len();
@@ -425,7 +523,7 @@ fn export_impl(
         jpeg: Vec<u8>,
         png_bytes: Vec<u8>,
         tags: Vec<TagRow>,
-        extra_warnings: Vec<String>,
+        qa_warning: Option<String>,
         post_report: processing::PostProcessReport,
     }
 
@@ -494,18 +592,18 @@ fn export_impl(
                 let final_tags=output_tags(&p,&processed.geometry);
                 let output = processed.image;
                 let post_report = processed.report;
-                let qa_gate = processed.qa;
+                let qa_warning = qa_warning(&p, settings_ref, &processed.qa);
                 drop(original);
                 check_cancel()?;
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
 
-                anyhow::ensure!(qa_gate.passed, "{}: QA Gate — {}", p.label, qa_gate.reasons.join("; "));
-                let extra_warnings = vec![];
                 check_cancel()?;
                 let mut encoded_jpg=Vec::new();
-                let mut encoder=JpegEncoder::new_with_quality(&mut encoded_jpg,100);
-                encoder.set_icc_profile(icc.to_vec())?;
-                encoder.encode(output.as_raw(),output.width(),output.height(),image::ExtendedColorType::Rgb8)?;
+                if !settings_ref.png_only {
+                    let mut encoder=JpegEncoder::new_with_quality(&mut encoded_jpg,100);
+                    encoder.set_icc_profile(icc.to_vec())?;
+                    encoder.encode(output.as_raw(),output.width(),output.height(),image::ExtendedColorType::Rgb8)?;
+                }
                 check_cancel()?;
                 let mut png_bytes=Vec::new();
                 let mut encoder=PngEncoder::new(&mut png_bytes);encoder.set_icc_profile(icc.to_vec())?;
@@ -517,7 +615,7 @@ fn export_impl(
                     jpeg: encoded_jpg,
                     png_bytes,
                     tags: final_tags,
-                    extra_warnings,
+                    qa_warning,
                     post_report,
                 })
             })
@@ -529,17 +627,22 @@ fn export_impl(
                 Ok(rp) => {
                     let mut unique_stem = rp.stem;
                     let mut dup = 2usize;
-                    while !used_stems.insert(unique_stem.clone()) {
+                    while !used_stems.insert(unique_stem.to_lowercase()) {
                         unique_stem = format!("page_{:04}_{dup}", chunk[offset].0 + 1);
                         dup += 1;
                     }
-                    zip.start_file(format!("displays/{unique_stem}.jpg"), options)?;
-                    zip.write_all(&rp.jpeg)?;
+                    if !settings.png_only {
+                        zip.start_file(format!("displays/{unique_stem}.jpg"), options)?;
+                        zip.write_all(&rp.jpeg)?;
+                    }
                     zip.start_file(format!("displays/{unique_stem}.png"), options)?;
                     zip.write_all(&rp.png_bytes)?;
                     filters_seen.extend(rp.post_report.filters_applied);
                     tag_rows.extend(rp.tags.into_iter().map(|tag| (tag, unique_stem.clone())));
-                    warnings.extend(rp.extra_warnings);
+                    if let Some(message) = rp.qa_warning {
+                        qa_warning_screens += 1;
+                        warnings.push(message);
+                    }
                     warnings.extend(
                         rp.page
                             .warnings
@@ -566,7 +669,7 @@ fn export_impl(
         .map(|(tag, _)| tag.tag.as_str())
         .collect::<HashSet<_>>()
         .len();
-    let workbook = tag_workbook(&tag_rows, settings.size())?;
+    let workbook = tag_workbook(&tag_rows, settings.size(), settings.png_only)?;
     zip.start_file("Tags.xlsx", options)?;
     zip.write_all(&workbook)?;
     let filters_summary: Vec<String> = filters_seen.into_iter().collect();
@@ -592,6 +695,8 @@ fn export_impl(
         exported,
         failed: total - exported,
         tags: unique,
+        occurrences: tag_rows.len(),
+        qa_warning_screens,
         warnings,
         filters_applied: filters_summary,
         bytes,
@@ -832,6 +937,64 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].unit, "barg");
         assert_eq!(rows[0].value, "14.85");
+        let mut second = p.regions[1].clone();
+        second.uid = crate::model::new_region_id();
+        second.text = "12.50".into();
+        second.rect.y += 0.1;
+        p.regions.push(second);
+        for i in [1, 3] {
+            p.readout_links.push(crate::review::ReadoutLink {
+                role: if i == 1 {
+                    crate::review::ReadoutRole::Pv
+                } else {
+                    crate::review::ReadoutRole::Sp
+                },
+                tag: Some(p.regions[0].rect),
+                tag_uid: Some(p.regions[0].uid),
+                value: p.regions[i].rect,
+                value_uid: Some(p.regions[i].uid),
+                unit: (i == 1).then_some(p.regions[2].rect),
+                unit_uid: (i == 1).then_some(p.regions[2].uid),
+            });
+        }
+        let mut old = serde_json::to_value(&p.readout_links[0]).unwrap();
+        assert_eq!(old.as_object_mut().unwrap().remove("role").unwrap(), "PV");
+        let legacy: crate::review::ReadoutLink = serde_json::from_value(old).unwrap();
+        assert_eq!(legacy.role, crate::review::ReadoutRole::Unspecified);
+        p.regions.reverse();
+        let rows = tags(&p);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tag_uid, rows[1].tag_uid);
+        assert_ne!(rows[0].value_uid, rows[1].value_uid);
+        assert_eq!(rows[0].role.code(), "SP");
+        assert_eq!(rows[1].role.code(), "PV");
+        assert_eq!(rows[1].unit_uid, Some(p.regions[1].uid));
+        assert_eq!(rows[0].value, "12.50");
+        let records = rows
+            .into_iter()
+            .map(|r| (r, "display".into()))
+            .collect::<Vec<_>>();
+        let bytes = tag_workbook(&records, (1920, 1200), false).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        use std::io::Read;
+        let mut xml = String::new();
+        archive
+            .by_name("xl/worksheets/sheet2.xml")
+            .unwrap()
+            .read_to_string(&mut xml)
+            .unwrap();
+        for cell in ["E3", "F2", "F3"] {
+            assert!(xml.contains(&format!("r=\"{cell}\"")));
+        }
+        let mut strings = String::new();
+        archive
+            .by_name("xl/sharedStrings.xml")
+            .unwrap()
+            .read_to_string(&mut strings)
+            .unwrap();
+        for entry in ["SP", "PV", "UID unidade", "Função"] {
+            assert!(strings.contains(&format!(">{entry}<")));
+        }
     }
 
     #[test]
@@ -971,6 +1134,35 @@ mod tests {
             |_, _, _| {},
         )
         .unwrap();
+        let selected = vec![batch[0].clone()];
+        let png = dir.join("png.zip");
+        let png_settings = Settings {
+            png_only: true,
+            output_canvas: Some(crate::model::OutputResolution::Wuxga1920x1200),
+            ..settings.clone()
+        };
+        let png_report = export(
+            selected,
+            png_settings,
+            &png,
+            Default::default(),
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(png_report.dimensions, (1920, 1200));
+        let mut bundle = zip::ZipArchive::new(fs::File::open(png).unwrap()).unwrap();
+        assert_eq!(bundle.len(), 2);
+        assert!(bundle.by_name("Tags.xlsx").is_ok());
+        let mut bytes = Vec::new();
+        for index in 0..bundle.len() {
+            let mut member = bundle.by_index(index).unwrap();
+            if member.name().unwrap().ends_with(".png") {
+                std::io::Read::read_to_end(&mut member, &mut bytes).unwrap();
+            }
+        }
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1920, 1200));
+        drop(bundle);
         let _r_b = export(
             batch,
             settings,

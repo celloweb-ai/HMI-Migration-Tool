@@ -28,11 +28,96 @@ fn expected_mode(rgb: &RgbImage, d: &Detection) -> Option<String> {
     Some(format!("{first}*"))
 }
 
+pub(super) fn inside_red_badge(rgb: &RgbImage, rect: BoxN) -> bool {
+    let (img_w, img_h) = rgb.dimensions();
+    if img_w < 8 || img_h < 8 || !rect.valid() {
+        return false;
+    }
+    let (x0, y0, x1, y1) = rect.to_pixel_rect(img_w, img_h);
+    let mut total = 0usize;
+    let mut red = 0usize;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            total += 1;
+            if crate::cv::is_red(rgb.get_pixel(px, py).0) {
+                red += 1;
+            }
+        }
+    }
+    total > 0 && red * 100 >= total * 25
+}
+
+// A three-line flow controller puts the mode on the setpoint row and
+// the unit on the process-value row below it. The existing independent
+// mode reread is still required. A bare M next to a number is insufficient.
+fn flow_controller_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection]) -> bool {
+    if d.text.trim() != "M" || d.confidence < 0.9 {
+        return false;
+    }
+    let (w, h) = rgb.dimensions();
+    let (x0, y0, x1, y1) = d.rect.to_pixel_rect(w, h);
+    let glyph = (y1 - y0).max(1);
+    let x = (x0 + x1) / 2;
+    let y = (y0 + y1) / 2;
+    let mut tag = false;
+    let mut process_unit = false;
+    let mut output = false;
+    let mut setpoint = false;
+    for other in detections
+        .iter()
+        .filter(|v| v.confidence >= 0.85 && v.rect != d.rect)
+    {
+        let (l, t, r, b) = other.rect.to_pixel_rect(w, h);
+        let dx = (((l + r) / 2) as f32 - x as f32) / glyph as f32;
+        let dy = (((t + b) / 2) as f32 - y as f32) / glyph as f32;
+        if dx.abs() > 5. || dy.abs() > 4.6 {
+            continue;
+        }
+        let value = other.text.trim();
+        if (-3.5..-0.8).contains(&dy)
+            && dx.abs() <= 1.7
+            && value.starts_with("FIC-")
+            && normalize_tag(value).is_some()
+        {
+            tag = true;
+        }
+        if (0.75..=2.35).contains(&dy)
+            && dx.abs() <= 1.9
+            && matches!(
+                value.trim_start_matches([')', ' ']),
+                "m3/h" | "m³/h" | "m3/hr"
+            )
+        {
+            process_unit = true;
+        }
+        if (1.85..=4.6).contains(&dy) && dx.abs() <= 2. && value.ends_with('%') {
+            output = true;
+        }
+        if dy.abs() <= 0.45
+            && dx < -1.
+            && r + glyph / 4 < x0
+            && numeric::parse_numeric_reading(value).is_some_and(|p| !p.has_unit_suffix)
+        {
+            let quiet = (r..x0)
+                .filter(|&xx| {
+                    let p = rgb.get_pixel(xx, y).0;
+                    processing::px_sat(p) <= 30 && processing::luma(p) >= 205
+                })
+                .count();
+            setpoint |= quiet * 100 >= (x0 - r) as usize * 80;
+        }
+    }
+    tag && process_unit && output && setpoint
+}
+
 pub(super) fn field_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection]) -> bool {
     let (w, h) = rgb.dimensions();
     let glyph = d.rect.h * h as f32;
     if !(8. ..=128.).contains(&glyph) || d.rect.w * w as f32 > glyph * 2.5 {
         return false;
+    }
+    if flow_controller_anchor(rgb, d, detections) {
+        return true;
     }
     let cell = crate::cv::mode_cell::gray_cell(rgb, d.rect).unwrap_or(d.rect);
     detections
@@ -181,6 +266,17 @@ pub(super) fn recover(
         }
         if let Some(star) = star {
             rect = union_boxes(&[rect, star]).unwrap_or(rect);
+        }
+        // This window has extra room for a star. For a plain controller mode
+        // keep the original localized letter, never the extra unit-column space.
+        if text == "M" && cell.is_none() && star.is_none() {
+            if let Some(primary) = detections.iter().find(|p| {
+                p.engine != Engine::LineRecognition
+                    && window.contains_center(p.rect)
+                    && flow_controller_anchor(rgb, p, detections)
+            }) {
+                rect = primary.rect;
+            }
         }
         line.text = text;
         line.rect = rect;
@@ -405,7 +501,7 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
         let Some(text) = mode(&proof.text) else {
             continue;
         };
-        if !field_anchor(rgb, proof, detections) {
+        if !field_anchor(rgb, proof, detections) || inside_red_badge(rgb, proof.rect) {
             continue;
         }
         let primary: Vec<_> = detections
@@ -485,6 +581,37 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn three_controller_rows_must_be_present_before_rereading_a_mode() {
+        let line = |text: &str, x: f32, y: f32| Detection {
+            text: text.into(),
+            rect: BoxN {
+                x: x / 400.,
+                y: y / 240.,
+                w: 20. / 400.,
+                h: 20. / 240.,
+            },
+            char_boxes: vec![],
+            confidence: 0.98,
+            engine: Engine::Paddle,
+        };
+        let m = line("M", 200., 100.);
+        let evidence = [
+            line("FIC-1500-01", 200., 66.),
+            line("0.00", 140., 100.),
+            line("m3/h", 210., 130.),
+            line("%", 180., 160.),
+        ];
+        let light = RgbImage::from_pixel(400, 240, image::Rgb([221; 3]));
+        let canvas = RgbImage::from_pixel(400, 240, image::Rgb([192; 3]));
+        assert!(flow_controller_anchor(&light, &m, &evidence));
+        assert!(!flow_controller_anchor(&canvas, &m, &evidence));
+        for i in 0..evidence.len() {
+            let mut short = evidence.to_vec();
+            short.remove(i);
+            assert!(!flow_controller_anchor(&light, &m, &short));
+        }
+    }
     #[test]
     fn complete_mode_proof_wins_over_an_old_clipped_confirmation_in_either_order() {
         let mut rgb = RgbImage::from_pixel(600, 200, image::Rgb([192; 3]));
@@ -695,10 +822,21 @@ mod tests {
             ..marker.clone()
         };
         let mut regions = vec![];
-        apply(&mut regions, &[unit, marker, proof], &rgb);
+        let detected = [unit, marker, proof];
+        apply(&mut regions, &detected, &rgb);
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0].text, "M*");
         assert!(regions[0].remove);
+
+        // Independent text agreement must still respect an interlock plate.
+        for y in 80..100 {
+            for x in 300..336 {
+                rgb.put_pixel(x, y, image::Rgb([230, 0, 0]));
+            }
+        }
+        let mut protected = vec![];
+        apply(&mut protected, &detected, &rgb);
+        assert!(protected.is_empty());
     }
 
     #[test]

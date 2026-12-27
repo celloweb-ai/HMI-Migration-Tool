@@ -23,7 +23,29 @@ pub fn semantic_kind(text: &str) -> Option<Kind> {
     }
 }
 
+/// Source evidence is independent of a later keep/remove decision. Choosing an
+/// action marks the region manual; it must not discard unchanged slot evidence.
+pub(crate) fn proven_active_alarm(region: &Region) -> bool {
+    region.kind == Kind::ActiveAlarm
+        && region.independently_confirmed
+        && region.rect.valid()
+        && matches!(region.text.as_str(), "L" | "LL" | "H" | "HH")
+}
+
+pub fn active_alarm(region: &Region) -> bool {
+    proven_active_alarm(region)
+        && region.remove
+        && region.removal_requested
+        && !matches!(
+            region.review_choice,
+            Some(crate::model::ReviewChoice::Keep | crate::model::ReviewChoice::Pending)
+        )
+}
+
 pub fn is_safety(region: &Region) -> bool {
+    if active_alarm(region) {
+        return false;
+    }
     matches!(region.kind, Kind::Interlock | Kind::Alarm)
         || preserved_badge(region)
         || (region.kind != Kind::Unit && semantic_kind(&region.text).is_some())
@@ -36,14 +58,27 @@ pub fn confirmed(region: &Region) -> bool {
 /// Alarm limit annotations remain part of the source background. A liter
 /// engineering unit spelled "L" is governed by the unit policy separately.
 pub fn preserved_alarm_limit(region: &Region) -> bool {
-    region.kind != Kind::Unit && semantic_kind(&region.text) == Some(Kind::Alarm)
+    !active_alarm(region)
+        && region.kind != Kind::Unit
+        && semantic_kind(&region.text) == Some(Kind::Alarm)
 }
 
-/// MOS and controller identifiers retain dark lettering on a light plate.
+/// Integrated override identifiers are retained even when an old session
+/// asked to erase them. Never infer an identifier from an embedded word.
+pub(crate) fn override_badge(text: &str) -> bool {
+    matches!(
+        text.trim().to_ascii_uppercase().as_str(),
+        "MOS" | "MSUO" | "ASUO"
+    )
+}
+
+/// Override and controller identifiers retain dark lettering on a light plate.
 pub fn preserved_badge(region: &Region) -> bool {
     !matches!(region.kind, Kind::Unit | Kind::Protect) && {
         let text = region.text.trim().to_ascii_uppercase();
         matches!(text.as_str(), "MOS" | "UCP" | "LCP")
+            || (matches!(text.as_str(), "MSUO" | "ASUO")
+                && region.review_choice != Some(crate::model::ReviewChoice::Pending))
             || text
                 .strip_prefix("UCP-")
                 .or_else(|| text.strip_prefix("LCP-"))
@@ -78,6 +113,7 @@ pub fn removable(region: &Region, settings: &Settings) -> bool {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SafetyRecord {
+    pub uid: u64,
     pub text: String,
     pub kind: Kind,
     pub rect: BoxN,
@@ -92,12 +128,16 @@ pub struct Snapshot {
     canvas: [u8; 3],
     core: (u32, u32, u32, u32),
     mask: Vec<bool>,
+    shared_mos_frame: Option<(u32, u32, u32, u32)>,
 }
 
 fn should_neutralize(snapshot: &Snapshot, settings: &Settings, badge: &InactiveBadge) -> bool {
     let region = &snapshot.region;
     if preserved_badge(region) {
-        return confirmed(region);
+        return confirmed(region)
+            || (snapshot.shared_mos_frame.is_some()
+                && override_badge(&region.text)
+                && region.confidence.unwrap_or_default() >= 0.72);
     }
     (region.kind == Kind::Interlock || semantic_kind(&region.text) == Some(Kind::Interlock))
         && !(region.manual && !region.remove)
@@ -202,7 +242,175 @@ fn inactive_control_cells(
 /// connect to another symbol; matching top/bottom spans, rather than the whole
 /// connected component, determine which of those compartments owns the badge.
 fn badge_frame(snapshot: &Snapshot, surface: [u8; 3]) -> Option<(u32, u32, u32, u32)> {
-    badge_frame_pixels(&snapshot.pixels, &snapshot.mask, snapshot.core, surface)
+    snapshot
+        .shared_mos_frame
+        .or_else(|| badge_frame_pixels(&snapshot.pixels, &snapshot.mask, snapshot.core, surface))
+}
+
+/// A wider alarm above MOS can overprint the entire upper rim. Follow the
+/// original neutral base and both walls up to that stroke. The alarm's
+/// horizontal extent and OCR padding are never part of the MOS rectangle.
+fn shared_mos_frame(
+    pixels: &RgbImage,
+    core: (u32, u32, u32, u32),
+    canvas: [u8; 3],
+) -> Option<(u32, u32, u32, u32)> {
+    use crate::processing::{luma, px_sat};
+    let (w, h) = pixels.dimensions();
+    let (x0, y0, x1, y1) = core;
+    let glyph = y1 - y0;
+    if !(8..=256).contains(&glyph) || x1 <= x0 || x1 - x0 > 5 * glyph {
+        return None;
+    }
+    let tolerance = (glyph / 3).max(3);
+    let neutral = |x, y| {
+        let p = pixels.get_pixel(x, y).0;
+        px_sat(p) <= 18 && luma(p).saturating_add(8) < luma(canvas)
+    };
+    let center = (x0 + x1) / 2;
+    for base in (y1.saturating_sub(tolerance)..(y1 + tolerance + 1).min(h - 1)).rev() {
+        if !neutral(center, base) || neutral(center, base + 1) {
+            continue;
+        }
+        let (mut left, mut right) = (center, center + 1);
+        while left > 0 && neutral(left - 1, base) {
+            left -= 1;
+        }
+        while right < w && neutral(right, base) {
+            right += 1;
+        }
+        if left == 0
+            || right == w
+            || left.abs_diff(x0) > tolerance
+            || right.abs_diff(x1) > tolerance
+        {
+            continue;
+        }
+        let mut seam = base;
+        while seam > 0 && neutral(left, seam - 1) && neutral(right - 1, seam - 1) {
+            seam -= 1;
+        }
+        let crosses = |y| {
+            let color = pixels.get_pixel(center, y).0;
+            let matches = |x| {
+                pixels
+                    .get_pixel(x, y)
+                    .0
+                    .iter()
+                    .zip(color)
+                    .all(|(a, b)| a.abs_diff(b) <= 18)
+            };
+            px_sat(color) > 40
+                && (matches(left - 1) || matches(right))
+                && (left..right).all(matches)
+        };
+        let mut top = seam;
+        while top > 0 && crosses(top - 1) {
+            top -= 1;
+        }
+        let height = base + 1 - top;
+        let width = right - left;
+        if top > 0
+            && top < seam
+            && seam - top <= (glyph / 6).max(2)
+            && top.abs_diff(y0) <= tolerance
+            && height * 4 >= glyph * 3
+            && width * 2 >= height * 3
+            && width <= height * 4
+        {
+            return Some((left, top, right, base + 1));
+        }
+    }
+    None
+}
+
+/// In a resampled gray MOS plate compression can break the connected
+/// component at its corners. Look for the four original dark bands around
+/// light text. The OCR bounds restrict the search, never supply an edge.
+fn gray_mos_bands(s: &Snapshot) -> Option<(u32, u32, u32, u32)> {
+    let (x, y, r, b) = s.core;
+    let (w, h) = s.pixels.dimensions();
+    let size = b.checked_sub(y)?;
+    let width = r.checked_sub(x)?;
+    if w < 4
+        || h < 4
+        || !confirmed(&s.region)
+        || !override_badge(&s.region.text)
+        || !(16..=180).contains(&size)
+        || width * 2 < size * 3
+        || width
+            > size
+                * if s.region.text.trim().len() == 4 {
+                    4
+                } else {
+                    3
+                }
+        || crate::processing::luma(s.canvas) < 180
+    {
+        return None;
+    }
+    let dark = |xx, yy| {
+        let p = s.pixels.get_pixel(xx, yy).0;
+        crate::processing::px_sat(p) <= 20 && (75..=170).contains(&crate::processing::luma(p))
+    };
+    let pad = size / 4;
+    let span = |i: u32| {
+        let a = x + width / 6;
+        let end = r - width / 6;
+        (a..end).filter(|&j| dark(j, i)).count() * 100 >= (end - a) as usize * 80
+    };
+    let wall = |j: u32| {
+        let a = y + size / 4;
+        let end = b - size / 4;
+        (a..end).filter(|&i| dark(j, i)).count() * 100 >= (end - a) as usize * 80
+    };
+    let top = (y.saturating_sub(pad).max(1)..(y + pad).min(h - 1))
+        .find(|&i| span(i) && span(i + 1) && !span(i - 1))?;
+    let bottom = (b.saturating_sub(pad).max(1)..(b + pad).min(h - 1))
+        .rev()
+        .find(|&i| span(i) && span(i - 1) && !span(i + 1))?;
+    let left = (x.saturating_sub(pad).max(1)..(x + pad).min(w - 1))
+        .find(|&j| wall(j) && wall(j + 1) && !wall(j - 1))?;
+    let right = (r.saturating_sub(pad).max(1)..(r + pad).min(w - 1))
+        .rev()
+        .find(|&j| wall(j) && wall(j - 1) && !wall(j + 1))?;
+    if (bottom + 1 - top) * 4 < size * 3 || (right + 1 - left) * 4 < width * 3 {
+        return None;
+    }
+    // Both sides must meet both horizontal bands within the soft edge.
+    for xx in [left, right - 2] {
+        if (top..=bottom)
+            .filter(|&i| (xx..xx + 3).any(|j| dark(j, i)))
+            .count()
+            * 100
+            < (bottom + 1 - top) as usize * 85
+        {
+            return None;
+        }
+    }
+    for yy in [top, bottom - 2] {
+        if (left..=right)
+            .filter(|&j| (yy..yy + 3).any(|i| dark(j, i)))
+            .count()
+            * 100
+            < (right + 1 - left) as usize * 85
+        {
+            return None;
+        }
+    }
+    let light = (top + 2..bottom - 1)
+        .flat_map(|i| (left + 2..right - 1).map(move |j| (j, i)))
+        .filter(|&(j, i)| {
+            let p = s.pixels.get_pixel(j, i).0;
+            crate::processing::px_sat(p) <= 22 && crate::processing::luma(p) >= 211
+        })
+        .count();
+    (light * 25 >= ((right + 1 - left) * (bottom + 1 - top)) as usize).then_some((
+        left,
+        top,
+        right + 1,
+        bottom + 1,
+    ))
 }
 
 fn badge_frame_pixels(
@@ -332,6 +540,59 @@ pub(crate) fn seal_frame(image: &RgbImage, rect: BoxN, canvas: [u8; 3]) -> Optio
 }
 
 impl InactiveBadge {
+    /// The Station alarm rim runs outside the inset bevel on three sides.
+    /// Only a continuous red cap joined to both uprights belongs to this
+    /// controller. Leave the bevel, a nearby signal and any vetoed ink alone.
+    fn controller_rim(&self, s: &Snapshot) -> Option<(u32, u32, u32, u32)> {
+        let name = s.region.text.trim().to_ascii_uppercase();
+        if !self.framed
+            || !preserved_badge(&s.region)
+            || !(name.starts_with("UCP-") || name.starts_with("LCP-"))
+            || s.region.manual
+            // Policy assigns Keep to the identifier itself. A user choice
+            // sets manual, and only a confirmed automatic tag owns its rim.
+            || (s.region.review_choice.is_some()
+                && !(s.region.independently_confirmed
+                    && s.region.review_choice == Some(crate::model::ReviewChoice::Keep)))
+        {
+            return None;
+        }
+        let (a, b, c, d) = self.bounds;
+        let (w, h) = s.pixels.dimensions();
+        let height = d - b;
+        if height < 8 || c - a < 2 * height {
+            return None;
+        }
+        let margin = (height / 4).max(3);
+        let red = |x: u32, y: u32| {
+            s.mask[(y * w + x) as usize] && crate::cv::is_red(s.pixels.get_pixel(x, y).0)
+        };
+        let mid = (a + c) / 2;
+        let y = (b.saturating_sub(margin)..b).find(|&y| red(mid, y))?;
+        let left = (a.saturating_sub(margin)..a).find(|&x| red(x, y))?;
+        let right = (c.saturating_sub(margin)..(c + margin).min(w))
+            .rev()
+            .find(|&x| red(x, y))?;
+        if left == 0
+            || right + 1 >= w
+            || y == 0
+            || red(left - 1, y)
+            || red(right + 1, y)
+            || red(mid, y - 1)
+            || !(left..=right).all(|x| red(x, y))
+            || !(y..d).all(|row| red(left, row) && red(right, row))
+        {
+            return None;
+        }
+        let bottom = (d..(d + margin).min(h)).find(|&j| !red(left, j) && !red(right, j))?;
+        // Do not adopt a filled panel or a lead extending outward from it.
+        if (b..d).any(|j| red(mid, j)) || (y..bottom).any(|j| red(left - 1, j) || red(right + 1, j))
+        {
+            return None;
+        }
+        Some((left, y, right + 1, bottom))
+    }
+
     fn from_snapshot(snapshot: &Snapshot) -> Self {
         let (x0, y0, x1, y1) = snapshot.core;
         let dark = crate::processing::luma(snapshot.canvas) < 96;
@@ -402,6 +663,11 @@ impl InactiveBadge {
         let frame = fill
             .and_then(|_| gray_frame.or_else(|| badge_frame(snapshot, surface)))
             .or_else(|| {
+                (gray_majority && light_glyphs && !filled)
+                    .then(|| gray_mos_bands(snapshot))
+                    .flatten()
+            })
+            .or_else(|| {
                 neutral_badge
                     .then(|| badge_frame(snapshot, surface))
                     .flatten()
@@ -455,6 +721,84 @@ impl InactiveBadge {
             }
         } else {
             0
+        };
+        // On a faint, compressed MOS, the dominant bin can be a dark
+        // letter rather than background. The known neutral canvas sets the
+        // polarity. Do not turn compression noise into inverted lettering.
+        let (badge_background, badge_ink) = if frame.is_some()
+            && fill.is_none()
+            && neutral_badge
+            && override_badge(&snapshot.region.text)
+            && (164..=185).contains(&badge_background)
+            && badge_background.abs_diff(badge_ink) < 40
+            && (188..=200).contains(&crate::processing::luma(surface))
+        {
+            let background = crate::processing::luma(surface);
+            (background, background - 30)
+        } else {
+            (badge_background, badge_ink)
+        };
+        // The dark frame and black letters together can outnumber the red
+        // face. Only a closed, pure black-on-red interlock has this polarity.
+        let dark_on_red = frame.is_some()
+            && fill.is_none()
+            && !light_glyphs
+            && semantic_kind(&snapshot.region.text) == Some(Kind::Interlock)
+            && {
+                let (a, b, c, d) = bounds;
+                let mut paper = 0;
+                let mut ink = 0;
+                let pure = (b..d).all(|y| {
+                    (a..c).all(|x| {
+                        let [red, green, blue] = snapshot.pixels.get_pixel(x, y).0;
+                        paper += u32::from(red == 255);
+                        ink += u32::from(red == 0);
+                        green == 0 && blue == 0
+                    })
+                });
+                let area = (d - b) * (c - a);
+                pure && paper * 3 >= area && ink * 8 >= area
+            };
+        // The frame and thick glyphs can be the majority of a small valve plate.
+        // Confirm light paper inside the frame, not in the outer OCR padding.
+        let paper = crate::processing::luma(surface);
+        let controller = matches!(snapshot.region.text.trim(), "UCP" | "LCP");
+        let dark_on_gray = frame.is_some()
+            && (controller || semantic_kind(&snapshot.region.text) == Some(Kind::Interlock))
+            && colors.is_empty()
+            && !light_glyphs
+            && (180..=224).contains(&paper)
+            && fill.is_some_and(|p| p.into_iter().all(|c| c <= if controller { 64 } else { 24 }))
+            && {
+                let (a, b, c, d) = bounds;
+                let mut ink = 0;
+                let mut light = 0;
+                let mut area = 0;
+                let mut clear_row = false;
+                for y in b + 1..d.saturating_sub(1) {
+                    let mut clear = true;
+                    for x in a + inset..c.saturating_sub(inset) {
+                        let p = snapshot.pixels.get_pixel(x, y).0;
+                        let on_paper = p.into_iter().all(|v| v.abs_diff(paper) <= 6);
+                        light += u32::from(on_paper);
+                        ink += u32::from(p.into_iter().all(|v| v <= 24));
+                        area += 1;
+                        clear &= on_paper;
+                    }
+                    clear_row |= clear;
+                }
+                clear_row && area > 0 && light * 4 >= area && ink * 8 >= area
+            };
+        let tones = frame
+            .filter(|_| {
+                override_badge(&snapshot.region.text) && snapshot.region.text.trim().len() == 4
+            })
+            .and_then(|rect| suo_tones(&snapshot.pixels, rect));
+        let (fill, badge_background, badge_ink) = match tones {
+            Some((paper, ink)) => (None, paper, ink),
+            None if dark_on_red => (None, crate::processing::luma([255, 0, 0]), 0),
+            None if dark_on_gray => (None, paper, 0),
+            None => (fill, badge_background, badge_ink),
         };
         let mut spans = vec![None; snapshot.pixels.height() as usize];
         if let Some(fill) = fill {
@@ -651,6 +995,223 @@ fn identifier_mask(pixels: &RgbImage, core: (u32, u32, u32, u32), canvas: [u8; 3
     mask
 }
 
+/// JPEG resampling can spread a thin outline over several light grey
+/// rows. Require two side rails and a base with stronger contrast than
+/// the upper band. No OCR-only rectangle or adjacent alarm supplies a wall.
+fn faint_mos_rim(
+    pixels: &RgbImage,
+    core: (u32, u32, u32, u32),
+    canvas: [u8; 3],
+) -> Option<(u32, u32, u32, u32)> {
+    let (x, y, r, b) = core;
+    let (w, h) = pixels.dimensions();
+    let size = b.checked_sub(y)?;
+    let width = r.checked_sub(x)?;
+    if !(28..=85).contains(&size)
+        || width * 2 < size * 3
+        || width > size * 3
+        || !(188..=200).contains(&crate::processing::luma(canvas))
+    {
+        return None;
+    }
+    let lum = |i, j| {
+        let p = pixels.get_pixel(i, j).0;
+        // Small chroma differences at antialiased text boundaries can
+        // survive JPEG compression. Saturated alarm ink still vetoes.
+        if crate::processing::px_sat(p) > 32 {
+            255
+        } else {
+            u32::from(crate::processing::luma(p))
+        }
+    };
+    let pad = size / 3;
+    let rail =
+        |i| (y + size / 4..b - size / 4).map(|j| lum(i, j)).sum::<u32>() / (size - 2 * (size / 4));
+    let left = (x.saturating_sub(pad)..(x + pad).min(w)).find(|&i| rail(i) <= 174)?;
+    let right = (r.saturating_sub(pad)..(r + pad).min(w))
+        .rev()
+        .find(|&i| rail(i) <= 174)?;
+    if right <= left + size || (right - left) * 4 < width * 3 {
+        return None;
+    }
+    let a = left + size / 6;
+    let c = right - size / 6;
+    let band = |j| (a..c).map(|i| lum(i, j)).sum::<u32>() / (c - a);
+    let base = (b.saturating_sub(pad)..(b + pad).min(h))
+        .rev()
+        .find(|&j| band(j) <= 173)?;
+    let top = (y.saturating_sub(1)..(y + size / 4).min(h - 2)).find(|&j| {
+        (j..j + 3).all(|v| {
+            (155..=181).contains(&band(v))
+                && (a..c).filter(|&i| lum(i, v) <= 187).count() * 10 >= (c - a) as usize * 9
+        })
+    })?;
+    if base <= top || (base - top) * 4 < size * 3 || (base - top) * 4 > size * 5 {
+        return None;
+    }
+    let rail_ok = |i: u32| {
+        (top..=base)
+            .filter(|&j| (i.saturating_sub(3)..(i + 4).min(w)).any(|u| lum(u, j) <= 179))
+            .count()
+            * 10
+            >= (base - top + 1) as usize * 8
+    };
+    let rim_ok = |j: u32| {
+        (left..=right)
+            .filter(|&i| (j.saturating_sub(2)..(j + 4).min(h)).any(|v| lum(i, v) <= 186))
+            .count()
+            * 10
+            >= (right - left + 1) as usize * 9
+    };
+    if !(rail_ok(left) && rail_ok(right) && rim_ok(base) && rim_ok(top)) {
+        return None;
+    }
+    let mut light = 0;
+    let mut ink = 0;
+    for j in top + 4..base - 3 {
+        for i in a..c {
+            let tone = lum(i, j);
+            if !(110..=215).contains(&tone) {
+                return None;
+            }
+            light += u32::from(tone >= 186);
+            ink += u32::from(tone < 172);
+        }
+    }
+    let area = (base - top - 7) * (c - a);
+    (light * 10 >= area && ink * 10 >= area).then_some((
+        (left.saturating_sub(5)..left)
+            .find(|&i| rail(i) <= 179)
+            .unwrap_or(left)
+            .saturating_sub(2),
+        top,
+        (right + 2).min(w),
+        base + 1,
+    ))
+}
+
+/// A confirmed four-letter plate can share a colored top edge with the
+/// indicator above it. JPEG ringing also disconnects the two uprights.
+/// Locate the four bands independently, bounded by the scale of the OCR box.
+fn suo_frame(
+    pixels: &RgbImage,
+    (x, y, r, b): (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    use crate::processing::luma;
+    let (w, h) = (r - x, b - y);
+    if !(24..=160).contains(&h) || w < 2 * h - 4 || w > 4 * h {
+        return None;
+    }
+    let rail = |i| {
+        let rows = y + h / 4..b - h / 4;
+        let n = rows.len() as u32;
+        rows.map(|j| u32::from(luma(pixels.get_pixel(i, j).0)))
+            .sum::<u32>()
+            / n
+    };
+    let band = |j| {
+        let cols = x + w / 5..r - w / 5;
+        let n = cols.len() as u32;
+        cols.map(|i| u32::from(luma(pixels.get_pixel(i, j).0)))
+            .sum::<u32>()
+            / n
+    };
+    // The first local minimum from the outside avoids letter strokes. A
+    // right-hand dashed signal or a lower pipe must stay outside the search.
+    let trough = |i| rail(i) < 178 && rail(i) <= rail(i - 1) && rail(i) <= rail(i + 1);
+    let top = (y.saturating_sub(h / 8)..=y + h / 6).min_by_key(|&j| band(j))?;
+    // Reject a neighbouring digit before choosing either rail. An isolated
+    // stem may be darker than the frame, but does not meet its two corners.
+    let corner = |i, j: u32| {
+        (j.saturating_sub(1)..=(j + 1).min(pixels.height() - 1))
+            .any(|v| luma(pixels.get_pixel(i, v).0) < 185)
+    };
+    let left = (x.saturating_sub(h / 8).max(1)..=x + h * 2 / 5).find(|&i| {
+        trough(i)
+            && (i.saturating_sub(h / 4)..i).any(|q| rail(q) > 180)
+            && (i + 1..=i + h / 6).all(|u| corner(u, top))
+    })?;
+    let right = (r - h / 3..(r + h / 8).min(pixels.width() - 1))
+        .rev()
+        .find(|&i| {
+            trough(i)
+                && (i + 1..(i + 1 + h / 4).min(pixels.width())).any(|q| rail(q) > 180)
+                && (i - h / 6..i).all(|u| corner(u, top))
+        })?;
+    // A process line just below the plate may be darker than its
+    // bevel. The base must stop at the two rails.
+    let base = (b - h / 5..(b + h / 8).min(pixels.height()))
+        .rev()
+        .filter(|&j| {
+            (left + 1..=left + h / 6).all(|i| corner(i, j))
+                && (right - h / 6..right).all(|i| corner(i, j))
+                && [
+                    left.saturating_sub(h / 5),
+                    (right + h / 5).min(pixels.width() - 1),
+                ]
+                .iter()
+                .any(|&i| u32::from(luma(pixels.get_pixel(i, j).0)) >= band(j) + 10)
+        })
+        .min_by_key(|&j| band(j))?;
+    if (right + 1 - left) * 4 < w * 3
+        || (base + 1 - top) * 4 < h * 3
+        || band(top) > 178
+        || band(base) > 178
+    {
+        return None;
+    }
+    let dark = |i, j| luma(pixels.get_pixel(i, j).0) < 185;
+    for i in [left, right] {
+        if (top..=base).filter(|&j| dark(i, j)).count() * 5 < (base + 1 - top) as usize * 4 {
+            return None;
+        }
+    }
+    for j in [top, base] {
+        if (left..=right).filter(|&i| dark(i, j)).count() * 5 < (right + 1 - left) as usize * 4 {
+            return None;
+        }
+    }
+    Some((left, top, right + 1, base + 1))
+}
+
+/// Estimate actual foreground and background from the inner pixels, away
+/// from the bevel and alarm line. Luminance also retains subpixel glyphs
+/// whose antialiased edges are colored in the original screenshot.
+fn suo_tones(
+    pixels: &RgbImage,
+    (left, top, right, base): (u32, u32, u32, u32),
+) -> Option<(u8, u8)> {
+    let inset = ((base - top) / 6).max(2);
+    if right - left <= 2 * inset || base - top <= 2 * inset {
+        return None;
+    }
+    let mut hist = [0usize; 256];
+    let mut n = 0;
+    for j in top + inset..base - inset {
+        for i in left + inset..right - inset {
+            hist[crate::processing::luma(pixels.get_pixel(i, j).0) as usize] += 1;
+            n += 1;
+        }
+    }
+    let percentile = |percent| {
+        let mut sum = 0;
+        (0..=255u8)
+            .find(|&v| {
+                sum += hist[v as usize];
+                sum * 100 >= n * percent
+            })
+            .unwrap_or(255)
+    };
+    let (low, high) = (percentile(12usize), percentile(88usize));
+    if low <= 165 && high >= 205 && percentile(50) < 185 {
+        Some((low.saturating_add(8), high))
+    } else if (145..=175).contains(&low) && (183..=201).contains(&high) {
+        Some((high.saturating_sub(3), low))
+    } else {
+        None
+    }
+}
+
 fn capture_region(
     image: &RgbImage,
     page: &Page,
@@ -685,6 +1246,32 @@ fn capture_region(
             }
         }
     }
+    let shared_mos_frame = if (confirmed(region) || region.confidence.unwrap_or_default() >= 0.72)
+        && preserved_badge(region)
+        && override_badge(&region.text)
+    {
+        let identified = confirmed(region);
+        (identified && region.text.trim().len() == 4)
+            .then(|| suo_frame(&pixels, core))
+            .flatten()
+            .or_else(|| {
+                identified
+                    .then(|| shared_mos_frame(&pixels, core, canvas))
+                    .flatten()
+            })
+            .or_else(|| faint_mos_rim(&pixels, core, canvas))
+    } else {
+        None
+    };
+    if let Some((left, top, right, bottom)) = shared_mos_frame {
+        // The OCR box above can veto the rim. Reinstate only the proven
+        // compartment for the restoration, final protection and inventory.
+        mask.fill(false);
+        for row in top..bottom {
+            let start = (row * pixels.width() + left) as usize;
+            mask[start..start + (right - left) as usize].fill(true);
+        }
+    }
     Some(Snapshot {
         region: region.clone(),
         x,
@@ -693,6 +1280,7 @@ fn capture_region(
         canvas,
         core,
         mask,
+        shared_mos_frame,
     })
 }
 
@@ -747,7 +1335,11 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                 .zip(expanded_badge.surface)
                 .all(|(a, b)| a.abs_diff(b) <= 8);
             Some(
+                // A shutdown valve can share a large panel with a stack
+                // of solenoid plates. Never invert the whole panel as a seal.
                 if expanded_badge.framed
+                    && (semantic_kind(&r.text) != Some(Kind::Interlock)
+                        || expanded_badge.bounds.3 - expanded_badge.bounds.1 <= height * 2)
                     && (uniform_plate(r)
                         || (expanded_badge.fill == badge.fill && consistent_surface)
                         || (gray_dense
@@ -762,6 +1354,40 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
             )
         })
         .collect()
+}
+
+/// Give the border classifier the physical bounds of a shared MOS plate.
+/// A loose OCR box would protect the alarm stroke beyond the corners.
+/// Never shrink an explicit keep, or change the stored OCR coordinates.
+pub(crate) fn border_page<'a>(
+    page: &'a Page,
+    snapshots: &[Snapshot],
+    (width, height): (u32, u32),
+) -> std::borrow::Cow<'a, Page> {
+    let mut adjusted = std::borrow::Cow::Borrowed(page);
+    for s in snapshots {
+        let Some((left, top, right, bottom)) = s.shared_mos_frame else {
+            continue;
+        };
+        if s.region.manual {
+            continue;
+        }
+        if let Some(r) = adjusted
+            .to_mut()
+            .regions
+            .iter_mut()
+            .find(|r| r.uid == s.region.uid)
+        {
+            r.rect = BoxN {
+                x: (s.x + left) as f32 / width as f32,
+                y: (s.y + top) as f32 / height as f32,
+                w: (right - left) as f32 / width as f32,
+                h: (bottom - top) as f32 / height as f32,
+            }
+            .global(page.crop);
+        }
+    }
+    adjusted
 }
 
 /// Surfaces behind safety lettering travel with the identifier so a dark
@@ -813,6 +1439,24 @@ pub fn restore(
         let badge = InactiveBadge::from_snapshot(snapshot);
         let neutralize = should_neutralize(snapshot, settings, &badge);
         let mut changed = false;
+        if neutralize {
+            if let Some((left, top, right, bottom)) = badge.controller_rim(snapshot) {
+                let (a, b, c, d) = badge.bounds;
+                let band = (d - b) / 4;
+                for y in top..bottom {
+                    for x in left..right {
+                        if !badge.contains(x, y)
+                            && (y < b || x < a || x + band >= c)
+                            && snapshot.mask[(y * snapshot.pixels.width() + x) as usize]
+                            && crate::cv::is_red(snapshot.pixels.get_pixel(x, y).0)
+                        {
+                            image.put_pixel(snapshot.x + x, snapshot.y + y, Rgb(snapshot.canvas));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
         for (x, y, pixel) in snapshot.pixels.enumerate_pixels() {
             let (x0, y0, x1, y1) = snapshot.core;
             let mask = snapshot.mask[(y * snapshot.pixels.width() + x) as usize];
@@ -854,6 +1498,7 @@ pub fn restore(
         }
         if safety {
             records.push(SafetyRecord {
+                uid: region.uid,
                 text: region.text.clone(),
                 kind: semantic_kind(&region.text).unwrap_or(region.kind),
                 rect: region.rect,
@@ -892,6 +1537,7 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
             };
             let kind = semantic_kind(&region.text).unwrap_or(region.kind);
             SafetyRecord {
+                uid: region.uid,
                 text: region.text,
                 kind,
                 rect: region.rect,
@@ -904,12 +1550,192 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_controller_bevel_owns_only_a_joined_alarm_rim() {
+        let mut pixels = RgbImage::from_pixel(220, 90, Rgb([192; 3]));
+        for x in 12..180 {
+            for y in 14..55 {
+                pixels.put_pixel(
+                    x,
+                    y,
+                    Rgb(if y < 17 || !(15..177).contains(&x) {
+                        [238, 49, 36]
+                    } else {
+                        [212, 208, 200]
+                    }),
+                );
+            }
+        }
+        pixels.put_pixel(195, 25, Rgb([238, 49, 36]));
+        let region: Region = serde_json::from_value(serde_json::json!({
+            "kind":"Tag","text":"UCP-1234B","confidence":0.99,
+            "rect":{"x":0.2,"y":0.2,"w":0.5,"h":0.3}
+        }))
+        .unwrap();
+        let mut s = Snapshot {
+            region,
+            x: 0,
+            y: 0,
+            pixels,
+            canvas: [192; 3],
+            core: (50, 21, 165, 49),
+            mask: vec![true; 220 * 90],
+            shared_mos_frame: None,
+        };
+        let mut badge = InactiveBadge::from_snapshot(&s);
+        badge.bounds = (17, 19, 180, 52);
+        badge.framed = true;
+        assert_eq!(badge.controller_rim(&s), Some((12, 14, 180, 55)));
+        s.region.review_choice = Some(crate::model::ReviewChoice::Keep);
+        s.region.independently_confirmed = true;
+        assert_eq!(badge.controller_rim(&s), Some((12, 14, 180, 55)));
+        s.region.manual = true;
+        assert!(badge.controller_rim(&s).is_none());
+        s.region.manual = false;
+        s.mask[30 * 220 + 12] = false;
+        assert!(badge.controller_rim(&s).is_none());
+        s.mask[30 * 220 + 12] = true;
+        s.pixels.put_pixel(11, 30, Rgb([238, 49, 36]));
+        assert!(badge.controller_rim(&s).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly supplied local inspection of source control plates"]
+    fn native_control_plate_diagnostic() -> anyhow::Result<()> {
+        let folder =
+            std::path::PathBuf::from(std::env::var_os("HMI_TEST_BADGE_INSPECTION").unwrap());
+        let output = std::path::PathBuf::from(std::env::var_os("HMI_TEST_BADGE_OUTPUT").unwrap());
+        std::fs::create_dir(&output)?;
+        let q: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("quality.json"))?)?;
+        let s: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("review-session.pivision"))?)?;
+        let mut page: Page = serde_json::from_value(s["pages"][0].clone())?;
+        let geometry: crate::processing::ImageGeometry =
+            serde_json::from_value(q["geometry"].clone())?;
+        anyhow::ensure!(
+            geometry.rotation == 0.,
+            "Native diagnostic requires unrotated pixels"
+        );
+        let source_crop: BoxN = serde_json::from_value(q["source_crop"].clone())?;
+        let ox = (source_crop.x * geometry.source_size.0 as f32).round() as u32;
+        let oy = (source_crop.y * geometry.source_size.1 as f32).round() as u32;
+        let image = image::open(folder.join("original-crop.png"))?.to_rgb8();
+        let (x, y, w, h) = geometry.crop;
+        let source = image::imageops::crop_imm(&image, x - ox, y - oy, w, h).to_image();
+        page.crop = geometry.source_crop();
+        let snapshots = capture(&source, &page);
+        let red = |p: [u8; 3]| p[0] > p[1].saturating_add(40) && p[0] > p[2].saturating_add(40);
+        let mut rows = Vec::new();
+        let mut current = source.clone();
+        let records = restore(&mut current, &snapshots, &Settings::default());
+        for snapshot in snapshots
+            .iter()
+            .filter(|s| s.region.text.starts_with("UCP-") || s.region.text.starts_with("LCP-"))
+        {
+            let b = InactiveBadge::from_snapshot(snapshot);
+            snapshot
+                .pixels
+                .save(output.join(format!("{}-source.png", snapshot.region.uid)))?;
+            let after = image::imageops::crop_imm(
+                &current,
+                snapshot.x,
+                snapshot.y,
+                snapshot.pixels.width(),
+                snapshot.pixels.height(),
+            )
+            .to_image();
+            after.save(output.join(format!("{}-after.png", snapshot.region.uid)))?;
+            rows.push(serde_json::json!({
+                "uid":snapshot.region.uid,"text":snapshot.region.text,"core":snapshot.core,
+                "bounds":b.bounds,"framed":b.framed,"fill":b.fill,"surface":b.surface,
+                "offset":[snapshot.x,snapshot.y],
+                "source_red":snapshot.pixels.pixels().filter(|p| red(p.0)).count(),
+                "after_red":after.pixels().filter(|p| red(p.0)).count(),
+                "masked_red":snapshot.pixels.enumerate_pixels().filter(|(x,y,p)| {
+                    red(p.0) && snapshot.mask[(y*snapshot.pixels.width()+x) as usize]
+                }).count(),
+            }));
+        }
+        anyhow::ensure!(!rows.is_empty(), "No control plate in diagnostic input");
+        std::fs::write(
+            output.join("diagnostic.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"plates":rows,"records":records}))?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_alarm_proof_survives_explicit_choices_without_authorizing_static_limits() {
+        use crate::model::ReviewChoice;
+        for word in ["L", "LL", "H", "HH"] {
+            let original: Region = serde_json::from_value(serde_json::json!({
+                "text":word,"kind":"ActiveAlarm","rect":{"x":0.2,"y":0.3,"w":0.03,"h":0.05},
+                "independently_confirmed":true,"remove":true,"removal_requested":true
+            }))
+            .unwrap();
+            for choice in [
+                ReviewChoice::Remove,
+                ReviewChoice::Keep,
+                ReviewChoice::Pending,
+            ] {
+                let mut r = original.clone();
+                r.choose(choice);
+                r.apply_operational_policy();
+                assert!(r.manual && proven_active_alarm(&r));
+                assert_eq!(active_alarm(&r), choice == ReviewChoice::Remove);
+                assert_eq!(preserved_alarm_limit(&r), choice != ReviewChoice::Remove);
+                assert_eq!(r.review_choice, Some(choice));
+                r.choose(ReviewChoice::Remove);
+                r.apply_operational_policy();
+                assert!(
+                    active_alarm(&r),
+                    "Explicit removal retains the unchanged proof: {word}"
+                );
+            }
+            for kind in [Kind::ActiveAlarm, Kind::Alarm, Kind::Unit] {
+                let mut unproved = original.clone();
+                unproved.kind = kind;
+                if kind == Kind::ActiveAlarm {
+                    unproved.independently_confirmed = false;
+                }
+                unproved.choose(ReviewChoice::Remove);
+                unproved.apply_operational_policy();
+                assert!(!active_alarm(&unproved));
+                let mut page = Page::new(
+                    0,
+                    "static control".into(),
+                    crate::model::Source::Image("unused".into()),
+                );
+                page.regions.push(unproved.clone());
+                assert_eq!(
+                    crate::processing::removal_action(&unproved, &page, &Settings::default()),
+                    "preserved"
+                );
+            }
+            for text in ["LOW", "l", "LLL", "HHH"] {
+                let mut other = original.clone();
+                other.text = text.into();
+                other.choose(ReviewChoice::Remove);
+                assert!(!proven_active_alarm(&other));
+                assert!(!active_alarm(&other));
+            }
+        }
+    }
+
     #[test]
     fn mos_keeps_dark_letters_and_a_uniform_light_rectangle_even_after_legacy_remove() {
         for (name, fill, ink) in [
             ("MOS", 128, 255),
             ("MOS", 192, 166),
             ("MOS", 221, 0),
+            ("ASUO", 128, 255),
+            ("ASUO", 192, 166),
+            ("ASUO", 221, 0),
+            ("MSUO", 128, 255),
+            ("MSUO", 192, 166),
+            ("MSUO", 221, 0),
             ("UCP", 128, 255),
             ("UCP", 192, 166),
             ("UCP", 221, 0),
@@ -1286,6 +2112,182 @@ mod regression {
         s
     }
     #[test]
+    fn startup_plate_preserves_neighboring_number_and_lower_pipe() {
+        for name in ["MSUO", "ASUO"] {
+            for (left, top) in [(30, 24), (56, 42)] {
+                let mut src = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+                let mut p = page("unseen instrument");
+                p.regions
+                    .push(px_region(name, Kind::Status, left - 9, top, 115, 40));
+                for j in top..top + 40 {
+                    src.put_pixel(left - 10, j, Rgb([80; 3]));
+                    for i in left..left + 106 {
+                        let color = if j == top {
+                            [194, 36, 171]
+                        } else if i == left || i == left + 105 || j == top + 39 {
+                            [100; 3]
+                        } else if (top + 9..top + 32).contains(&j) && (i - left) % 24 < 7 {
+                            [237; 3]
+                        } else {
+                            [132; 3]
+                        };
+                        src.put_pixel(i, j, Rgb(color));
+                    }
+                }
+                for i in 0..200 {
+                    src.put_pixel(i, top + 43, Rgb([79; 3]));
+                }
+                let mut dst = src.clone();
+                restore(&mut dst, &capture(&src, &p), &settings());
+                assert_eq!(dst.get_pixel(left - 10, top + 18).0, [80; 3]);
+                assert_eq!(dst.get_pixel(left + 14, top + 18).0, [221; 3]);
+                assert_eq!(dst.get_pixel(left + 26, top + 18).0, [0; 3]);
+                assert!((0..200).all(|i| dst.get_pixel(i, top + 43) == src.get_pixel(i, top + 43)));
+            }
+        }
+    }
+    fn mos_under_alarm(line: [u8; 3]) -> (RgbImage, Page) {
+        let mut source = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        for y in 28..70 {
+            for x in 60..144 {
+                if !(63..141).contains(&x)
+                    || y >= 67
+                    || ((36..61).contains(&y) && [75, 95, 123].contains(&x))
+                {
+                    source.put_pixel(x, y, Rgb([150; 3]));
+                }
+            }
+        }
+        for y in 25..28 {
+            for x in 10..152 {
+                source.put_pixel(x, y, Rgb(line));
+            }
+        }
+        let mut p = page("shared border");
+        p.regions
+            .push(px_region("MOS", Kind::Status, 63, 29, 78, 37));
+        // The adjacent reading overlaps the top border in its OCR padding.
+        p.regions
+            .push(px_region("1.5", Kind::Value, 10, 5, 142, 23));
+        (source, p)
+    }
+
+    #[test]
+    fn gray_mos_requires_all_four_bands_and_preserves_the_space_above() {
+        let mut p = page("Soft corners");
+        p.regions
+            .push(px_region("MOS", Kind::Status, 60, 25, 88, 50));
+        let mut image = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        for y in 30..73 {
+            for x in 64..144 {
+                let corner = !(66..142).contains(&x) && !(32..71).contains(&y);
+                let light = (39..64).contains(&y)
+                    && ((76..81).contains(&x) || (96..103).contains(&x) || (122..128).contains(&x));
+                let tone = if light {
+                    229
+                } else if corner {
+                    184
+                } else {
+                    136
+                };
+                image.put_pixel(x, y, Rgb([tone; 3]));
+            }
+        }
+        let snapshots = capture(&image, &p);
+        let snap = &snapshots[0];
+        let (l, t, r, b) =
+            gray_mos_bands(snap).expect("dark bands remain despite the soft corners");
+        assert_eq!(
+            (l + snap.x, t + snap.y, r + snap.x, b + snap.y),
+            (64, 30, 144, 73)
+        );
+        let mut result = image.clone();
+        restore(&mut result, &snapshots, &settings());
+        for x in 64..144 {
+            assert_eq!(result.get_pixel(x, 30).0, [128; 3]);
+            assert_eq!(result.get_pixel(x, 29).0, [192; 3]);
+        }
+        for x in 55..150 {
+            for y in 25..45 {
+                image.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        assert!(gray_mos_bands(&capture(&image, &p)[0]).is_none());
+    }
+
+    #[test]
+    fn mos_shared_alarm_edge_is_complete_and_does_not_restore_the_alarm() {
+        for color in [[0, 191, 191], [238, 49, 36]] {
+            let (source, p) = mos_under_alarm(color);
+            let snapshots = capture(&source, &p);
+            let mut protection = image::GrayImage::new(200, 100);
+            mark_final_protection(&mut protection, &snapshots, &settings());
+            let mut out = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+            restore(&mut out, &snapshots, &settings());
+            for x in 60..144 {
+                assert_eq!(out.get_pixel(x, 25).0, [128; 3], "top at x={x}");
+                assert_eq!(protection.get_pixel(x, 25).0, [255]);
+                assert_eq!(out.get_pixel(x, 69).0, [128; 3]);
+            }
+            for x in [59, 144] {
+                assert_eq!(out.get_pixel(x, 25).0, [192; 3]);
+                assert_eq!(protection.get_pixel(x, 25).0, [0]);
+            }
+            assert_eq!(out.get_pixel(75, 44).0, [0; 3]);
+            assert_eq!(out.get_pixel(80, 44).0, [221; 3]);
+            assert!(out.pixels().all(|p| crate::processing::px_sat(p.0) == 0));
+        }
+    }
+
+    #[test]
+    fn mos_shared_edge_clips_automatic_padding_only_during_border_cleanup() {
+        let (source, mut p) = mos_under_alarm([0, 191, 191]);
+        p.regions[0] = px_region("MOS", Kind::Status, 54, 23, 95, 48);
+        for manual in [false, true] {
+            p.regions[0].manual = manual;
+            let snapshots = capture(&source, &p);
+            let borders = border_page(&p, &snapshots, source.dimensions());
+            let owns = |rect: BoxN, x: f32| rect.contains(x / 200., 26.5 / 100.);
+            assert!(owns(p.regions[0].rect, 58.5));
+            assert!(owns(borders.regions[0].rect, 60.5));
+            assert!(owns(borders.regions[0].rect, 143.5));
+            assert_eq!(owns(borders.regions[0].rect, 58.5), manual);
+            assert_eq!(owns(borders.regions[0].rect, 145.5), manual);
+        }
+    }
+
+    #[test]
+    fn mos_shared_edge_requires_source_evidence_and_a_confirmed_mos() {
+        for case in ["open", "no side", "unconfirmed", "different identifier"] {
+            let (mut source, mut p) = mos_under_alarm([0, 191, 191]);
+            match case {
+                "open" => {
+                    for y in 25..28 {
+                        source.put_pixel(98, y, Rgb([192; 3]));
+                    }
+                }
+                "no side" => {
+                    for y in 37..56 {
+                        for x in 60..63 {
+                            source.put_pixel(x, y, Rgb([192; 3]));
+                        }
+                    }
+                }
+                "unconfirmed" => {
+                    p.regions[0].independently_confirmed = false;
+                    p.regions[0].confidence = Some(0.6);
+                }
+                _ => p.regions[0].text = "UCP".into(),
+            }
+            let snapshots = capture(&source, &p);
+            assert!(
+                !InactiveBadge::from_snapshot(&snapshots[0]).framed,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn a_psd_ocr_box_can_include_a_small_margin_outside_its_real_closed_frame() {
         let mut source = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
         for y in 30..46 {
@@ -1320,6 +2322,74 @@ mod regression {
         let mut open = source.clone();
         restore(&mut open, &capture(&source, &p), &Settings::default());
         assert_eq!(open, source, "An open edge cannot supply the missing frame");
+    }
+
+    #[test]
+    fn a_red_seal_retains_black_letters_when_the_frame_dominates_the_color_histogram() {
+        let mut image = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        for j in 30..60 {
+            for i in 45..123 {
+                let red = if !(34..56).contains(&j)
+                    || !(49..119).contains(&i)
+                    || (j > 38 && i % 20 < 7)
+                {
+                    0
+                } else if j > 38 && i % 20 == 7 {
+                    128
+                } else {
+                    255
+                };
+                image.put_pixel(i, j, Rgb([red, 0, 0]));
+            }
+        }
+        for y in 60..81 {
+            image.put_pixel(84, y, Rgb([0; 3]));
+        }
+        let mut p = page("dark on red");
+        p.regions
+            .push(px_region("ESD", Kind::Interlock, 48, 33, 72, 24));
+        let mut output = image.clone();
+        restore(&mut output, &capture(&image, &p), &Settings::default());
+        assert_eq!(output.get_pixel(70, 45).0, [221; 3]);
+        assert_eq!(output.get_pixel(62, 45).0, [0; 3]);
+        assert_eq!(output.get_pixel(67, 45).0, [111; 3]);
+        assert_eq!(output.get_pixel(84, 60), image.get_pixel(84, 60));
+        p.regions[0].choose(crate::model::ReviewChoice::Keep);
+        let mut kept = image.clone();
+        restore(&mut kept, &capture(&image, &p), &Settings::default());
+        assert_eq!(kept, image);
+    }
+
+    #[test]
+    fn dense_black_valve_plates_on_gray_keep_dark_ink_and_the_valve_stem() {
+        let mut source = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        for y in 30..46 {
+            for x in 40..76 {
+                let frame = !(42..74).contains(&x) || !(32..44).contains(&y);
+                let strokes = (32..42).contains(&y)
+                    && ((44..50).contains(&x) || (54..60).contains(&x) || (64..70).contains(&x));
+                if frame || strokes {
+                    source.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        for y in 46..53 {
+            source.put_pixel(58, y, Rgb([0; 3]));
+        }
+        for (label, kind) in [
+            ("PSD", Kind::Interlock),
+            ("ESD", Kind::Interlock),
+            ("UCP", Kind::Status),
+            ("LCP", Kind::Status),
+        ] {
+            let mut page = page("dense valve plate");
+            page.regions.push(px_region(label, kind, 40, 30, 36, 16));
+            let mut image = source.clone();
+            restore(&mut image, &capture(&source, &page), &Settings::default());
+            assert_eq!(image.get_pixel(45, 36).0, [0; 3], "{label}");
+            assert_eq!(image.get_pixel(52, 36).0, [221; 3], "{label}");
+            assert_eq!(image.get_pixel(58, 48), source.get_pixel(58, 48));
+        }
     }
 
     #[test]
@@ -1699,7 +2769,7 @@ mod regression {
         let mut s = settings();
         s.remove_values = true;
         let mut stages = Vec::new();
-        let out = crate::processing::clean_with_trace(
+        let (out, _) = crate::processing::clean_with_trace(
             &DynamicImage::ImageRgb8(img),
             &p,
             &s,
@@ -1753,5 +2823,37 @@ mod regression {
         crate::safety::restore(&mut neutral, &snapshots, &s);
         assert_eq!(preserve.get_pixel(106, 55), img.get_pixel(106, 55));
         assert_eq!(neutral.get_pixel(106, 55), img.get_pixel(106, 55));
+    }
+}
+
+#[cfg(test)]
+mod faint_tests {
+    use super::*;
+    #[test]
+    fn a_soft_mos_outline_needs_both_sides_top_base_and_letters() {
+        let mut img = RgbImage::from_pixel(150, 100, Rgb([192; 3]));
+        let rect = (30, 30, 110, 70);
+        let check = |image: &RgbImage| faint_mos_rim(image, rect, [192; 3]);
+        for y in 30..70 {
+            for x in 30..110 {
+                let value = if !(30 + 3..110 - 3).contains(&x) || y >= 67 {
+                    164
+                } else if y < 34 {
+                    178
+                } else if (40..60).contains(&y) && x % 10 < 4 {
+                    160
+                } else {
+                    192
+                };
+                img.put_pixel(x, y, Rgb([value; 3]));
+            }
+        }
+        assert!(check(&img).is_some());
+        for x in 33..107 {
+            for y in 30..34 {
+                img.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        assert!(check(&img).is_none());
     }
 }

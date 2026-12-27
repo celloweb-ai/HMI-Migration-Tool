@@ -20,7 +20,7 @@ pub(super) const ASSETS: [&str; 3] = [
     "pp-ocrv6_small_rec.onnx",
     "ppocrv6_dict.txt",
 ];
-pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v23";
+pub(super) const ENGINE_ID: &str = "PaddleOCR-PP-OCRv6-TinyDet-SmallRec/multilingual-50/PT-BR/v30";
 
 struct Backend {
     pages: Vec<OAROCR>,
@@ -217,24 +217,10 @@ pub(super) fn page(
     check_cancel(cancel)?;
     timing::device(engine.device);
     let background = processing::dominant(rgb);
-    let mut masked;
-    let raster = if native.is_empty() {
-        rgb
-    } else {
-        masked = rgb.clone();
-        for token in native {
-            if !token.rect.valid() {
-                continue;
-            }
-            let (x0, y0, x1, y1) = token.rect.to_pixel_rect(rgb.width(), rgb.height());
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    masked.put_pixel(x, y, image::Rgb(background));
-                }
-            }
-        }
-        &masked
-    };
+    // Detect on the untouched page. Native text may be invisible, clipped or
+    // superimposed on a different raster word. Filling its box with the page
+    // color could erase a reading or draw a false plate on a local surface.
+    let raster = rgb;
     let (tw, xs) = starts(rgb.width());
     let (th, ys) = starts(rgb.height());
     let tiles: Vec<_> = ys
@@ -349,7 +335,6 @@ pub(super) fn page(
                 .collect()
         })
     };
-    let mut output: Vec<Detection> = Vec::new();
     let mut results = Vec::new();
     let mut seams: Vec<Tile> = Vec::new();
     for result in infer(&tiles, true) {
@@ -372,21 +357,81 @@ pub(super) fn page(
     for result in infer(&seams, false) {
         results.push(result?.0);
     }
-    for detections in results {
-        for detection in detections {
-            if let Some(previous) = output
-                .iter_mut()
-                .find(|r| r.rect.iou(detection.rect) > 0.45 && r.text == detection.text)
-            {
-                if detection.confidence > previous.confidence {
-                    *previous = detection;
-                }
-            } else {
-                output.push(detection);
-            }
+    check_cancel(cancel)?;
+    Ok(merge_tiles(results, native))
+}
+
+fn merge_tiles(results: Vec<Vec<Detection>>, native: &[PdfTextToken]) -> Vec<Detection> {
+    use std::collections::HashMap;
+    // PDFium returns individual words. Paddle may read the same words as a
+    // single line, so an exact sequence must also refer to one physical row.
+    let tokens: Vec<_> = native
+        .iter()
+        .map(|t| (numeric::normalize_ocr_text(t.text.trim()), t.rect))
+        .collect();
+    let mut words: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, (text, rect)) in tokens.iter().enumerate() {
+        if rect.valid() && !text.is_empty() {
+            words.entry(text).or_default().push(i);
         }
     }
-    Ok(output)
+    let duplicate = |d: &Detection| {
+        if words
+            .get(d.text.as_str())
+            .is_some_and(|ids| ids.iter().any(|&i| same_occurrence(tokens[i].1, d.rect)))
+        {
+            return true;
+        }
+        if tokens.len() < 2 || !d.text.contains(char::is_whitespace) {
+            return false;
+        }
+        let parts: Vec<_> = d.text.split_whitespace().take(25).collect();
+        if !(2..=24).contains(&parts.len()) {
+            return false;
+        }
+        words.get(parts[0]).is_some_and(|starts| {
+            starts.iter().any(|&i| {
+                let Some(row) = tokens.get(i..i + parts.len()) else {
+                    return false;
+                };
+                if !row.iter().zip(&parts).all(|((word, rect), part)| {
+                    word == part && rect.valid() && d.rect.contains_center(*rect)
+                }) || !row.windows(2).all(|pair| {
+                    let (a, b) = (pair[0].1, pair[1].1);
+                    b.x >= a.x + a.w - a.w.min(b.w) * 0.1
+                        && (a.y + a.h * 0.5 - b.y - b.h * 0.5).abs() < a.h.max(b.h) * 0.5
+                }) {
+                    return false;
+                }
+                let boxes: Vec<_> = row.iter().map(|(_, rect)| *rect).collect();
+                union_boxes(&boxes).is_some_and(|bounds| same_occurrence(bounds, d.rect))
+            })
+        })
+    };
+    let mut output: Vec<Detection> = Vec::new();
+    let mut candidates: HashMap<String, Vec<usize>> = HashMap::new();
+    for detection in results.into_iter().flatten() {
+        if duplicate(&detection) {
+            continue;
+        }
+        let matching = candidates.entry(detection.text.clone()).or_default();
+        if let Some(&i) = matching
+            .iter()
+            .find(|&&i| same_occurrence(output[i].rect, detection.rect))
+        {
+            let prior = &output[i];
+            if detection.confidence > prior.confidence
+                || (detection.confidence == prior.confidence
+                    && detection.char_boxes.len() > prior.char_boxes.len())
+            {
+                output[i] = detection;
+            }
+        } else {
+            matching.push(output.len());
+            output.push(detection);
+        }
+    }
+    output
 }
 
 pub(super) fn lines(models: &Path, rgb: &RgbImage, rectangles: &[BoxN]) -> Result<Vec<Detection>> {
@@ -651,6 +696,8 @@ pub(super) fn confirmations(
             rectangles.push(rect);
         }
     }
+    // This is a bounded recognition hint. The independent unread-cell audit
+    // counts eligible cells after semantic vetoes and flags the 33rd.
     rectangles.extend(missing_mode_boxes(rgb, detections));
     let mut lines = lines_cancellable(models, rgb, &rectangles, cancel)?;
     lines.extend(super::side_readings::retry(
@@ -674,9 +721,13 @@ pub(super) fn confirmations(
                         && p.text.trim().eq_ignore_ascii_case(d.text.trim())
                 })
         })
-        .take(16)
+        .take(17)
         .cloned()
         .collect();
+    ensure!(
+        candidates.len() <= 16,
+        "Limite da confirmação de modos atingido"
+    );
     for candidate in candidates {
         check_cancel(cancel)?;
         let cell = crate::cv::mode_cell::gray_cell(rgb, candidate.rect).unwrap_or(candidate.rect);
@@ -717,6 +768,85 @@ pub(super) fn confirmations(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_pdf_words_replace_only_the_identical_raster_line() {
+        use super::*;
+        let word = |text: &str, x: f32, w: f32| PdfTextToken {
+            text: text.into(),
+            rect: BoxN {
+                x,
+                y: 0.33,
+                w,
+                h: 0.08,
+            },
+            chars: vec![],
+        };
+        let mut native = vec![
+            word("PT-301A", 0.10, 0.18),
+            word("12.5", 0.29, 0.08),
+            word("barg", 0.39, 0.09),
+        ];
+        let line = |text: &str| Detection {
+            text: text.into(),
+            rect: BoxN {
+                x: 0.09,
+                y: 0.30,
+                w: 0.4,
+                h: 0.14,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let exact = "PT-301A 12.5 barg";
+        let different = "PT-301A 12.8 barg";
+        let merged = merge_tiles(vec![vec![line(exact), line(different)]], &native);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, different);
+        native[2].rect.y += 0.1;
+        assert_eq!(merge_tiles(vec![vec![line(exact)]], &native).len(), 1);
+        native[2].rect.y = 0.33;
+        native[1].rect.x = 0.11;
+        assert_eq!(merge_tiles(vec![vec![line(exact)]], &native).len(), 1);
+    }
+
+    #[test]
+    #[ignore = "Requires verified local OCR models and ONNX runtime"]
+    fn native_pdf_box_cannot_hide_a_different_visible_raster_tag() {
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let mut rgb = RgbImage::from_pixel(1000, 450, image::Rgb([192; 3]));
+        imageproc::drawing::draw_text_mut(
+            &mut rgb,
+            image::Rgb([0; 3]),
+            280,
+            160,
+            80.,
+            &font,
+            "FT-926",
+        );
+        let models = models_dir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let raw = page(&models, &rgb, &[], &cancel).unwrap();
+        let target = raw
+            .iter()
+            .find(|d| d.text == "FT-926")
+            .expect("visible raster tag in control");
+        let mut overlay = PdfTextToken {
+            text: "PT-915".into(),
+            rect: target.rect,
+            chars: vec![],
+        };
+        let actual = page(&models, &rgb, std::slice::from_ref(&overlay), &cancel).unwrap();
+        assert!(actual.iter().any(|r| r.text == "FT-926"), "{actual:?}");
+        overlay.text = "FT-926".into();
+        assert!(!page(&models, &rgb, &[overlay], &cancel)
+            .unwrap()
+            .iter()
+            .any(|d| d.text == "FT-926"));
+    }
     #[test]
     #[ignore = "Requires verified local PDFium and Paddle CPU assets"]
     fn hybrid_pdf_recovers_wide_and_small_tags_at_native_tile_seams() {

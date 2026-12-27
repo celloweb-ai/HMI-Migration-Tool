@@ -1,6 +1,13 @@
 # Histórico — HMI Migration Tool
 
-A versão do código é **4.1.7**. O histórico abaixo registra o comportamento de cada versão; consulte o [estado atual](docs/ESTADO_ATUAL.md) para verificar aceitação e distribuição.
+Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a distribuição.
+
+## 4.1.8 — revisão, OCR e normalização
+
+- O pipeline 34 reconhece leituras com sinal e a unidade scfh. Distingue legendas, limites fixos e estados operacionais pela evidência da imagem.
+- Protege ilustrações, contornos e unidades durante a limpeza. A revisão separa avisos de qualidade de erros que impedem a exportação.
+- Atualiza a reabertura de documentos e a validação de sessões. A planilha de ocorrências acompanha as imagens exportadas.
+- Consulte as [notas da versão](docs/RELEASE_4.1.8.md) e a [regressão das 45 telas](docs/QA_PIPELINE_34.md).
 
 ## 4.1.7 — resíduos de OCR, placas uniformes e revisão simplificada
 

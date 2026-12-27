@@ -302,6 +302,59 @@ pub fn anim_toggle_pill(
     }
 }
 
+/// Navigation keeps the established button measurements, with a quieter surface
+/// for inactive steps. This is local to the step bar; image controls are unchanged.
+pub fn workflow_step(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: impl Into<String>,
+    active_fill: Color32,
+    height: f32,
+    tooltip: &str,
+) -> Response {
+    let p = palette();
+    let response = ui.add(
+        egui::Button::new(RichText::new(label.into()).strong().color(if selected {
+            active_fill
+        } else {
+            p.text
+        }))
+        .fill(if selected {
+            p.active
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if selected {
+            Stroke::new(1.0_f32, active_fill.gamma_multiply(0.7))
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(6.)
+        .min_size(Vec2::new(0., height)),
+    );
+    if response.hovered() && response.enabled() && !selected {
+        ui.painter().rect_stroke(
+            response.rect,
+            6.,
+            Stroke::new(1.0_f32, p.control_edge),
+            StrokeKind::Inside,
+        );
+    }
+    if response.has_focus() && response.enabled() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.),
+            8.,
+            Stroke::new(1.5_f32, p.accent),
+            StrokeKind::Outside,
+        );
+    }
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.help_on_hover(tr(tooltip))
+    }
+}
+
 /// The help badge is reachable by pointer and Tab; native activation opens help.
 pub fn help_tip(ui: &mut egui::Ui, tooltip: &str) -> Response {
     let p = palette();

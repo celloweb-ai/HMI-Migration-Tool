@@ -2,7 +2,7 @@
 //! are reapplied by Page::replace_ocr_regions every time a cached result is used.
 use crate::{
     ingest::PdfTextToken,
-    model::{BoxN, Region, PIPELINE_VERSION},
+    model::{BoxN, Region},
 };
 use image::RgbImage;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+// Version of the cached detector + fusion result only. Bump when any
+// operation preceding cache.store changes. Refinement always runs on hits.
+const BASE_RECOGNITION_VERSION: u32 = 32;
 const ENTRY_LIMIT: u64 = 2 * 1024 * 1024;
 const DISK_LIMIT: u64 = 64 * 1024 * 1024;
 const FILE_LIMIT: usize = 1000;
@@ -111,7 +114,7 @@ impl Entry {
         let mut hash = Sha256::new();
         hash.update(b"recognition-cache-v3\0");
         hash.update(super::paddle::ENGINE_ID.as_bytes());
-        hash.update(PIPELINE_VERSION.to_le_bytes());
+        hash.update(BASE_RECOGNITION_VERSION.to_le_bytes());
         hash.update(rgb.width().to_le_bytes());
         hash.update(rgb.height().to_le_bytes());
         hash.update(rgb.as_raw());

@@ -1,4 +1,5 @@
 use super::*;
+use image::Rgb;
 use std::collections::VecDeque;
 
 #[cfg_attr(test, derive(Clone))]
@@ -101,15 +102,120 @@ fn light_surface(source: &RgbImage, bounds: [u32; 4]) -> [u8; 3] {
     })
 }
 
+/// Structural rules are narrow, unchanged strokes against a light canvas.
+/// Each scanline must be a single run. Accept a small square corner cut
+/// or a single rectangular tick, never an interior gap, notch or branch.
+fn intact_rule(source: &RgbImage, current: &RgbImage, bounds: [u32; 4], area: usize) -> bool {
+    let [x, y, w, h] = bounds;
+    let (len, thickness) = (w.max(h), w.min(h));
+    if thickness > 18 || len < 14 * thickness {
+        return false;
+    }
+    let light = |p: &Rgb<u8>| p.0.iter().all(|&v| v >= 180);
+    let clear = (0..len)
+        .filter(|&i| {
+            let (a, b) = if w > h {
+                ((x + i, y - 1), (x + i, y + h))
+            } else {
+                ((x - 1, y + i), (x + w, y + i))
+            };
+            light(source.get_pixel(a.0, a.1)) && light(source.get_pixel(b.0, b.1))
+        })
+        .count();
+    if clear * 10 < len as usize * 9 {
+        return false;
+    }
+    let mut ink = None;
+    let mut runs = Vec::with_capacity(thickness as usize);
+    let mut count = 0;
+    for v in 0..thickness {
+        let (mut start, mut end) = (len, 0);
+        for u in 0..len {
+            let (xx, yy) = if w > h {
+                (x + u, y + v)
+            } else {
+                (x + v, y + u)
+            };
+            let p = source.get_pixel(xx, yy);
+            if current.get_pixel(xx, yy) != p {
+                return false;
+            }
+            if light(p) {
+                continue;
+            }
+            if !neutral(&p.0) || p.0.iter().any(|&a| a > 110) || ink.get_or_insert(p) != &p {
+                return false;
+            }
+            if end != 0 && end != u {
+                return false;
+            }
+            start = start.min(u);
+            end = u + 1;
+            count += 1;
+        }
+        if end == 0 {
+            return false;
+        }
+        runs.push((start, end));
+    }
+    if count != area {
+        return false;
+    }
+    let full = (0, len);
+    if runs[0] == full {
+        runs.reverse();
+    }
+    let partial = runs.iter().take_while(|&&r| r != full).count();
+    if partial == 0 {
+        return thickness <= 8 && runs.iter().all(|&r| r == full);
+    }
+    let (a, b) = runs[0];
+    if !runs[..partial].iter().all(|&r| r == (a, b)) || !runs[partial..].iter().all(|&r| r == full)
+    {
+        return false;
+    }
+    let corner = thickness <= 8
+        && (2..=4).contains(&partial)
+        && (a == 0 || b == len)
+        && len - (b - a) == partial as u32;
+    let tick = (6..=8).contains(&(runs.len() - partial))
+        && (2..=10).contains(&partial)
+        && (2..=4).contains(&(b - a))
+        && a > 0
+        && b < len;
+    corner || tick
+}
+
+/// A prior status pass may have already neutralized a level bar. Require
+/// both continuous dark rails, unchanged, and no remaining fill or marks.
+fn neutralized_bar(source: &RgbImage, current: &RgbImage, bounds: [u32; 4], area: usize) -> bool {
+    let [x, y, w, h] = bounds;
+    if w > 24 || h < 8 * w || area != w as usize * h as usize {
+        return false;
+    }
+    let fill = current.get_pixel(x, y);
+    if fill.0[0] < 190 || fill.0 != [fill.0[0]; 3] {
+        return false;
+    }
+    (y..y + h).all(|yy| {
+        [x - 1, x + w].into_iter().all(|xx| {
+            let rail = source.get_pixel(xx, yy);
+            rail.0.iter().all(|&v| v < 75) && current.get_pixel(xx, yy) == rail
+        }) && (x..x + w)
+            .all(|xx| source.get_pixel(xx, yy).0 == [128; 3] && current.get_pixel(xx, yy) == fill)
+    })
+}
+
 /// Eight-connected source components with a one-bit visited map. No full-frame
 /// f32 probability map or u32 label image is retained by the application. Only
 /// one candidate exists at a time; the visitor owns the bounded edit plan.
-pub(super) fn visit_candidates(
+pub(super) fn visit_page(
     source: &RgbImage,
     current: &RgbImage,
     protected: &GrayImage,
+    legend: bool,
     mut visit: impl FnMut(&Candidate) -> Result<()>,
-) -> Result<()> {
+) -> Result<Oversized> {
     let (width, height) = source.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     ensure!(
@@ -117,13 +223,14 @@ pub(super) fn visit_candidates(
         "Imagem excede o limite de preenchimentos"
     );
     if pixels == 0 {
-        return Ok(());
+        return Ok(Oversized::default());
     }
     let count = pixels as usize;
     let mut visited = vec![0u64; count.div_ceil(64)];
     let mut queue = VecDeque::new();
     let mut points = Vec::new();
     let raw = source.as_raw();
+    let mut oversized = Oversized::default();
     for seed in 0..count {
         if visited[seed / 64] & (1 << (seed % 64)) != 0 || !neutral(&raw[seed * 3..seed * 3 + 3]) {
             continue;
@@ -133,6 +240,7 @@ pub(super) fn visit_candidates(
         points.clear();
         let (mut left, mut top, mut right, mut bottom, mut area) = (width, height, 0, 0, 0usize);
         let mut bounded = true;
+        let mut vetoed = false;
         while let Some(index) = queue.pop_front() {
             let (x, y) = (index % width, index / width);
             left = left.min(x);
@@ -140,6 +248,7 @@ pub(super) fn visit_candidates(
             right = right.max(x);
             bottom = bottom.max(y);
             area += 1;
+            vetoed |= protected.as_raw()[index as usize] > 0;
             bounded &= right - left < MAX_COMPONENT_WIDTH as u32
                 && bottom - top < MAX_COMPONENT_HEIGHT as u32;
             if bounded {
@@ -160,10 +269,48 @@ pub(super) fn visit_candidates(
             }
         }
         let (w, h) = ((right - left + 1) as usize, (bottom - top + 1) as usize);
-        if !bounded || area < 40 || w < 6 || h < 6 || area * 10 < w * h * 4 {
+        if vetoed || area < 40 || w < 6 || h < 6 || area * 10 < w * h * 4 {
             continue;
         }
-        if points.iter().any(|&p| protected.as_raw()[p as usize] > 0) {
+        // A border-connected backing plane is not an enclosed equipment fill.
+        // A plausible enclosed fill outside the trained window cannot be certified.
+        if !bounded {
+            if left != 0 && top != 0 && right + 1 != width && bottom + 1 != height {
+                let bounds = [left, top, w as u32, h as u32];
+                if oversized.intact_rules.len() < MAX_PLAN_REGIONS
+                    && (intact_rule(source, current, bounds, area)
+                        || structure::arrow(source, current, bounds)
+                        || structure::retained_rule(source, current, bounds)
+                        || drawings::grid(source, current, bounds))
+                {
+                    oversized.intact_rules.push(bounds);
+                    continue;
+                }
+                if oversized.neutralized_bars.len() < MAX_PLAN_REGIONS
+                    && neutralized_bar(source, current, bounds, area)
+                {
+                    oversized.neutralized_bars.push(bounds);
+                    continue;
+                }
+                if oversized.static_symbols.len() < MAX_PLAN_REGIONS
+                    && (structure::composite(source, current, bounds)
+                        || (legend && drawings::sample(source, current, bounds)))
+                {
+                    oversized.static_symbols.push(bounds);
+                    continue;
+                }
+                oversized.total += 1;
+                if oversized.areas.len() < MAX_PLAN_REGIONS {
+                    oversized
+                        .areas
+                        .push(([left, top, w as u32, h as u32], area));
+                }
+            }
+            continue;
+        }
+        // The edit plan is transactional. After a blocking component, bound
+        // the remaining work to collecting other oversized locations.
+        if oversized.total != 0 {
             continue;
         }
         let mut mask = vec![false; w * h];
@@ -195,7 +342,20 @@ pub(super) fn visit_candidates(
             fill: light_surface(source, bounds),
         })?;
     }
-    Ok(())
+    if oversized.total != 0 {
+        return Err(oversized.into());
+    }
+    Ok(oversized)
+}
+
+#[cfg(test)]
+pub(super) fn visit_candidates(
+    source: &RgbImage,
+    current: &RgbImage,
+    protected: &GrayImage,
+    visit: impl FnMut(&Candidate) -> Result<()>,
+) -> Result<Oversized> {
+    visit_page(source, current, protected, false, visit)
 }
 
 #[cfg(test)]

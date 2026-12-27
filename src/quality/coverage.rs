@@ -1,0 +1,315 @@
+//! Independent, occurrence-level acceptance for a display or a sampled area.
+//! The reference is only read after inference. It is never an OCR hint.
+use super::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+
+#[derive(Deserialize, Serialize, Copy, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Scope {
+    Sample,
+    Full,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    source_page: u32,
+    crop_rgb_sha256: String,
+    dimensions: [u32; 2],
+    scope: Scope,
+    elements: Vec<Expected>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Expected {
+    id: String,
+    text: String,
+    kind: Kind,
+    box_px: [u32; 4],
+    remove: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct Coverage {
+    source_page: u32,
+    crop_rgb_sha256: String,
+    dimensions: [u32; 2],
+    scope: Option<Scope>,
+    required: Option<usize>,
+    matched: usize,
+    missing_or_conflicting: Vec<Miss>,
+    pub(super) unexpected_removals: Vec<u64>,
+    pub(super) all_required_matched: Option<bool>,
+    pub(super) full_coverage: bool,
+}
+
+#[derive(Serialize)]
+struct Miss {
+    expected: Expected,
+    reason: &'static str,
+    candidate_uids: Vec<u64>,
+}
+
+fn locate(bounds: [u32; 4], size: [u32; 2]) -> Result<BoxN> {
+    let [x, y, r, b] = bounds;
+    let [w, h] = size;
+    ensure!(
+        x < r && r <= w && y < b && b <= h,
+        "Coordenadas inválidas na referência de OCR"
+    );
+    Ok(BoxN {
+        x: x as f32 / w as f32,
+        y: y as f32 / h as f32,
+        w: (r - x) as f32 / w as f32,
+        h: (b - y) as f32 / h as f32,
+    })
+}
+
+pub(super) fn evaluate(
+    page: &Page,
+    number: u32,
+    crop: &image::RgbImage,
+    reference: Option<&Path>,
+) -> Result<Coverage> {
+    let mut result = Coverage {
+        source_page: number,
+        crop_rgb_sha256: format!("{:x}", Sha256::digest(crop.as_raw())),
+        dimensions: [crop.width(), crop.height()],
+        scope: None,
+        required: None,
+        matched: 0,
+        missing_or_conflicting: Vec::new(),
+        unexpected_removals: Vec::new(),
+        all_required_matched: None,
+        full_coverage: false,
+    };
+    let Some(path) = reference else {
+        return Ok(result);
+    };
+    let mut bytes = Vec::new();
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "Referência de OCR acima de 4 MiB"
+    );
+    let spec: Reference = serde_json::from_slice(&bytes).context("Referência de OCR inválida")?;
+    ensure!(
+        spec.source_page == number
+            && spec.dimensions == result.dimensions
+            && spec.crop_rgb_sha256 == result.crop_rgb_sha256,
+        "A referência de OCR não corresponde à página ou aos pixels do recorte"
+    );
+    result.measure(page, spec)?;
+    Ok(result)
+}
+
+impl Coverage {
+    fn measure(&mut self, page: &Page, spec: Reference) -> Result<()> {
+        let n = spec.elements.len();
+        ensure!(
+            (1..=4096).contains(&n),
+            "Informe entre 1 e 4096 elementos de referência"
+        );
+        self.scope = Some(spec.scope);
+        self.required = Some(n);
+        let observed: Vec<_> = page
+            .regions
+            .iter()
+            .filter_map(|r| Some((r, r.rect.clipped_local(page.crop)?)))
+            .collect();
+        let mut ids = HashSet::new();
+        let mut claims = HashMap::new();
+        let mut matches = Vec::with_capacity(n);
+        for elem in &spec.elements {
+            ensure!(
+                !elem.id.trim().is_empty()
+                    && ids.insert(elem.id.trim())
+                    && !elem.text.trim().is_empty(),
+                "Identificador duplicado ou campo vazio na referência de OCR"
+            );
+            let area = locate(elem.box_px, self.dimensions)?;
+            let mut nearby = Vec::new();
+            let mut exact = Vec::new();
+            for &(r, b) in &observed {
+                if !area.contains_center(b) || !b.contains_center(area) || b.iou(area) < 0.35 {
+                    continue;
+                }
+                if nearby.len() < 8 {
+                    nearby.push(r.uid);
+                }
+                if !r.manual
+                    && r.text.trim() == elem.text.trim()
+                    && r.kind == elem.kind
+                    && r.remove == elem.remove
+                    && r.review_choice != Some(ReviewChoice::Pending)
+                    && !r.blocks_export()
+                {
+                    *claims.entry(r.uid).or_insert(0usize) += 1;
+                    if exact.len() < 2 {
+                        exact.push(r.uid);
+                    }
+                }
+            }
+            matches.push((nearby, exact));
+        }
+        // No greedy reuse of a nearby repeated value. Two candidates or two
+        // claims on one detection always require a review of the reference.
+        let mut used = HashSet::new();
+        for (expected, (nearby, exact)) in spec.elements.into_iter().zip(matches) {
+            if let [uid] = exact.as_slice() {
+                if claims[uid] == 1 {
+                    used.insert(*uid);
+                    self.matched += 1;
+                    continue;
+                }
+            }
+            let reason = if nearby.is_empty() {
+                "missing"
+            } else if exact.is_empty() {
+                "text_role_or_action"
+            } else {
+                "ambiguous"
+            };
+            self.missing_or_conflicting.push(Miss {
+                expected,
+                reason,
+                candidate_uids: nearby,
+            });
+        }
+        if spec.scope == Scope::Full {
+            self.unexpected_removals = observed
+                .iter()
+                .filter_map(|(r, _)| (r.remove && !used.contains(&r.uid)).then_some(r.uid))
+                .collect();
+        }
+        self.all_required_matched = Some(self.matched == n);
+        self.full_coverage =
+            spec.scope == Scope::Full && self.matched == n && self.unexpected_removals.is_empty();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Page {
+        let mut p = Page::new(0, "Fixture".into(), Source::Image("example.png".into()));
+        p.crop = BoxN {
+            x: 0.25,
+            y: 0.25,
+            w: 0.5,
+            h: 0.5,
+        };
+        for x in [5, 60] {
+            let rect = locate([x, 10, x + 30, 30], [100, 100])
+                .unwrap()
+                .global(p.crop);
+            p.regions.push(
+                serde_json::from_value(serde_json::json!({
+                    "text":"PI-42","kind":"Tag","rect":rect,"remove":false
+                }))
+                .unwrap(),
+            );
+        }
+        p
+    }
+    fn spec(scope: Scope) -> Reference {
+        Reference {
+            source_page: 1,
+            crop_rgb_sha256: String::new(),
+            dimensions: [100, 100],
+            scope,
+            elements: [5, 60]
+                .into_iter()
+                .map(|x| Expected {
+                    id: x.to_string(),
+                    text: "PI-42".into(),
+                    box_px: [x, 10, x + 30, 30],
+                    kind: Kind::Tag,
+                    remove: false,
+                })
+                .collect(),
+        }
+    }
+    fn check(p: &Page, spec: Reference) -> Result<Coverage> {
+        let mut c = evaluate(p, 1, &image::RgbImage::new(100, 100), None)?;
+        c.measure(p, spec)?;
+        Ok(c)
+    }
+    #[test]
+    fn coverage_requires_every_distinct_occurrence_and_correct_role() {
+        let mut p = sample();
+        let c = check(&p, spec(Scope::Full)).unwrap();
+        assert!(c.full_coverage && c.matched == 2);
+        let c = check(&p, spec(Scope::Sample)).unwrap();
+        assert!(!c.full_coverage && c.all_required_matched == Some(true));
+        p.regions[0].kind = Kind::Label;
+        assert_eq!(check(&p, spec(Scope::Full)).unwrap().matched, 1);
+        p.regions[0].kind = Kind::Tag;
+        p.regions[0].review_choice = Some(ReviewChoice::Pending);
+        assert_eq!(check(&p, spec(Scope::Full)).unwrap().matched, 1);
+        p.regions[0].review_choice = None;
+        p.regions[0].manual = true;
+        assert_eq!(check(&p, spec(Scope::Full)).unwrap().matched, 1);
+        p.regions.pop();
+        let c = check(&p, spec(Scope::Full)).unwrap();
+        assert_eq!(c.matched, 0);
+        assert_eq!(c.missing_or_conflicting[1].reason, "missing");
+    }
+    #[test]
+    fn coverage_rejects_duplicate_claims_conflicting_actions_and_bad_rectangles() {
+        let mut p = sample();
+        let mut s = spec(Scope::Full);
+        s.elements[1].box_px = s.elements[0].box_px;
+        assert_eq!(check(&p, s).unwrap().matched, 0);
+        let mut s = spec(Scope::Full);
+        s.elements[0].box_px = [90, 20, 120, 30];
+        assert!(check(&p, s).is_err());
+        let mut s = spec(Scope::Full);
+        s.elements[0].remove = true;
+        assert_eq!(check(&p, s).unwrap().matched, 1);
+        let mut s = spec(Scope::Full);
+        s.elements[0].id = s.elements[1].id.clone();
+        assert!(check(&p, s).is_err());
+        let mut s = spec(Scope::Full);
+        s.elements.clear();
+        assert!(check(&p, s).is_err());
+        let mut extra = p.regions[0].clone();
+        extra.uid = new_region_id();
+        p.regions.push(extra);
+        assert_eq!(check(&p, spec(Scope::Full)).unwrap().matched, 1);
+        p.regions[2].kind = Kind::Status;
+        p.regions[2].remove = true;
+        let c = check(&p, spec(Scope::Full)).unwrap();
+        assert!(c.all_required_matched == Some(true) && !c.full_coverage);
+        assert_eq!(c.unexpected_removals.len(), 1);
+    }
+    #[test]
+    fn coverage_never_certifies_a_missing_or_stale_reference() {
+        let img = image::RgbImage::new(100, 100);
+        let p = sample();
+        let c = evaluate(&p, 1, &img, None).unwrap();
+        assert!(c.required.is_none() && c.all_required_matched.is_none() && !c.full_coverage);
+        let file = std::env::temp_dir().join(format!(
+            "ocr-ref-{}-{}.json",
+            std::process::id(),
+            new_region_id()
+        ));
+        let json = serde_json::json!({"scope":"full","source_page":1,"dimensions":[100,100],
+          "crop_rgb_sha256":c.crop_rgb_sha256,"elements":spec(Scope::Full).elements});
+        fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+        assert!(evaluate(&p, 1, &img, Some(&file)).unwrap().full_coverage);
+        assert!(evaluate(&p, 2, &img, Some(&file)).is_err());
+        let mut changed = img;
+        changed.put_pixel(0, 0, image::Rgb([1, 0, 0]));
+        assert!(evaluate(&p, 1, &changed, Some(&file)).is_err());
+        fs::remove_file(&file).unwrap();
+    }
+}

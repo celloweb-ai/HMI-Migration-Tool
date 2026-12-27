@@ -98,12 +98,21 @@ fn native_pdf_tokens_match_pixels_for_page_rotations_and_crop_boxes() {
 }
 
 fn image_pdf_fixture(angle: i32, cropped: bool) -> Vec<u8> {
+    composite_pdf_fixture(angle, cropped, "")
+}
+
+fn composite_pdf_fixture(angle: i32, cropped: bool, extra: &str) -> Vec<u8> {
+    pdf_figure_fixture(angle, cropped, "240 0 0 160 170 110", extra)
+}
+
+fn pdf_figure_fixture(angle: i32, cropped: bool, matrix: &str, extra: &str) -> Vec<u8> {
     let crop = if cropped {
         "/CropBox [50 50 550 350]"
     } else {
         ""
     };
-    let content = b"q 240 0 0 160 170 110 cm /Im0 Do Q";
+    let operators = format!("q {matrix} cm /Im0 Do Q {extra}");
+    let content = operators.as_bytes();
     let objects=[
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -295,4 +304,85 @@ fn docx_import_rejects_all_undecodable_media_and_reports_partial_admission() {
         .all(|p| p.warnings.iter().any(|w| w.contains("descartada"))));
     assert!(pages.iter().all(|p| load_native(&p.source).is_ok()));
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn alpha_uses_opaque_edges_for_light_and_dark_sources() {
+    for bg in [20, 225] {
+        let mut source = image::RgbaImage::from_pixel(7, 7, image::Rgba([bg, bg, bg, 255]));
+        source.put_pixel(3, 3, image::Rgba([200, 0, 80, 0]));
+        let source = DynamicImage::ImageRgba8(source);
+        let color = alpha_background(&source);
+        assert_eq!(color, [bg; 3]);
+        assert_eq!(opaque(&source, color).get_pixel(3, 3).0, color);
+        assert!(alpha_warning(&source).unwrap().contains(&bg.to_string()));
+    }
+}
+
+#[test]
+fn contextual_docx_text_keeps_xml_entities_tabs_breaks_and_cdata() {
+    let xml = br#"<document><p><t>A&amp;B</t><tab/><t><![CDATA[<01>]]></t><br/><t>C&#x44;</t></p></document>"#;
+    let parsed = parse_docx_paragraphs(xml, &HashMap::new()).unwrap();
+    assert_eq!(parsed[0].1.trim(), "A&B\t<01>\nCD");
+}
+
+#[test]
+fn multiple_pdf_images_or_vector_overlay_require_explicit_crop() {
+    for (n, extra) in ["q 120 0 0 100 10 10 cm /Im0 Do Q", "10 10 40 40 re f"]
+        .iter()
+        .enumerate()
+    {
+        let path =
+            std::env::temp_dir().join(format!("review-overlay-{}-{n}.pdf", std::process::id()));
+        std::fs::write(&path, composite_pdf_fixture(0, false, extra)).unwrap();
+        let source = Source::Pdf {
+            path: path.clone(),
+            page: 0,
+        };
+        let frame = load(&source, 600).unwrap();
+        assert_eq!(
+            largest_pdf_image_crop(&source).unwrap(),
+            Some(BoxN::default())
+        );
+        assert_eq!(
+            crate::worker::compute_auto_crop(&source, &frame),
+            BoxN::default()
+        );
+        release_thread_documents();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn figure_suggestion_is_opt_in_and_rejects_overlap_or_two_screens() {
+    for (i, (extra, expected)) in [
+        ("q 40 0 0 15 10 10 cm /Im0 Do Q 12 70 34 20 re f", true),
+        ("q 40 0 0 15 210 210 cm /Im0 Do Q", false),
+        ("q 150 0 0 140 5 5 cm /Im0 Do Q", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = std::env::temp_dir().join(format!("hmi-figure-{}-{i}.pdf", std::process::id()));
+        let pdf = pdf_figure_fixture(0, false, "400 0 0 240 170 110", extra);
+        std::fs::write(&path, pdf).unwrap();
+        let source = Source::Pdf {
+            path: path.clone(),
+            page: 0,
+        };
+        assert_eq!(
+            largest_pdf_image_crop(&source).unwrap(),
+            Some(BoxN::default())
+        );
+        assert_eq!(
+            suggest_pdf_figure_crop(&source).unwrap().is_some(),
+            expected
+        );
+        let details = pdf_render_details(&source, (1200, 800)).unwrap().unwrap();
+        assert_eq!(details["limited"], true);
+        assert_eq!(details["images"], 2);
+        assert_eq!(details["effective_dpi"][0], 144.);
+        release_thread_documents();
+        std::fs::remove_file(path).unwrap();
+    }
 }

@@ -1,4 +1,5 @@
 //! Round-trippable review inventory, separate from the mandatory Tags.xlsx in image ZIPs.
+use crate::bounded_io::LimitedWriter;
 use crate::{
     export, ingest,
     model::{BoxN, Kind, Page, Settings},
@@ -76,6 +77,7 @@ pub fn collect(
 ) -> Result<Vec<Row>> {
     let settings = settings.operational();
     let mut rows = Vec::new();
+    let mut budget = MAX_BYTES as usize;
     for (index, input_page) in pages.iter().enumerate() {
         let mut normalized = input_page.clone();
         normalized.apply_operational_policy();
@@ -97,20 +99,38 @@ pub fn collect(
         let safety_records = crate::safety::describe(&canvas, &adjusted, &settings);
         let geometry = serde_json::to_string(&frame_geometry)?;
         let tags = export::tags(page);
+        let mut associations = HashMap::new();
+        for tag in &tags {
+            // Inventory v2 has one row per region. Do not invent a unique
+            // value for a shared tag. The workbook expands all occurrences.
+            associations
+                .entry(tag.region_id)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(tag));
+        }
+        let records: HashMap<_, _> = safety_records.iter().map(|r| (r.uid, r)).collect();
         for (region_id, region) in page.regions.iter().enumerate() {
             let Some(rect) = frame_geometry.map_rect(region.rect) else {
                 continue;
             };
             let (x0, y0, x1, y1) = rect.to_pixel_rect(settings.size().0, settings.size().1);
-            let association = tags.iter().find(|tag| tag.region_id == region_id);
-            let record = safety_records
-                .iter()
-                .find(|r| r.rect == region.rect && r.text == region.text);
+            cancelled(cancel)?;
+            let association = associations.get(&region_id).copied().flatten();
+            let record = records.get(&region.uid);
             let action = if let Some(record) = record {
                 record.action
             } else {
                 crate::processing::removal_action(region, page, &settings)
             };
+            let required = geometry.len()
+                + page.label.len()
+                + region.text.len()
+                + hash.len()
+                + association.map_or(0, |r| r.unit.len() + r.value.len())
+                + 64;
+            budget = budget
+                .checked_sub(required)
+                .context("Inventário excede 32 MiB")?;
             rows.push(Row {
                 schema: 2,
                 region_uid: region.uid,
@@ -155,11 +175,14 @@ pub fn collect(
 fn raw_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
-        .from_writer(Vec::new());
+        .from_writer(LimitedWriter::new(Vec::new(), MAX_BYTES));
     for row in rows {
         writer.serialize(row)?;
     }
-    Ok(writer.into_inner()?)
+    Ok(writer
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .into_inner())
 }
 
 const CSV_ENCODING: &str = "hmi-apostrophe-v1";
@@ -184,7 +207,7 @@ fn spreadsheet_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
     extended.push_field("text_encoding");
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
-        .from_writer(Vec::new());
+        .from_writer(LimitedWriter::new(Vec::new(), MAX_BYTES));
     writer.write_record(&extended)?;
     for record in reader.records() {
         let record = record?;
@@ -202,7 +225,10 @@ fn spreadsheet_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
         fields.push(CSV_ENCODING.into());
         writer.write_record(fields)?;
     }
-    Ok(writer.into_inner()?)
+    Ok(writer
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .into_inner())
 }
 
 pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
@@ -211,7 +237,11 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
         "Inventário vazio ou excessivo"
     );
     match extension.to_ascii_lowercase().as_str() {
-        "json" => Ok(serde_json::to_vec_pretty(rows)?),
+        "json" => {
+            let mut output = LimitedWriter::new(Vec::new(), MAX_BYTES);
+            serde_json::to_writer_pretty(&mut output, rows)?;
+            Ok(output.into_inner())
+        }
         "csv" => spreadsheet_csv_bytes(rows),
         "xlsx" => {
             let csv = raw_csv_bytes(rows)?;
@@ -228,7 +258,7 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
             for (index, record) in reader.records().enumerate() {
                 for (column, text) in record?.iter().enumerate() {
                     ensure!(
-                        text.chars().count() <= 32767,
+                        text.encode_utf16().count() <= 32767,
                         "Texto excede o limite de célula XLSX"
                     );
                     let key = &headers[column];
@@ -268,7 +298,9 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
             // Integrity metadata remains available for lossless import without dominating the sheet.
             sheet.set_column_hidden(headers.len() as u16 - 2)?;
             sheet.set_column_hidden(headers.len() as u16 - 1)?;
-            Ok(workbook.save_to_buffer()?)
+            let mut output = LimitedWriter::new(std::io::Cursor::new(Vec::new()), MAX_BYTES);
+            workbook.save_to_writer(&mut output)?;
+            Ok(output.into_inner().into_inner())
         }
         _ => anyhow::bail!("Formato de inventário: use CSV, XLSX ou JSON"),
     }
@@ -427,7 +459,18 @@ pub fn read_file(path: &Path) -> Result<Vec<Row>> {
 }
 
 pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Page>> {
+    cancelled(cancel)?;
     let mut updated = pages.to_vec();
+    let mut regions = HashMap::new();
+    for page in pages {
+        for (index, region) in page.regions.iter().enumerate() {
+            cancelled(cancel)?;
+            ensure!(
+                regions.insert((page.id, region.uid), index).is_none(),
+                "UID de região duplicado"
+            );
+        }
+    }
     for page in &mut updated {
         page.apply_operational_policy();
     }
@@ -449,10 +492,11 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             .context("Página do inventário não está selecionada")?;
         let page = &mut updated[index];
         ensure!(
-            row.screen == page.label && !page.needs_ocr(),
+            row.screen == page.label,
             "A página mudou: refaça o OCR e exporte um novo inventário"
         );
         if let std::collections::hash_map::Entry::Vacant(entry) = hashes.entry(page.id) {
+            ensure!(!page.needs_ocr(), "Refaça o OCR da página");
             let version = page.source.version()?;
             let image = ingest::load_native(&page.source)?;
             ensure!(
@@ -540,11 +584,10 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             Some(original)
         }
         .context("Coordenadas fora do recorte exportado")?;
-        let region = page
-            .regions
-            .iter_mut()
-            .find(|r| r.uid == row.region_uid)
+        let region_index = *regions
+            .get(&(page.id, row.region_uid))
             .context("Região do inventário não existe")?;
+        let region = &mut page.regions[region_index];
         ensure!(
             region.rect == original && region.revision() == row.region_revision,
             "A região foi alterada após a exportação do inventário"
@@ -567,9 +610,15 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             region.number_bbox = None;
             region.refresh_numeric_confirmation();
             region.confirm_analysis();
+            page.touch_review();
         }
     }
     for page in &mut updated {
+        cancelled(cancel)?;
+        ensure!(
+            !hashes.contains_key(&page.id) || !page.needs_ocr(),
+            "A origem mudou durante a importação do inventário"
+        );
         page.apply_operational_policy();
     }
     Ok(updated)

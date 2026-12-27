@@ -1,6 +1,12 @@
 //! Recover missed, compact active seals without inferring their identifier from color.
 use super::*;
 
+fn shutdown_tag(name: &str) -> bool {
+    ["SDV-", "ESDV-", "BDV-", "XV-"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 fn candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
     let (w, h) = rgb.dimensions();
     let red = |x, y| {
@@ -12,7 +18,7 @@ fn candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
         let Some(name) = normalize_tag(&tag.text) else {
             continue;
         };
-        if !["SDV-", "BDV-", "XV-"].iter().any(|p| name.starts_with(p)) {
+        if !shutdown_tag(&name) {
             continue;
         }
         let font = (tag.rect.h * h as f32).round().max(4.) as u32;
@@ -87,8 +93,7 @@ fn gray_candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
         let glyph = hint.rect.h * h as f32;
         let anchored = detections.iter().any(|tag| {
             tag.confidence >= 0.9
-                && normalize_tag(&tag.text)
-                    .is_some_and(|name| ["SDV-", "BDV-", "XV-"].iter().any(|p| name.starts_with(p)))
+                && normalize_tag(&tag.text).is_some_and(|name| shutdown_tag(&name))
                 && tag.rect.y < hint.rect.y
                 && (hint.rect.y - tag.rect.y) * h as f32 <= glyph * 3.
                 && (tag.rect.x + tag.rect.w * 0.5 - hint.rect.x - hint.rect.w * 0.5).abs()
@@ -218,9 +223,402 @@ pub(super) fn recover(
     Ok(recovered)
 }
 
+// Retry only missed, fully framed red seals. The detector box includes
+// padding and may be rounded outwards. Recover the exact inner face first.
+fn red_face(source: &RgbImage, area: BoxN) -> Option<(RgbImage, bool)> {
+    let (w, h) = source.dimensions();
+    let (a, b, c, d) = area.to_pixel_rect(w, h);
+    let (mut l, mut t, mut r, mut v) = (c, d, a, b);
+    for y in b..d {
+        for x in a..c {
+            if source.get_pixel(x, y).0 == [255, 0, 0] {
+                l = l.min(x);
+                t = t.min(y);
+                r = r.max(x + 1);
+                v = v.max(y + 1);
+            }
+        }
+    }
+    if l >= r || t >= v || l == 0 || t == 0 || r >= w || v >= h {
+        return None;
+    }
+    let short = (r - l).min(v - t);
+    let long = (r - l).max(v - t);
+    if !(12..=80).contains(&short) || long * 2 < 3 * short || long > 5 * short {
+        return None;
+    }
+    let black = |x, y| source.get_pixel(x, y).0 == [0; 3];
+    if !(l..r).all(|x| black(x, t - 1) && black(x, v))
+        || !(t..v).all(|y| black(l - 1, y) && black(r, y))
+    {
+        return None;
+    }
+    let face = image::imageops::crop_imm(source, l, t, r - l, v - t).to_image();
+    let white = face.pixels().any(|p| p.0 == [255; 3]);
+    let mut ink = 0u32;
+    let mut paper = 0u32;
+    for p in face.pixels() {
+        let [red, green, blue] = p.0;
+        if green != blue || (white && red != 255) || (!white && green != 0) {
+            return None;
+        }
+        ink += u32::from(if white { green > 180 } else { red < 75 });
+        paper += u32::from(p.0 == [255, 0, 0]);
+    }
+    (ink * 15 >= long * short && paper * 2 >= long * short).then_some((face, white))
+}
+
+// The frame may abut the lowest letter strokes. Read the original face and
+// its measured coverage separately, each without the black enclosing rails.
+// Never infer an identifier from the shutdown tag, rotation or color.
+fn read_face(
+    face: &RgbImage,
+    white: bool,
+    mut read: impl FnMut(&RgbImage) -> Result<Option<(String, f32)>>,
+) -> Result<Option<(String, f32)>> {
+    let mut result: Option<(String, f32)> = None;
+    for clockwise in [true, false] {
+        let oriented = if face.width() >= face.height() {
+            if !clockwise {
+                break;
+            }
+            face.clone()
+        } else if clockwise {
+            image::imageops::rotate90(face)
+        } else {
+            image::imageops::rotate270(face)
+        };
+        let (w, h) = oriented.dimensions();
+        let pad = h / 6;
+        let mut color = RgbImage::from_pixel(w + 2 * pad, h + 2 * pad, image::Rgb([255; 3]));
+        image::imageops::replace(&mut color, &oriented, i64::from(pad), i64::from(pad));
+        let Some((name, score)) = read(&color)? else {
+            continue;
+        };
+        if score < 0.9 || crate::safety::semantic_kind(&name) != Some(Kind::Interlock) {
+            continue;
+        }
+        let mut mono = color;
+        for (x, y, p) in oriented.enumerate_pixels() {
+            mono.put_pixel(
+                x + pad,
+                y + pad,
+                image::Rgb([if white { 255 - p[1] } else { p[0] }; 3]),
+            );
+        }
+        let Some((second, confidence)) = read(&mono)? else {
+            continue;
+        };
+        if confidence < 0.95 || !name.eq_ignore_ascii_case(&second) {
+            continue;
+        }
+        if result
+            .as_ref()
+            .is_some_and(|(s, _)| !s.eq_ignore_ascii_case(&name))
+        {
+            return Ok(None);
+        }
+        result = Some((name.to_ascii_uppercase(), score.min(confidence)));
+    }
+    Ok(result)
+}
+
+// A full-page weak label can win over a rotated secondary reading during
+// fusion. Reconcile only that label (or a missing region) after fusion,
+// with the same evidence for fresh recognition and cached observations.
+fn reconcile_red_seals(
+    rgb: &RgbImage,
+    rows: &mut Vec<Region>,
+    mut read: impl FnMut(&RgbImage) -> Result<Option<(String, f32)>>,
+) -> Result<()> {
+    let tags: Vec<_> = rows
+        .iter()
+        .filter(|r| {
+            !r.manual
+                && r.kind == Kind::Tag
+                && r.rect.valid()
+                && !r.remove
+                && !r.removal_requested
+                && r.review_choice.is_none()
+                && r.confidence.is_some_and(|s| s >= 0.9)
+                && normalize_tag(&r.text).is_some_and(|s| shutdown_tag(&s))
+        })
+        .map(|r| Detection {
+            text: r.text.clone(),
+            rect: r.rect,
+            confidence: r.confidence.unwrap_or_default(),
+            char_boxes: vec![],
+            engine: Engine::Paddle,
+        })
+        .collect();
+    for rect in candidates(rgb, &tags) {
+        let mut replace = None;
+        if rows.iter().enumerate().any(|(i, r)| {
+            if r.rect.iou(rect) == 0. {
+                return false;
+            }
+            r.kind != Kind::Label
+                || r.manual
+                || r.remove
+                || r.removal_requested
+                || r.independently_confirmed
+                || r.review_choice.is_some()
+                || crate::safety::semantic_kind(&r.text).is_some()
+                || crate::safety::preserved_badge(r)
+                || !r.confidence.is_some_and(|s| s < 0.85)
+                || !(2..=5).contains(&r.text.len())
+                || !r.text.is_ascii()
+                || r.rect.iou(rect) < 0.55
+                || replace.replace(i).is_some()
+        }) {
+            continue;
+        }
+        let Some((face, white)) = red_face(rgb, rect) else {
+            continue;
+        };
+        let Some((text, score)) = read_face(&face, white, &mut read)? else {
+            continue;
+        };
+        let seal = Region {
+            uid: replace
+                .map(|i| rows[i].uid)
+                .unwrap_or_else(crate::model::new_region_id),
+            text,
+            rect,
+            kind: Kind::Interlock,
+            confidence: Some(score),
+            // Both reads use the same recognizer.
+            independently_confirmed: false,
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            review_choice: None,
+            removal_requested: false,
+        };
+        match replace {
+            Some(i) => rows[i] = seal,
+            None => rows.push(seal),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn verify_red_seals(
+    rgb: &RgbImage,
+    rows: &mut Vec<Region>,
+    models: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    check_cancel(cancel)?;
+    reconcile_red_seals(rgb, rows, |patch| {
+        let lines = paddle::lines_cancellable(models, patch, &[BoxN::default()], cancel)?;
+        Ok(match lines.as_slice() {
+            [d] => Some((d.text.trim().to_owned(), d.confidence)),
+            _ => None,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample() -> (RgbImage, Vec<Region>) {
+        let mut rgb = RgbImage::from_pixel(600, 400, image::Rgb([192; 3]));
+        for y in 96..130 {
+            for x in 225..305 {
+                let border = !(229..301).contains(&x) || !(100..126).contains(&y);
+                let ink = (105..126).contains(&y) && (x - 225) % 20 < 6;
+                rgb.put_pixel(
+                    x,
+                    y,
+                    image::Rgb(if border || ink { [0; 3] } else { [255, 0, 0] }),
+                );
+            }
+        }
+        let tag = Region {
+            uid: crate::model::new_region_id(),
+            text: "BDV-1234-01".into(),
+            kind: Kind::Tag,
+            confidence: Some(0.99),
+            rect: BoxN {
+                x: 207. / 600.,
+                y: 43. / 400.,
+                w: 125. / 600.,
+                h: 22. / 400.,
+            },
+            independently_confirmed: false,
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            review_choice: None,
+            removal_requested: false,
+        };
+        let weak = Region {
+            uid: crate::model::new_region_id(),
+            text: "asd".into(),
+            kind: Kind::Label,
+            rect: BoxN {
+                x: 225. / 600.,
+                y: 96. / 400.,
+                w: 79. / 600.,
+                h: 34. / 400.,
+            },
+            confidence: Some(0.81),
+            ..tag.clone()
+        };
+        (rgb, vec![tag, weak])
+    }
+
+    #[test]
+    fn red_seal_requires_two_readings_and_never_overwrites_a_decision() {
+        for mode in 0..12 {
+            let (mut source, mut rows) = sample();
+            let id = rows[1].uid;
+            match mode {
+                0 => rows.truncate(1),
+                1..=4 => {}
+                5 => rows[1].choose(crate::model::ReviewChoice::Keep),
+                6 => rows[1].kind = Kind::Unit,
+                7 => rows[1].confidence = Some(0.99),
+                8 => rows[1].kind = Kind::Protect,
+                9 => source.put_pixel(228, 116, image::Rgb([192; 3])),
+                10 => rows[0].text = "TI-1234-01".into(),
+                _ => rows[1].independently_confirmed = true,
+            }
+            let before = rows.clone();
+            let mut calls = 0;
+            reconcile_red_seals(&source, &mut rows, |_| {
+                calls += 1;
+                let value = match (mode, calls) {
+                    (2, 2) => ("PSD", 0.99),
+                    (3, _) => ("FSO", 0.99),
+                    (4, 2) => ("ESD", 0.88),
+                    _ => ("ESD", 0.99),
+                };
+                Ok(Some((value.0.into(), value.1)))
+            })
+            .unwrap();
+            if mode < 2 {
+                assert_eq!(calls, 2);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[1].text, "ESD");
+                assert_eq!(rows[1].kind, Kind::Interlock);
+                assert!(!rows[1].remove);
+                if mode == 1 {
+                    assert_eq!(rows[1].uid, id);
+                }
+                reconcile_red_seals(&source, &mut rows, |_| panic!("Repeated OCR")).unwrap();
+            } else {
+                assert_eq!(rows, before, "veto {mode}");
+                if mode >= 5 {
+                    assert_eq!(calls, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires a private inspection with a residual red seal"]
+    fn native_red_seal_witness() -> Result<()> {
+        let folder = PathBuf::from(std::env::var_os("HMI_TEST_RED_CASE").unwrap());
+        let expected = std::env::var("HMI_TEST_RED_NAME")?;
+        let load = |name: &str| -> Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&std::fs::read(folder.join(name))?)?)
+        };
+        let session = load("review-session.pivision")?;
+        let q = load("quality.json")?;
+        let mut page: Page = serde_json::from_value(session["pages"][0].clone())?;
+        let crop = page.crop;
+        for row in &mut page.regions {
+            row.rect = row.rect.local(crop);
+            row.number_bbox = row.number_bbox.map(|b| b.local(crop));
+        }
+        page.crop = BoxN::default();
+        let before = page.regions.clone();
+        let src = image::open(folder.join("original-crop.png"))?.to_rgb8();
+        let models = models_dir().unwrap();
+        verify_red_seals(&src, &mut page.regions, &models, &AtomicBool::new(false))?;
+        let mut output = src.clone();
+        let snapshots = crate::safety::capture(&src, &page);
+        crate::safety::restore(&mut output, &snapshots, &crate::model::Settings::default());
+        let mut seen = 0;
+        for finding in q["qa_gate"]["pixel_findings"].as_array().unwrap() {
+            if finding["reason"] != "pixels vermelhos residuais" {
+                continue;
+            }
+            let b: BoxN = serde_json::from_value(finding["rect"].clone())?;
+            let b = b.local(crop);
+            let Some(r) = page.regions.iter().find(|r| {
+                r.kind == Kind::Interlock
+                    && r.rect.iou(b) > 0.5
+                    && !before.iter().any(|old| old == *r)
+            }) else {
+                continue;
+            };
+            println!("{} {} {:?}", r.uid, r.text, r.confidence);
+            assert_eq!(r.text, expected);
+            let (l, t, u, d) = b.to_pixel_rect(output.width(), output.height());
+            let mut paper = 0;
+            let mut ink = 0;
+            for j in t..d {
+                for i in l..u {
+                    let p = output.get_pixel(i, j).0;
+                    paper += usize::from(p == [221; 3]);
+                    ink += usize::from(p == [0; 3]);
+                    assert_eq!(p, [p[0]; 3]);
+                }
+            }
+            let area = ((u - l) * (d - t)) as usize;
+            println!("paper {paper} ink {ink} total {area}");
+            assert!(paper * 3 > area && ink * 9 > area);
+            seen += 1;
+        }
+        assert!(seen > 0);
+        Ok(())
+    }
+    #[test]
+    fn esdv_schedules_the_same_rotated_seal_retry_without_guessing_its_letters() {
+        let mut rgb = RgbImage::from_pixel(700, 300, image::Rgb([192; 3]));
+        for (left, top, width, height) in [(275, 108, 24, 72), (315, 108, 24, 72)] {
+            for y in top..top + height {
+                for x in left..left + width {
+                    rgb.put_pixel(x, y, image::Rgb([255, 0, 0]));
+                }
+            }
+        }
+        let tag = |text: &str, confidence| Detection {
+            text: text.into(),
+            confidence,
+            char_boxes: vec![],
+            engine: Engine::Paddle,
+            rect: BoxN {
+                x: 280. / 700.,
+                y: 70. / 300.,
+                w: 130. / 700.,
+                h: 18. / 300.,
+            },
+        };
+        let expected = candidates(&rgb, &[tag("SDV-1001-01", 0.99)]);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(candidates(&rgb, &[tag("ESDV-1001-01", 0.99)]), expected);
+        assert!(candidates(&rgb, &[tag("ESDV-1001-01", 0.60)]).is_empty());
+        assert!(candidates(&rgb, &[tag("CC-1001-01", 0.99)]).is_empty());
+        let mut far = tag("ESDV-1001-01", 0.99);
+        far.rect.y = 210. / 300.;
+        assert!(candidates(&rgb, &[far]).is_empty());
+        // Scheduling is not recognition: an existing proved seal is not
+        // retried, and the recovery path still has to read its exact text.
+        let mut seal = tag("PSD", 0.99);
+        seal.rect = expected[0];
+        assert_eq!(
+            candidates(&rgb, &[tag("ESDV-1001-01", 0.99), seal]).len(),
+            1
+        );
+    }
+
     #[test]
     fn gray_seal_retry_requires_a_closed_plate_below_a_shutdown_tag() {
         let mut rgb = RgbImage::from_pixel(600, 400, image::Rgb([192; 3]));

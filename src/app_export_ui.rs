@@ -29,22 +29,26 @@ impl App {
             "Imagens normalizadas e inventário de tags em um único ZIP.",
         ));
         ui.add_space(16.);
+        let (w, h) = self.settings.size();
         ui.label(
             RichText::new(tr(if self.count() == 1 {
-                "1 tela selecionada · 3072 × 1806 px".to_owned()
+                format!("1 tela selecionada · {w} × {h} px")
             } else {
-                format!("{} telas selecionadas · 3072 × 1806 px", self.count())
+                format!("{} telas selecionadas · {w} × {h} px", self.count())
             }))
             .strong(),
         );
         ui.add_space(20.);
-        let cards = [
-            ("PNG", "Sem perdas", "Uma imagem por tela, com os mesmos pixels da prévia aprovada. Referência de maior fidelidade."),
-            ("JPG", "Qualidade 100", "Uma cópia de cada tela para uso em sistemas que exigem JPG."),
+        let mut cards = vec![
+            ("PNG", "Sem perdas", "Uma imagem por tela, com os mesmos pixels da prévia normalizada. Referência de maior fidelidade."),
+            ("JPG", "Com perdas · qualidade 100", "Uma cópia de cada tela para uso em sistemas que exigem JPG."),
             ("XLSX", "Inventário de tags", "Tags.xlsx com os tags lidos por OCR, leituras originais, unidades associadas e coordenadas."),
         ];
+        if self.settings.png_only {
+            cards.remove(1);
+        }
         if ui.available_width() >= 780. {
-            ui.columns(3, |columns| {
+            ui.columns(cards.len(), |columns| {
                 for (column, (format, title, tip)) in columns.iter_mut().zip(cards) {
                     Self::export_content_card(column, format, title, tip, 190.);
                 }
@@ -61,15 +65,41 @@ impl App {
                 palette().warning,
                 tr("A revisão precisa ser validada antes de salvar o pacote."),
             );
+        } else if let Some(validation) = self
+            .review_validation
+            .as_ref()
+            .filter(|v| !v.issues.is_empty())
+        {
+            let affected = validation
+                .issues
+                .iter()
+                .map(|issue| issue.page_id)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            ui.colored_label(
+                palette().warning,
+                RichText::new(tr("Exportação disponível com avisos de QA")).strong(),
+            );
+            ui.label(tr(format!(
+                "Telas com pendências no lote: {affected}. Todas serão incluídas no ZIP."
+            )));
+            ui.label(tr("Volte à revisão para conferir as ocorrências ou escolha Exportar ZIP para continuar."));
         } else {
             ui.label(
-                RichText::new(tr("Revisão aprovada para exportação"))
+                RichText::new(tr("Pacote pronto para exportação"))
                     .strong()
                     .color(palette().accent),
             );
         }
         ui.add_space(10.);
-        ui.label(tr("As unidades e os alarmes L/LL/H/HH permanecem no sinótico. As leituras retiradas continuam no inventário quando associadas ao tag."));
+        ui.label(
+            RichText::new(tr(
+                "A cobertura integral do OCR exige uma lista de referência por tela.",
+            ))
+            .small()
+            .color(palette().muted),
+        );
+        ui.label(RichText::new(tr("O fundo conserva unidades e limites fixos. As leituras retiradas continuam no inventário quando associadas a uma tag.")).small().color(palette().muted));
         ui.add_space(18.);
         ui.label(
             RichText::new(tr("Escolha o destino na janela de salvamento."))
@@ -83,7 +113,7 @@ impl App {
     pub(super) fn export_action(&mut self, ui: &mut egui::Ui) {
         let ready = self.checked_workflow_limit() == 3 && self.count() > 0 && !self.busy;
         let export = ui.soft_add_enabled(ready,egui::Button::new(RichText::new(tr("Exportar ZIP")).strong().color(ui_kit::contrast_text(palette().accent))).fill(palette().accent).min_size(Vec2::new(210.,44.)))
-            .help_on_hover(tr("Escolha onde salvar o pacote. Todas as telas selecionadas incluem PNG, JPG e a planilha Tags.xlsx; não é necessário exportar a planilha separadamente."));
+            .help_on_hover(tr("Escolha onde salvar o pacote. O pacote inclui PNG, Tags.xlsx e a cópia JPG quando habilitada."));
         if !self.report_matches_current() {
             ui_kit::prompt_action(ui, &export);
         }
@@ -96,7 +126,7 @@ impl App {
         egui::Frame::new()
             .fill(palette().panel)
             .stroke(Stroke::new(1.0_f32, palette().border))
-            .corner_radius(14.)
+            .corner_radius(10.)
             .inner_margin(18.)
             .soft_show(ui, |ui| {
                 ui.set_min_height(height - 36.);
@@ -104,27 +134,28 @@ impl App {
                 ui.label(
                     RichText::new(format)
                         .strong()
-                        .size(24.)
-                        .color(palette().accent),
+                        .size(18.)
+                        .color(palette().muted),
                 );
                 ui.add_space(8.);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(tr(title))
-                            .strong()
-                            .size(19.)
-                            .color(palette().accent),
-                    );
-                    ui_kit::help_tip(ui, tip);
-                });
+                ui.label(
+                    RichText::new(tr(title))
+                        .strong()
+                        .size(18.)
+                        .color(palette().text),
+                );
                 ui.label(tr(tip));
             });
     }
 
     pub(super) fn report_matches_current(&mut self) -> bool {
+        if self.report.is_none() {
+            return false;
+        }
+        let key = self.workflow_key();
         if let Some((rev, current)) = self
             .cached_export_current
-            .filter(|(rev, _)| *rev == self.content_rev)
+            .filter(|(rev, _)| Some(*rev) == key)
         {
             let _ = rev;
             return current;
@@ -132,20 +163,21 @@ impl App {
         let current = self.report.as_ref().is_some_and(|r| {
             r.configuration == export::configuration(&self.selected(), &self.settings)
         });
-        self.cached_export_current = Some((self.content_rev, current));
+        self.cached_export_current = key.map(|k| (k, current));
         current
     }
 
     pub(super) fn export_report_panel(&mut self, ui: &mut egui::Ui) {
         let report_current = self.report_matches_current();
         if let Some(report) = self.report.clone() {
+            let attention = report.failed > 0 || report.qa_warning_screens > 0;
             egui::Frame::new()
-                .fill(if report.failed > 0 {
+                .fill(if attention {
                     palette().panel
                 } else {
                     palette().success
                 })
-                .stroke(if report.failed > 0 {
+                .stroke(if attention {
                     Stroke::new(1.0_f32, palette().warning)
                 } else {
                     Stroke::NONE
@@ -154,19 +186,22 @@ impl App {
                 .inner_margin(22.)
                 .soft_show(ui, |ui| {
                     ui.label(
-                        RichText::new(tr(if report.failed == 0 {
-                            "Pacote gerado com sucesso"
-                        } else {
+                        RichText::new(tr(if report.failed > 0 {
                             "Exportação parcial — confira as falhas"
+                        } else if report.qa_warning_screens > 0 {
+                            "Pacote gerado com avisos de QA"
+                        } else {
+                            "Pacote gerado com sucesso"
                         }))
                         .size(22.)
                         .strong()
                         .color(palette().accent),
                     );
                     ui.label(tr(format!(
-                        "{} telas  ·  {} tags únicas  ·  {:.2} MB",
+                        "{} telas  ·  {} tags únicas  ·  {} ocorrências  ·  {:.2} MB",
                         report.exported,
                         report.tags,
+                        report.occurrences,
                         report.bytes as f64 / 1_000_000.
                     )));
                     ui.label(
@@ -217,16 +252,19 @@ impl App {
                         open_folder(dir);
                     }
                     if !report.warnings.is_empty() {
-                        ui.label(
+                        egui::CollapsingHeader::new(
                             RichText::new(tr(format!(
                                 "{} avisos de processamento",
                                 report.warnings.len()
                             )))
                             .color(palette().warning),
-                        );
-                        for w in report.warnings.iter().take(12) {
-                            ui.label(RichText::new(tr(w)).small());
-                        }
+                        )
+                        .default_open(report.failed > 0)
+                        .show(ui, |ui| {
+                            for w in &report.warnings {
+                                ui.label(RichText::new(tr(w)).small());
+                            }
+                        });
                     }
                 });
             ui.add_space(15.);

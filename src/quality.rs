@@ -3,7 +3,14 @@ use crate::{export, ingest, model::*, processing, worker};
 use anyhow::{ensure, Context, Result};
 use std::{fs, path::Path, sync::Arc};
 
-pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
+mod coverage;
+
+pub fn inspect(
+    source: &Path,
+    number: u16,
+    directory: &Path,
+    reference: Option<&Path>,
+) -> Result<()> {
     ensure!(
         number >= 1,
         "O número da página deve ser maior ou igual a 1"
@@ -43,16 +50,24 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         let crop = worker::compute_auto_crop(&page.source, &original);
         page.set_crop(crop);
     }
-    processing::crop(&original, page.crop).save(directory.join("original-crop.png"))?;
+    let crop = processing::crop(&original, page.crop).into_rgb8();
+    crop.save(directory.join("original-crop.png"))?;
     let preview = worker::render_preview(&page, original.clone(), &settings, false)?;
     let page = preview.analyzed_page.unwrap_or_else(|| Box::new(page));
     ensure!(page.analyzed, "OCR não concluído");
+    let source_page = match &page.source {
+        Source::Pdf { page, .. } => u32::from(*page) + 1,
+        _ => u32::from(number),
+    };
+    let coverage = coverage::evaluate(&page, source_page, &crop, reference)?;
+    drop(crop);
     let mut trace_error = None;
-    processing::clean_with_trace(&original, &page, &settings, |stage, img| {
-        if let Err(error) = img.save(directory.join(format!("stage-{stage}.png"))) {
-            trace_error = Some(error);
-        }
-    });
+    let (_, fill_report) =
+        processing::clean_with_trace(&original, &page, &settings, |stage, img| {
+            if let Err(error) = img.save(directory.join(format!("stage-{stage}.png"))) {
+                trace_error = Some(error);
+            }
+        });
     if let Some(error) = trace_error {
         return Err(error.into());
     }
@@ -106,29 +121,64 @@ pub fn inspect(source: &Path, number: u16, directory: &Path) -> Result<()> {
         std::slice::from_ref(page.as_ref()),
         &settings,
     )?;
+    let pdf_details =
+        match ingest::pdf_render_details(&page.source, (original.width(), original.height())) {
+            Ok(details) => details,
+            Err(error) => Some(serde_json::json!({"error": error.to_string()})),
+        };
+    let regional: Vec<_> = worker::regional_issues(&page, &settings)
+        .into_iter()
+        .map(|issue| {
+            let uid = issue
+                .region
+                .and_then(|i| page.regions.get(i))
+                .map(|r| r.uid);
+            serde_json::json!({"region_uid": uid, "reason": issue.message})
+        })
+        .collect();
+    let passed = preview.qa_gate.as_ref().is_some_and(|qa| qa.passed)
+        && regional.is_empty()
+        && (selected == 0 || changed > 0)
+        && coverage.all_required_matched != Some(false)
+        && coverage.unexpected_removals.is_empty();
     fs::write(
         directory.join("quality.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": crate::branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"),
+            "pipeline_version": PIPELINE_VERSION, "inspection_passed": passed,
+            "source_dimensions": [original.width(), original.height()], "source_crop": page.crop,
+            "pdf_render":pdf_details,
+            "neutral_fill_trace": fill_report,
+            "geometry": preview.geometry, "regional_issues": regional,
             "ocr_timing": crate::ocr::last_timing_report(),
-            "source_page": match &page.source { Source::Pdf { page, .. } => u32::from(*page) + 1, _ => u32::from(number) }, "preview_dimensions": on.dimensions(),
+            "ocr_coverage":coverage, "normalization_verified": passed && coverage.full_coverage,
+            "source_page":source_page, "preview_dimensions": on.dimensions(),
             "tags": export::tags(&page).len(), "numeric_candidates": values,
             "selected_numeric_values": selected, "pixels_changed_by_value_control": changed,
             "warnings": page.warnings, "regions": page.regions, "qa_gate": preview.qa_gate,
             "filters_applied":preview.filters_applied,
         }))?,
     )?;
+    ensure!(coverage.all_required_matched != Some(false) && coverage.unexpected_removals.is_empty(),
+        "Cobertura OCR insuficiente ou retiradas inesperadas. Confira ocr_coverage em quality.json.");
     ensure!(
         selected == 0 || changed > 0,
         "O controle de remoção não alterou nenhum pixel"
     );
-    if let Some(qa) = preview.qa_gate.as_ref() {
-        ensure!(
-            qa.passed,
-            "QA da conversão reprovado: {}",
-            qa.reasons.join("; ")
-        );
-    }
+    let qa = preview
+        .qa_gate
+        .as_ref()
+        .context("QA da conversão ausente")?;
+    ensure!(
+        qa.passed,
+        "QA da conversão reprovado: {}",
+        qa.reasons.join("; ")
+    );
+    ensure!(
+        regional.is_empty(),
+        "Regiões com revisão pendente: {}",
+        regional.len()
+    );
     Ok(())
 }
 
@@ -144,7 +194,7 @@ mod tests {
         let fake_img = base.join("dummy.png");
         fs::write(&fake_img, b"").unwrap();
         let out0 = base.join("out0");
-        assert!(inspect(&fake_img, 0, &out0).is_err());
+        assert!(inspect(&fake_img, 0, &out0, None).is_err());
 
         let bad_session = base.join("bad.PIVISION");
         fs::write(
@@ -169,7 +219,7 @@ mod tests {
         )
         .unwrap();
         let out1 = base.join("out1");
-        assert!(inspect(&bad_session, 1, &out1).is_err());
+        assert!(inspect(&bad_session, 1, &out1, None).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 }

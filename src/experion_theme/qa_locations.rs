@@ -91,6 +91,7 @@ pub(super) fn locate(
         };
         if let Some(rect) = geometry.unmap_rect(rect) {
             found.push(PixelFinding {
+                component: None,
                 reason: names[start.2].into(),
                 rect,
                 pixels: count,

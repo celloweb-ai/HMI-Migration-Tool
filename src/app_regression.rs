@@ -463,7 +463,7 @@ fn a_previous_project_cannot_receive_imported_pages_after_loading_a_session() {
     )
     .unwrap();
     app.busy = true;
-    app.pending_import = Some(true);
+    app.pending_import = Some((true, None));
     out.send((
         app.project_generation,
         Message::Imported(vec![Page::new(0, "OLD IMPORT".into(), src.clone())], vec![]),
@@ -545,6 +545,8 @@ fn completed_export_survives_navigation_and_edits_as_a_historical_result() {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
     app.report = Some(ExportReport {
+        qa_warning_screens: 0,
+        occurrences: 0,
         path: "previous.zip".into(),
         format: OutputFormat::Png,
         dimensions: (3072, 1806),
@@ -643,6 +645,8 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
     app.session_path = Some("saved.pivision".into());
     app.dirty = false;
     app.report = Some(ExportReport {
+        qa_warning_screens: 0,
+        occurrences: 0,
         path: "previous.zip".into(),
         format: OutputFormat::Png,
         dimensions: (3072, 1806),
@@ -1199,4 +1203,56 @@ fn export_summary_centers_content_stacks_on_narrow_windows_and_has_one_zip_actio
             );
         }
     }
+}
+
+#[test]
+fn undo_and_redo_recover_the_saved_project_after_an_intermediate_save() {
+    let (mut a, _, _work) = app(&egui::Context::default());
+    let src = source("undo-saved");
+    a.pages = vec![Page::new(0, "original".into(), src.clone())];
+    a.snapshot();
+    a.pages[0].label = "saved".into();
+    a.mark_saved();
+    a.snapshot();
+    a.pages[0].label = "changed".into();
+    a.undo();
+    assert_eq!(a.pages[0].label, "saved");
+    assert!(!a.dirty);
+    a.undo();
+    assert!(a.dirty);
+    a.redo();
+    assert!(!a.dirty);
+    a.redo();
+    assert!(a.dirty);
+    std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
+fn replaced_source_rejects_old_zoom_and_visible_thumbnail_even_with_same_page_id() {
+    let ctx = egui::Context::default();
+    let (mut a, out, work) = app(&ctx);
+    let src = source("stale-thumb");
+    a.pages.push(Page::new(0, "revision".into(), src.clone()));
+    let revision = worker::image_revision(&src);
+    a.visible_thumbs.push(0);
+    a.thumb_zoom = Some(0);
+    a.thumb_zoom_loading = Some(0);
+    std::fs::write(src.path(), b"different length").unwrap();
+    let image = image::DynamicImage::new_rgb8(10, 10);
+    out.send((
+        a.project_generation,
+        Message::Thumbnail(0, src.clone(), revision.clone(), Ok(image.clone())),
+    ))
+    .unwrap();
+    out.send((
+        a.project_generation,
+        Message::ZoomLoaded(0, src.clone(), revision, Ok(image)),
+    ))
+    .unwrap();
+    a.receive(&ctx);
+    assert!(a.thumbs.is_empty() && a.thumb_zoom_tex.is_none());
+    assert!(work
+        .try_iter()
+        .any(|(_, t)| matches!(t, Task::LoadZoom(0, _))));
+    std::fs::remove_file(src.path()).unwrap();
 }

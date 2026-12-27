@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 25;
+pub const PIPELINE_VERSION: u32 = 34;
 
 #[cfg(test)]
 mod operational_policy_tests {
@@ -43,40 +43,56 @@ mod operational_policy_tests {
         assert!(!automatic.apply_operational_policy());
     }
     #[test]
-    fn operational_exact_indicators_migrate_old_keeps_but_static_spellings_do_not() {
-        for (kind, texts) in [(Kind::Status, vec!["M", "M*", "MSUO", "ASUO", "SBY", "DTY"])] {
-            for text in texts {
-                let mut r = region(kind, text);
-                let uid = r.uid;
-                r.choose(ReviewChoice::Keep);
-                assert!(r.apply_operational_policy());
-                assert_eq!(r.uid, uid);
-                assert!(r.remove);
-                assert_eq!(r.review_choice, Some(ReviewChoice::Remove));
-                assert!(!r.apply_operational_policy());
-            }
+    fn operational_indicators_respect_manual_keep_and_preserve_static_spellings() {
+        for text in ["M", "M*", "SBY", "DTY"] {
+            let mut r = region(Kind::Status, text);
+            let uid = r.uid;
+            r.choose(ReviewChoice::Keep);
+            assert!(!r.apply_operational_policy());
+            assert_eq!(r.uid, uid);
+            assert!(!r.remove);
+            assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+            r.manual = false;
+            assert!(r.apply_operational_policy());
+            assert!(r.remove);
         }
         for kind in [Kind::Label, Kind::Tag, Kind::Protect, Kind::Interlock] {
-            let mut r = region(kind, "ASUO");
+            let mut r = region(kind, "ASUO TIMER");
             let before = r.clone();
             assert!(!r.apply_operational_policy());
             assert_eq!(r, before);
         }
     }
     #[test]
-    fn mos_is_kept_even_when_an_old_session_requested_its_removal() {
-        for kind in [Kind::Status, Kind::Label, Kind::Tag] {
-            let mut r = region(kind, "MOS");
-            let uid = r.uid;
-            r.remove = true;
-            r.removal_requested = true;
-            r.review_choice = Some(ReviewChoice::Remove);
-            assert!(r.apply_operational_policy());
-            assert_eq!(r.uid, uid);
-            assert!(!r.remove && !r.removal_requested);
-            assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
-            r.choose(ReviewChoice::Remove);
-            assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+    fn override_badges_are_kept_on_load_and_during_review() {
+        for text in ["MOS", "ASUO", "MSUO", " msuo ", "asuo"] {
+            for kind in [Kind::Status, Kind::Label, Kind::Tag] {
+                for choice in [None, Some(ReviewChoice::Remove)] {
+                    let mut r = region(kind, text);
+                    let uid = r.uid;
+                    r.remove = true;
+                    r.removal_requested = true;
+                    r.review_choice = choice;
+                    r.manual = choice.is_some();
+                    let mut page =
+                        Page::new(0, "badges".into(), Source::Image("unused.png".into()));
+                    page.pipeline_version = PIPELINE_VERSION - 1;
+                    page.regions.push(r);
+                    page.normalize_loaded_session();
+                    let r = &mut page.regions[0];
+                    assert_eq!(r.uid, uid);
+                    assert_eq!(r.kind, kind);
+                    assert_eq!(r.manual, choice.is_some());
+                    assert!(!r.automatic_indicator() && !crate::review::optional_indicator(r));
+                    assert!(!r.remove && !r.removal_requested);
+                    assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+                    assert!(!r.apply_operational_policy());
+                    r.choose(ReviewChoice::Remove);
+                    assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
+                    assert!(!r.remove && !r.removal_requested);
+                    assert!(crate::review::issue(&page, 0).is_none());
+                }
+            }
         }
     }
     #[test]
@@ -401,6 +417,7 @@ pub enum Kind {
     Unit,
     Status,
     Alarm,
+    ActiveAlarm,
     Interlock,
     Protect,
 }
@@ -413,6 +430,7 @@ impl Kind {
             Self::Unit => "Unidade",
             Self::Status => "Status",
             Self::Alarm => "Limite / Alarme",
+            Self::ActiveAlarm => "Alarme ativo",
             Self::Interlock => "Interlock / Selo",
             Self::Protect => "Proteger",
         }
@@ -556,7 +574,7 @@ impl Region {
         self.kind == Kind::Status
             && matches!(
                 self.text.trim().to_ascii_uppercase().as_str(),
-                "M" | "M*" | "ASUO" | "MSUO" | "SBY" | "DTY"
+                "M" | "M*" | "SBY" | "DTY"
             )
     }
     /// Product policy, independent of legacy flags and imported decisions.
@@ -564,6 +582,15 @@ impl Region {
     /// a static Label/Tag or a generic numeric rectangle into removable ink.
     pub fn apply_operational_policy(&mut self) -> bool {
         let before = (self.remove, self.review_choice, self.removal_requested);
+        if self.manual && self.review_choice == Some(ReviewChoice::Keep) {
+            self.remove = false;
+            self.removal_requested = false;
+            return before != (self.remove, self.review_choice, self.removal_requested);
+        }
+        if self.kind == Kind::ActiveAlarm && self.review_choice == Some(ReviewChoice::Pending) {
+            self.remove = false;
+            return before != (self.remove, self.review_choice, self.removal_requested);
+        }
         // Old OCR classified these exact equipment states as static labels.
         // Reclassify only recognized occurrences, never prose, tags or units.
         if self.kind == Kind::Label
@@ -637,6 +664,7 @@ impl Region {
                         || (self.independently_confirmed
                             && self.text.trim().eq_ignore_ascii_case("NORMAL"))
                 }
+                Kind::ActiveAlarm => false,
                 Kind::Alarm => crate::safety::preserved_alarm_limit(self),
                 Kind::Label | Kind::Tag | Kind::Unit | Kind::Interlock | Kind::Protect => true,
             };
@@ -664,6 +692,14 @@ impl Region {
         } else {
             self.numeric_only = false;
             self.number_bbox = None;
+        }
+    }
+    fn invalidate_active_alarm_proof(&mut self) {
+        if self.kind == Kind::ActiveAlarm {
+            self.independently_confirmed = false;
+            if self.review_choice != Some(ReviewChoice::Keep) {
+                self.choose(ReviewChoice::Pending);
+            }
         }
     }
 }
@@ -731,6 +767,23 @@ fn unresolved_readout_unit(text: &str) -> Option<&str> {
 }
 
 fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBinding> {
+    if manual.kind == Kind::ActiveAlarm {
+        return detected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, region)| {
+                (crate::safety::proven_active_alarm(region)
+                    && region.text == manual.text
+                    && same_readout_row(manual.rect, region.rect)
+                    && covered_fraction(manual.rect, region.rect) >= 0.8
+                    && covered_fraction(region.rect, manual.rect) >= 0.8)
+                    .then_some(DecisionBinding {
+                        target: index,
+                        unit: None,
+                    })
+            })
+            .collect();
+    }
     if manual.kind == Kind::Value
         && manual.numeric_only
         && manual.review_choice == Some(ReviewChoice::Pending)
@@ -880,7 +933,8 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
     for ((old, candidates), owned) in manual.iter_mut().zip(bindings).zip(owners) {
         let confirmed = |index: usize| {
             detected[index].independently_confirmed
-                && detected[index].confidence.unwrap_or(0.) >= 0.9
+                && (crate::safety::proven_active_alarm(&detected[index])
+                    || detected[index].confidence.unwrap_or(0.) >= 0.9)
                 && detected[index].review_choice != Some(ReviewChoice::Pending)
                 && claims.get(&index) == Some(&1)
         };
@@ -896,7 +950,13 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
                 recovered.remove = old.remove;
                 recovered.removal_requested = old.removal_requested;
                 recovered.review_choice = old.review_choice;
-                if recovered.automatic_indicator()
+                if crate::safety::override_badge(&recovered.text)
+                    || crate::safety::preserved_badge(&recovered)
+                {
+                    // The old occurrence may have requested removal before the
+                    // full override badge was identified in a new OCR pass.
+                    recovered.choose(ReviewChoice::Keep);
+                } else if recovered.automatic_indicator()
                     || (recovered.kind == Kind::Value && recovered.numeric_only)
                 {
                     // Current independent proof supersedes the old optional
@@ -946,6 +1006,10 @@ pub struct CropApproval {
 /// A decision on a located QA residue, never a freely drawn erase rectangle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PixelCleanup {
+    #[serde(default)]
+    pub component: Option<[u8; 32]>,
+    #[serde(default)]
+    pub keep: bool,
     pub rect: BoxN,
     pub reason: String,
     pub source: Source,
@@ -1059,6 +1123,8 @@ impl Page {
         }
         if self.pipeline_version != PIPELINE_VERSION {
             self.analyzed = false;
+            self.pixel_cleanups.clear();
+            self.crop_approval = None;
             let notice =
                 "Sessão de versão anterior: execute o OCR novamente para validar os limites numéricos.";
             if !self.warnings.iter().any(|w| w == notice) {
@@ -1129,7 +1195,8 @@ impl Page {
             || self
                 .source
                 .version()
-                .is_ok_and(|current| self.analysis_source_version != Some(current))
+                .ok()
+                .is_none_or(|current| self.analysis_source_version != Some(current))
     }
 
     /// Reapply a keep/remove decision to newly recognized values instead of retaining
@@ -1139,6 +1206,7 @@ impl Page {
             .analysis_source_version
             .map_or(!self.regions.is_empty(), |old| old != current);
         if changed {
+            self.pixel_cleanups.clear();
             self.readout_links.clear();
             for region in &mut self.regions {
                 if region.manual && region.kind == Kind::Value {
@@ -1147,6 +1215,9 @@ impl Page {
                     region.numeric_only = false;
                     region.independently_confirmed = false;
                     region.confidence = None;
+                }
+                if region.manual {
+                    region.invalidate_active_alarm_proof();
                 }
             }
         }
@@ -1171,7 +1242,9 @@ impl Page {
         self.analysis_recognition = Some(crate::ocr::recognition_identity());
         self.analysis_source_version = Some(source_version);
         self.analysis_crop = Some(self.crop);
-        self.warnings.clear();
+        self.warnings.retain(|w| {
+            w.starts_with("DOCX:") || w.starts_with("Raster:") || w.starts_with("PDF:")
+        });
         if changed_source {
             self.warnings.push(
                 "Origem revalidada: confira recortes e decisões manuais após atualizar o OCR."
@@ -1187,8 +1260,13 @@ impl Page {
         if crop.valid() && self.crop != crop {
             self.readout_links.clear();
             self.pixel_cleanups.clear();
+            self.touch_review();
+            self.crop_approval = None;
             self.crop = crop;
             self.regions.retain(|region| region.manual);
+            for region in &mut self.regions {
+                region.invalidate_active_alarm_proof();
+            }
             self.analyzed = false;
             self.angle = 0.;
             self.manual_angle = false;
@@ -1198,6 +1276,13 @@ impl Page {
     pub fn replace_ocr_regions(&mut self, mut detected: Vec<Region>) {
         self.touch_review();
         let mut manual: Vec<_> = self.regions.iter().filter(|r| r.manual).cloned().collect();
+        for region in &mut manual {
+            if region.kind == Kind::ActiveAlarm {
+                // A new OCR pass must supply current slot proof. The old choice
+                // alone cannot preserve evidence from another image or model.
+                region.independently_confirmed = false;
+            }
+        }
         // Preserve the worker's identities when delivering the same recognition to
         // the UI, but never collide with an unrelated manual/cache occurrence.
         let mut used: std::collections::HashSet<_> = manual.iter().map(|r| r.uid).collect();
@@ -1210,7 +1295,13 @@ impl Page {
         migrate_recovered_decisions(&mut manual, &mut detected);
         let mut unresolved_manual = Vec::new();
         let mut keep_manual = Vec::new();
-        for m in manual {
+        for mut m in manual {
+            if m.kind == Kind::ActiveAlarm
+                && !crate::safety::proven_active_alarm(&m)
+                && m.review_choice != Some(ReviewChoice::Keep)
+            {
+                m.choose(ReviewChoice::Pending);
+            }
             if m.kind == Kind::Value && !m.numeric_only {
                 let matches: Vec<_> = detected
                     .iter()
@@ -1272,7 +1363,7 @@ impl OutputFormat {
     pub fn name(self) -> &'static str {
         match self {
             Self::Jpeg => "JPG",
-            Self::Png => "PNG sem perdas",
+            Self::Png => "PNG sem perdas + Excel",
             Self::Both => "PNG sem perdas + JPG + Excel",
         }
     }
@@ -1348,6 +1439,11 @@ pub struct Settings {
     pub output_format: OutputFormat,
     #[serde(deserialize_with = "resolution::pi_vision_only")]
     pub resolution: OutputResolution,
+    /// Opt-in canvas. Legacy resolution values never change the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_canvas: Option<OutputResolution>,
+    /// The historical format choice was ignored. Only this opt-in omits the JPEG copy.
+    pub png_only: bool,
     #[serde(deserialize_with = "fixed_quality")]
     pub quality: u8,
 }
@@ -1383,6 +1479,8 @@ impl Default for Settings {
             unsharp_radius: default_unsharp_radius(),
             output_format: OutputFormat::Both,
             resolution: OutputResolution::PiVision3072x1806,
+            output_canvas: None,
+            png_only: false,
             quality: 100,
         }
     }
@@ -1406,7 +1504,7 @@ impl Settings {
         settings
     }
     pub fn size(&self) -> (u32, u32) {
-        OutputResolution::PiVision3072x1806.size()
+        self.output_canvas.unwrap_or_default().size()
     }
 
     pub fn reset_post_filters(&mut self) {
@@ -1625,6 +1723,152 @@ mod tests {
             uid: crate::model::new_region_id(),
             removal_requested: false,
             review_choice: None,
+        }
+    }
+
+    fn audit_alarm() -> Region {
+        let mut r = audit_reading();
+        r.kind = Kind::ActiveAlarm;
+        r.text = "L".into();
+        r.numeric_only = false;
+        r.number_bbox = None;
+        r.confidence = None;
+        r.choose(ReviewChoice::Remove);
+        r
+    }
+
+    #[test]
+    fn reviewed_alarm_reocr_renews_only_unique_current_slot_evidence() {
+        for choice in [
+            ReviewChoice::Keep,
+            ReviewChoice::Pending,
+            ReviewChoice::Remove,
+        ] {
+            for scenario in 0..8 {
+                let mut old = audit_alarm();
+                old.choose(choice);
+                let uid = old.uid;
+                let mut current = old.clone();
+                current.uid = new_region_id();
+                current.manual = false;
+                current.remove = true;
+                current.removal_requested = true;
+                current.review_choice = None;
+                match scenario {
+                    2 => current.independently_confirmed = false,
+                    3 => current.kind = Kind::Alarm,
+                    4 => current.text = "H".into(),
+                    5 => current.rect.x += 0.3,
+                    7 => current.review_choice = Some(ReviewChoice::Pending),
+                    _ => {}
+                }
+                let mut recognized = if scenario == 1 {
+                    vec![]
+                } else {
+                    vec![current.clone()]
+                };
+                if scenario == 6 {
+                    current.uid = new_region_id();
+                    recognized.push(current);
+                }
+                let mut page = Page::new(
+                    0,
+                    "renew alarm evidence".into(),
+                    Source::Image("unused.png".into()),
+                );
+                page.regions.push(old);
+                page.replace_ocr_regions(recognized);
+                let renewed = page.regions.iter().find(|r| r.uid == uid).unwrap();
+                assert!(renewed.manual);
+                if scenario == 0 {
+                    assert!(crate::safety::proven_active_alarm(renewed));
+                    assert_eq!(renewed.review_choice, Some(choice));
+                    assert_eq!(
+                        crate::safety::active_alarm(renewed),
+                        choice == ReviewChoice::Remove
+                    );
+                } else {
+                    assert!(
+                        !crate::safety::proven_active_alarm(renewed),
+                        "{choice:?} scenario {scenario}"
+                    );
+                    assert!(!crate::safety::active_alarm(renewed));
+                    assert_eq!(
+                        renewed.review_choice,
+                        Some(if choice == ReviewChoice::Keep {
+                            ReviewChoice::Keep
+                        } else {
+                            ReviewChoice::Pending
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn changed_source_and_crop_invalidate_manual_alarm_proof_before_reocr() {
+        for changed_source in [false, true] {
+            let mut removed = audit_alarm();
+            removed.choose(ReviewChoice::Remove);
+            let mut kept = removed.clone();
+            kept.uid = new_region_id();
+            kept.rect.x += 0.3;
+            kept.choose(ReviewChoice::Keep);
+            let mut unit = removed.clone();
+            unit.uid = new_region_id();
+            unit.kind = Kind::Unit;
+            unit.rect.x += 0.5;
+            unit.choose(ReviewChoice::Keep);
+            let original_unit = unit.clone();
+            let mut current = removed.clone();
+            current.uid = new_region_id();
+            current.manual = false;
+            current.review_choice = None;
+            let mut page = Page::new(
+                0,
+                "changed alarm source".into(),
+                Source::Image("unused.png".into()),
+            );
+            page.regions = vec![removed.clone(), kept.clone(), unit];
+            page.analysis_source_version = Some(SourceVersion {
+                length: 1,
+                modified: None,
+                sha256: Some([1; 32]),
+            });
+            if changed_source {
+                assert!(page.prepare_changed_source(SourceVersion {
+                    length: 2,
+                    modified: None,
+                    sha256: Some([2; 32])
+                }));
+            } else {
+                page.set_crop(BoxN {
+                    x: 0.05,
+                    y: 0.,
+                    w: 0.95,
+                    h: 1.,
+                });
+            }
+            assert!(!crate::safety::proven_active_alarm(&page.regions[0]));
+            assert!(!crate::safety::proven_active_alarm(&page.regions[1]));
+            assert_eq!(page.regions[0].review_choice, Some(ReviewChoice::Pending));
+            assert_eq!(page.regions[1].review_choice, Some(ReviewChoice::Keep));
+            assert_eq!(page.regions[2], original_unit);
+            page.replace_ocr_regions(vec![current]);
+            let renewed = page
+                .regions
+                .iter_mut()
+                .find(|r| r.uid == removed.uid)
+                .unwrap();
+            assert!(crate::safety::proven_active_alarm(renewed));
+            assert!(!crate::safety::active_alarm(renewed));
+            assert_eq!(renewed.review_choice, Some(ReviewChoice::Pending));
+            renewed.choose(ReviewChoice::Remove);
+            renewed.apply_operational_policy();
+            assert!(crate::safety::active_alarm(renewed));
+            let kept = page.regions.iter().find(|r| r.uid == kept.uid).unwrap();
+            assert!(!kept.remove && kept.review_choice == Some(ReviewChoice::Keep));
         }
     }
 
@@ -2053,10 +2297,11 @@ mod tests {
                 assert_eq!(migrated.kind, Kind::Status);
                 assert_eq!(migrated.text, "MSUO");
                 assert_eq!(migrated.rect, complete.rect);
-                assert_eq!(migrated.review_choice, Some(ReviewChoice::Remove));
-                assert!(migrated.remove && migrated.removal_requested);
+                assert_eq!(migrated.review_choice, Some(ReviewChoice::Keep));
+                assert!(!migrated.remove && !migrated.removal_requested);
                 let untouched = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
-                assert!(untouched.remove && !untouched.manual);
+                assert!(!untouched.remove && !untouched.manual);
+                assert_eq!(untouched.review_choice, Some(ReviewChoice::Keep));
             }
         }
     }

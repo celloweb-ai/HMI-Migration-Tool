@@ -339,8 +339,12 @@ fn raster_header_candidate_cannot_clip_a_complete_left_aligned_semantic_title() 
     });
     let heading = title::heading_box(&source, &page, 40).unwrap();
     assert!(heading.x <= rect.x && heading.x + heading.w >= rect.x + rect.w);
+    let before = source.clone();
     crate::experion_theme::clean_title_toolbar(&mut source, &page, 40, Some(heading));
-    assert_eq!(source.get_pixel(800, 15).0, [221; 3]);
+    assert_eq!(
+        source, before,
+        "There is no proven station control in this heading"
+    );
 }
 
 #[test]

@@ -28,6 +28,19 @@ impl<W: Write> Write for LimitedWriter<W> {
         self.inner.flush()
     }
 }
+// Workbook writers rewind to patch ZIP headers. Keep the cumulative write
+// budget, and never allow a seek to create a sparse allocation beyond it.
+impl std::io::Seek for LimitedWriter<std::io::Cursor<Vec<u8>>> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> io::Result<u64> {
+        let old = self.inner.position();
+        let next = self.inner.seek(pos)?;
+        if next > self.inner.get_ref().len() as u64 {
+            self.inner.set_position(old);
+            return Err(io::Error::other("Posição fora do buffer"));
+        }
+        Ok(next)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

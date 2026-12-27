@@ -23,7 +23,7 @@ impl App {
             return tr("A preparação do lote continua em segundo plano.");
         }
         if !problems.is_empty() {
-            return tr("Há impedimentos conhecidos. Abra a fila para revisar.");
+            return tr("Há avisos na fila. Você pode exportar após a preparação.");
         }
         if self.checked_workflow_limit() == 3 {
             tr("Revisão do lote aprovada.")
@@ -43,6 +43,7 @@ impl App {
                 })
     }
     pub(super) fn review_controls(&mut self, ui: &mut egui::Ui) {
+        ui.visuals_mut().hyperlink_color = palette().accent;
         self.element_states();
         self.review_header(ui);
         ui.separator();
@@ -101,6 +102,12 @@ impl App {
             if remove.clicked() {
                 self.remove_pixel_problem();
             }
+            if ui
+                .soft_button(tr("Confirmar componente estático"))
+                .clicked()
+            {
+                self.resolve_pixel_problem(true);
+            }
         }
         self.review_queue(ui);
     }
@@ -157,30 +164,45 @@ impl App {
         if self.focus != Some(id) {
             return;
         }
-        ui.label(RichText::new(&self.pages[id].label).strong());
+        ui.add(egui::Label::new(RichText::new(&self.pages[id].label).strong()).truncate())
+            .help_on_hover(self.pages[id].label.clone());
         if ui.link(tr("Recolher revisão")).help_on_hover(tr("Amplia a área das imagens. Mostrar revisão reabre este painel sem perder a posição ou as decisões."))
             .clicked() {
             self.workspace.collapsed = true;
         }
-        ui.label(self.preparation_label(id));
+        ui.label(
+            RichText::new(self.preparation_label(id))
+                .small()
+                .color(palette().muted),
+        );
         let editing = self.review_draft_dirty();
+        let problems = self.review_problems(true);
         let qa = self.prepared_quality(id);
+        let no_warnings =
+            !editing && qa.is_some_and(|q| q.passed) && !problems.iter().any(|p| p.page == id);
         let quality = if editing {
             "Prévia em edição · qualidade ainda não validada"
-        } else if qa.is_some_and(|qa| qa.passed) {
-            "Qualidade aprovada nesta tela"
+        } else if no_warnings {
+            "Sem avisos automáticos nesta tela"
         } else if qa.is_some() {
-            "Verificação de qualidade: há impedimentos"
+            "Verificação de qualidade com avisos"
         } else if self.preparation_pending(id) {
             "Verificação de qualidade pendente"
         } else {
             "Qualidade desatualizada ou ainda não calculada"
         };
-        ui.label(tr(quality));
-        let problems = self.review_problems(true);
+        ui.label(RichText::new(tr(quality)).color(if no_warnings {
+            palette().emerald
+        } else if qa.is_some() {
+            palette().warning
+        } else {
+            palette().muted
+        }));
         let ready = self.workspace.problem_cache.as_ref().map_or(0, |c| c.ready);
         ui.label(
-            RichText::new(tr(format!("Lote · {} de {} preparadas", ready, ids.len()))).strong(),
+            RichText::new(tr(format!("Lote · {} de {} preparadas", ready, ids.len())))
+                .small()
+                .color(palette().muted),
         );
         if !ids.is_empty() {
             ui.add(egui::ProgressBar::new(ready as f32 / ids.len() as f32).desired_height(4.));
@@ -191,15 +213,16 @@ impl App {
             .map(|p| p.page)
             .collect();
         if !external.is_empty() {
-            ui.label(tr(if external.len() == 1 {
-                "1 tela com bloqueios conhecidos fora desta tela".to_owned()
-            } else {
-                format!(
-                    "{} telas com bloqueios conhecidos fora desta tela",
-                    external.len()
-                )
-            }));
-            ui.label(tr(
+            ui.label(
+                RichText::new(tr(if external.len() == 1 {
+                    "1 outra tela com avisos".to_owned()
+                } else {
+                    format!("{} outras telas com avisos", external.len())
+                }))
+                .small()
+                .color(palette().warning),
+            )
+            .help_on_hover(tr(
                 "Use as setas de telas para conferir os outros sinóticos.",
             ));
         }
@@ -228,10 +251,10 @@ impl App {
             self.cancel_analysis();
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.soft_small_button(tr("Ver tags")).clicked() {
+            if ui.link(tr("Ver tags")).clicked() {
                 self.open_review_pane(Pane::Tags);
             }
-            if ui.soft_small_button(tr("Ajustes do lote")).clicked() {
+            if ui.link(tr("Ajustes do lote")).clicked() {
                 self.open_review_pane(Pane::Adjustments);
             }
         });
@@ -337,7 +360,7 @@ impl App {
             let treated=problem.is_none() && uid.and_then(|uid|self.pages[*id].regions.iter().position(|r|r.uid==uid)).is_some_and(|i| self.pages[*id].regions[i].manual && states.get(i).is_some_and(|s|*s!=ReviewChoice::Pending));
             let color=if treated {palette().accent}else{palette().text};
             let title=if treated {format!("{} · {title}",tr("Tratado"))}else{title};
-            let response=ui.push_id(target,|ui|ui.soft_add_sized([ui.available_width(),0.],egui::Button::new(RichText::new(title).color(color)).wrap().selected(selected))).inner;
+            let response=ui.push_id(target,|ui|ui.soft_add_sized([ui.available_width(),0.],egui::Button::new(RichText::new(title).color(color)).wrap().selected(selected).corner_radius(8.).fill(if selected {palette().active}else{palette().panel}).stroke(Stroke::new(if selected {1.0_f32}else{0.7_f32},if selected {palette().accent}else{palette().border})))).inner;
             if row_index == 0 && problem.is_some() && self.workspace.pixel_problem.is_none() && self.workspace.draft.is_none() && !self.elements.all {
                 ui_kit::prompt_action(ui, &response);
             }
@@ -430,6 +453,23 @@ impl App {
         let d = self.workspace.adjustment.as_mut().unwrap();
         let before = d.value.clone();
         ui.heading(tr("Ajustes do lote"));
+        ui.soft_checkbox(&mut d.value.png_only, tr("Omitir a cópia JPG com perdas"));
+        ui.label(tr("Resolução do fundo · mantém proporções"));
+        let (width, height) = d.value.size();
+        let canvas_name = |w, h| match (w, h) {
+            (1908, 1032) => tr("1908 × 1032 px · Área de exibição"),
+            (1920, 1200) => tr("1920 × 1200 px · Monitor"),
+            _ => format!("{w} × {h} px"),
+        };
+        egui::ComboBox::from_id_salt("output-canvas")
+            .selected_text(canvas_name(width, height))
+            .show_ui(ui, |ui| {
+                for resolution in crate::model::OutputResolution::ALL {
+                    let (w, h) = resolution.size();
+                    let choice = (resolution != Default::default()).then_some(resolution);
+                    ui.selectable_value(&mut d.value.output_canvas, choice, canvas_name(w, h));
+                }
+            });
         ui.label(tr(
             "Experimente nesta tela. Somente Aplicar ao lote altera as telas selecionadas.",
         ));

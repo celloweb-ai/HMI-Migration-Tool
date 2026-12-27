@@ -4,7 +4,7 @@ Ferramentas para anotar telas de referência, treinar uma saída de preenchiment
 neutro e comparar a candidata com o render real do aplicativo. Este diretório não
 é carregado pelo app, pelo instalador ou pelo empacotador. Não treina o OCR.
 
-A candidata v12 está incorporada ao aplicativo 4.1.5. O controlador de produção
+O modelo v12 continua incorporado ao aplicativo 4.1.8. O controlador de produção
 e seus testes estão documentados em [Integração v12](../../docs/INTEGRACAO_MODELO_V12.md).
 `promote.py` valida o hash da candidata e altera somente metadados de
 identificação antes de criar o asset distribuível; não altera pesos ou operações.
@@ -24,9 +24,9 @@ cabeça não demonstra melhoria das sete classes originais.
 Use uma configuração **privada** em `.dev/`, com os caminhos dos PDFs, as páginas
 selecionadas e os nomes dos membros ONNX/JSON do ZIP original. `prepare.py` extrai
 o raster dominante de cada página e registra hashes, dimensões, origem e split.
-O documento de teste não pode contribuir para treino/validação. Agrupe variações
+Cada documento e cada hash de PDF pertence a uma única partição. Para variantes entre documentos, declare o mesmo identificador em `scenes` por número de página. Agrupe variações
 da mesma família no mesmo split e execute `split_audit.py` antes do treinamento.
-Em novas rodadas, execute também `novelty.py <dados> <dados-da-rodada-anterior>`.
+Antes de treinar, execute também `novelty.py <dados> <dados-da-rodada-anterior>`.
 Ele compara as telas do teste final com todas as telas já avaliadas, por hash RGB
 e sobreposição dos contornos. Revise os pares e exclua layouts repetidos antes
 de treinar. Uma tela avaliada anteriormente deixa de ser um teste inédito.
@@ -61,6 +61,7 @@ as versões realmente usadas. Não altere dependências de execução do aplicat
 # Revisar as pranchas e gravar source-review.json com cada decisão.
 & $trainPython tools/model_training/annotate.py .dev/experimento/data .dev/experimento/data/source-review.json
 & $trainPython tools/model_training/split_audit.py .dev/experimento/data
+& $trainPython tools/model_training/novelty.py .dev/experimento/data .dev/rodada-anterior/data
 & $trainPython tools/model_training/parity.py .dev/experimento/data $ortPython
 & $trainPython tools/model_training/train.py .dev/experimento/data .dev/experimento/run-01 --epochs 60
 & $trainPython tools/model_training/verify_export.py .dev/experimento/data .dev/experimento/run-01 $ortPython
@@ -163,3 +164,16 @@ Mantenha PDFs, imagens, inventários OCR, anotações e checkpoints experimentai
 fora do Git. O diretório `.dev/` já é ignorado. Somente o asset v12 explicitamente
 promovido para integração faz parte de `assets/models/`; essa entrega não inclui
 os documentos de origem nem autoriza publicar outros artefatos privados.
+
+## Verificação anterior à promoção
+
+O congelamento usa o esquema 3 e deve preceder a criação de `comparison-test`.
+Preserve as avaliações antigas em diretórios separados. Compare as mesmas telas nas duas
+partições com o controlador atual. Execute `fit_model_comparison_candidates` depois da
+comparação para vincular os PNG nativos às verificações de renderização final.
+
+`promote.py <origem.onnx> <destino.onnx> --sha256 <digest> --root <dados> --protocol <arquivo>`
+verifica a identidade do protocolo, dos dados e do controlador, a paridade ONNX, a
+cobertura por tela, alterações indevidas e a melhoria medida no teste reservado.
+A geração local de um candidato exige revisão visual independente antes de sua adoção.
+O processo não altera o modelo incorporado automaticamente.

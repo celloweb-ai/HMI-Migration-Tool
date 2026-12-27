@@ -28,7 +28,7 @@ def dependency_hashes():
     """Bind preprocessing and inference helpers as well as the pixel controller."""
     folder=Path(__file__).parent
     return {name:hashlib.sha256((folder/name).read_bytes()).hexdigest()
-            for name in ["compare.py","train.py","annotate.py","model.py","ort_infer.py"]}
+            for name in ["compare.py","train.py","annotate.py","model.py","ort_infer.py","split_audit.py","novelty.py","report.py"]}
 
 
 def require_frozen_dependencies(frozen):
@@ -45,10 +45,11 @@ def protect_recognized_text(mask, regions, geometry):
     """
     sw,sh = geometry["source_size"]
     cx,cy,_,_ = geometry["crop"]
-    for region in regions:
-        if not region.get("text","").strip():
-            continue
-        r = region["rect"]
+    rectangles = [region["rect"] for region in regions if region.get("text", "").strip()]
+    if geometry.get("title_relocation") is not None:
+        title, dx = geometry["title_relocation"]
+        rectangles.extend([title, {**title, "x": title["x"] + dx}])
+    for r in rectangles:
         if not all(math.isfinite(r[k]) for k in ["x","y","w","h"]) or r["w"] <= 0 or r["h"] <= 0:
             raise ValueError("Invalid recognized text box")
         x0 = max(0,math.floor(r["x"]*sw)-cx-1)
@@ -257,6 +258,7 @@ def main():
                        "extra_changes_on_protected_pixels":int(((before != after).any(2)&protected).sum()),
                        "qa_current_passed":(complete.get("qa") or {}).get("passed")})
         Image.fromarray(after).save(folder / "candidate-native.png")
+        report["candidate_native_sha256"] = hashlib.sha256((folder / "candidate-native.png").read_bytes()).hexdigest()
         (folder / "report.json").write_text(json.dumps(report,indent=2))
         all_results.append(report)
         print(json.dumps({k:v for k,v in report.items() if k not in {"decisions","objects","previous_candidate"}}),flush=True)
@@ -270,6 +272,8 @@ def main():
               "candidate_pixel_clear_rate":sums["candidate_cleared_pixels"]/max(sums["target_pixels"],1),
               "scope":"Partially annotated neutral-fill regions, not exhaustive whole-screen fidelity certification.",
               "results":all_results}
+    if a.split == "test":
+        result["freeze_sha256"] = hashlib.sha256(frozen_path.read_bytes()).hexdigest()
     residual_before=sums["target_pixels"]-sums["current_cleared_pixels"]
     result["relative_residual_reduction"]=(sums["candidate_cleared_pixels"]-sums["current_cleared_pixels"])/max(residual_before,1)
     result["improved_screens"]=sum(r["candidate_cleared_pixels"]>r["current_cleared_pixels"] for r in all_results)

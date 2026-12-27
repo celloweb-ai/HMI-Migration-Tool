@@ -158,6 +158,41 @@ class TrainingContract(unittest.TestCase):
         self.assertTrue(mask[30:50,32:52].all())
         self.assertFalse(mask[5,5])
 
+    def test_title_relocation_protects_source_and_destination_without_ocr(self):
+        rect = {"x": .125, "y": .125, "w": .125, "h": .125}
+        geometry = {"source_size":[128,128], "crop":[8,8,112,112],
+                    "title_relocation": [rect, .5]}
+        mask = protect_recognized_text(np.zeros((112,112),bool), [], geometry)
+        self.assertTrue(mask[8:24,8:24].all() and mask[8:24,72:88].all())
+        self.assertFalse(mask[12,40])
+
+    def test_cross_partition_document_scene_and_raster_are_rejected(self):
+        from split_audit import validate_partitions
+        keys = ["document","pdf_sha256","family","rgb_sha256","scene"]
+        samples = [dict(id=name,split=name,**dict.fromkeys(keys,name))
+                   for name in ["train","validation","test"]]
+        validate_partitions(samples)
+        for key in keys:
+            with self.subTest(group=key), self.assertRaises(ValueError):
+                validate_partitions(samples[:2] + [{**samples[2], key: "train"}])
+
+    def test_novelty_hash_and_header_height_are_validated_before_comparison(self):
+        from novelty import fingerprint
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for h in [100,128]:
+                img = Image.new("RGB",(128,h))
+                img.save(root/"test.png")
+                sample = dict(id="sample",image="test.png",width=128,height=h,
+                              rgb_sha256=hashlib.sha256(img.tobytes()).hexdigest())
+                if h == 100:
+                    with self.assertRaises(ValueError):
+                        fingerprint(root,sample)
+                else:
+                    self.assertEqual(fingerprint(root,sample).shape,(64,96))
+                    with self.assertRaises(ValueError):
+                        fingerprint(root,dict(sample,rgb_sha256="wrong"))
+
     def test_pre_inference_veto_preserves_the_same_pixel_policy(self):
         source=np.full((128,128,3),192,np.uint8)
         source[30:50,40:60]=128

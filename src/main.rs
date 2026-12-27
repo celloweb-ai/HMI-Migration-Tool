@@ -51,12 +51,20 @@ fn main() -> anyhow::Result<()> {
     attach_parent_console();
     use clap::Parser;
     let cli = cli::Cli::parse();
+    if let (Some(session), Some(destination)) = (&cli.session, &cli.export) {
+        return cli::export_session(session, destination);
+    }
     if let Some(directory) = cli.inspect {
         anyhow::ensure!(
             cli.files.len() == 1,
             "Informe um único arquivo para inspeção"
         );
-        return quality::inspect(&cli.files[0], cli.page.unwrap_or(1), &directory);
+        return quality::inspect(
+            &cli.files[0],
+            cli.page.unwrap_or(1),
+            &directory,
+            cli.ocr_reference.as_deref(),
+        );
     }
     if let Some(directory) = cli.self_test {
         return self_test::run(&directory);

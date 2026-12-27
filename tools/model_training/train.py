@@ -137,6 +137,8 @@ def main():
     root, output = args.root.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     manifest = json.loads((root / "manifest.json").read_text())
+    from split_audit import validate_partitions
+    validate_partitions(manifest["samples"])
     annotations = json.loads((root / "annotations.json").read_text())
     if annotations["manifest_sha256"] != digest(root / "manifest.json"):
         raise ValueError("Source split changed after annotation")
@@ -144,10 +146,9 @@ def main():
     parity = json.loads((root / "parity/report.json").read_text())
     split_audit = json.loads((root / "split-audit.json").read_text())
     novelty_path=root/"novelty-audit.json"
-    if novelty_path.exists():
-        novelty=json.loads(novelty_path.read_text())
-        if not novelty["passed"] or novelty["manifest_sha256"]!=digest(root/"manifest.json"):
-            raise ValueError("Final-test novelty audit is stale or failed")
+    novelty=json.loads(novelty_path.read_text())
+    if not novelty["passed"] or novelty["manifest_sha256"]!=digest(root/"manifest.json"):
+        raise ValueError("Final-test novelty audit is stale or failed")
     if not parity["passed"] or parity["baseline_sha256"] != digest(baseline):
         raise ValueError("Require independent baseline reconstruction parity before training")
     if split_audit["manifest_sha256"] != digest(root / "manifest.json") or split_audit["near_duplicate_candidates"]:
@@ -191,7 +192,7 @@ def main():
            "selection": "component F2 at 0.95 minus 2 per selected negative; pixel F2 tie-break 0.01",
            "feature_normalization_train_only":args.normalize,"head_channels":list((32,16) if args.wide else (16,8)),
            "hard_reference_sha256":digest(args.hard_reference) if args.hard_reference else None,
-           "novelty_audit_sha256":digest(novelty_path) if novelty_path.exists() else None,
+           "novelty_audit_sha256":digest(novelty_path),
            "hard_positive_objects":sum(x>1 for x in hard_weights),
            "configured_epochs":args.epochs,"patience":args.patience,"min_epochs":args.min_epochs,
            "training_source_sha256":digest(Path(__file__)),"patch_padding":"neutral_RGB_192",

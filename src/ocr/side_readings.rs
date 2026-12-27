@@ -98,7 +98,7 @@ pub(super) fn retry(
     cancel: &AtomicBool,
 ) -> Result<Vec<Detection>> {
     let mut out = Vec::new();
-    for number in detections
+    for (index, number) in detections
         .iter()
         .filter(|d| d.engine == Engine::Paddle && d.confidence >= 0.9)
         .filter(|d| {
@@ -115,9 +115,13 @@ pub(super) fn retry(
                 })
                 && anchored(d, detections, rgb.dimensions())
         })
-        .take(16)
+        .enumerate()
     {
         check_cancel(cancel)?;
+        ensure!(
+            index < 16,
+            "Limite da confirmação de leituras laterais atingido"
+        );
         let (patch, parent) = isolated_patch(rgb, number.rect);
         let (patch, transform) = prepare_clean_ocr_patch(
             &patch,

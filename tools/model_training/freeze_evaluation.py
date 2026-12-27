@@ -22,6 +22,8 @@ def require_safe_validation(summary):
 
 
 def freeze(root,run,protocol,reference_model):
+    if (run/"comparison-test").exists():
+        raise ValueError("Cannot freeze after test inference has started")
     run_info=json.loads((run/"run.json").read_text())
     model=run/"canvas_fill_candidate.onnx"
     if sha(model)!=run_info["onnx_sha256"] or sha(root/"annotations.json")!=run_info["annotations_sha256"]:
@@ -33,12 +35,19 @@ def freeze(root,run,protocol,reference_model):
     novelty=json.loads((root/"novelty-audit.json").read_text())
     if not novelty["passed"] or novelty["manifest_sha256"]!=sha(root/"manifest.json"):
         raise ValueError("Require a current passing novelty audit")
+    splits=json.loads((root/"split-audit.json").read_text())
+    if (not splits["test_document_held_out"] or splits["near_duplicate_candidates"]
+            or splits["manifest_sha256"] != sha(root/"manifest.json")
+            or run_info["novelty_audit_sha256"] != sha(root/"novelty-audit.json")):
+        raise ValueError("Split or novelty changed after training")
     parity=json.loads((run/"parity/report.json").read_text())
     if not parity["passed"] or parity["model_sha256"]!=sha(model):
         raise ValueError("Require independent export parity for this model")
     summary=json.loads((run/"comparison-validation/summary.json").read_text())
     require_safe_validation(summary)
     manifest=json.loads((root/"manifest.json").read_text())
+    from split_audit import validate_partitions
+    validate_partitions(manifest["samples"])
     expected={s["id"] for s in manifest["samples"] if s["split"]=="validation"}
     observed=[r["sample"] for r in summary["results"]]
     if len(observed)!=len(expected) or set(observed)!=expected:
@@ -51,7 +60,8 @@ def freeze(root,run,protocol,reference_model):
             raise ValueError("Validation used a different reference candidate")
         if report.get("dependencies_sha256")!=dependency_hashes():
             raise ValueError("Validation used different preprocessing/inference dependencies")
-    frozen={"schema":2,"frozen_utc":datetime.now(timezone.utc).isoformat(),
+    frozen={"schema":3,"run_sha256":sha(run/"run.json"),"parity_sha256":sha(run/"parity/report.json"),
+            "split_audit_sha256":sha(root/"split-audit.json"),"frozen_utc":datetime.now(timezone.utc).isoformat(),
             "model_sha256":sha(model),"controller_sha256":sha(Path(__file__).with_name("compare.py")),
             "dependencies_sha256":dependency_hashes(),"reference_model_sha256":reference_sha,
             "annotations_sha256":sha(root/"annotations.json"),"manifest_sha256":sha(root/"manifest.json"),

@@ -90,6 +90,85 @@ fn redundant_compound_label(label: &Region, text: &str, regions: &[Region]) -> b
     })
 }
 
+/// G18 7.3.3 / 10.2.1. A compound "O Bar" can survive as an
+/// independently read label over an independently proven zero + unit.
+/// Compare final, split occurrences. Never manufacture a zero from an O.
+fn redundant_zero_label(label: &Region, regions: &[Region], rgb: &RgbImage) -> bool {
+    if label.manual
+        || label.kind != Kind::Label
+        || label.review_choice.is_some()
+        || !label.independently_confirmed
+        || label.confidence.unwrap_or_default() < 0.9
+    {
+        return false;
+    }
+    let Some(suffix) = label
+        .text
+        .trim()
+        .strip_prefix(['O', 'o'])
+        .map(str::trim)
+        .filter(|s| s.len() >= 2 && numeric::is_known_unit(s))
+    else {
+        return false;
+    };
+    let loc = label.rect;
+    if regions
+        .iter()
+        .any(|r| (r.manual || r.kind == Kind::Protect) && loc.iou(r.rect) > 0.)
+    {
+        return false;
+    }
+    let mut inside = regions.iter().filter(|r| {
+        !r.manual
+            && r.independently_confirmed
+            && loc.contains_center(r.rect)
+            && r.review_choice != Some(crate::model::ReviewChoice::Pending)
+            && matches!(r.kind, Kind::Unit | Kind::Value)
+    });
+    let (Some(a), Some(b), None) = (inside.next(), inside.next(), inside.next()) else {
+        return false;
+    };
+    let (number, unit) = if a.kind == Kind::Value {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let (n, u) = (number.rect, unit.rect);
+    if number.kind != Kind::Value
+        || !number.remove
+        || !number.numeric_only
+        || number.blocks_export()
+        || number.review_choice == Some(crate::model::ReviewChoice::Keep)
+        || number.number_bbox.is_none()
+        || number.text.trim() != "0"
+        || number.confidence.unwrap_or_default() < 0.9
+        || unit.kind != Kind::Unit
+        || unit.remove
+        || unit.text.trim() != suffix
+        || unit.confidence.unwrap_or_default() < 0.85
+        || n.x + n.w > u.x
+        || u.x - n.x - n.w > n.w
+        || (n.y + n.h * 0.5 - u.y - u.h * 0.5).abs() > n.h.min(u.h) * 0.3
+        || !union_boxes(&[n, u]).is_some_and(|row| row.iou(loc) >= 0.5 && row.contains_center(loc))
+    {
+        return false;
+    }
+    let Some(frame) = super::discrete_fields::bright_frame(rgb, loc) else {
+        return false;
+    };
+    let (w, h) = rgb.dimensions();
+    frame.contains_center(n)
+        && frame.contains_center(u)
+        && regions.iter().any(|tag| {
+            tag.kind == Kind::Tag
+                && tag.confidence.unwrap_or_default() >= 0.9
+                && tag.rect.y < loc.y
+                && loc.y - tag.rect.y < loc.h * 4.
+                && (tag.rect.x + tag.rect.w * 0.5 - loc.x - loc.w * 0.5).abs() * (w as f32)
+                    < loc.h * h as f32 * 5.
+        })
+}
+
 /// A strict numeric equipment identifier is still a label. A cropped first
 /// group from another OCR pass is redundant, not a four-digit process value.
 fn numeric_identifier_head(text: &str) -> Option<&str> {
@@ -205,6 +284,7 @@ pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
     let semantic = regions.clone();
     regions.retain(|part| !redundant_bad_fragment(part, &semantic));
     regions.retain(|part| !numeric_identifier_prefix(part, &semantic));
+    let semantic = regions.clone();
     // Independent OCR can confirm both a complete reading and a clipped
     // suffix (10.0 / 0.0). Only the complete occurrence owns those pixels.
     // Keep explicit interventions and every neighboring or distinct reading.
@@ -282,6 +362,7 @@ pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
                     && r.rect.h <= b.h * 0.8
             })
     });
+    let semantic = regions.clone();
     regions.retain(|r| {
         if r.kind != Kind::Label || r.manual || r.review_choice.is_some() {
             return true;
@@ -305,8 +386,19 @@ pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
                 && other.effective_numeric_rect().contains_center(r.rect)
                 && r.rect.w <= other.rect.w * 1.2
                 && r.rect.h <= other.rect.h * 1.2;
+            let contains_timer = other.kind == Kind::Status
+                && other.remove
+                && numeric::is_dynamic_timer_text(&other.text)
+                && other.rect.x >= r.rect.x
+                && other.rect.x + other.rect.w <= r.rect.x + r.rect.w
+                && other.rect.y >= r.rect.y
+                && other.rect.y + other.rect.h <= r.rect.y + r.rect.h
+                && !semantic.iter().any(|g| {
+                    (g.kind == Kind::Protect || g.manual && !g.remove)
+                        && g.rect.iou(other.rect) > 0.
+                });
             if other.confidence.unwrap_or(0.) < 0.9
-                || (!contained_number && r.rect.iou(other.rect) < 0.5)
+                || (!contained_number && !contains_timer && r.rect.iou(other.rect) < 0.5)
             {
                 return false;
             }
@@ -314,7 +406,8 @@ pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
                 && other.remove
                 && numeric::is_dynamic_timer_text(&other.text)
                 && r.text.trim().ends_with(other.text.trim());
-            let timer_prefix = timer.then(|| r.text.trim().trim_end_matches(other.text.trim()));
+            let timer_prefix =
+                timer.then(|| r.text.trim().trim_end_matches(other.text.trim()).trim());
             let numeric_prefix = timer_prefix.is_some_and(|prefix| {
                 prefix
                     .chars()
@@ -340,8 +433,8 @@ pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
                 && other.text.trim().starts_with(r.text.trim());
             let mode_shadow = !r.independently_confirmed
                 && other.kind == Kind::Status
-                && other.remove
                 && other.independently_confirmed
+                && other.review_choice != Some(crate::model::ReviewChoice::Pending)
                 && matches!(other.text.trim(), "ASUO" | "MSUO")
                 && text.eq_ignore_ascii_case(other.text.trim())
                 && r.rect.contains_center(other.rect)
@@ -365,6 +458,33 @@ pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
                         .all(|c| c.is_ascii_digit() || ".,+-− ".contains(c)))
         })
     });
+}
+
+// A separately recognized last line can be a noun in a caption. Require an
+// aligned neighboring line, never borrow the state in the next column.
+fn multiline_description(r: &Region, regions: &[Region], rgb: &RgbImage) -> bool {
+    if r.manual
+        || !matches!(r.kind, Kind::Label | Kind::Status | Kind::Alarm)
+        || !matches!(
+            r.text.trim().to_ascii_uppercase().as_str(),
+            "ALARM" | "FAULT"
+        )
+        || is_inside_status_cell(rgb, r.rect)
+    {
+        return false;
+    }
+    let a = r.rect;
+    regions.iter().any(|caption| {
+        let b = caption.rect;
+        let h = a.h.max(b.h);
+        let dy = (a.y + a.h * 0.5 - b.y - b.h * 0.5).abs();
+        caption.kind == Kind::Label
+            && caption.uid != r.uid
+            && caption.text.chars().filter(|c| c.is_alphabetic()).count() >= 3
+            && !numeric::is_operational_state(&caption.text)
+            && (h * 0.72..=h * 2.25).contains(&dy)
+            && (a.x + a.w).min(b.x + b.w) - a.x.max(b.x) >= a.w.min(b.w) * 0.65
+    })
 }
 
 fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
@@ -422,16 +542,30 @@ pub(crate) fn proven_bad_field(
 ) -> Option<BoxN> {
     let (w, h) = rgb.dimensions();
     let glyph = bad.h * h as f32;
-    if !(8. ..=128.).contains(&glyph) {
+    let word_width = bad.w * w as f32;
+    if !(8. ..=128.).contains(&glyph) || word_width < glyph * 0.75 || word_width > glyph * 3.5 {
         return None;
     }
     let gx = glyph / w as f32;
     for tag in anchors.filter(|tag| {
         tag.y < bad.y
             && bad.y - tag.y <= bad.h.max(tag.h) * 4.
-            && tag.x + tag.w * 0.5 < bad.x
+            && tag.x + tag.w * 0.5 < bad.x + gx * 0.75
             && bad.x - tag.x - tag.w * 0.5 <= gx * 6.
     }) {
+        // A right-aligned tag may start over BAD itself only when the
+        // closed cell independently proves a dashed invalid measurement.
+        if tag.x + tag.w * 0.5 >= bad.x {
+            if let Some(field) = super::discrete_fields::failed_readout(rgb, bad).filter(|field| {
+                tag.x >= field.x
+                    && tag.x + tag.w <= field.x + field.w + gx * 0.2
+                    && tag.y + tag.h <= field.y
+                    && field.y - tag.y - tag.h <= bad.h * 2.
+            }) {
+                return Some(field);
+            }
+            continue;
+        }
         let probe = BoxN {
             x: (tag.x + tag.w * 0.5 - gx * 2.5).max(0.),
             y: bad.y,
@@ -442,8 +576,16 @@ pub(crate) fn proven_bad_field(
             continue;
         };
         let gap = bad.x - field.x - field.w;
-        if gap >= -gx * 0.25
-            && gap <= gx * 1.5
+        // A failed instrument can replace its reading with BAD inside the
+        // chamber, instead of appending the flag outside it. The complete
+        // word must still occupy the chamber's right end; a caption to its
+        // left or in a neighbouring cell is never covered by this proof.
+        let at_right = gap >= -gx * 0.25 && gap <= gx * 1.5;
+        let inside_right = field.contains_center(bad)
+            && bad.x >= field.x + field.w * 0.5
+            && bad.x + bad.w <= field.x + field.w + gx * 0.2
+            && field.x + field.w - bad.x - bad.w <= gx * 0.75;
+        if (at_right || inside_right)
             && (bad.y + bad.h * 0.5 - field.y - field.h * 0.5).abs() <= bad.h.max(field.h) * 0.4
             && tag.x + tag.w * 0.5 >= field.x
             && tag.x + tag.w * 0.5 <= field.x + field.w
@@ -511,6 +653,12 @@ pub(super) fn normalize_volume_zeros(
     }
 }
 
+/// Express a vertical glyph height in normalized horizontal coordinates.
+/// Distances on a text row must stay the same when the canvas gets wider.
+fn glyph_width_scale(rgb: &RgbImage, height: f32) -> f32 {
+    height * rgb.height() as f32 / rgb.width().max(1) as f32
+}
+
 fn repair_unit_boundaries(
     regions: &mut [Region],
     rgb: &RgbImage,
@@ -529,7 +677,7 @@ fn repair_unit_boundaries(
                     && u.confidence.unwrap_or(0.) >= 0.85
                     && (value.effective_numeric_rect().iou(u.rect) > 0.
                         || (u.rect.x - value.rect.x - value.rect.w).abs()
-                            <= value.rect.h.max(u.rect.h) * 0.35)
+                            <= glyph_width_scale(rgb, value.rect.h.max(u.rect.h)) * 0.35)
                     && u.rect.x > value.rect.x
                     && (value.rect.y + value.rect.h * 0.5 - u.rect.y - u.rect.h * 0.5).abs()
                         <= value.rect.h.max(u.rect.h) * 0.6
@@ -560,7 +708,7 @@ fn repair_unit_boundaries(
         let Some((number, engineering)) = split else {
             continue;
         };
-        let horizontal_glyph = value.rect.h * rgb.height() as f32 / rgb.width() as f32;
+        let horizontal_glyph = glyph_width_scale(rgb, value.rect.h);
         let loses_unit =
             unit.independently_confirmed && engineering.x > unit.rect.x + horizontal_glyph * 0.5;
         if loses_unit
@@ -577,9 +725,9 @@ fn repair_unit_boundaries(
         let shift = (unit.rect.x - engineering.x).abs();
         let independently_located = unit.independently_confirmed
             && unit.rect.iou(engineering) >= 0.35
-            && shift <= value.rect.h * 1.25;
+            && shift <= horizontal_glyph * 1.25;
         if value.rect.contains_center(number)
-            && (unit.rect.iou(engineering) >= 0.5 && shift <= value.rect.h * 0.5
+            && (unit.rect.iou(engineering) >= 0.5 && shift <= horizontal_glyph * 0.5
                 || independently_located)
         {
             regions[i].rect = number;
@@ -587,6 +735,110 @@ fn repair_unit_boundaries(
             regions[j].rect = engineering;
         }
     }
+}
+
+/// A short integer can be a valve stroke or a navigation index. Require a
+/// confirmed reading, a MOS count caption on that row, and an isolated gray
+/// rectangular cell with two clear flanks around the digit.
+fn mos_counter(rgb: &RgbImage, number: &Region, regions: &[Region]) -> bool {
+    if !number.independently_confirmed
+        || number.confidence.unwrap_or_default() < 0.9
+        || number.text.is_empty()
+        || number.text.len() > 3
+        || !number.text.bytes().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let (w, h) = rgb.dimensions();
+    let (x, y, r, b) = number.rect.to_pixel_rect(w, h);
+    let glyph = b - y;
+    if !(10..=128).contains(&glyph) || r - x > glyph * 3 || x < glyph || r + glyph >= w {
+        return false;
+    }
+    let mid = (b + y) / 2;
+    let caption = regions.iter().any(|label| {
+        if label.kind != Kind::Label || label.confidence.unwrap_or_default() < 0.9 {
+            return false;
+        }
+        let (_, top, right, bot) = label.rect.to_pixel_rect(w, h);
+        if right >= x || x - right > glyph * 4 || ((top + bot) / 2).abs_diff(mid) > glyph / 3 {
+            return false;
+        }
+        let text = label.text.trim().trim_end_matches(':').trim_end();
+        text.split_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("MOS"))
+            && text
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|s| s.eq_ignore_ascii_case("COUNT"))
+    });
+    if !caption {
+        return false;
+    }
+    let seed = x - glyph / 2;
+    let surface = rgb.get_pixel(seed, mid).0;
+    if processing::px_sat(surface) > 10 || !(100..=145).contains(&processing::luma(surface)) {
+        return false;
+    }
+    let flat = |xx, yy| {
+        rgb.get_pixel(xx, yy)
+            .0
+            .iter()
+            .zip(surface)
+            .all(|(a, b)| a.abs_diff(b) <= 5)
+    };
+    let (mut l, mut t, mut right, mut bot) = (seed, mid, r + glyph / 2, mid);
+    while l > x.saturating_sub(4 * glyph) && flat(l - 1, mid) {
+        l -= 1;
+    }
+    while right < (r + 4 * glyph).min(w) && flat(right, mid) {
+        right += 1;
+    }
+    while t > mid.saturating_sub(glyph) && flat(seed, t - 1) {
+        t -= 1;
+    }
+    while bot < (mid + glyph).min(h) && flat(seed, bot) {
+        bot += 1;
+    }
+    let (cw, ch) = (right - l, bot - t);
+    if l == 0
+        || t == 0
+        || right == w
+        || bot == h
+        || t > y
+        || bot < b
+        || ch >= glyph * 2
+        || cw < ch * 2
+        || cw > ch * 5
+        || ((l + right) / 2).abs_diff((x + r) / 2) > glyph / 2
+        || flat(l - 1, mid)
+        || flat(right, mid)
+    {
+        return false;
+    }
+    let mut ink = 0;
+    for yy in t..bot {
+        for xx in l..right {
+            if flat(xx, yy) {
+                continue;
+            }
+            let pixel = rgb.get_pixel(xx, yy).0;
+            if xx + 1 < x
+                || xx > r
+                || yy + 1 < y
+                || yy > b
+                || processing::px_sat(pixel) > 18
+                || processing::luma(pixel) > processing::luma(surface) + 8
+            {
+                return false;
+            }
+            if processing::luma(pixel) < 80 {
+                ink += 1;
+            }
+        }
+    }
+    ink >= glyph && ink * 5 < cw * ch
 }
 
 pub(super) fn fuse_detections_with_verifier(
@@ -626,6 +878,28 @@ pub(super) fn fuse_detections_with_verifier(
             .map(|(_, p)| p.clone())
             .or_else(|| numeric::parse_numeric_reading(det.text.trim()));
         if reading.as_ref().is_some_and(|p| p.has_unit_suffix) {
+            // A/V/D can be a neighboring identifier. Even native PDF geometry
+            // proves the spelling only. A physical marker must coincide with
+            // the prefix, not merely touch the wide number-and-unit rectangle.
+            if det.text.trim().starts_with(['A', 'V', 'D'])
+                && !det.char_boxes.first().is_some_and(|prefix| {
+                    prefix.valid()
+                        && det.rect.contains_center(*prefix)
+                        && alerts.has_marker_in(*prefix)
+                })
+            {
+                let mut region = context[index].clone();
+                region.kind = Kind::Value;
+                region.review_choice = Some(crate::model::ReviewChoice::Pending);
+                expanded.push(Candidate {
+                    region,
+                    parsed: None,
+                    engine: det.engine,
+                    from_unit_split: false,
+                    parent_rect: None,
+                });
+                continue;
+            }
             if let Some((patch, context)) = alerts.numeric_patch(rgb, det.rect) {
                 let mut local = det.clone();
                 local.rect = det.rect.local(context);
@@ -768,12 +1042,15 @@ pub(super) fn fuse_detections_with_verifier(
                     continue;
                 }
                 let other = &expanded[j];
-                if overlaps(reg.rect, other.region.rect)
+                if same_occurrence(reg.rect, other.region.rect)
                     && other.region.kind == reg.kind
                     && other.region.text.eq_ignore_ascii_case(&reg.text)
                 {
                     used[j] = true;
-                    reg.independently_confirmed |= primary.engine != other.engine;
+                    reg.independently_confirmed |= primary.engine != other.engine
+                        && (!numeric::is_scada_mode_badge(&reg.text)
+                            || (reg.confidence.unwrap_or_default() >= 0.85
+                                && other.region.confidence.unwrap_or_default() >= 0.9));
                 }
             }
         }
@@ -788,7 +1065,9 @@ pub(super) fn fuse_detections_with_verifier(
     let snapshot = regions.clone();
     let state_alerts = processing::source_alert_boxes(rgb, &snapshot);
     for reg in &mut regions {
-        if let Some(field) = digital_state_field(
+        // G18 10.3.4. A separate MOS badge under a confirmed, closed
+        // digital field is not a second line of its ALARM/FAULT text.
+        let digital = digital_state_field(
             rgb,
             &reg.text,
             reg.rect,
@@ -796,11 +1075,24 @@ pub(super) fn fuse_detections_with_verifier(
                 .iter()
                 .filter(|r| {
                     r.kind == Kind::Tag
-                        && r.confidence.unwrap_or(0.) >= 0.9
+                        && r.confidence.unwrap_or_default() >= 0.9
                         && is_digital_state_tag(&r.text)
                 })
                 .map(|r| r.rect),
-        ) {
+        );
+        if multiline_description(reg, &snapshot, rgb)
+            && !(reg.independently_confirmed
+                && reg.confidence.unwrap_or_default() >= 0.9
+                && digital.is_some_and(|field| {
+                    field.contains_center(reg.rect) && reg.rect.w < field.w && reg.rect.h <= field.h
+                }))
+        {
+            reg.kind = Kind::Label;
+            reg.remove = false;
+            reg.removal_requested = false;
+            continue;
+        }
+        if let Some(field) = digital {
             if !reg.independently_confirmed || reg.confidence.unwrap_or(0.) < 0.9 {
                 reg.remove = false;
                 continue;
@@ -825,6 +1117,7 @@ pub(super) fn fuse_detections_with_verifier(
             continue;
         }
         if reg.kind == Kind::Status {
+            let horizontal_glyph = glyph_width_scale(rgb, reg.rect.h);
             let cy = reg.rect.y + reg.rect.h * 0.5;
             let rx0 = reg.rect.x;
             let rx1 = reg.rect.x + reg.rect.w;
@@ -841,8 +1134,9 @@ pub(super) fn fuse_detections_with_verifier(
                         && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
                             <= reg.rect.h.max(other.rect.h) * 0.65
                         && ((other.rect.x + other.rect.w <= rx0
-                            && rx0 - (other.rect.x + other.rect.w) <= reg.rect.h * 1.1)
-                            || (other.rect.x >= rx1 && other.rect.x - rx1 <= reg.rect.h * 1.1))
+                            && rx0 - (other.rect.x + other.rect.w) <= horizontal_glyph * 1.1)
+                            || (other.rect.x >= rx1
+                                && other.rect.x - rx1 <= horizontal_glyph * 1.1))
                 });
             let in_cell = is_inside_status_cell(rgb, reg.rect);
             let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
@@ -851,8 +1145,8 @@ pub(super) fn fuse_detections_with_verifier(
                     matches!(other.kind, Kind::Value | Kind::Unit)
                         && ((other.rect.y + other.rect.h * 0.5) - cy).abs()
                             <= reg.rect.h.max(other.rect.h) * 0.9
-                        && other.rect.x + other.rect.w <= rx0 + reg.rect.h * 0.25
-                        && rx0 - other.rect.x - other.rect.w <= reg.rect.h * 3.
+                        && other.rect.x + other.rect.w <= rx0 + horizontal_glyph * 0.25
+                        && rx0 - other.rect.x - other.rect.w <= horizontal_glyph * 3.
                 });
             let field_quality_flag = norm_up == "BAD"
                 && reg.confidence.unwrap_or(0.) >= 0.9
@@ -1059,58 +1353,40 @@ pub(super) fn fuse_detections_with_verifier(
         // A whole valve body "recognized" as a single 0/4 must not become a removal mask.
         // Real readouts with unusually large fonts remain available for explicit review.
         let oversized_integer = short_integer && anchor.is_some_and(|(_, h)| reg.rect.h > h * 2.2);
+        let count_cell = short_integer && mos_counter(rgb, reg, &snapshot);
         let context_qualified = !in_top_chrome
             && !preceded_by_nav_or_header
             && !adjacent_to_pagination_arrow
             && (near_unit || near_tag || near_indicator_cue || in_level_table)
-            && (!short_integer || numeric_row || in_value_pill || in_level_table)
+            && (!short_integer || numeric_row || in_value_pill || in_level_table || count_cell)
             && !oversized_integer;
         // Cropped recognition has already run once as a batch before fusion.
         let conf_ok = reg.confidence.unwrap_or(0.0) >= 0.72;
         reg.remove =
             reg.numeric_only && reg.independently_confirmed && context_qualified && conf_ok;
-        if reg.remove && in_level_table {
+        if reg.remove && (in_level_table || count_cell) {
             // Page policy must retain the request even when engineering units
             // are supplied by the table heading rather than by each row.
             reg.removal_requested = true;
         }
     }
 
-    // Promote faceplate-adjacent mode/limit/interlock flags (`B`, `L`, `H`, `LL`, `HH`, `M`, `M*`,
-    // `SI`, `MOS`, `MSUO`) for removal, skipping letters inside red interlock squares and trimming
-    // merged `Tag + MOS` boxes so protected tags never shield trailing `MOS` badges.
-    let (img_w, img_h) = rgb.dimensions();
-    let inside_red_badge = |rect: BoxN| -> bool {
-        if img_w < 8 || img_h < 8 || !rect.valid() {
-            return false;
-        }
-        let (x0, y0, x1, y1) = rect.to_pixel_rect(img_w, img_h);
-        let mut total = 0usize;
-        let mut red = 0usize;
-        for py in y0..y1 {
-            for px in x0..x1 {
-                total += 1;
-                if crate::cv::is_red(rgb.get_pixel(px, py).0) {
-                    red += 1;
-                }
-            }
-        }
-        total > 0 && red * 100 >= total * 25
-    };
+    // Proximity proposes a flag for review. It cannot corroborate its spelling.
+    // Limits belong to the alarm policy. Confirmed overrides stay static.
     let flag_snapshot = regions.clone();
     for reg in &mut regions {
         if reg.kind != Kind::Label || reg.remove {
             continue;
         }
         let up = reg.text.trim().to_ascii_uppercase();
-        let is_short_flag = matches!(up.as_str(), "B" | "M" | "M*" | "SI");
-        let is_override_flag = matches!(up.as_str(), "MOS" | "ASUO" | "MSUO");
+        let is_field_mode = matches!(up.as_str(), "M" | "M*" | "A*");
+        let is_short_flag = is_field_mode || matches!(up.as_str(), "B" | "SI");
+        let is_override_flag = crate::safety::override_badge(&up);
         if is_short_flag {
             if reg.rect.w > 0.032
                 || reg.rect.h > 0.028
                 || reg.confidence.unwrap_or(0.0) < 0.55
-                || (matches!(up.as_str(), "L" | "H" | "LL" | "HH" | "M" | "B" | "SI")
-                    && inside_red_badge(reg.rect))
+                || super::modes::inside_red_badge(rgb, reg.rect)
             {
                 continue;
             }
@@ -1152,17 +1428,42 @@ pub(super) fn fuse_detections_with_verifier(
                 && overlaps(reg.rect, other.rect)
         });
         if adj_faceplate && !inside_multiword_label {
+            if up == "M"
+                && !reg.manual
+                && reg.confidence.is_some_and(|c| c >= 0.9)
+                && (super::symbols::wired_motor(rgb, reg.rect)
+                    || (reg.review_choice.is_none()
+                        && reg.confidence.is_some_and(|c| c >= 0.97)
+                        && super::symbols::signal_label(rgb, reg.rect)))
+            {
+                // Keep labels on wired enclosures and dotted signal lines.
+                continue;
+            }
+            // Only modes::apply can establish field geometry and the independent
+            // pair for M, M* and A*. Its verified region replaces this candidate.
+            if is_field_mode || !reg.independently_confirmed {
+                if up != "MOS" {
+                    reg.review_choice = Some(crate::model::ReviewChoice::Pending);
+                }
+                continue;
+            }
             reg.kind = Kind::Status;
-            reg.remove = true;
-            reg.independently_confirmed = true;
+            reg.remove = !is_override_flag;
         }
     }
 
     // A second OCR tile/crop can read the final O of ASUO as numeric zero,
     // or produce a conflicting short spelling inside the same proven badge.
+    // The confirmed occurrence owns those pixels even when kept on the canvas.
     let flags: Vec<_> = regions
         .iter()
-        .filter(|r| r.kind == Kind::Status && r.remove && numeric::is_scada_mode_badge(&r.text))
+        .filter(|r| {
+            r.kind == Kind::Status
+                && ((r.remove && numeric::is_scada_mode_badge(&r.text))
+                    || (r.independently_confirmed
+                        && r.review_choice != Some(crate::model::ReviewChoice::Pending)
+                        && crate::safety::override_badge(&r.text)))
+        })
         .map(|r| (r.rect, r.text.len()))
         .collect();
     regions.retain(|r| {
@@ -1175,13 +1476,17 @@ pub(super) fn fuse_detections_with_verifier(
             })
     });
 
-    let removable_mos: Vec<BoxN> = regions
+    let separate_mos: Vec<BoxN> = regions
         .iter()
-        .filter(|r| r.kind == Kind::Status && r.remove && r.text.trim().eq_ignore_ascii_case("MOS"))
+        .filter(|r| {
+            r.kind == Kind::Status
+                && r.independently_confirmed
+                && r.text.trim().eq_ignore_ascii_case("MOS")
+        })
         .map(|r| r.rect)
         .collect();
     for reg in &mut regions {
-        if reg.kind != Kind::Tag {
+        if reg.kind != Kind::Tag || reg.manual || reg.review_choice.is_some() {
             continue;
         }
         let trimmed = reg.text.trim_end();
@@ -1189,7 +1494,7 @@ pub(super) fn fuse_detections_with_verifier(
         if !upper.ends_with("MOS") {
             continue;
         }
-        if let Some(mos) = removable_mos
+        if let Some(mos) = separate_mos
             .iter()
             .find(|&&m| overlaps(reg.rect, m) && m.x > reg.rect.x + 0.008)
         {
@@ -1219,7 +1524,7 @@ pub(super) fn fuse_detections_with_verifier(
             v.kind == Kind::Value
                 && (v.rect.y + v.rect.h * 0.5 - r.rect.y - r.rect.h * 0.5).abs() <= r.rect.h * 0.7
                 && v.rect.x + v.rect.w <= r.rect.x
-                && r.rect.x - v.rect.x - v.rect.w <= r.rect.h * 0.8
+                && r.rect.x - v.rect.x - v.rect.w <= glyph_width_scale(rgb, r.rect.h) * 0.8
         });
         let (x0, y0, x1, y1) = r.rect.to_pixel_rect(rgb.width(), rgb.height());
         let mut samples = Vec::new();
@@ -1238,6 +1543,12 @@ pub(super) fn fuse_detections_with_verifier(
         }
     }
     repair_unit_boundaries(&mut regions, rgb, &alerts);
+    let shadows: Vec<_> = regions
+        .iter()
+        .filter(|r| redundant_zero_label(r, &regions, rgb))
+        .map(|r| r.uid)
+        .collect();
+    regions.retain(|r| !shadows.contains(&r.uid));
     prune_shadow_labels(&mut regions);
     super::fire_zones::apply(&mut regions, rgb);
     for r in &mut regions {
@@ -1549,6 +1860,50 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_quality_word_may_replace_the_right_end_of_its_instrument_readout() {
+        let mut source = RgbImage::from_pixel(600, 300, image::Rgb([192; 3]));
+        for y in 120..158 {
+            for x in 80..359 {
+                source.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut source,
+            image::Rgb([20; 3]),
+            278,
+            123,
+            28.,
+            &font,
+            "BAD",
+        );
+        let rect = |x: f32, y: f32, w: f32, h: f32| BoxN {
+            x: x / 600.,
+            y: y / 300.,
+            w: w / 600.,
+            h: h / 300.,
+        };
+        let tag = rect(180., 80., 140., 25.);
+        let bad = rect(275., 122., 70., 32.);
+        assert!(proven_bad_field(&source, bad, std::iter::once(tag)).is_some());
+        for wrong in [
+            rect(110., 122., 70., 32.),
+            rect(390., 184., 70., 32.),
+            rect(390., 122., 140., 32.),
+        ] {
+            assert!(proven_bad_field(&source, wrong, std::iter::once(tag)).is_none());
+        }
+        assert!(proven_bad_field(&source, bad, std::iter::empty()).is_none());
+        for tone in [192, 221] {
+            let image = RgbImage::from_pixel(600, 300, image::Rgb([tone; 3]));
+            assert!(proven_bad_field(&image, bad, std::iter::once(tag)).is_none());
+        }
+    }
+
+    #[test]
     fn a_strict_numeric_identifier_retires_only_its_automatic_prefix_duplicate() {
         let label = Region {
             uid: crate::model::new_region_id(),
@@ -1789,6 +2144,67 @@ mod tests {
             output, source,
             "Retiring duplicate metadata must preserve the full identifier and its frame"
         );
+    }
+
+    #[test]
+    fn o_unit_shadow_requires_proven_zero_exact_suffix_and_instrument_geometry() {
+        let make = |kind: Kind, text: &str, x: f32, w: f32| {
+            let rect = BoxN {
+                x,
+                y: 0.45,
+                w,
+                h: 0.1,
+            };
+            Region {
+                uid: crate::model::new_region_id(),
+                kind,
+                text: text.into(),
+                rect,
+                manual: false,
+                remove: kind == Kind::Value,
+                numeric_only: kind == Kind::Value,
+                number_bbox: (kind == Kind::Value).then_some(rect),
+                confidence: Some(0.99),
+                independently_confirmed: true,
+                removal_requested: kind == Kind::Value,
+                review_choice: None,
+            }
+        };
+        let mut tag = make(Kind::Tag, "PI-1234-01", 0.4, 0.22);
+        tag.rect.y = 0.28;
+        let mut regions = vec![
+            make(Kind::Value, "0", 0.4, 0.05),
+            make(Kind::Unit, "Bar", 0.46, 0.13),
+            tag,
+        ];
+        let label = make(Kind::Label, "OBar", 0.39, 0.21);
+        let rgb = RgbImage::from_fn(400, 240, |x, y| {
+            image::Rgb(
+                [if (84..305).contains(&x) && (103..137).contains(&y) {
+                    221
+                } else {
+                    192
+                }; 3],
+            )
+        });
+        assert!(redundant_zero_label(&label, &regions, &rgb));
+        assert!(!redundant_zero_label(
+            &label,
+            &regions,
+            &RgbImage::from_pixel(400, 240, image::Rgb([192; 3]))
+        ));
+        assert!(!redundant_zero_label(&label, &regions[..2], &rgb));
+        regions[1].text = "Barg".into();
+        assert!(!redundant_zero_label(&label, &regions, &rgb));
+        regions[1].text = "Bar".into();
+        regions[0].independently_confirmed = false;
+        assert!(!redundant_zero_label(&label, &regions, &rgb));
+        regions[0].independently_confirmed = true;
+        regions[0].review_choice = Some(crate::model::ReviewChoice::Keep);
+        assert!(!redundant_zero_label(&label, &regions, &rgb));
+        regions[0].review_choice = None;
+        regions.push(make(Kind::Protect, "", 0.41, 0.1));
+        assert!(!redundant_zero_label(&label, &regions, &rgb));
     }
 
     #[test]
@@ -2838,6 +3254,43 @@ mod tests {
         }
     }
     #[test]
+    fn adding_horizontal_canvas_does_not_attach_a_limit_or_quality_flag_to_a_distant_field() {
+        for width in [500, 1500] {
+            let rgb = RgbImage::from_pixel(width, 500, image::Rgb([221; 3]));
+            let make = |text: &str, x: f32| Detection {
+                text: text.into(),
+                rect: BoxN {
+                    x: x / width as f32,
+                    y: 0.4,
+                    w: 30. / width as f32,
+                    h: 0.04,
+                },
+                confidence: 0.99,
+                char_boxes: vec![],
+                engine: Engine::Paddle,
+            };
+            for (gap, expected) in [(10., Kind::Unit), (25., Kind::Alarm)] {
+                let regions = fuse_detections_with_verifier(
+                    vec![make("10", 120.), make("L", 150. + gap)],
+                    &rgb,
+                    &[],
+                );
+                let limit = regions.iter().find(|r| r.text == "L").unwrap();
+                assert_eq!(limit.kind, expected, "canvas width {width}, gap {gap}");
+                assert!(!limit.remove);
+            }
+            for (gap, remove) in [(35., true), (80., false)] {
+                let regions = fuse_detections_with_verifier(
+                    vec![make("bar", 120.), make("BAD", 150. + gap)],
+                    &rgb,
+                    &[],
+                );
+                let quality = regions.iter().find(|r| r.text == "BAD").unwrap();
+                assert_eq!(quality.remove, remove, "canvas width {width}, gap {gap}");
+            }
+        }
+    }
+    #[test]
     fn litre_and_hour_units_inside_readouts_are_distinct_from_external_alarm_limits() {
         let mut rgb = RgbImage::from_pixel(1000, 500, image::Rgb([192; 3]));
         for y in 190..235 {
@@ -2911,7 +3364,7 @@ mod tests {
     }
 
     #[test]
-    fn a_punctuated_mode_shadow_needs_the_same_confirmed_removable_occurrence() {
+    fn a_punctuated_mode_shadow_needs_the_same_confirmed_override_occurrence() {
         let rect = BoxN {
             x: 0.4,
             y: 0.4,
@@ -2924,13 +3377,13 @@ mod tests {
             text: "ASUO".into(),
             rect,
             manual: false,
-            remove: true,
+            remove: false,
             numeric_only: false,
             number_bbox: None,
             confidence: Some(0.99),
             independently_confirmed: true,
-            removal_requested: true,
-            review_choice: None,
+            removal_requested: false,
+            review_choice: Some(crate::model::ReviewChoice::Keep),
         };
         let shadow = Region {
             uid: crate::model::new_region_id(),
@@ -2945,6 +3398,7 @@ mod tests {
             remove: false,
             independently_confirmed: false,
             removal_requested: false,
+            review_choice: None,
             ..status.clone()
         };
         let mut rs = vec![status.clone(), shadow.clone()];
@@ -2981,7 +3435,7 @@ mod tests {
         }
         for changed in [
             Region {
-                remove: false,
+                review_choice: Some(crate::model::ReviewChoice::Pending),
                 ..status.clone()
             },
             Region {
@@ -3014,7 +3468,7 @@ mod tests {
     }
 
     #[test]
-    fn retiring_a_mode_shadow_clears_its_badge_and_the_actual_adjacent_numeric_ink() {
+    fn retiring_an_override_shadow_keeps_the_badge_and_clears_adjacent_numeric_ink() {
         let mut source = RgbImage::from_pixel(800, 300, image::Rgb([192; 3]));
         for y in 140..176 {
             for x in 285..385 {
@@ -3028,7 +3482,7 @@ mod tests {
         imageproc::drawing::draw_text_mut(
             &mut source,
             image::Rgb([20; 3]),
-            200,
+            222,
             140,
             30.,
             &font,
@@ -3067,9 +3521,11 @@ mod tests {
             removal_requested: kind != Kind::Label,
             review_choice: None,
         };
-        let mut number = make(Kind::Value, "-0.50", 200, 80);
+        let mut number = make(Kind::Value, "-0.50", 222, 58);
         number.number_bbox = Some(number.rect);
-        let status = make(Kind::Status, "ASUO", 285, 100);
+        let mut status = make(Kind::Status, "ASUO", 285, 100);
+        status.apply_operational_policy();
+        assert!(!status.remove && !status.removal_requested);
         let shadow = make(Kind::Label, ") ASUO", 258, 127);
         let mut page = Page::new(
             0,
@@ -3083,21 +3539,23 @@ mod tests {
             ..Default::default()
         };
         let original = DynamicImage::ImageRgb8(source.clone());
-        let before = processing::clean(&original, &page, &settings);
         assert!((140..176)
-            .flat_map(|y| (258..385).map(move |x| (x, y)))
-            .any(|(x, y)| before.get_pixel(x, y)[0] < 145));
+            .flat_map(|y| (258..280).map(move |x| (x, y)))
+            .any(|(x, y)| source.get_pixel(x, y)[0] < 145));
         prune_shadow_labels(&mut page.regions);
         assert_eq!(page.regions, vec![number, status]);
         let after = processing::clean(&original, &page, &settings);
         assert_eq!(
             (140..176)
-                .flat_map(|y| (200..385).map(move |x| (x, y)))
+                .flat_map(|y| (200..280).map(move |x| (x, y)))
                 .filter(|&(x, y)| after.get_pixel(x, y)[0] < 145)
                 .count(),
             0,
-            "Both real numeric ink and the mode badge clear"
+            "The preceding reading should clear through its last digit"
         );
+        let interior = image::imageops::crop_imm(&after, 289, 144, 92, 28).to_image();
+        assert!(interior.pixels().any(|p| p[0] < 100), "ASUO lettering");
+        assert!(interior.pixels().any(|p| p[0] >= 190), "Light backing");
         for x in 180..420 {
             for y in [125, 190] {
                 assert_eq!(
@@ -3146,6 +3604,14 @@ mod tests {
         assert_eq!(regions.len(), 5);
         assert!(regions.iter().any(|r| r.uid == kept.uid));
         assert!(regions.iter().any(|r| r.text == "DELAY 102:00:00"));
+        let gray = RgbImage::from_pixel(500, 300, image::Rgb([192; 3]));
+        let mut caption = region(Kind::Label, "PUMP");
+        caption.rect.y -= 0.025;
+        for text in ["FAULT", "ALARM"] {
+            let state = region(Kind::Status, text);
+            assert!(multiline_description(&state, &[caption.clone()], &gray));
+            assert!(!multiline_description(&state, &[], &gray));
+        }
         let mut unproven = region(Kind::Unit, "MMSCFD");
         unproven.confidence = Some(0.5);
         let mut unresolved = vec![unproven, region(Kind::Label, ")MMSCFD")];
@@ -3169,7 +3635,10 @@ mod tests {
         timer.rect.w = 0.06;
         let mut badge = region(Kind::Label, "MSUO");
         badge.rect.w = 0.02;
-        let mut merged = vec![timer, badge.clone(), region(Kind::Label, "MSUO02:00:00")];
+        let mut compound = region(Kind::Label, "MSUO 02:00:00");
+        compound.rect.w = 0.16;
+        assert!(compound.rect.iou(timer.rect) < 0.5);
+        let mut merged = vec![timer, badge.clone(), compound];
         prune_shadow_labels(&mut merged);
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().any(|r| r.uid == badge.uid));
@@ -3260,6 +3729,58 @@ mod tests {
         assert!(!single.iter().any(|r| r.kind == Kind::Value && r.remove));
     }
     #[test]
+    fn scan_counter_requires_confirmed_digits_a_caption_and_a_real_gray_cell() {
+        let plain = RgbImage::from_pixel(1000, 500, image::Rgb([192; 3]));
+        let mut rgb = plain.clone();
+        for y in 170..210 {
+            for x in 400..520 {
+                let ink = (456..463).contains(&x) && (180..200).contains(&y);
+                rgb.put_pixel(x, y, image::Rgb([if ink { 0 } else { 128 }; 3]));
+            }
+        }
+        let read = |image: &RgbImage, caption: &str, proof: bool| {
+            let digit = Detection {
+                text: "3".into(),
+                rect: BoxN {
+                    x: 0.45,
+                    y: 0.35,
+                    w: 0.02,
+                    h: 0.06,
+                },
+                char_boxes: vec![],
+                confidence: 0.99,
+                engine: Engine::Paddle,
+            };
+            let mut ds = vec![
+                Detection {
+                    text: caption.into(),
+                    rect: BoxN {
+                        x: 0.20,
+                        y: 0.36,
+                        w: 0.19,
+                        h: 0.04,
+                    },
+                    ..digit.clone()
+                },
+                digit.clone(),
+            ];
+            if proof {
+                ds.push(Detection {
+                    engine: Engine::LineRecognition,
+                    ..digit
+                });
+            }
+            fuse_detections_with_verifier(ds, image, &[])
+                .iter()
+                .any(|r| r.text == "3" && r.remove && r.authorized_for_removal())
+        };
+        assert!(read(&rgb, "MOS ACTIVE COUNT :", true));
+        assert!(!read(&rgb, "SYSTEM", true));
+        assert!(!read(&plain, "MOS ACTIVE COUNT :", true));
+        assert!(!read(&rgb, "MOS ACTIVE COUNT :", false));
+    }
+
+    #[test]
     fn agreeing_numeric_boxes_recover_a_leading_digit_without_crossing_the_unit() {
         let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
         let primary = Detection {
@@ -3299,51 +3820,204 @@ mod tests {
         assert!(value.rect.x + value.rect.w <= unit.rect.x);
     }
     #[test]
-    fn overlapping_override_spelling_and_zero_do_not_shield_the_confirmed_status() {
-        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
-        let flag = Detection {
-            text: "MSUO".into(),
+    fn overlapping_tile_halos_do_not_merge_two_neighboring_identical_tags() {
+        let rgb = RgbImage::from_pixel(1000, 400, image::Rgb([192; 3]));
+        let token = |x: f32| Detection {
+            text: "PT-403".into(),
             rect: BoxN {
-                x: 0.3,
+                x,
                 y: 0.4,
-                w: 0.035,
+                w: 0.10,
+                h: 0.045,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        for (left, right) in [(0.30, 0.36), (0.36, 0.30)] {
+            let regions = fuse_detections_with_verifier(
+                vec![token(left), token(right), token(left + 0.002)],
+                &rgb,
+                &[],
+            );
+            let mut xs: Vec<_> = regions
+                .iter()
+                .filter(|r| r.kind == Kind::Tag)
+                .map(|r| r.rect.x)
+                .collect();
+            xs.sort_by(f32::total_cmp);
+            assert_eq!(xs.len(), 2, "{xs:?}");
+            assert!((xs[0] - 0.30).abs() < 0.005 && (xs[1] - 0.36).abs() < 0.005);
+        }
+    }
+
+    #[test]
+    fn ambiguous_letter_prefix_needs_badge_evidence_even_for_native_characters() {
+        let rgb = RgbImage::from_pixel(800, 400, image::Rgb([192; 3]));
+        for prefix in ["A", "V", "D"] {
+            let text = format!("{prefix}12.5 bar");
+            let det = Detection {
+                text: text.clone(),
+                rect: BoxN {
+                    x: 0.30,
+                    y: 0.50,
+                    w: 0.16,
+                    h: 0.05,
+                },
+                char_boxes: (0..8)
+                    .map(|n| BoxN {
+                        x: 0.30 + n as f32 * 0.02,
+                        y: 0.5,
+                        w: 0.019,
+                        h: 0.05,
+                    })
+                    .collect(),
+                confidence: 1.,
+                engine: Engine::PdfNative,
+            };
+            let regions = fuse_detections_with_verifier(vec![det], &rgb, &[]);
+            assert!(!regions.iter().any(|r| r.remove), "{text}: {regions:?}");
+            assert!(
+                regions.iter().any(|r| r.text == text
+                    && r.review_choice == Some(crate::model::ReviewChoice::Pending)),
+                "{regions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nearby_unit_and_repeated_tile_are_not_independent_mode_proof() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
+        let unit = Detection {
+            text: "bar".into(),
+            rect: BoxN {
+                x: 0.25,
+                y: 0.4,
+                w: 0.03,
                 h: 0.02,
             },
             char_boxes: vec![],
             confidence: 0.99,
             engine: Engine::Paddle,
         };
-        let alias = Detection {
-            text: "ISUO".into(),
-            rect: BoxN {
-                x: 0.301,
-                ..flag.rect
-            },
-            ..flag.clone()
-        };
-        let zero = Detection {
-            text: "0".into(),
-            rect: BoxN {
-                x: 0.326,
-                w: 0.006,
-                ..flag.rect
-            },
-            ..flag.clone()
-        };
-        let unit = Detection {
-            text: "bar".into(),
-            rect: BoxN {
-                x: 0.27,
-                w: 0.025,
-                ..flag.rect
-            },
-            ..flag.clone()
-        };
-        let regions = fuse_detections_with_verifier(vec![flag, alias, zero, unit], &rgb, &[]);
-        assert!(regions
-            .iter()
-            .any(|r| r.kind == Kind::Status && r.text == "MSUO" && r.remove));
-        assert!(!regions.iter().any(|r| r.text == "ISUO" || r.text == "0"));
+        for text in ["M", "M*", "A*", "ASUO", "MSUO", "SI"] {
+            let badge = Detection {
+                text: text.into(),
+                rect: BoxN {
+                    x: 0.3,
+                    w: 0.02,
+                    ..unit.rect
+                },
+                ..unit.clone()
+            };
+            let fused = fuse_detections_with_verifier(
+                vec![unit.clone(), badge.clone(), badge.clone()],
+                &rgb,
+                &[],
+            );
+            let candidate = fused.iter().find(|r| r.text == text).unwrap();
+            assert!(
+                !candidate.independently_confirmed && !candidate.remove,
+                "{text}"
+            );
+            let mut page = crate::model::Page::new(
+                0,
+                "s".into(),
+                crate::model::Source::Image("unused.png".into()),
+            );
+            page.regions = fused;
+            page.apply_operational_policy();
+            let issues = crate::worker::regional_issues(&page, &Default::default());
+            assert_eq!(issues.len(), 1, "{text}");
+            assert_eq!(page.regions[issues[0].region.unwrap()].text, text);
+            let line = Detection {
+                engine: Engine::LineRecognition,
+                ..badge.clone()
+            };
+            let verified =
+                fuse_detections_with_verifier(vec![unit.clone(), badge, line], &rgb, &[]);
+            let resolved: Vec<_> = verified.iter().filter(|r| r.text == text).collect();
+            assert_eq!(resolved.len(), 1, "{text}");
+            assert!(resolved[0].independently_confirmed, "{text}");
+            if matches!(text, "ASUO" | "MSUO") {
+                assert!(
+                    !resolved[0].remove && !resolved[0].removal_requested,
+                    "{text}"
+                );
+                assert_eq!(
+                    resolved[0].review_choice,
+                    Some(crate::model::ReviewChoice::Keep)
+                );
+            } else {
+                assert!(resolved[0].remove, "{text}");
+                assert_eq!(resolved[0].review_choice, None);
+            }
+        }
+    }
+    #[test]
+    fn confirmed_override_keeps_its_o_and_retires_the_false_zero() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
+        for text in ["ASUO", "MSUO"] {
+            let flag = Detection {
+                text: text.into(),
+                rect: BoxN {
+                    x: 0.3,
+                    y: 0.4,
+                    w: 0.035,
+                    h: 0.02,
+                },
+                char_boxes: vec![],
+                confidence: 0.99,
+                engine: Engine::Paddle,
+            };
+            let alias = Detection {
+                text: "ISUO".into(),
+                rect: BoxN {
+                    x: 0.301,
+                    ..flag.rect
+                },
+                ..flag.clone()
+            };
+            let zero = Detection {
+                text: "0".into(),
+                rect: BoxN {
+                    x: 0.326,
+                    w: 0.006,
+                    ..flag.rect
+                },
+                ..flag.clone()
+            };
+            let unit = Detection {
+                text: "bar".into(),
+                rect: BoxN {
+                    x: 0.27,
+                    w: 0.025,
+                    ..flag.rect
+                },
+                ..flag.clone()
+            };
+            let unverified = fuse_detections_with_verifier(
+                vec![flag.clone(), alias.clone(), zero.clone(), unit.clone()],
+                &rgb,
+                &[],
+            );
+            assert!(unverified
+                .iter()
+                .any(|r| r.text == text && !r.remove && !r.independently_confirmed));
+            assert!(unverified.iter().any(|r| r.text == "0"));
+            let proof = Detection {
+                engine: Engine::LineRecognition,
+                ..flag.clone()
+            };
+            let regions =
+                fuse_detections_with_verifier(vec![flag, alias, zero, unit, proof], &rgb, &[]);
+            assert!(regions.iter().any(|r| r.kind == Kind::Status
+                && r.text == text
+                && !r.remove
+                && r.independently_confirmed
+                && r.review_choice == Some(crate::model::ReviewChoice::Keep)));
+            assert!(!regions.iter().any(|r| r.text == "ISUO" || r.text == "0"));
+        }
     }
     #[test]
     fn independent_numeric_geometry_recovers_a_clipped_single_digit() {

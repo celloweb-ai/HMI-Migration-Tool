@@ -70,7 +70,27 @@ impl History {
 fn estimated_bytes(session: &Session) -> usize {
     let mut bytes =
         size_of::<Session>() + session.pages.capacity() * size_of::<crate::model::Page>();
+    bytes += session
+        .session_path
+        .as_ref()
+        .map_or(0, |p| p.capacity() * 2);
+    bytes += session.settings.interactive_controls.capacity() * size_of::<String>();
+    bytes += session
+        .settings
+        .interactive_controls
+        .iter()
+        .map(String::capacity)
+        .sum::<usize>();
     for page in &session.pages {
+        bytes += page.analysis_recognition.as_ref().map_or(0, Vec::capacity);
+        bytes += page.readout_links.capacity() * size_of::<crate::review::ReadoutLink>();
+        bytes += page.pixel_cleanups.capacity() * size_of::<crate::model::PixelCleanup>();
+        for cleanup in &page.pixel_cleanups {
+            bytes += cleanup.reason.capacity() + cleanup.source.path().capacity() * 2;
+            if let Source::Docx { member, .. } = &cleanup.source {
+                bytes += member.capacity();
+            }
+        }
         bytes = bytes.saturating_add(page.label.capacity());
         bytes = bytes.saturating_add(page.source.path().capacity() * 2);
         if let Source::Docx { member, .. } = &page.source {

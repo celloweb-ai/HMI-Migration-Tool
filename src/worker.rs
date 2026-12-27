@@ -37,6 +37,7 @@ pub enum Task {
         rect: BoxN,
     },
     ValidateReview(Vec<Page>, Settings, u64, Vec<PreparedValidation>),
+    SuggestFigure(usize, Source, BoxN),
     AutoCrop(Vec<Page>),
     Export(Vec<Page>, Settings, PathBuf, String),
     ExportInventory(Vec<Page>, Settings, PathBuf),
@@ -61,10 +62,27 @@ impl AnalysisPhase {
         }
     }
 }
+pub type ImageRevision = (Option<crate::model::source_revision::Stamp>, u64);
+
+pub fn image_revision(source: &Source) -> ImageRevision {
+    (
+        crate::model::source_revision::fingerprint(source.path())
+            .ok()
+            .flatten(),
+        crate::privacy::generation(),
+    )
+}
+
 pub enum Message {
+    FigureSuggested(
+        usize,
+        Source,
+        BoxN,
+        Result<(SourceVersion, Option<BoxN>), String>,
+    ),
     Imported(Vec<Page>, Vec<String>),
-    Thumbnail(usize, Source, Result<DynamicImage, String>),
-    ZoomLoaded(usize, Source, Result<DynamicImage, String>),
+    Thumbnail(usize, Source, ImageRevision, Result<DynamicImage, String>),
+    ZoomLoaded(usize, Source, ImageRevision, Result<DynamicImage, String>),
     SearchResults(String, Vec<usize>, u64),
     Preview(u64, Result<Box<PreviewImages>, String>),
     DraftRecognized {
@@ -104,24 +122,24 @@ pub struct PreparedValidation {
 }
 pub struct ValidatedReview {
     pub pages: Vec<Page>,
+    /// Advisory only. Invalid inputs and incomplete preparation return Err.
     pub issues: Vec<ReviewIssue>,
     pub configuration: String,
 }
 
 pub(crate) fn regional_issues(page: &Page, settings: &Settings) -> Vec<ReviewIssue> {
-    crate::review::choices(page, settings)
-        .into_iter()
+    let policy = crate::review::Policy::new(page);
+    page.regions
+        .iter()
         .enumerate()
-        .filter(|(i, state)| {
-            *state == crate::model::ReviewChoice::Pending
-                && page.regions[*i].rect.clipped_local(page.crop).is_some()
-        })
-        .map(|(i, _)| ReviewIssue {
-            page_id: page.id,
-            region: Some(i),
-            message: crate::review::issue(page, i)
-                .unwrap_or("Reconhecimento incerto. Confira o texto e os limites da região.")
-                .into(),
+        .filter_map(|(i, r)| {
+            r.rect.clipped_local(page.crop)?;
+            let message = policy.requested_issue(i, settings)?;
+            Some(ReviewIssue {
+                page_id: page.id,
+                region: Some(i),
+                message: message.into(),
+            })
         })
         .collect()
 }
@@ -165,11 +183,18 @@ pub(crate) fn quality_issues(
             });
         }
     }
+    if !qa.passed && issues.is_empty() {
+        issues.push(ReviewIssue {
+            page_id: page.id,
+            region: None,
+            message: "Verificação de qualidade reprovada".into(),
+        });
+    }
     issues
 }
 
-fn validate_review(
-    mut pages: Vec<Page>,
+pub(crate) fn validate_review(
+    pages: Vec<Page>,
     settings: &Settings,
     cancel: &AtomicBool,
     cached: Vec<PreparedValidation>,
@@ -177,68 +202,51 @@ fn validate_review(
 ) -> anyhow::Result<ValidatedReview> {
     let mut issues = Vec::new();
     let total = pages.len();
-    for (index, page) in pages.iter_mut().enumerate() {
+    let configuration = export::review_configuration(&pages, settings);
+    crate::experion_theme::validate_control_rules(&settings.interactive_controls.join("\n"))
+        .map_err(|e| anyhow::anyhow!("Regras da estação inválidas: {e}"))?;
+    for (index, page) in pages.iter().enumerate() {
         anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
         progress(index, total, format!("Validando · {}", page.label));
-        let result = (|| -> anyhow::Result<_> {
-            crate::experion_theme::validate_control_rules(
-                &settings.interactive_controls.join("\n"),
-            )
-            .map_err(|e| anyhow::anyhow!("Regras da estação inválidas: {e}"))?;
-            anyhow::ensure!(
-                !page.needs_ocr(),
-                "A análise desta tela precisa ser retomada"
-            );
-            let configuration = export::review_configuration(std::slice::from_ref(page), settings);
-            let prepared = cached
-                .iter()
-                .find(|entry| entry.page_id == page.id && entry.configuration == configuration)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("A origem ou a revisão mudou; prepare esta tela novamente")
-                })?;
-            Ok(prepared.qa.clone())
-        })();
+        anyhow::ensure!(
+            !page.needs_ocr(),
+            "{} · A análise desta tela precisa ser retomada",
+            page.label
+        );
+        let key = export::review_configuration(std::slice::from_ref(page), settings);
+        let prepared = cached
+            .iter()
+            .find(|entry| entry.page_id == page.id && entry.configuration == key)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} · A origem ou a revisão mudou. Prepare esta tela novamente.",
+                    page.label
+                )
+            })?;
+        let invalid = export::validate_for_export(std::slice::from_ref(page), settings);
+        anyhow::ensure!(
+            invalid.is_empty(),
+            "Retirada sem confirmação numérica ou separação de unidade em {}",
+            invalid.join(", ")
+        );
         let regional = regional_issues(page, settings);
-        match result {
-            Ok(qa) if !qa.passed => {
-                issues.extend(quality_issues(page, &qa).into_iter().filter(|issue| {
+        issues.extend(
+            quality_issues(page, &prepared.qa)
+                .into_iter()
+                .filter(|issue| {
                     regional.is_empty()
                         || !issue
                             .message
                             .starts_with("leituras numéricas sem confirmação")
-                }))
-            }
-            Err(error) => issues.push(ReviewIssue {
-                page_id: page.id,
-                region: None,
-                message: format!("{error:#}"),
-            }),
-            _ => {}
-        }
-        for issue in regional {
-            if !issues.contains(&issue) {
-                issues.push(issue);
-            }
-        }
+                }),
+        );
+        issues.extend(regional);
     }
-    anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Revisão cancelada");
-    for page in &pages {
-        // Regional causes already have precise destinations. Export-level
-        // errors without provenance remain global, even on a page with boxes.
-        for message in export::validate_for_export(std::slice::from_ref(page), settings) {
-            if !issues
-                .iter()
-                .any(|i| i.page_id == page.id && (i.region.is_some() || i.message == message))
-            {
-                issues.push(ReviewIssue {
-                    page_id: page.id,
-                    region: None,
-                    message,
-                });
-            }
-        }
-    }
-    let configuration = export::review_configuration(&pages, settings);
+    ocr::check_cancel(cancel)?;
+    anyhow::ensure!(
+        configuration == export::review_configuration(&pages, settings),
+        "A origem ou a revisão mudou durante a validação."
+    );
     progress(total, total, "Revisão do lote concluída".into());
     Ok(ValidatedReview {
         pages,
@@ -291,14 +299,8 @@ pub(crate) fn render_preview(
     let policy_changed = before != page.regions;
     let settings = settings.operational();
     let processed = processing::render_final(&original, &page, &settings);
-    if let Some(error) = processed
-        .report
-        .neutral_fill
-        .as_ref()
-        .and_then(|report| report.error.as_ref())
-    {
-        anyhow::bail!("Não foi possível concluir os preenchimentos: {error}. Tente novamente.");
-    }
+    // A failed fill remains visible in QA. Keep the rolled-back image
+    // and its diagnostic available to the reviewer and to --inspect.
     for record in &processed.safety_records {
         if record.action == "color_neutralized" && record.kind == crate::model::Kind::Interlock {
             let notice = format!(
@@ -335,7 +337,7 @@ type OriginalCache = Option<(Source, SourceVersion, Arc<DynamicImage>)>;
 fn analysis_key(page: &Page) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
         &page.source,
-        page.source.version().ok(),
+        page.source.version()?,
         page.crop,
         crate::model::PIPELINE_VERSION,
         crate::privacy::generation(),
@@ -387,11 +389,12 @@ fn render_cached_preview(
     Ok(result)
 }
 pub(crate) fn compute_auto_crop(source: &Source, img: &DynamicImage) -> BoxN {
+    let pdf_box = match ingest::largest_pdf_image_crop(source) {
+        Ok(Some(b)) if b != BoxN::default() => Some(processing::trim_margin(img, b)),
+        Ok(None) => None,
+        Ok(Some(_)) | Err(_) => return BoxN::default(),
+    };
     let raster_box = processing::auto_crop(img);
-    let pdf_box = ingest::largest_pdf_image_crop(source)
-        .ok()
-        .flatten()
-        .map(|b| processing::trim_margin(img, b));
     match (pdf_box, raster_box) {
         (Some(pb), rb) if rb != BoxN::default() => {
             let ix0 = pb.x.max(rb.x);
@@ -447,12 +450,14 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
             };
             let task = match work {
                 Work::Thumbnail(page, visible) => {
+                    let revision = image_revision(&page.source);
                     let result =
                         thumbnails.load(&page.source, || ingest::load(&page.source, THUMB_WIDTH));
                     if visible {
                         send(Message::Thumbnail(
                             page.id,
                             page.source.clone(),
+                            revision,
                             result.map_err(|e| format!("{e:#}")),
                         ));
                     }
@@ -493,8 +498,9 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                     unreachable!("Thumbnail batches are handled by the scheduler")
                 }
                 Task::LoadZoom(id, source) => {
+                    let revision = image_revision(&source);
                     let result = ingest::load_native(&source).map_err(|e| format!("{e:#}"));
-                    send(Message::ZoomLoaded(id, source, result));
+                    send(Message::ZoomLoaded(id, source, revision, result));
                 }
                 Task::SearchText(pages, query, search_rev) => {
                     let needle = query.trim().to_lowercase();
@@ -739,6 +745,17 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         result.map_err(|e| format!("{e:#}")),
                     ));
                 }
+                Task::SuggestFigure(id, source, crop) => {
+                    let result = source
+                        .version()
+                        .map_err(|e| e.to_string())
+                        .and_then(|version| {
+                            ingest::suggest_pdf_figure_crop(&source)
+                                .map(|rect| (version, rect))
+                                .map_err(|e| e.to_string())
+                        });
+                    send(Message::FigureSuggested(id, source, crop, result));
+                }
                 Task::AutoCrop(pages) => {
                     let total = pages.len();
                     for (i, mut p) in pages.into_iter().enumerate() {
@@ -907,6 +924,28 @@ impl Scheduler {
 }
 
 #[cfg(test)]
+#[test]
+fn advisory_qa_missing_preparation_is_a_technical_error() {
+    let path = std::env::temp_dir().join(format!("hmi-qa-prep-{}.png", std::process::id()));
+    image::RgbImage::new(16, 16).save(&path).unwrap();
+    let mut page = Page::new(0, "Test".into(), Source::Image(path.clone()));
+    page.apply_ocr_result(vec![], 0., page.source.version().unwrap());
+    let result = validate_review(
+        vec![page],
+        &Settings::default(),
+        &AtomicBool::new(false),
+        vec![],
+        |_, _, _| {},
+    );
+    assert!(result
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("Prepare esta tela novamente"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1011,6 +1050,44 @@ mod tests {
             render_preview(&page(0), Arc::clone(&original), &heuristic_settings(), true).unwrap();
         assert!(Arc::ptr_eq(&original, &result.original));
         assert!(result.normalized.is_none());
+    }
+
+    #[test]
+    fn oversized_fills_keep_the_preview_and_locate_both_components() {
+        let path = std::env::temp_dir().join(format!("hmi-preview-{}.png", std::process::id()));
+        let mut img = image::RgbImage::from_pixel(420, 260, image::Rgb([220; 3]));
+        for left in [30, 225] {
+            for y in 80..145 {
+                for x in left..left + 120 {
+                    img.put_pixel(x, y, image::Rgb([128; 3]));
+                }
+            }
+        }
+        img.save(&path).unwrap();
+        let mut p = Page::new(0, "Synthetic".into(), Source::Image(path.clone()));
+        p.analyzed = true;
+        p.analysis_source_version = Some(p.source.version().unwrap());
+        p.analysis_recognition = Some(ocr::recognition_identity());
+        p.analysis_crop = Some(p.crop);
+        let preview = render_preview(
+            &p,
+            DynamicImage::ImageRgb8(img),
+            &Settings::default(),
+            false,
+        )
+        .unwrap();
+        let qa = preview.qa_gate.unwrap();
+        assert!(!qa.passed);
+        assert!(preview.normalized.is_some() && preview.comparison_original.is_some());
+        let fields: Vec<_> = qa
+            .pixel_findings
+            .iter()
+            .filter(|f| f.reason.contains("Preenchimento fora do limite"))
+            .collect();
+        assert_eq!(fields.len(), 2, "{:?}", qa.reasons);
+        assert!(fields[0].rect.x < fields[1].rect.x);
+        assert_eq!(fields[0].pixels, 120 * 65);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1326,7 +1403,11 @@ mod tests {
         );
     }
     fn page(id: usize) -> Page {
-        Page::new(id, format!("{id}"), Source::Image("fixture.jpg".into()))
+        Page::new(
+            id,
+            format!("{id}"),
+            Source::Image("assets/Demo_Separacao.jpg".into()),
+        )
     }
     #[test]
     fn viewport_changes_replace_stale_work_and_user_commands_take_priority() {

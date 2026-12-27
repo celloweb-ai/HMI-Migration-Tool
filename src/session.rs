@@ -11,6 +11,8 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Workflow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
     pub step: usize,
     pub reached: usize,
 }
@@ -44,6 +46,7 @@ fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
                             "pixels vermelhos residuais"
                                 | "pixels amarelos residuais"
                                 | "pixels ciano residuais"
+                                | "pixels magenta residuais"
                         )
                 })
                 && page.readout_links.len() <= page.regions.len()
@@ -54,6 +57,13 @@ fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
                 })
                 && page.pipeline_version <= PIPELINE_VERSION
                 && page.regions.len() <= 50000
+                && page
+                    .regions
+                    .iter()
+                    .map(|r| r.uid)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    == page.regions.len()
                 && page.angle.is_finite()
                 && page.angle.abs() <= 5.
                 && page.regions.iter().all(|region| {
@@ -93,7 +103,12 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
         let current = versions
             .entry(page.source.path().clone())
             .or_insert_with(|| page.source.version().ok());
-        if page.analyzed && current.is_some_and(|v| page.analysis_source_version != Some(v)) {
+        if current.is_none() {
+            page.analyzed = false;
+            page.warnings.push(
+                "Arquivo de origem indisponível. Restaure a origem e refaça a análise.".into(),
+            );
+        } else if page.analyzed && *current != page.analysis_source_version {
             page.analyzed = false;
             page.warnings
                 .push("Arquivo de origem alterado: execute o OCR e confira a revisão.".into());
@@ -318,6 +333,7 @@ mod tests {
             &[page],
             &settings,
             Some(Workflow {
+                approval: None,
                 step: 3,
                 reached: 3,
             }),

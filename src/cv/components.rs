@@ -17,6 +17,29 @@ impl FloodFill {
         radius: i32,
         accepts: impl Fn(usize, usize, i32, i32) -> bool,
     ) -> Component {
+        self.measure::<true>(size, seed, visited, radius, accepts)
+    }
+    // A solid surface may span the entire canvas. Keep the queue and
+    // bounds, but never allocate a coordinate pair per surface pixel.
+    pub fn bounds(
+        &mut self,
+        size: (usize, usize),
+        seed: (usize, usize),
+        visited: &mut [bool],
+        radius: i32,
+        accepts: impl Fn(usize, usize, i32, i32) -> bool,
+    ) -> (usize, usize, usize, usize) {
+        self.measure::<false>(size, seed, visited, radius, accepts)
+            .bounds
+    }
+    fn measure<const COLLECT: bool>(
+        &mut self,
+        size: (usize, usize),
+        seed: (usize, usize),
+        visited: &mut [bool],
+        radius: i32,
+        accepts: impl Fn(usize, usize, i32, i32) -> bool,
+    ) -> Component {
         let (width, height) = size;
         let (mut minx, mut miny, mut maxx, mut maxy) = (seed.0, seed.1, seed.0, seed.1);
         let mut points = Vec::new();
@@ -24,7 +47,9 @@ impl FloodFill {
         visited[seed.1 * width + seed.0] = true;
         self.queue.push_back(seed);
         while let Some((x, y)) = self.queue.pop_front() {
-            points.push((x, y));
+            if COLLECT {
+                points.push((x, y));
+            }
             minx = minx.min(x);
             miny = miny.min(y);
             maxx = maxx.max(x);

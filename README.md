@@ -1,4 +1,10 @@
-# HMI Migration Tool 4.1.7
+# HMI Migration Tool 4.1.8
+
+O HMI Migration Tool prepara fundos de sinóticos para o AVEVA PI Vision. O pipeline 34 preserva identificadores, unidades e contornos e retira indicações dinâmicas confirmadas. Veja os [critérios de normalização](docs/QA_PIPELINE_33.md), a [cobertura do OCR](docs/COBERTURA_OCR.md) e o [fluxo de revisão e exportação](docs/REVISAO_E_EXPORTACAO.md).
+
+A [varredura do pipeline 28](docs/VARREDURA_PIPELINE_28.md) explica os critérios de preservação de linhas e de revisão de contadores e barras de nível.
+
+A [verificação do pipeline 27](docs/REMEDIACAO_PIPELINE_27.md) descreve como conferir o recorte sugerido, o relatório de inspeção e as pendências. As associações aceitam PV e SP por leitura. O novo tamanho de 1908 × 1032 px é opcional.
 
 [![CI Windows](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml/badge.svg)](https://github.com/celloweb-ai/HMI-Migration-Tool/actions/workflows/ci.yml)
 
@@ -10,9 +16,11 @@ Aplicativo desktop Rust para preparar fundos raster de displays industriais para
 
 Confirmar recortes inicia a preparação automática, com prioridade para o foco. Durante o OCR, o texto vermelho pulsa e uma barra sem animação circular mostra blocos e conferências realmente concluídos. Após o reconhecimento, Original e Normalizada aparecem em dois painéis. Resultados compatíveis são reutilizados; cancelar conserva o concluído.
 
-A limpeza retira leituras confirmadas com prova numérica e modos **M/M*/MSUO/ASUO/SBY/DTY**. MOS e placas UCP/LCP são preservados com letras escuras em retângulo cinza claro. **Unidades e alarmes L/LL/H/HH são sempre preservados**, inclusive em sessões antigas. Campos compostos exigem separação comprovada. Em tabelas identificadas de limites de nível, retiram-se os números, preservando siglas, unidades e grade. Campos variáveis dos seletores identificados são esvaziados; referências de equipamentos continuam no inventário.
+A limpeza retira leituras confirmadas e os modos M, M*, SBY e DTY. **MOS, ASUO e MSUO** mantêm a sigla e a caixa em aparência neutra. A contagem regressiva e os realces ativos são retirados. As placas UCP e LCP permanecem identificadas. O aplicativo distingue indicações **L, LL, H e HH** do texto de limites fixos, legendas e unidades. Campos compostos exigem separação comprovada. As referências dos equipamentos permanecem no inventário.
 
 A imagem normalizada, o PNG e o JPG aceitam somente branco, preto e tons de cinza. A origem continua intacta para comparação. O QA verifica as cores finais e conserva os controles de resíduos, unidades e contornos baseados na origem.
+
+**Exportação com avisos.** Uma reprovação no QA ou uma ocorrência aguardando confirmação permanece visível e permite seguir para **Exportar ZIP**. Escolha **Continuar com avisos** na revisão. O relatório separa as telas exportadas com avisos das falhas de exportação. A inspeção por `--inspect` continua sinalizando reprovações. Consulte [Revisão e exportação](docs/REVISAO_E_EXPORTACAO.md).
 
 **Pendências** pertence sempre à tela em foco. Anterior e Próxima localizam a ocorrência com destaque piscante na original. Confirme a análise ou a remoção indicada; as decisões ficam identificadas na lista e a qualidade é recalculada. Não há ferramentas de desenho ou criação de regiões. As informações de preservação, regras da estação e diagnóstico ficam em Ajuda. A quarta etapa resume PNG, JPG e Tags.xlsx e oferece uma única ação Exportar ZIP.
 
@@ -24,9 +32,13 @@ A limpeza preserva sinais tracejados que cruzam caixas OCR e remove seletores co
 
 Um ZIP contém **PNG sem perdas + JPG de qualidade 100 por tela**, na pasta `displays/`, e **Tags.xlsx** consolidado na raiz. Os dois formatos são codificados diretamente da mesma imagem RGB final. PNG preserva exatamente os pixels; JPG continua sendo compressão com perdas. Não há limite artificial de 2 MB.
 
-O perfil fixo é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham geometria. O título permanece centralizado; faixas superiores comprovadamente vazias são aproveitadas sem esticar símbolos. Leituras confirmadas são retiradas preservando unidades, contornos e regiões protegidas. A limpeza de status retira BAD e os modos previstos; MOS e L, LL, H e HH permanecem. Preenchimentos cinza escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros, conservando textos, unidades, contornos e graduações. PSD, ESD e HIPPS mantêm sua identificação em preto sobre cinza claro. Letras de comando A/R/U/O usam quadrados individuais com borda preta, fundo cinza claro e glifos pretos preservados da origem. Indicadores de nível ficam vazios, preservando paredes e graduações; proteções automáticas e existentes têm prioridade.
+O perfil padrão é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham a mesma geometria. O título permanece centralizado e o aplicativo aproveita faixas superiores vazias sem esticar os símbolos.
 
-Os pacotes da [versão 4.1.7](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.7) incluem o portátil, MSI e Setup EXE. As versões anteriores permanecem no histórico. Consulte as [notas desta versão](docs/RELEASE_4.1.7.md), a [validação de OCR, placas e revisão](docs/CORRECOES_OCR_SETPOINTS_E_REVISAO.md) e a [auditoria de ruídos de remoção](docs/AUDITORIA_RUIDOS_4.1.4.md).
+A limpeza retira BAD no campo de qualidade e as indicações L, LL, H e HH quando há evidência de alarme ativo. Preserva legendas, limites fixos, unidades e regiões protegidas. As caixas MOS, ASUO e MSUO permanecem visíveis sem o realce de ativação.
+
+Os preenchimentos dinâmicos reconhecidos em níveis, válvulas, atuadores e campos circulares ficam claros. Contornos, graduações e textos fixos permanecem. PSD, ESD e HIPPS mantêm sua identificação em preto sobre cinza claro. Cada letra de comando A, R, U ou O conserva o desenho original em um quadrado de borda preta e fundo cinza claro.
+
+A [versão 4.1.8 para Windows x64](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.8) oferece ZIP portátil, MSI e Setup EXE. Consulte as [notas da versão](docs/RELEASE_4.1.8.md) e os [resultados da validação](docs/QA_PIPELINE_34.md).
 
 `Tags.xlsx` lista as tags elegíveis pela geometria final, incluindo identificadores literais que não correspondem ao padrão de normalização. Para cada ocorrência, registra a leitura original, a unidade quando a associação é inequívoca, as coordenadas normalizadas e em pixels e os nomes das duas imagens. A leitura original permanece na planilha após sua retirada da imagem. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 
@@ -37,7 +49,7 @@ O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e c
 Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
 
 ```powershell
-Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.7_Windows_x64_Portatil.zip'
+Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.8_Windows_x64_Portatil.zip'
 ```
 
 Extraia todo o pacote, execute **`Desbloquear.cmd`** por duplo clique e depois abra `HMI_Migration_Tool.exe`. O script remove a marca de download dos arquivos da própria pasta e subpastas, informa falhas e retorna código diferente de zero se algum arquivo não puder ser processado. Se o Actions entregar um ZIP externo contendo o `Portatil.zip`, desbloqueie cada ZIP antes da respectiva extração.

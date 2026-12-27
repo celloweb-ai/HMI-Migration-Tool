@@ -302,6 +302,8 @@ impl App {
         }
         if stage == 18 {
             self.report = Some(ExportReport {
+                qa_warning_screens: 0,
+                occurrences: 0,
                 path: PathBuf::from("Fixture_Partial.zip"),
                 format: OutputFormat::Png,
                 dimensions: (3072, 1806),
@@ -351,15 +353,7 @@ impl App {
             if self.busy || self.step >= target {
                 break;
             }
-            // Exercise the same confirmations and QA task as the visible primary action.
-            if self.step == 2
-                && self
-                    .review_validation
-                    .as_ref()
-                    .is_some_and(|v| !v.issues.is_empty())
-            {
-                break;
-            }
+            // Exercise the same validation and advisory QA flow as the primary action.
             self.advance_workflow();
         }
     }

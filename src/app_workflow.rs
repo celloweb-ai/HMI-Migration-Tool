@@ -21,9 +21,9 @@ impl App {
             2 if self.workspace.pane != app_review_workspace::Pane::Queue => "Confira a prévia dos ajustes e aplique ou descarte antes de continuar.",
             2 if self.validation_waiting() => "Aguarde a validação. O trabalho concluído será reaproveitado.",
             2 if self.preparation_paused() => "A preparação foi pausada. Retome a análise para continuar.",
-            2 if !self.review_problems(false).is_empty() => "Revise as pendências desta tela. Cada item é destacado na imagem original.",
+            2 if self.preparation_problem().is_some() => "Confira a origem e a preparação da tela indicada.",
             2 if self.focus.is_some_and(|id| !self.preparation_ready(id)) => "A análise é automática. A comparação aparecerá assim que esta tela estiver pronta.",
-            2 if !self.review_problems(true).is_empty() => "Esta tela está sem pendências. Revise os impedimentos nas outras telas do lote.",
+            2 if !self.review_problems(true).is_empty() => "Confira os avisos na fila ou continue para exportar o lote.",
             2 => "Confira a imagem normalizada e continue para exportação.",
             3 if self.report_matches_current() => "Pacote salvo. Você pode abrir a pasta ou voltar à revisão.",
             _ => "Confira o conteúdo e escolha onde salvar o pacote ZIP.",
@@ -35,13 +35,19 @@ impl App {
             0 => "Delimitar telas",
             1 => "Confirmar recortes",
             2 if self.checked_workflow_limit() == 3 => "Continuar para exportação",
-            2 if !self.review_problems(true).is_empty() => "Revisar pendências",
+            2 if self.preparation_problem().is_some() => "Revisar preparação",
+            2 if !self.review_problems(true).is_empty() => "Continuar com avisos",
             2 => "Validar e continuar",
             _ => "Exportar ZIP",
         }
     }
     pub(super) fn workflow(&self) -> crate::session::Workflow {
         crate::session::Workflow {
+            approval: self
+                .review_validation
+                .as_ref()
+                .filter(|_| self.step == 3 && self.review_current())
+                .map(|v| v.configuration.clone()),
             step: self.step,
             reached: self.workflow_reached,
         }
@@ -51,24 +57,38 @@ impl App {
             return false;
         }
         self.review_validation.as_ref().is_some_and(|v| {
-            v.issues.is_empty()
-                && v.configuration == export::review_configuration(&self.selected(), &self.settings)
+            v.configuration == export::review_configuration(&self.selected(), &self.settings)
         })
+    }
+    /// Cache only while the external inputs still have the same OS change stamps.
+    pub(super) fn workflow_key(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.content_rev.to_le_bytes());
+        hash.update(crate::privacy::generation().to_le_bytes());
+        hash.update(crate::ocr::recognition_identity());
+        let mut seen = std::collections::HashSet::new();
+        for page in self.pages.iter().filter(|p| p.selected) {
+            let path = page.source.path();
+            if seen.insert(path) {
+                let stamp = crate::model::source_revision::fingerprint(path).ok()??;
+                hash.update(serde_json::to_vec(&(path, stamp)).ok()?);
+            }
+        }
+        Some(hash.finalize().into())
     }
     pub(super) fn workflow_limit(&self) -> usize {
         if self.review_draft_dirty() {
             return self.checked_workflow_limit().min(2);
         }
-        if let Some((revision, limit)) = self
-            .workflow_cache
-            .get()
-            .filter(|(r, _)| *r == self.content_rev)
+        let key = self.workflow_key();
+        if let Some((revision, limit)) = self.workflow_cache.get().filter(|(r, _)| Some(*r) == key)
         {
             let _ = revision;
             return limit;
         }
         let limit = self.checked_workflow_limit();
-        self.workflow_cache.set(Some((self.content_rev, limit)));
+        self.workflow_cache.set(key.map(|k| (k, limit)));
         limit
     }
     pub(super) fn checked_workflow_limit(&self) -> usize {
@@ -144,7 +164,7 @@ impl App {
                     self.workflow_reached = self.workflow_reached.max(3);
                     self.go(3);
                 } else {
-                    if let Some(problem) = self.review_problems(true).first().cloned() {
+                    if let Some(problem) = self.preparation_problem() {
                         if Some(problem.page) != self.focus {
                             self.remember_review_context();
                         }
@@ -181,6 +201,19 @@ impl App {
         }
         match result {
             Ok(validation) => {
+                if validation.configuration
+                    != export::review_configuration(&self.selected(), &self.settings)
+                    || validation.configuration
+                        != export::review_configuration(&validation.pages, &self.settings)
+                {
+                    self.review_validation = None;
+                    self.preparation.dirty = true;
+                    self.set_notice(
+                        tr("A revisão mudou durante a análise. Valide novamente."),
+                        NoticeKind::Warning,
+                    );
+                    return;
+                }
                 for page in &validation.pages {
                     if let Some(current) = self
                         .pages
@@ -192,7 +225,7 @@ impl App {
                 }
                 self.dirty = true;
                 self.bump_content();
-                let passed = validation.issues.is_empty();
+                let has_warnings = !validation.issues.is_empty();
                 self.review_validation = Some(validation);
                 if let Some(id) = self
                     .pages
@@ -208,28 +241,28 @@ impl App {
                     );
                     return;
                 }
-                if passed {
-                    self.workflow_reached = 3;
+                self.workflow_reached = 3;
+                self.go(3);
+                if has_warnings {
+                    self.set_notice(
+                        tr("Exportação disponível com avisos de QA. As pendências continuam na revisão."),
+                        NoticeKind::Warning,
+                    );
+                } else {
                     self.set_notice(
                         tr("Revisão validada. Confira o pacote na etapa Exportar."),
                         NoticeKind::Success,
                     );
-                    self.go(3);
-                } else {
-                    self.focus_review_issue();
                 }
             }
             Err(error) => self.error(error),
         }
     }
-    pub(super) fn focus_review_issue(&mut self) {
-        if let Some(problem) = self.review_problems(true).first().cloned() {
-            if Some(problem.page) != self.focus {
-                self.remember_review_context();
-            }
-            self.go(2);
-            self.focus_problem(&problem);
-        }
+    fn preparation_problem(&mut self) -> Option<app_review_problems::Problem> {
+        use app_review_problems::Origin;
+        self.review_problems(true)
+            .into_iter()
+            .find(|p| matches!(p.origin, Origin::Source | Origin::Preparation))
     }
     pub(super) fn restore_workflow(&mut self, saved: Option<crate::session::Workflow>) {
         self.validation_request = None;

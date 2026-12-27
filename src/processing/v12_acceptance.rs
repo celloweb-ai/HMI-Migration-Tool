@@ -184,6 +184,25 @@ fn assert_archive(
         "Workbook tag row count differs"
     );
     anyhow::ensure!(sheet.width() == 14, "Workbook columns differ");
+    let occurrences = workbook.worksheet_range("Ocorrências")?;
+    anyhow::ensure!(
+        occurrences.height() == sheet.height() && occurrences.width() == 6,
+        "Occurrence sheet dimensions differ"
+    );
+    for (index, (row, tag)) in occurrences.rows().skip(1).zip(expected_tags).enumerate() {
+        anyhow::ensure!(
+            row[0].as_f64() == Some((index + 2) as f64) && row[1].as_string().as_ref() == Some(png),
+            "Occurrence reference differs"
+        );
+        let text = |i: usize| row[i].as_string().unwrap_or_default();
+        anyhow::ensure!(
+            text(2) == tag.tag_uid.to_string()
+                && text(3) == tag.value_uid.map(|uid| uid.to_string()).unwrap_or_default()
+                && text(4) == tag.unit_uid.map(|uid| uid.to_string()).unwrap_or_default()
+                && text(5) == tag.role.code(),
+            "Occurrence identifiers or reading role differ"
+        );
+    }
     for (row, tag) in sheet.rows().skip(1).zip(expected_tags) {
         for (cell, expected) in row[..4]
             .iter()
@@ -208,12 +227,13 @@ fn assert_archive(
         );
     }
     Ok(
-        serde_json::json!({"png_pixel_exact":true,"jpeg_dimensions":preview.dimensions(),"tag_rows":expected_tags.len(),"ocr_text_units_and_coordinates_exact":true}),
+        serde_json::json!({"png_pixel_exact":true,"jpeg_dimensions":preview.dimensions(),"tag_rows":expected_tags.len(),"ocr_text_units_and_coordinates_exact":true,"occurrences_exact":true}),
     )
 }
 
 #[test]
 fn v12_synthetic_conversion_export_round_trip() -> Result<()> {
+    let _cache = crate::privacy::cache_test_lock();
     let directory = std::env::temp_dir().join(format!("hmi-v12-export-{}", std::process::id()));
     fs::create_dir_all(&directory)?;
     let mut image = RgbImage::from_pixel(384, 256, image::Rgb([192; 3]));
@@ -335,6 +355,25 @@ fn v12_synthetic_conversion_export_round_trip() -> Result<()> {
     anyhow::ensure!(normalized == frame.image, "Preview differs");
     let approved = crate::export::review_configuration(std::slice::from_ref(&page), &settings);
     let path = directory.join("conversion.zip");
+    let session = directory.join("review.pivision");
+    let pages = std::slice::from_ref(&page);
+    crate::session::write_session_file(&session, pages, &settings)?;
+    let cli_path = directory.join("cli.zip");
+    assert!(crate::cli::export_session(&session, &cli_path).is_err());
+    assert!(!cli_path.exists());
+    let workflow = Some(crate::session::Workflow {
+        approval: Some(approved.clone()),
+        step: 3,
+        reached: 3,
+    });
+    let mut renamed = page.clone();
+    renamed.label.push_str("-changed");
+    crate::session::write_session_with_workflow(&session, &[renamed], &settings, workflow.clone())?;
+    assert!(crate::cli::export_session(&session, &cli_path).is_err());
+    assert!(!cli_path.exists());
+    crate::session::write_session_with_workflow(&session, pages, &settings, workflow)?;
+    crate::cli::export_session(&session, &cli_path)?;
+    assert_archive(&cli_path, &normalized, &tags)?;
     let report = crate::export::export_reviewed(
         vec![page],
         settings,
@@ -391,8 +430,9 @@ fn v12_preview_export_png_jpg_and_tag_workbook() -> Result<()> {
             "A validated model-improved reference regressed"
         );
         anyhow::ensure!(
-            crate::export::validate_for_export(std::slice::from_ref(&page), &settings).is_empty(),
-            "A previously ready reference is blocked"
+            crate::export::validate_for_export(std::slice::from_ref(&page), &settings).is_empty()
+                && crate::worker::regional_issues(&page, &settings).is_empty(),
+            "A previously ready reference has unresolved review issues"
         );
         let preview = crate::worker::render_preview(&page, original, &settings, false)?;
         let page = preview.analyzed_page.map(|p| *p).unwrap_or(page);
@@ -463,9 +503,24 @@ fn v12_real_pdf_crop_ocr_conversion_and_export() -> Result<()> {
             index + 1,
             started.elapsed()
         );
-        let settings = Settings::default();
+        let settings = Settings {
+            output_canvas: case
+                .get("output_canvas")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?,
+            ..Settings::default()
+        };
         let original = Arc::new(crate::ingest::load_native(&page.source)?);
-        page.set_crop(crate::worker::compute_auto_crop(&page.source, &original));
+        // Exercise a recorded selection independently of automatic cropping.
+        // Do not accept out-of-bounds selections or assume a passing gate.
+        let crop = if let Some(value) = case.get("crop") {
+            let rect: crate::model::BoxN = serde_json::from_value(value.clone())?;
+            anyhow::ensure!(rect.valid(), "Invalid directed PDF crop");
+            rect
+        } else {
+            crate::worker::compute_auto_crop(&page.source, &original)
+        };
+        page.set_crop(crop);
         anyhow::ensure!(page.confirm_crop(), "PDF crop not confirmed");
         eprintln!(
             "v12 PDF case {}: crop ready in {:?}",
@@ -505,10 +560,11 @@ fn v12_real_pdf_crop_ocr_conversion_and_export() -> Result<()> {
                 &serde_json::json!({"page":&page,"qa":&frame.qa,"geometry":&frame.geometry}),
             )?,
         )?;
+        let regional = crate::worker::regional_issues(&page, &settings);
         let blockers = crate::export::validate_for_export(std::slice::from_ref(&page), &settings);
         anyhow::ensure!(
-            frame.qa.passed && blockers.is_empty(),
-            "PDF case {} cannot export: QA={:?}, review={blockers:?}",
+            frame.qa.passed && blockers.is_empty() && regional.is_empty(),
+            "PDF case {} failed reference inspection: QA={:?}, review={regional:?}, export={blockers:?}",
             index + 1,
             frame.qa.reasons
         );

@@ -4,6 +4,7 @@ Use a private configuration. Document identities, pages, images and annotations
 must stay outside Git. Never silently use a PDF's administrative pages as HMI.
 """
 import argparse
+from split_audit import validate_partitions
 from collections import Counter
 import hashlib
 import json
@@ -39,6 +40,8 @@ def main():
         with pymupdf.open(pdf) as doc:
             for split, numbers in source["pages"].items():
                 for number in numbers:
+                    if not 1 <= number <= len(doc):
+                        raise ValueError("Invalid source page")
                     page = doc[number - 1]
                     large = [i for i in page.get_images(full=True) if i[2] >= 800 and i[3] >= 400]
                     if not large:
@@ -62,18 +65,14 @@ def main():
                     samples.append({
                         "id": uid, "document": source["alias"], "pdf_sha256": pdf_hash,
                         "family": source["alias"] + ":" + source.get("families", {}).get(str(number), str(number)),
+                        **({"scene": source["scenes"][str(number)]}
+                           if str(number) in source.get("scenes", {}) else {}),
                         "page": number, "split": split, "image": str(target.relative_to(root)),
                         "width": image.width, "height": image.height, "rgb_sha256": digest,
                         "fingerprint": small.flatten().tolist(),
                         "annotation_status": "unreviewed",
                     })
-    # Document-level held-out sources cannot contribute training/validation pages.
-    for alias in {s["document"] for s in samples if s["split"] == "test"}:
-        if any(s["document"] == alias and s["split"] != "test" for s in samples):
-            raise ValueError("Test document also appears outside test")
-    for family in {s["family"] for s in samples}:
-        if len({s["split"] for s in samples if s["family"] == family}) != 1:
-            raise ValueError("A display family crosses evaluation splits")
+    validate_partitions(samples)
     (root / "manifest.json").write_text(json.dumps({
         "schema": 1, "seed": config["seed"],
         "baseline_sha256": sha256((root / "baseline/canvas_v10.onnx").read_bytes()),

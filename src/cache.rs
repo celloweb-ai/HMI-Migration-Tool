@@ -54,7 +54,9 @@ impl ThumbnailCache {
     fn key(&self, source: &Source) -> Result<PathBuf> {
         let version = source.version()?;
         let mut hash = DefaultHasher::new();
-        "thumbnail-v4-rgb-260".hash(&mut hash);
+        "thumbnail-v5-rgb-260".hash(&mut hash);
+        crate::model::PIPELINE_VERSION.hash(&mut hash);
+        crate::privacy::generation().hash(&mut hash);
         serde_json::to_string(source)?.hash(&mut hash);
         version.hash(&mut hash);
         Ok(self
@@ -66,11 +68,15 @@ impl ThumbnailCache {
         source: &Source,
         render: impl FnOnce() -> Result<DynamicImage>,
     ) -> Result<DynamicImage> {
+        let generation = crate::privacy::generation();
         if crate::privacy::ram_only() {
             return render();
         }
         let path = self.key(source)?;
         if let Ok(image) = read_thumbnail(&path) {
+            if crate::privacy::ram_only() || generation != crate::privacy::generation() {
+                return render();
+            }
             #[cfg(test)]
             {
                 self.stats.hits += 1;
@@ -85,14 +91,18 @@ impl ThumbnailCache {
         {
             self.stats.renders += 1;
         }
-        if let Err(error) = self.store(&path, &image) {
+        anyhow::ensure!(
+            path == self.key(source)? || generation != crate::privacy::generation(),
+            "A origem mudou durante a geração da miniatura"
+        );
+        if let Err(error) = self.store(&path, &image, generation) {
             self.warning=Some(format!("Não foi possível gravar o cache de miniaturas: {error}. As imagens continuam disponíveis nesta sessão."));
         }
         Ok(image)
     }
-    fn store(&mut self, path: &Path, image: &DynamicImage) -> Result<()> {
+    fn store(&mut self, path: &Path, image: &DynamicImage, generation: u64) -> Result<()> {
         let _io = crate::privacy::disk_io();
-        if crate::privacy::ram_only() {
+        if crate::privacy::ram_only() || generation != crate::privacy::generation() {
             return Ok(());
         }
         fs::create_dir_all(&self.root)?;
@@ -103,7 +113,7 @@ impl ThumbnailCache {
             image.write_to(&mut output, ImageFormat::Png)?;
             output.flush()?;
             drop(output);
-            if crate::privacy::ram_only() {
+            if crate::privacy::ram_only() || generation != crate::privacy::generation() {
                 fs::remove_file(&temporary)?;
                 return Ok(());
             }

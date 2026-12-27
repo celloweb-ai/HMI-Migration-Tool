@@ -8,6 +8,36 @@ struct Surface {
     points: Vec<(usize, usize)>,
 }
 
+// Some rasters stretch both rings horizontally. For these pumps require
+// two co-centred, similarly stretched ellipses with a hollow outer shell.
+// An elongated rectangle, a status cell and an oval next to a circle fail
+// the additional proof even if the two bounding boxes are concentric.
+fn matching_ovals(outer: &Surface, inner: &Surface) -> bool {
+    let (a, b, c, d) = outer.bounds;
+    let (l, t, r, bottom) = inner.bounds;
+    let (w, h) = (c - a + 1, d - b + 1);
+    let (iw, ih) = (r - l + 1, bottom - t + 1);
+    let ellipse = |s: &Surface| {
+        let (a, b, c, d) = s.bounds;
+        let (w, h) = ((c - a + 1) as f64, (d - b + 1) as f64);
+        s.points.iter().all(|&(x, y)| {
+            let dx = (2 * x).abs_diff(a + c) as f64 / w;
+            let dy = (2 * y).abs_diff(b + d) as f64 / h;
+            dx * dx + dy * dy <= 1.20
+        })
+    };
+    w > h
+        && iw > ih
+        && iw * 3 <= ih * 4
+        && (w * ih).abs_diff(h * iw) * 20 <= w * ih
+        && (a + c).abs_diff(l + r) <= 4
+        && (b + d).abs_diff(t + bottom) <= 4
+        && outer.points.len() * 100 <= w * h * 65
+        && (65 * iw * ih..=87 * iw * ih).contains(&(inner.points.len() * 100))
+        && ellipse(outer)
+        && ellipse(inner)
+}
+
 pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas: [u8; 3]) -> usize {
     let (w, h) = img.dimensions();
     let source = img.clone();
@@ -90,7 +120,7 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
             if bw < glyph * 17 / 10
                 || bw > glyph * 55 / 10
                 || bw * 100 < bh * 80
-                || bw * 100 > bh * 125
+                || bw * 3 > bh * 4
                 || outer.points.len() * 100 < bw as usize * bh as usize * 35
             {
                 return None;
@@ -110,7 +140,8 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
                         && iw * 100 >= bw * 30
                         && iw * 100 <= bw * 65
                         && iw * 100 >= ih * 80
-                        && iw * 100 <= ih * 125
+                        && (bw * 100 <= bh * 125 && iw * 100 <= ih * 125
+                            || (prefix == "PBE" && matching_ovals(outer, v)))
                         && v.points.len() * 100 >= iw as usize * ih as usize * 35
                         && (((l + rr) as f32 * 0.5 - center.0).abs()
                             + ((t + bb) as f32 * 0.5 - center.1).abs())
@@ -283,6 +314,65 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stretched_pump_requires_matching_ellipses_and_a_foot() {
+        use imageproc::drawing::{draw_filled_ellipse_mut, draw_line_segment_mut};
+        let mut page = Page::new(
+            0,
+            "pumps".into(),
+            crate::model::Source::Image("test.png".into()),
+        );
+        page.regions.push(crate::model::Region {
+            text: "PBE-203A".into(),
+            rect: BoxN {
+                x: 0.3,
+                y: 0.04,
+                w: 0.4,
+                h: 0.12,
+            },
+            kind: Kind::Tag,
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            uid: crate::model::new_region_id(),
+            removal_requested: false,
+            review_choice: None,
+        });
+        for (iw, dx, foot, accept) in [
+            (24, 0, true, true),
+            (19, 0, true, false),
+            (24, 5, true, false),
+            (24, 0, false, false),
+        ] {
+            let mut image = RgbImage::from_pixel(250, 250, Rgb([192; 3]));
+            for (x, w, h, ink) in [
+                (125, 51, 41, 0),
+                (125, 48, 37, 128),
+                (125 + dx, iw + 3, 22, 0),
+                (125 + dx, iw, 19, 128),
+            ] {
+                draw_filled_ellipse_mut(&mut image, (x, 110), w, h, Rgb([ink; 3]));
+            }
+            if foot {
+                draw_line_segment_mut(&mut image, (77., 160.), (173., 160.), Rgb([0; 3]));
+            }
+            let source = image.clone();
+            let count = neutralize(&mut image, &page, &[], [192; 3]);
+            assert_eq!(count > 0, accept);
+            for (x, y, p) in source.enumerate_pixels() {
+                let want = if accept && p.0 == [128; 3] {
+                    [192; 3]
+                } else {
+                    p.0
+                };
+                assert_eq!(image.get_pixel(x, y).0, want);
+            }
+        }
+    }
+
     #[test]
     fn concentric_pump_fills_change_without_redrawing_black_contours() {
         for edge in [0, 100] {

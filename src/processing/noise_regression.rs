@@ -3,6 +3,102 @@ use super::*;
 use crate::model::{Region, ReviewChoice, Source};
 
 #[test]
+#[ignore = "Private native stage audit; no OCR or external reference coordinates"]
+fn private_native_readout_audit_replay() {
+    let root = std::path::PathBuf::from(std::env::var_os("HMI_NUMERIC_AUDIT_ROOT").unwrap());
+    let report = std::path::PathBuf::from(std::env::var_os("HMI_NUMERIC_AUDIT_REPORT").unwrap());
+    let cases = std::env::var("HMI_NUMERIC_AUDIT_CASES").unwrap();
+    assert!(!report.exists());
+    let mut results = Vec::new();
+    for name in cases.split(',') {
+        let folder = root.join(name.trim());
+        let q: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join("quality.json")).unwrap()).unwrap();
+        let mut page = Page::new(0, name.into(), Source::Image("unused.png".into()));
+        page.regions = serde_json::from_value(q["regions"].clone()).unwrap();
+        let size = (
+            q["source_dimensions"][0].as_u64().unwrap() as f32,
+            q["source_dimensions"][1].as_u64().unwrap() as f32,
+        );
+        let g = &q["geometry"]["crop"];
+        page.crop = BoxN {
+            x: g[0].as_f64().unwrap() as f32 / size.0,
+            y: g[1].as_f64().unwrap() as f32 / size.1,
+            w: g[2].as_f64().unwrap() as f32 / size.0,
+            h: g[3].as_f64().unwrap() as f32 / size.1,
+        };
+        let before = image::open(folder.join("stage-captured-audit.png"))
+            .unwrap()
+            .into_rgb8();
+        let after = image::open(folder.join("stage-dynamic-status.png"))
+            .unwrap()
+            .into_rgb8();
+        assert_eq!(before.dimensions(), after.dimensions());
+        let settings = Settings::default();
+        let audit = validation::Audit::capture(&before, &page, &settings, 0);
+        let points = audit.static_points();
+        let mut occurrences = Vec::new();
+        for r in page.regions.iter().filter(|r| {
+            r.remove && r.independently_confirmed && matches!(r.kind, Kind::Value | Kind::Status)
+        }) {
+            let rect = if r.kind == Kind::Value {
+                r.effective_numeric_rect()
+            } else {
+                r.rect
+            };
+            let Some(rect) = rect.clipped_local(page.crop) else {
+                continue;
+            };
+            let (a, b, c, d) = rect.to_pixel_rect(before.width(), before.height());
+            let retained = points
+                .iter()
+                .copied()
+                .filter(|&(x, y)| {
+                    x >= a && x < c && y >= b && y < d && luma(after.get_pixel(x, y).0) < 175
+                })
+                .collect::<Vec<_>>();
+            if !retained.is_empty() {
+                occurrences.push(
+                    serde_json::json!({"uid":r.uid,"text":r.text,"retained_static":retained}),
+                );
+            }
+        }
+        let cleanup = audit.finish(&after);
+        let icons = valve_alarms::detect(&before, &page);
+        let mut after_icons = after.clone();
+        for icon in &icons {
+            icon.erase(&mut after_icons);
+        }
+        let after_icon_cleanup =
+            validation::Audit::capture(&before, &page, &settings, 0).finish(&after_icons);
+        for unit in page.regions.iter().filter(|r| r.kind == Kind::Unit) {
+            let Some(rect) = unit.rect.clipped_local(page.crop) else {
+                continue;
+            };
+            let (a, b, c, d) = rect.to_pixel_rect(after.width(), after.height());
+            for y in b..d {
+                for x in a..c {
+                    assert_eq!(
+                        after.get_pixel(x, y),
+                        after_icons.get_pixel(x, y),
+                        "unit{}at{x},{y}",
+                        unit.text
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "native-audit {name}: numeric={} status={} static={}",
+            cleanup.remaining_values,
+            cleanup.remaining_status,
+            occurrences.len()
+        );
+        results.push(serde_json::json!({"case":name,"remaining_values":cleanup.remaining_values,"remaining_status":cleanup.remaining_status,"residuals":cleanup.residuals,"static_inside_readouts":occurrences,"proved_warning_icons":icons.len(),"after_warning_icons":{"remaining_values":after_icon_cleanup.remaining_values,"remaining_status":after_icon_cleanup.remaining_status,"residuals":after_icon_cleanup.residuals}}));
+    }
+    std::fs::write(report, serde_json::to_vec_pretty(&results).unwrap()).unwrap();
+}
+
+#[test]
 fn qa_rejects_a_decimal_prefix_omitted_by_two_agreeing_suffix_reads() {
     let size = (640, 260);
     let mut source = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
@@ -258,7 +354,7 @@ fn a_faint_unit_bridge_cannot_move_the_last_decimal_digit_into_the_unit() {
 }
 
 #[test]
-fn complete_faint_override_is_erased_and_restoring_its_letters_still_blocks_qa() {
+fn complete_faint_duty_state_is_erased_and_restoring_its_letters_still_blocks_qa() {
     let mut original = RgbImage::from_pixel(400, 220, Rgb([192; 3]));
     for y in 80..122 {
         for x in 120..210 {
@@ -274,17 +370,20 @@ fn complete_faint_override_is_erased_and_restoring_its_letters_still_blocks_qa()
     }
     let rect = bounds(120, 80, 90, 42, original.dimensions());
     let mut page = Page::new(0, "faint override".into(), Source::Image("unused".into()));
-    let mut status = region(Kind::Status, "ASUO", rect);
+    let mut status = region(Kind::Status, "DTY", rect);
     status.choose(ReviewChoice::Remove);
     page.regions.push(status);
-    let reference = framed_status::Reference::capture(&original, rect, "ASUO").unwrap();
+    let reference = framed_status::Reference::capture(&original, rect, "DTY").unwrap();
     let mut cleaned = original.clone();
     reference.erase(&mut cleaned, &[], &[], &[]);
     let result = validation::Audit::capture(&original, &page, &settings(), 0).finish(&cleaned);
     assert_eq!(result.remaining_status, 0);
+    // A discrete duty cell owns the interior only, unlike a removable
+    // standalone badge. Its thin source border is part of the drawing.
     for y in 80..122 {
         for x in 120..210 {
-            assert_eq!(cleaned.get_pixel(x, y).0, [192; 3]);
+            let edge = matches!(x, 120 | 209) || matches!(y, 80 | 121);
+            assert_eq!(cleaned.get_pixel(x, y).0, [if edge { 150 } else { 192 }; 3]);
         }
     }
     // These letters are lighter than the generic numeric-ink threshold.
@@ -1157,14 +1256,19 @@ fn boxed_status_preserves_source_signal_in_its_halo_without_a_neighboring_timer(
             }
         }
     }
-    for y in 95..149 {
-        for x in 60..190 {
-            assert_eq!(after.get_pixel(x, y).0, [192; 3], "status residue {x},{y}");
-        }
-    }
+    // MSUO remains legible inside a neutral compartment, just like MOS.
+    let inner = image::imageops::crop_imm(&after, 64, 99, 122, 46).to_image();
+    assert!(inner.pixels().any(|p| luma(p.0) < 170));
+    assert!(inner.pixels().any(|p| luma(p.0) >= 190));
     let report = reference.finish(&after);
     assert_eq!(report.damaged_edges, 0);
     assert_eq!(report.remaining_status, 0);
+    let reference = validation::Audit::capture(&source, &page, &s, 0);
+    let mut missing_edge = after.clone();
+    for x in 60..190 {
+        missing_edge.put_pixel(x, 95, Rgb([192; 3]));
+    }
+    assert!(reference.finish(&missing_edge).damaged_edges > 0);
     let reference = validation::Audit::capture(&source, &page, &s, 0);
     let mut damaged = after;
     damaged.put_pixel(202, 112, Rgb([192; 3]));

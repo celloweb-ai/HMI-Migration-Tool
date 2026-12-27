@@ -49,9 +49,7 @@ pub(super) fn detect_regions(
         })
         .filter_map(|r| r.rect.clipped_local(crop))
         .collect();
-    let red = |p: [u8; 3]| {
-        p[0] >= 150 && p[0] > p[1].saturating_add(55) && p[0] > p[2].saturating_add(55)
-    };
+    let red = crate::cv::is_red;
     let dark = |x: u32, y: u32| {
         let p = img.get_pixel(x, y).0;
         px_sat(p) <= 24 && tone.luma(p) <= 140
@@ -253,6 +251,23 @@ pub(super) fn detect_regions(
                     for yy in b..=d {
                         for xx in a..=c {
                             // Keep an existing pipe that runs through the warning's rim.
+                            let rim = img.get_pixel(xx, yy).0;
+                            // A warning can sit flush against a gray PV rail.
+                            // A uniform run continuing beyond the icon is
+                            // part of the frame, including its inner edge.
+                            if (141..=178).contains(&tone.luma(rim))
+                                && px_sat(rim) <= 10
+                                && (xx.saturating_sub(bw)..xx)
+                                    .rev()
+                                    .take_while(|&x| img.get_pixel(x, yy).0 == rim)
+                                    .count()
+                                    + (xx..(xx + bw).min(w))
+                                        .take_while(|&x| img.get_pixel(x, yy).0 == rim)
+                                        .count()
+                                    >= (bw + bw / 3) as usize
+                            {
+                                continue;
+                            }
                             let line = dark(xx, yy)
                                 && (((xx.saturating_sub(bw * 2)..xx)
                                     .rev()
@@ -284,6 +299,11 @@ pub(super) fn detect_regions(
                     }
                 }
             }
+        }
+    }
+    for icon in last_good::detect(img, regions, crop) {
+        if !found.iter().any(|i| i.bounds.iou(icon.bounds) > 0.) {
+            found.push(icon);
         }
     }
     found
@@ -340,6 +360,65 @@ mod tests {
             review_choice: None,
         });
         (img, page)
+    }
+    #[test]
+    fn dark_red_source_warnings_use_the_same_palette_proof_as_color_qa() {
+        for fill in [[142, 29, 21], [136, 20, 20], [250, 35, 35]] {
+            let (mut source, page) = fixture();
+            for p in source.pixels_mut() {
+                if crate::cv::is_red(p.0) {
+                    p.0 = fill;
+                }
+            }
+            let icons = detect(&source, &page);
+            assert_eq!(icons.len(), 1, "sourcefill{fill:?}");
+            let mut after = source.clone();
+            icons[0].erase(&mut after);
+            assert!(!icons[0].remains(&after));
+            for (x, y, p) in source.enumerate_pixels() {
+                if !(160..184).contains(&x) || !(127..151).contains(&y) {
+                    assert_eq!(after.get_pixel(x, y), p, "contour{x},{y}");
+                }
+            }
+            for variant in 0..4 {
+                let mut image = source.clone();
+                let mut guarded = page.clone();
+                match variant {
+                    0 => {
+                        for y in 131..147 {
+                            for x in 170..175 {
+                                image.put_pixel(x, y, Rgb(fill));
+                            }
+                        }
+                    }
+                    1 => {
+                        for y in 127..151 {
+                            for x in [160, 183] {
+                                image.put_pixel(x, y, Rgb(fill));
+                            }
+                        }
+                    }
+                    2 => {
+                        for p in image.pixels_mut() {
+                            if crate::cv::is_red(p.0) {
+                                p.0 = [142; 3];
+                            }
+                        }
+                    }
+                    _ => {
+                        let mut keep = guarded.regions[0].clone();
+                        keep.uid = crate::model::new_region_id();
+                        keep.kind = Kind::Protect;
+                        keep.rect = icons[0].bounds;
+                        guarded.regions.push(keep);
+                    }
+                }
+                assert!(
+                    detect(&image, &guarded).is_empty(),
+                    "negative{variant}/{fill:?}"
+                );
+            }
+        }
     }
     #[test]
     fn panel_warning_is_removed_instead_of_turning_gray_and_field_borders_survive() {

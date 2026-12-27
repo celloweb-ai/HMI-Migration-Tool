@@ -1,10 +1,12 @@
 //! Evidence for mandatory analysis not selected for erasure. Discovery never
 //! authorizes cleanup; the final native raster must prove these glyphs absent.
 use super::*;
+mod fixed_limits;
 
 #[derive(Default)]
 pub(super) struct Reference {
     readings: Vec<Pending>,
+    fixed: Vec<fixed_limits::Table>,
     cells: Vec<UnreadCell>,
     pub points: usize,
     pub limited: bool,
@@ -32,6 +34,26 @@ fn context(source: &RgbImage, page: &Page, r: &crate::model::Region) -> bool {
     };
     let (w, h) = source.dimensions();
     let glyph = rect.h * h as f32;
+    if r.text.trim().chars().all(|c| c.is_ascii_digit())
+        && page.regions.iter().any(|caption| {
+            let name = caption.text.to_ascii_uppercase();
+            let Some(b) = caption.rect.clipped_local(page.crop) else {
+                return false;
+            };
+            let gap = (rect.x - b.x - b.w) * w as f32;
+            let row = (rect.y + rect.h * 0.5 - b.y - b.h * 0.5).abs();
+            (name
+                .split_whitespace()
+                .any(|s| s.trim_end_matches(':') == "COUNT")
+                || name.trim_end_matches(':').trim() == "MOS")
+                && (row <= rect.h.max(b.h) * 0.8 && (-glyph..=glyph * 10.).contains(&gap)
+                    || b.y < rect.y
+                        && row <= rect.h.max(b.h) * 3.
+                        && (b.x + b.w * 0.5 - rect.x - rect.w * 0.5).abs() <= b.w * 0.6)
+        })
+    {
+        return true;
+    }
     let tag = page.regions.iter().any(|t| {
         t.kind == Kind::Tag
             && t.confidence.unwrap_or(0.) >= 0.85
@@ -91,6 +113,25 @@ fn pending(source: &RgbImage, page: &Page, r: &crate::model::Region) -> Option<(
         return None;
     }
     let text = r.text.trim();
+    if matches!(r.kind, Kind::Value | Kind::Label) {
+        let suffix = text
+            .trim_start_matches(|c: char| c.is_ascii_digit() || "+-−.,".contains(c))
+            .trim();
+        let decimal = text.contains(['.', ',']) && text.chars().any(|c| c.is_ascii_digit());
+        if decimal
+            && !suffix.is_empty()
+            && suffix.len() <= 14
+            && suffix
+                .chars()
+                .all(|c| c.is_alphanumeric() || "%°/³".contains(c))
+            && (crate::numeric::is_known_unit(suffix)
+                || r.rect.clipped_local(page.crop).is_some_and(|rect| {
+                    crate::ocr::discrete_fields::bright_frame(source, rect).is_some()
+                }))
+        {
+            return Some((false, r.kind == Kind::Label));
+        }
+    }
     // SET @ explicitly identifies a numeric readout, even on the bare canvas.
     // A compound that could not be safely split must not silently pass QA.
     if r.kind == Kind::Label && crate::numeric::setpoint_reading(text).is_some() {
@@ -191,6 +232,15 @@ impl Reference {
             let Some(rect) = r.rect.clipped_local(page.crop) else {
                 continue;
             };
+            // An intact static table has the opposite QA contract: a single
+            // changed pixel is damage. Bound lossless snapshots to 1 MiB.
+            // Further candidates follow the existing unresolved audit.
+            if label && result.fixed.len() < 4 {
+                if let Some(table) = fixed_limits::Table::capture(source, page, r) {
+                    result.fixed.push(table);
+                    continue;
+                }
+            }
             let (a, b, c, d) = rect.to_pixel_rect(w, h);
             let area = u64::from(c - a) * u64::from(d - b);
             if area > 65_536 {
@@ -293,6 +343,12 @@ impl Reference {
             }
         }
         result
+    }
+    pub(super) fn audit_fixed_limits(&self, image: &RgbImage) -> (usize, usize) {
+        self.fixed
+            .iter()
+            .map(|table| table.audit(image))
+            .fold((0, 0), |(n, d), (a, b)| (n + a, d + b))
     }
     pub fn unread_cells_remaining(&self, image: &RgbImage) -> Vec<(BoxN, usize)> {
         self.cells
@@ -456,6 +512,21 @@ mod tests {
                 ..r.clone()
             },
         ];
+        let plain = RgbImage::from_pixel(600, 300, Rgb([192; 3]));
+        let mut context_page = page.clone();
+        context_page.regions[1].kind = Kind::Label;
+        context_page.regions[1].rect = rect(110., 135., 80., 30.);
+        let mut digit = r.clone();
+        digit.text = "7".into();
+        for name in ["COUNT", "MOS:"] {
+            context_page.regions[1].text = name.into();
+            assert_eq!(pending(&plain, &context_page, &digit), Some((false, false)));
+        }
+        context_page.regions[1].text = "SYSTEM".into();
+        assert_eq!(pending(&plain, &context_page, &digit), None);
+        digit.kind = Kind::Label;
+        digit.text = "0.1MVAR".into();
+        assert_eq!(pending(&plain, &context_page, &digit), Some((false, true)));
         let capture =
             || Reference::capture(&source, &page, &Settings::default().operational(), 10_000);
         assert_eq!(capture().remaining(&source), vec![(1, false, false)]);

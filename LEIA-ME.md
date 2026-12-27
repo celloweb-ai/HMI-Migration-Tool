@@ -1,6 +1,8 @@
-# HMI Migration Tool 4.1.7 — Manual rápido
+# HMI Migration Tool 4.1.8 — Manual rápido
 
-O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. A distribuição 4.1.7 oferece ZIP portátil, MSI e Setup EXE; use uma das rotas de instalação. A ajuda completa abre por F1 ou Ajuda → Guia de uso, com índice e busca.
+Revise o fundo na escala de destino antes de inserir os dados dinâmicos no PI Vision. Confira os contornos e as unidades. Na aba Ocorrências, consulte a função PV ou SP e o identificador da unidade, quando disponíveis.
+
+O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. A distribuição 4.1.8 oferece ZIP portátil, MSI e Setup EXE; use uma das rotas de instalação. A ajuda completa abre por F1 ou Ajuda → Guia de uso, com índice e busca.
 
 ## Desbloqueio do pacote no Windows
 
@@ -9,7 +11,7 @@ O pacote é destinado ao uso interno. Use a origem autorizada pela organização
 1. Depois de baixar o ZIP pelo navegador e **antes de extrair**, abra suas Propriedades, marque **Desbloquear** e clique em Aplicar. A opção aparece quando o arquivo possui a marca de download. Em PowerShell, a alternativa é:
 
    ```powershell
-   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.7_Windows_x64_Portatil.zip'
+   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.8_Windows_x64_Portatil.zip'
    ```
 
 2. Extraia todo o ZIP. Se o download do Actions vier em um ZIP externo contendo o `Portatil.zip`, desbloqueie também o ZIP interno antes de extraí-lo.
@@ -39,7 +41,11 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 3. **Revisar**: compare origem e resultado. O OCR ativo tem indicador vermelho pulsante e barra de progresso do trabalho real. Pendências permite corrigir somente exceções de análise, regiões e associações.
 4. **Exportar**: confira o lote e use Exportar ZIP. Origem, recortes, preparação e QA são revalidados antes da escolha do destino.
 
-Leituras confirmadas e estados M/M*/MSUO/ASUO/SBY/DTY são retirados automaticamente. MOS e placas UCP/LCP são mantidos com letras escuras em retângulo cinza-claro. Unidades e alarmes L/LL/H/HH são sempre mantidos, inclusive em sessões antigas. Compostos exigem separação comprovada entre número e unidade. Tabelas identificadas de limites de nível perdem os números, mantendo siglas, unidades e grade. Campos variáveis dos seletores identificados são esvaziados; as referências de equipamentos continuam no inventário. Outras tags, números estáticos e proteções existentes conservam prioridade. A fila de pendências é restrita à tela atual e localiza cada ocorrência na original; não oferece desenho nem criação de regiões.
+A limpeza retira leituras numéricas confirmadas e as indicações dinâmicas M, M*, SBY e DTY. As caixas **MOS, ASUO e MSUO** conservam a sigla e a moldura completa, inclusive a borda superior. A limpeza retira o realce de ativação e a contagem regressiva. As placas UCP e LCP também conservam a identificação.
+
+O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a leitura, a moldura e o símbolo de prioridade confirmam uma indicação de alarme ativo. As mesmas letras permanecem em limites fixos, legendas e unidades. Em campos compostos, o número só sai quando o programa consegue separá-lo da unidade.
+
+Nas tabelas de limites de nível reconhecidas, a limpeza retira os valores e conserva as siglas, unidades e linhas da grade. Nos seletores, esvazia os campos variáveis e mantém as referências de equipamento no inventário. A fila de pendências localiza as ocorrências da tela atual na imagem original. Ela permite corrigir a análise sem desenhar novas regiões.
 
 A prévia e as imagens exportadas usam somente branco, preto e tons de cinza. A imagem original é preservada para comparação.
 
@@ -47,7 +53,7 @@ Preenchimentos escuros comprovados em níveis, válvulas, atuadores e campos cir
 
 Passe o cursor sobre botões, ícones e campos para obter ajuda, inclusive quando desabilitados. F1 abre o guia completo.
 
-O ZIP obrigatório contém um PNG sem perdas e um JPG de qualidade 100 por tela, além de Tags.xlsx consolidado. A planilha conserva todas as ocorrências de tags OCR, leituras originais e unidades associadas, coordenadas normalizadas/em pixels e nomes das imagens. Associações ambíguas ficam vazias para correção. O perfil fixo é 3072 × 1806 px, com proporções preservadas. PNG é a referência de pixels; JPG usa compressão com perdas.
+O ZIP contém um PNG sem perdas por tela e Tags.xlsx consolidado. A cópia JPG de qualidade 100 é opcional e vem habilitada por padrão. A planilha conserva todas as ocorrências de tags OCR, leituras originais e unidades associadas, coordenadas normalizadas/em pixels e nomes das imagens. Associações ambíguas ficam vazias para correção. O perfil padrão é 3072 × 1806 px, com proporções preservadas. PNG é a referência de pixels; JPG usa compressão com perdas.
 
 O inventário de edição CSV/XLSX/JSON é secundário. A planilha de tags acompanha automaticamente o ZIP. Preserve identidades e geometria ao reimportar inventários; arquivos schema 1 precisam ser reexportados como schema 2 antes da edição.
 
@@ -57,4 +63,4 @@ Cancelar preparação conserva resultados válidos. Tentar novamente recupera fa
 
 O modelo v12 de preenchimentos neutros está incorporado ao executável e atua automaticamente, preservando textos e áreas protegidas. Não exige configuração nem instalação separada. Os modelos OCR e o ONNX Runtime continuam necessários: não apague a pasta models nem as DLLs do pacote. Em caso de falha na preparação, confira os arquivos do pacote e use Tentar novamente na tela afetada.
 
-Veja [Guia](docs/GUIA_DE_USO.md), [templates](templates/README.md) e [Estado atual](docs/ESTADO_ATUAL.md).
+Veja [Guia](docs/GUIA_DE_USO.md), [templates](templates/README.md) e [Revisão e exportação](docs/REVISAO_E_EXPORTACAO.md).

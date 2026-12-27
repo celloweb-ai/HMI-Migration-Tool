@@ -1,14 +1,19 @@
 """Build current sources and package the portable Windows app."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import zipfile
 import tomllib
 import tempfile
 import uuid
+import struct
+import zlib
 try:
     from .windows_icon import embed_icon
 except ImportError:
@@ -20,60 +25,309 @@ except ImportError:
     from pe_imports import pe_imports
 
 ROOT = Path(__file__).resolve().parents[1]
+UNBLOCK_SCRIPTS = ("Desbloquear.ps1", "Desbloquear.cmd")
+
+
 def copy_unblock_scripts(destination):
     """Ship the destination-side MOTW helpers before hashing and archiving."""
-    for filename in ("Desbloquear.ps1", "Desbloquear.cmd"):
+    for filename in UNBLOCK_SCRIPTS:
         shutil.copy2(ROOT / "tools" / filename, destination / filename)
 
-def publish_directory(staging, destination, release_root):
-    """Publish a fresh tree; preserve older generated packages for recovery."""
-    release_root = release_root.resolve()
-    for path in (staging, destination):
-        if path.resolve().parent != release_root:
-            raise ValueError("Package paths must remain directly within the release directory")
-    previous = None
-    if destination.exists():
-        previous = release_root / "previous-packages" / f"{destination.name}-{uuid.uuid4().hex}"
-        if not previous.resolve().is_relative_to(release_root):
-            raise ValueError("Previous package path escaped the release directory")
-        previous.parent.mkdir(exist_ok=True)
-        destination.rename(previous)
+
+def check_portable(directory, version, archive=None):
+    """Check the current release's self-test and both Windows helpers, including ZIP paths."""
+    folder = f"HMI_Migration_Tool_{version}_Windows_x64"
+    report = json.loads((directory / "self-test.json").read_text(encoding="utf-8"))
+    if (report.get("passed") is not True or report.get("version") != version
+            or report.get("app") != "HMI Migration Tool"):
+        raise ValueError("Portable self-test does not match the application and version")
+    if archive is None:
+        if directory.name != folder:
+            raise ValueError("Portable directory does not match the current release")
+        archive = directory.parent / f"{folder}_Portatil.zip"
+    with zipfile.ZipFile(archive) as bundle:
+        names = bundle.namelist()
+        for name in UNBLOCK_SCRIPTS:
+            expected = (ROOT / "tools" / name).read_bytes()
+            member = f"{folder}/{name}"
+            if (directory / name).read_bytes() != expected:
+                raise ValueError(f"Changed portable helper {name}")
+            if names.count(member) != 1 or bundle.read(member) != expected:
+                raise ValueError(f"Missing, duplicate or changed portable helper {member}")
+
+
+def check_document_links(directory):
+    """Resolve local inline Markdown links in the user guides, not third-party licenses."""
+    root = directory.resolve()
+    for folder in (root, root / "docs", root / "templates"):
+        for file in folder.glob("*.md"):
+            for link in re.findall(r"\]\(([^)\n]+)\)", file.read_text(encoding="utf-8")):
+                if link.startswith(("https://", "http://", "mailto:", "#")):
+                    continue
+                relative = link.split("#", 1)[0]
+                target = (folder / relative).resolve()
+                if Path(relative).is_absolute() or not target.is_relative_to(root) or not target.is_file():
+                    raise ValueError(f"Invalid portable link in {file.relative_to(root)} to {link}")
+
+
+def copy_user_documents(directory):
+    """Only ship end-user instructions and named examples. Never copy an entire source tree."""
+    docs = directory / "docs"
+    templates = directory / "templates"
+    docs.mkdir()
+    templates.mkdir()
+
+    def section(path, start=None, end=None):
+        # Missing delimiters must not accidentally include the following release history.
+        text = (ROOT / path).read_text(encoding="utf-8")
+        first = text.index(start) if start else 0
+        last = text.index(end, first) if end else len(text)
+        return text[first:last].strip() + "\n"
+
+    for name in ("GUIA_DE_USO.md", "REVISAO_E_EXPORTACAO.md", "COBERTURA_OCR.md"):
+        shutil.copy2(ROOT / "docs" / name, docs / name)
+    guide = section("docs/USER_GUIDE.md").replace(
+        "## Review and export in pipeline 29", "## Review and export")
+    (docs / "USER_GUIDE.md").write_text(guide, encoding="utf-8")
+    (directory / "README.md").write_text(
+        "# HMI Migration Tool\n\n"
+        "- [User guide](docs/USER_GUIDE.md)\n"
+        "- [Manual rápido](LEIA-ME.md)\n"
+        "- [Instalação no Windows](docs/INSTALADORES_WINDOWS.md)\n"
+        "- [Guia de uso](docs/GUIA_DE_USO.md)\n"
+        "- [Revisão e exportação](docs/REVISAO_E_EXPORTACAO.md)\n"
+        "- [Modelo de preenchimentos](docs/INTEGRACAO_MODELO_V12.md)\n",
+        encoding="utf-8")
+    (directory / "LEIA-ME.md").write_text(
+        section("LEIA-ME.md", end="### Outros canais internos")
+        + "\n" + section("LEIA-ME.md", "## Uso do aplicativo"), encoding="utf-8")
+    (docs / "INSTALADORES_WINDOWS.md").write_text(
+        "# Instalação no Windows 10 e 11 x64\n\n"
+        + section("docs/INSTALADORES_WINDOWS.md", "## Usar um pacote", "## Gerar a partir do checkout"),
+        encoding="utf-8")
+    criteria = "docs/QA_PIPELINE_33.md"
+    (docs / "QA_PIPELINE_33.md").write_text(
+        "# Critérios de normalização\n\n"
+        + section(criteria, "### Regras comuns a todas as páginas", "## Indicações")
+        .replace("### Regras", "## Regras", 1)
+        + "\n" + section(criteria, "## O que o aplicativo verifica", "## Conferência e exportação")
+        + "\nConsulte [Cobertura do OCR](COBERTURA_OCR.md) para conferir as ocorrências.\n",
+        encoding="utf-8")
+    model = ROOT / "assets/models/neutral_fill_v12.onnx"
+    digest = hashlib.sha256(model.read_bytes()).hexdigest()
+    if digest != json.loads(model.with_suffix(".json").read_text(encoding="utf-8"))["bundled_sha256"]:
+        raise ValueError("Embedded fill model differs from its manifest")
+    (docs / "INTEGRACAO_MODELO_V12.md").write_text(
+        "# Modelo de preenchimentos neutros v12\n\n"
+        "O executável inclui o modelo de preenchimentos. Ele atua em áreas selecionadas pelo "
+        "aplicativo e respeita as proteções de texto e geometria. Confira os avisos e o resultado "
+        "na escala de destino antes de usar o fundo.\n\n"
+        f"O arquivo `{model.name}` tem SHA-256 `{digest}`.\n\n"
+        "Consulte os [avisos de terceiros](../THIRD_PARTY.md).\n", encoding="utf-8")
+    for name in ("preferences.example.json", "session.example.pivision", "tag_map.example.csv"):
+        shutil.copy2(ROOT / "templates" / name, templates / name)
+    (templates / "README.md").write_text(
+        "# Exemplos de sessão, preferências e inventário\n\n"
+        "- Ajuste o caminho da imagem em uma cópia de `session.example.pivision`.\n"
+        "- `preferences.example.json` mostra idioma, tema e a opção de cache em memória.\n"
+        "- `tag_map.example.csv` mostra as colunas. Os identificadores de exemplo são fictícios.\n\n"
+        + section("templates/README.md", "Exporte o inventário atual", "Sessões salvas por esta branch"),
+        encoding="utf-8")
+
+
+def _publish_outputs(pairs, release_root):
+    """Publish related outputs with rollback; retain old outputs for recovery."""
+    release_root = Path(release_root).resolve(strict=True)
+    checked, seen = [], set()
+    for source, destination in pairs:
+        source, destination = Path(source), Path(destination)
+        for path in (source, destination):
+            resolved = path.resolve()
+            if resolved.parent != release_root or path.is_symlink():
+                raise ValueError("Package paths must remain directly within the release directory")
+            identity = os.path.normcase(str(resolved))
+            if identity in seen:
+                raise ValueError("Package publication paths must be distinct")
+            seen.add(identity)
+        if not source.exists():
+            raise FileNotFoundError(source)
+        checked.append((source.resolve(), destination.resolve()))
+    backups = release_root / "previous-packages"
+    if backups.resolve().parent != release_root or backups.is_symlink():
+        raise ValueError("Previous package path escaped the release directory")
+    token = uuid.uuid4().hex
+    lock = release_root / ".hmi-package-publish.lock"
     try:
-        staging.rename(destination)
-    except OSError:
-        if previous is not None:
-            previous.rename(destination)
+        descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as error:
+        raise RuntimeError("Package publication is already active or needs recovery: " + str(lock)) from error
+    previous, published = [], []
+    rollback_failed = False
+    try:
+        os.write(descriptor, json.dumps({"pid": os.getpid(), "token": token,
+                 "outputs": [str(destination) for _, destination in checked]}).encode("utf-8"))
+        # Move the existing ZIP first: a Windows sharing lock then fails before
+        # changing the portable directory. Any later failure restores both.
+        for _, destination in reversed(checked):
+            if destination.exists():
+                backups.mkdir(exist_ok=True)
+                backup = backups / f"{destination.name}-{token}"
+                destination.rename(backup)
+                previous.append((destination, backup))
+        for source, destination in checked:
+            source.rename(destination)
+            published.append((source, destination))
+    except BaseException as error:
+        failures = []
+        for source, destination in reversed(published):
+            try:
+                destination.rename(source)
+            except OSError as failure:
+                failures.append(str(failure))
+        for destination, backup in reversed(previous):
+            try:
+                backup.rename(destination)
+            except OSError as failure:
+                failures.append(str(failure))
+        if failures:
+            rollback_failed = True
+            raise RuntimeError("Package rollback could not finish. Previous outputs remain in "
+                               + str(backups) + "; keep the publication lock for recovery. "
+                               + " | ".join(failures)) from error
         raise
+    finally:
+        os.close(descriptor)
+        if not rollback_failed:
+            lock.unlink()
+
+
+def publish_directory(staging, destination, release_root):
+    """Compatibility helper for a single tree, using the same publication guards."""
+    _publish_outputs([(staging, destination)], release_root)
+
+
+def publish_package(staging, destination, temporary_archive, archive, release_root):
+    if not Path(staging).is_dir() or not Path(temporary_archive).is_file():
+        raise ValueError("A complete staged directory and ZIP are required")
+    _publish_outputs([(staging, destination), (temporary_archive, archive)], release_root)
+
+
+def ui_smoke_stages():
+    """Use this source revision's native smoke contract, rather than a stale count."""
+    source = (ROOT / "src/app_smoke.rs").read_text(encoding="utf-8-sig")
+    declaration = re.search(
+        r"const\s+SMOKE_STAGES\s*:\s*\[.*?;\s*(\d+)\s*\]\s*=\s*\[(.*?)\];", source, re.S)
+    if declaration is None:
+        raise ValueError("Native UI smoke stage declaration is missing")
+    stages = re.findall(r'"(\d{2}-[a-z0-9-]+)"', declaration[2])
+    if len(stages) != int(declaration[1]) or len(stages) != len(set(stages)):
+        raise ValueError("Native UI smoke stage identities are incomplete or duplicated")
+    return stages
+
+
+def _png_capture(path):
+    """Check the bounded PNG container and record the actual captured file."""
+    if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
+        raise ValueError("UI capture is missing or exceeds the file limit: " + path.name)
+    payload = path.read_bytes()
+    if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("UI capture is not a PNG: " + path.name)
+    offset, dimensions, has_image = 8, None, False
+    while offset + 12 <= len(payload):
+        size = int.from_bytes(payload[offset:offset + 4], "big")
+        end = offset + 12 + size
+        if end > len(payload):
+            break
+        kind = payload[offset + 4:offset + 8]
+        data = payload[offset + 8:offset + 8 + size]
+        crc = int.from_bytes(payload[end - 4:end], "big")
+        if zlib.crc32(kind + data) & 0xffffffff != crc:
+            break
+        if offset == 8:
+            if kind != b"IHDR" or size != 13:
+                break
+            dimensions = struct.unpack(">II", data[:8])
+            if not all(0 < n <= 16384 for n in dimensions):
+                break
+        elif kind == b"IHDR":
+            break
+        has_image |= kind == b"IDAT"
+        if kind == b"IEND":
+            if size or end != len(payload) or not has_image:
+                break
+            return {"file": path.name, "bytes": len(payload), "dimensions": list(dimensions),
+                    "sha256": hashlib.sha256(payload).hexdigest()}
+        offset = end
+    raise ValueError("UI capture has an invalid PNG container: " + path.name)
+
+
+def validate_ui_evidence(path, version, source_sha256):
+    proof = json.loads(path.read_text(encoding="utf-8-sig"))
+    stages = ui_smoke_stages()
+    if (proof.get("version") != version or proof.get("errors") != []
+            or proof.get("preferences_written") is not False
+            or proof.get("screenshots") != stages
+            or not re.fullmatch(r"[0-9a-f]{64}", source_sha256)
+            or proof.get("source_exe_sha256") != source_sha256):
+        raise ValueError("UI validation does not match this build and its native stages")
+    captures = []
+    for stage in stages:
+        capture = path.parent / (stage + ".png")
+        if capture.resolve().parent != path.parent.resolve() or capture.is_symlink():
+            raise ValueError("UI capture escaped its validation folder")
+        captures.append(_png_capture(capture))
+    return dict(proof, verified_captures=captures)
+
+def built_executable(report):
+    artifact = json.loads(report.read_text(encoding="utf-8-sig"))
+    path = Path(artifact["path"])
+    if not path.is_absolute() or path.name != "hmi-migration-tool.exe" or not path.is_file():
+        raise ValueError("Invalid Cargo executable")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != artifact["sha256"]:
+        raise ValueError("Cargo executable changed after build")
+    return path, digest
+
 
 def main():
     CARGO_HOME = Path(os.environ.get("CARGO_HOME", ROOT / ".dev/cargo-home" if (ROOT / ".dev/cargo-home").is_dir() else Path.home() / ".cargo"))
     VERSION=tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
-    subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "tools/build.ps1"), "-ReleaseOnly"],
-                   cwd=ROOT, env={**os.environ, "CARGO_HOME": str(CARGO_HOME)}, check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        artifact = Path(tmp) / "build.json"
+        subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "tools/build.ps1"),
+                        "-ReleaseOnly", "-ArtifactReport", str(artifact), "-Python", sys.executable],
+                       cwd=ROOT, env={**os.environ, "CARGO_HOME": str(CARGO_HOME)}, check=True)
+        executable, source_sha256 = built_executable(artifact)
     release_root = ROOT / "release"
     release_root.mkdir(exist_ok=True)
     if not release_root.resolve().is_relative_to(ROOT.resolve()):
         raise ValueError("Release directory escaped the workspace")
     final_destination = release_root / f"HMI_Migration_Tool_{VERSION}_Windows_x64"
     DEST = Path(tempfile.mkdtemp(prefix=".hmi-package-", dir=release_root))
-    executable=ROOT / "target/release/hmi-migration-tool.exe"
     packaged_executable=DEST / "HMI_Migration_Tool.exe"
     icon=ROOT / "assets/app-icon.ico"
-    source_sha256 = hashlib.sha256(executable.read_bytes()).hexdigest()
     shutil.copy2(executable,packaged_executable)
+    if hashlib.sha256(packaged_executable.read_bytes()).hexdigest() != source_sha256:
+        raise ValueError("Cargo executable changed during copy")
     embed_icon(packaged_executable,icon)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    (DEST / "build.json").write_text(json.dumps({
+        "revision": revision, "version": VERSION, "profile": "release",
+        "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)),
+        "source_exe_sha256": source_sha256,
+        "packaged_exe_sha256": hashlib.sha256(packaged_executable.read_bytes()).hexdigest(),
+        "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+    }, indent=2), encoding="utf-8")
     pdfium=ROOT / "runtime/pdfium.dll"
     shutil.copy2(pdfium, DEST / "pdfium.dll")
-    # Bundle MSVC CRT DLLs locally alongside executable and ONNX Runtime so clean Windows 10/11
-    # machines without VC++ Redistributable installed can launch without missing-DLL errors.
-    sys32 = Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32"
-    vcredist_dir = ROOT / "runtime/vcredist"
-    for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll"):
-        src_dll = (vcredist_dir / dll_name) if (vcredist_dir / dll_name).is_file() else (sys32 / dll_name)
-        if src_dll.is_file():
-            shutil.copy2(src_dll, DEST / dll_name)
-    for filename in ("LEIA-ME.md", "README.md", "CHANGELOG.md", "LICENSE", "Cargo.lock"):
+    try:
+        from .vc_runtime import copy_runtime
+    except ImportError:
+        from vc_runtime import copy_runtime
+    copy_runtime(DEST)
+    for filename in ("LICENSE", "Cargo.lock"):
         shutil.copy2(ROOT / filename, DEST / filename)
+    copy_user_documents(DEST)
     copy_unblock_scripts(DEST)
     models = ROOT / "runtime/models"
     manifest = json.loads((models / "manifest.json").read_text(encoding="utf-8"))
@@ -91,8 +345,6 @@ def main():
         target_asset.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_asset, target_asset)
     shutil.copy2(models / "manifest.json", DEST / "models" / "manifest.json")
-    shutil.copytree(ROOT / "docs", DEST / "docs", dirs_exist_ok=True)
-    shutil.copytree(ROOT / "templates", DEST / "templates")
     shutil.copy2(ROOT / "assets/Demo_Separacao.jpg", DEST / "Demo_Separacao.jpg")
     shutil.copy2(icon,DEST / "HMI_Migration_Tool.ico")
     (DEST / "Abrir_HMI_Migration_Tool.cmd").write_bytes(b'@echo off\r\nstart "HMI Migration Tool" "%~dp0HMI_Migration_Tool.exe"\r\n')
@@ -107,6 +359,7 @@ def main():
     ], env=env))
     resolved = {n["id"] for n in meta["resolve"]["nodes"]}
     notices = ["# Bibliotecas Rust\n\nInventário da resolução de dependências para Windows x64.\n"]
+    notices.append("\n## Microsoft Visual C++\n\nConsulte vc-runtime.json para versões, origem, lista de redistribuição e hashes dos arquivos com assinatura do fornecedor.\n")
     notices.append("\n## Modelo de preenchimentos incorporado\n\nO executável incorpora neutral_fill_v12.onnx. O asset e seu SHA-256 estão registrados em docs/INTEGRACAO_MODELO_V12.md e no código-fonte assets/models/. A promoção para distribuição altera somente metadados de identificação, mantendo operações e pesos validados. Documentos, imagens, anotações e checkpoints de treinamento não acompanham o pacote. A licença do código não altera os termos dos pesos de origem.\n")
     notices.append("\n## Modelos OCR e Runtime\n\nPaddleOCR PP-OCRv6 Tiny (detecção) + Small (reconhecimento multilíngue): Apache-2.0 (models/LICENSE-Paddle.txt). ONNX Runtime: MIT e avisos de terceiros (models/ORT-LICENSE.txt, models/ORT-ThirdPartyNotices.txt). DirectML: termos Microsoft de redistribuição para aplicações no Windows (models/directml/DirectML-LICENSE.txt), LICENSE-CODE e avisos de terceiros também incluídos. Hashes fixados em models/manifest.json.\n\n## Dependências Rust\n\n")
     for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
@@ -139,6 +392,7 @@ def main():
         raise RuntimeError("Licenças PDFium ausentes; não distribuir sem elas")
     shutil.copytree(pdf_license, DEST / "licenses/pdfium", dirs_exist_ok=True)
     (DEST / "THIRD_PARTY.md").write_text("".join(notices), encoding="utf-8")
+    check_document_links(DEST)
 
     evidence_root = ROOT / "evidence"
     evidence_root.mkdir(exist_ok=True)
@@ -175,13 +429,8 @@ def main():
         shutil.copy2(ocr_validation, DEST / "ocr-performance.json")
     ui_evidence=ROOT / "evidence" / f"interface-final-{VERSION}-validated" / "ui-smoke.json"
     if ui_evidence.is_file():
-        proof = json.loads(ui_evidence.read_text(encoding="utf-8"))
-        if (proof.get("version") != VERSION or proof.get("errors")
-                or proof.get("preferences_written") is not False
-                or len(proof.get("screenshots", [])) != 20
-                or proof.get("source_exe_sha256") != source_sha256):
-            raise RuntimeError("UI validation does not match this build")
-        shutil.copy2(ui_evidence,DEST / "ui-smoke.json")
+        proof = validate_ui_evidence(ui_evidence, VERSION, source_sha256)
+        (DEST / "ui-smoke.json").write_text(json.dumps(proof, indent=2), encoding="utf-8")
     lines=[]
     for file in sorted(DEST.rglob("*")):
         if file.is_file() and file.name != "SHA256SUMS.txt":
@@ -204,17 +453,29 @@ def main():
             if not (pe_file.parent / dll).is_file() and not (DEST / dll).is_file():
                 raise RuntimeError(f"Unbundled non-system DLL dependency for {pe_file.name}: {dll}")
 
-    subprocess.run(["python",str(ROOT / "tools/check_neutrality.py"),"--package-dir",str(DEST)],cwd=ROOT,check=True)
+    subprocess.run([sys.executable,str(ROOT / "tools/check_neutrality.py"),"--package-dir",str(DEST)],cwd=ROOT,check=True)
     archive = release_root / f"{final_destination.name}_Portatil.zip"
     with tempfile.NamedTemporaryFile(prefix=".hmi-archive-",suffix=".partial",dir=release_root,delete=False) as output:
         temporary_archive = Path(output.name)
-    with zipfile.ZipFile(temporary_archive,"w",zipfile.ZIP_DEFLATED,compresslevel=6,strict_timestamps=False) as z:
-        for file in sorted(DEST.rglob("*")):
-            if file.is_file(): z.write(file,Path(final_destination.name) / file.relative_to(DEST))
-    publish_directory(DEST,final_destination,release_root)
-    temporary_archive.replace(archive)
+    try:
+        with zipfile.ZipFile(temporary_archive,"w",zipfile.ZIP_DEFLATED,compresslevel=6,strict_timestamps=False) as z:
+            for file in sorted(DEST.rglob("*")):
+                if file.is_file(): z.write(file,Path(final_destination.name) / file.relative_to(DEST))
+        check_portable(DEST, VERSION, temporary_archive)
+        publish_package(DEST, final_destination, temporary_archive, archive, release_root)
+    finally:
+        temporary_archive.unlink(missing_ok=True)
     print(json.dumps({"exe":str(final_destination / packaged_executable.name),"zip":str(archive),"zip_bytes":archive.stat().st_size},indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-portable", type=Path, help="Check the existing portable folder and ZIP without rebuilding")
+    args = parser.parse_args()
+    if args.check_portable:
+        current = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        check_document_links(args.check_portable)
+        check_portable(args.check_portable, current)
+        print("Verified portable self-test, documentation and both unblock helpers in the directory and ZIP")
+    else:
+        main()

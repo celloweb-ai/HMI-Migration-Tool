@@ -118,7 +118,7 @@ fn a15_inspection_baseline_suspends_explicit_removals_even_when_global_removal_i
     };
     crate::session::write_session_file(&session, &[page], &s).unwrap();
     let out = f.0.join("inspection");
-    crate::quality::inspect(&session, 1, &out).unwrap();
+    crate::quality::inspect(&session, 1, &out, None).unwrap();
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(out.join("quality.json")).unwrap()).unwrap();
     assert_eq!(report["selected_numeric_values"], 1);
@@ -505,7 +505,7 @@ fn a01_reviewed_export_rechecks_after_dispatch_and_rejects_policy_drift() {
     .is_err());
 }
 #[test]
-fn a02_final_qa_failure_never_counts_as_a_successful_image() {
+fn advisory_qa_mixed_batch_keeps_failed_qa_visible_and_exports_every_image() {
     let f = Fixture::new();
     let img = RgbImage::from_fn(400, 220, |x, y| {
         if (140..260).contains(&x) && (60..160).contains(&y) {
@@ -517,7 +517,7 @@ fn a02_final_qa_failure_never_counts_as_a_successful_image() {
     let mut p = f.ready("qa", &img);
     // Palette conversion legitimately removes color-only failures. Exercise
     // a real final cleanup-audit failure instead: valid overlapping readings
-    // exceed the bounded source-reference budget, so export must stay atomic.
+    // exceed the bounded source-reference budget. Both PNGs must still be present.
     p.regions = (0..160)
         .map(|_| {
             region(
@@ -537,17 +537,130 @@ fn a02_final_qa_failure_never_counts_as_a_successful_image() {
     assert!(!frame.qa.passed);
     assert!(frame.qa.cleanup_audit_limited);
     let zip = f.0.join("qa.zip");
-    assert!(export::export(
-        vec![p],
-        s,
-        &zip,
-        Arc::new(AtomicBool::new(false)),
-        |_, _, _| {}
-    )
-    .is_err());
-    assert!(!zip.exists());
+    let mut clean = f.ready("clean", &RgbImage::from_pixel(400, 220, Rgb([192; 3])));
+    clean.id = 1;
+    let pages = vec![p, clean];
+    let key = export::review_configuration(&pages, &s);
+    let report =
+        export::export_reviewed(pages, s, &zip, Default::default(), |_, _, _| {}, &key).unwrap();
+    assert_eq!(
+        (report.exported, report.requested, report.failed),
+        (2, 2, 0)
+    );
+    assert_eq!(report.qa_warning_screens, 1);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.contains("qa") && w.contains("amostragem")));
     assert!(!zip.with_extension("zip.partial").exists());
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(zip).unwrap()).unwrap();
+    assert_eq!(archive.len(), 5);
+    assert!(archive.by_name("Tags.xlsx").is_ok());
+    let mut png = Vec::new();
+    use std::io::Read;
+    archive.by_index(1).unwrap().read_to_end(&mut png).unwrap();
+    assert_eq!(
+        image::load_from_memory(&png).unwrap().to_rgb8(),
+        frame.image
+    );
 }
+
+#[test]
+fn advisory_qa_pending_region_can_be_exported_from_a_valid_session_without_clearing_it() {
+    let f = Fixture::new();
+    let mut p = f.ready("pending", &RgbImage::from_pixel(180, 120, Rgb([192; 3])));
+    let mut label = region(Kind::Label, "ASUO", BoxN::default());
+    label.review_choice = Some(ReviewChoice::Pending);
+    label.remove = false;
+    p.regions.push(label);
+    let settings = settings();
+    let session = f.0.join("input.pivision");
+    let zip = f.0.join("pending.zip");
+    let pages = vec![p];
+    crate::session::write_session_file(&session, &pages, &settings).unwrap();
+    assert!(crate::cli::export_session(&session, &zip).is_err());
+    assert!(!zip.exists());
+    let workflow = crate::session::Workflow {
+        approval: Some(export::review_configuration(&pages, &settings)),
+        step: 3,
+        reached: 3,
+    };
+    crate::session::write_session_with_workflow(&session, &pages, &settings, Some(workflow))
+        .unwrap();
+    let saved = std::fs::read(&session).unwrap();
+    let loaded = crate::session::load_validated_session(&session).unwrap();
+    assert_eq!(
+        crate::worker::regional_issues(&loaded.pages[0], &settings).len(),
+        1
+    );
+    crate::cli::export_session(&session, &zip).unwrap();
+    assert_eq!(saved, std::fs::read(&session).unwrap());
+    assert!(zip.is_file());
+    assert!(crate::cli::export_session(&session, &zip).is_err());
+}
+
+/// Local integration check for a batch containing both clean and flagged displays.
+/// No review decisions or approvals are persisted back into the input project.
+#[test]
+#[ignore = "requires a local mixed QA session and a new output directory"]
+fn local_mixed_qa_export() -> anyhow::Result<()> {
+    use crate::worker;
+    let input = PathBuf::from(std::env::var_os("HMI_TEST_QA_SESSION").unwrap());
+    let output = PathBuf::from(std::env::var_os("HMI_TEST_QA_OUTPUT").unwrap());
+    let session = crate::session::load_validated_session(&input)?;
+    let settings = session.settings;
+    let pages = selected_pages(&session.pages);
+    std::fs::create_dir(&output)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut prepared = Vec::new();
+    let mut previews = Vec::new();
+    let mut flagged = 0;
+    for mut page in pages {
+        assert!(page.confirm_crop());
+        let job = worker::PreparationJob {
+            ticket: page.id as u64,
+            input: worker::preparation_key(&page, &settings)?,
+            page: Box::new(page),
+            settings: settings.clone(),
+            focused: false,
+            cancel: cancel.clone(),
+        };
+        let result = worker::prepare_for_review(job, &mut None, &mut None)?;
+        let qa = result.qa.unwrap();
+        let page = *result.page;
+        let pending = worker::regional_issues(&page, &settings).len();
+        if !qa.passed || pending > 0 {
+            flagged += 1;
+        }
+        eprintln!("{} · QA={} · pending={pending}", page.label, qa.passed);
+        previews.push(worker::PreparedValidation {
+            page_id: page.id,
+            configuration: result.configuration,
+            qa,
+        });
+        prepared.push(page);
+    }
+    assert!(flagged > 0 && flagged < prepared.len());
+    let batch = worker::validate_review(prepared, &settings, &cancel, previews, |_, _, _| {})?;
+    assert!(!batch.issues.is_empty());
+    let report = export::export_reviewed(
+        batch.pages,
+        settings,
+        &output.join("displays.zip"),
+        cancel,
+        |i, n, _| eprintln!("Export {i}/{n}"),
+        &batch.configuration,
+    )?;
+    std::fs::write(
+        output.join("report.json"),
+        serde_json::to_vec_pretty(&report)?,
+    )?;
+    assert_eq!(report.exported, report.requested);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.qa_warning_screens, flagged);
+    Ok(())
+}
+
 #[test]
 fn a03_analysis_pending_survives_ocr_session_and_legacy_flags_but_unsolicited_doubt_is_informational(
 ) {
@@ -559,10 +672,8 @@ fn a03_analysis_pending_survives_ocr_session_and_legacy_flags_but_unsolicited_do
     p.regions.push(r);
     p.replace_ocr_regions(vec![]);
     assert_eq!(review::choice(&p, 0, &settings()), ReviewChoice::Pending);
-    assert_eq!(
-        export::validate_for_export(std::slice::from_ref(&p), &settings()).len(),
-        1
-    );
+    assert_eq!(crate::worker::regional_issues(&p, &settings()).len(), 1);
+    assert!(export::validate_for_export(std::slice::from_ref(&p), &settings()).is_empty());
     let mut loaded: Page = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
     loaded.normalize_loaded_session();
     assert!(loaded.regions[0].removal_requested);
@@ -595,7 +706,11 @@ fn a03_analysis_pending_survives_ocr_session_and_legacy_flags_but_unsolicited_do
         review::choice(&p, 0, &legacy_disabled),
         ReviewChoice::Pending
     );
-    assert_eq!(export::validate_for_export(&[p], &legacy_disabled).len(), 1);
+    assert_eq!(
+        crate::worker::regional_issues(&p, &legacy_disabled).len(),
+        1
+    );
+    assert!(export::validate_for_export(&[p], &legacy_disabled).is_empty());
 
     // A weak, unrequested OCR hypothesis has never entered analysis Pending.
     let mut weak = region(Kind::Value, "?", BoxN::default());

@@ -3,9 +3,11 @@ use super::*;
 use std::collections::HashSet;
 
 const MAX_POINTS: usize = 200_000;
+pub(super) const INVERSE_BUDGET: usize = MAX_POINTS / 2;
 #[derive(Default)]
 pub(super) struct Audit {
     edges: Vec<(u32, u32, [u8; 3])>,
+    override_frames: Vec<(u32, u32, u32, u32)>,
     readouts: Vec<Readout>,
     frames: Vec<(u64, framed_status::Reference)>,
     pending: usize,
@@ -15,6 +17,8 @@ pub(super) struct Audit {
     limited: bool,
     alarm_icons: Vec<valve_alarms::Icon>,
     explicit: Option<protection::Reference>,
+    inverse: inverse_audit::Reference,
+    crop: BoxN,
     unresolved: unresolved::Reference,
 }
 struct Readout {
@@ -114,7 +118,10 @@ fn omitted_prefix(img: &RgbImage, page: &Page, target: BoxN) -> Vec<(u32, u32)> 
 }
 #[derive(Default)]
 pub(super) struct Report {
+    pub navigation_left: bool,
+    pub colors: review_cleanup::Evidence,
     pub marker_findings: Vec<(BoxN, usize)>,
+    pub inverse_findings: Vec<(BoxN, usize)>,
     pub mode_findings: Vec<(BoxN, usize)>,
     pub pending_regions: Vec<(u64, bool, bool)>,
     pub pending_status: usize,
@@ -139,6 +146,43 @@ impl Audit {
         points
     }
 
+    /// Recover a one-pixel loss at the tip of an already identified line
+    /// after clearing an adjacent alarm icon. Decide all repairs before
+    /// writing so that a longer break cannot be filled by propagation.
+    pub(super) fn restore_tips(&self, img: &mut RgbImage) {
+        let (w, h) = img.dimensions();
+        let mut tips = Vec::new();
+        for &(x, y, before) in &self.edges {
+            let after = img.get_pixel(x, y).0;
+            if before == after
+                || px_sat(before) > 12
+                || luma(before) > 120
+                || px_sat(after) > 12
+                || luma(after) < 175
+            {
+                continue;
+            }
+            let anchored = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                .into_iter()
+                .any(|(dx, dy)| {
+                    (1..=8).all(|n| {
+                        let (Some(i), Some(j)) =
+                            (x.checked_add_signed(dx * n), y.checked_add_signed(dy * n))
+                        else {
+                            return false;
+                        };
+                        i < w && j < h && img.get_pixel(i, j).0 == before
+                    })
+                });
+            if anchored {
+                tips.push((x, y, before));
+            }
+        }
+        for (x, y, ink) in tips {
+            img.put_pixel(x, y, Rgb(ink));
+        }
+    }
+
     pub fn restore_explicit(&self, image: &mut RgbImage) {
         if let Some(reference) = &self.explicit {
             reference.restore(image);
@@ -149,7 +193,19 @@ impl Audit {
     }
     #[cfg(test)]
     pub fn capture(img: &RgbImage, page: &Page, s: &Settings, title_height: u32) -> Self {
-        Self::capture_reserved(img, page, s, title_height, 0)
+        Self::capture_reserved(
+            img,
+            page,
+            s,
+            title_height,
+            0,
+            protection::Reference::capture(img, page),
+            if s.remove_values {
+                inverse_audit::Reference::capture(img, page, INVERSE_BUDGET)
+            } else {
+                Default::default()
+            },
+        )
     }
     pub fn capture_reserved(
         img: &RgbImage,
@@ -157,11 +213,22 @@ impl Audit {
         s: &Settings,
         title_height: u32,
         reserved: usize,
+        explicit: Option<protection::Reference>,
+        inverse: inverse_audit::Reference,
     ) -> Self {
         let (w, h) = img.dimensions();
-        let max_points = MAX_POINTS.saturating_sub(reserved);
+        // Dense native J25 rasters can carry hundreds of independent fields.
+        // Bound memory by area with an absolute ceiling. Every stored point
+        // is still checked and actual exhaustion remains a blocking finding.
+        let capacity = (w as usize * h as usize / 32).clamp(MAX_POINTS, 800_000);
+        let max_points = capacity
+            .saturating_sub(reserved)
+            .saturating_sub(inverse.points);
         let mut audit = Self {
-            explicit: protection::Reference::capture(img, page),
+            explicit,
+            limited: inverse.limited || reserved.saturating_add(inverse.points) > capacity,
+            inverse,
+            crop: page.crop,
             unresolved: unresolved::Reference::capture(img, page, s, max_points / 4),
             ..Self::default()
         };
@@ -221,7 +288,12 @@ impl Audit {
                 r.kind == Kind::Value && r.authorized_for_removal() && value_removal_enabled(r, s);
             let status =
                 matches!(r.kind, Kind::Status | Kind::Alarm) && region_is_removable(r, page, s);
-            if !numeric && !status {
+            // Neutralizing an override can still touch an adjacent signal.
+            // Audit that geometry independently of residual status ink.
+            let badge = crate::safety::override_badge(&r.text)
+                && crate::safety::preserved_badge(r)
+                && crate::safety::confirmed(r);
+            if !numeric && !status && !badge {
                 continue;
             }
             let target = if numeric {
@@ -372,7 +444,7 @@ impl Audit {
                 .collect();
             // A boxed status also paints a bounded halo. Prove structures in
             // that same footprint even without a neighboring timer/readout.
-            let signal_target = if status {
+            let signal_target = if status || badge {
                 faceplate::boxed_footprint(img, target, &r.text).unwrap_or(target)
             } else {
                 target
@@ -429,6 +501,14 @@ impl Audit {
                     audit.edges.push((x, y, img.get_pixel(x, y).0));
                 }
             }
+            if badge {
+                // Derive the complete frame from the immutable source, not the
+                // normalized image. Only its perimeter has a permitted new tone.
+                if let Some((frame, _)) = crate::ocr::canvas_override_frame(img, target, &r.text) {
+                    audit.override_frames.push(frame.to_pixel_rect(w, h));
+                }
+                continue;
+            }
             if status {
                 if let Some(mut frame) = framed_status::Reference::capture(img, target, &r.text) {
                     frame.exclude(|x, y| {
@@ -452,6 +532,11 @@ impl Audit {
                     }
                     continue;
                 }
+            }
+            // The whole plate is checked against source ink even without an
+            // OCR hit. Its blank dark surface and light rim are not glyphs.
+            if numeric && audit.inverse.covers((x0, y0, x1, y1)) {
+                continue;
             }
             let step = (((x1 - x0) as usize * (y1 - y0) as usize) / 4096).max(1);
             let mut ink = Vec::new();
@@ -699,6 +784,7 @@ impl Audit {
     pub fn finish(self, img: &RgbImage) -> Report {
         let tone = crate::cv::Tone::new(img);
         let mut result = Report {
+            inverse_findings: self.inverse.remaining(img, self.crop),
             mode_findings: self.unresolved.unread_cells_remaining(img),
             checked_protected: self.explicit.as_ref().map_or(0, |r| r.checked()),
             damaged_protected: self.explicit.as_ref().map_or(0, |r| r.damaged(img)),
@@ -708,6 +794,9 @@ impl Audit {
             limited: self.limited,
             ..Report::default()
         };
+        let (checked, changed) = self.unresolved.audit_fixed_limits(img);
+        result.checked_protected += checked;
+        result.damaged_protected += changed;
         for (uid, status, label) in self.unresolved.remaining(img) {
             if status {
                 result.pending_status += 1;
@@ -723,27 +812,22 @@ impl Audit {
             .iter()
             .filter(|icon| icon.remains(img))
             .count();
-        result.damaged_edges = self
-            .edges
-            .iter()
-            .filter(|&&(x, y, before)| {
-                let after = img.get_pixel(x, y).0;
-                before.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 16)
-            })
-            .count();
+        let edge_changed = |&&(x, y, before): &&(u32, u32, [u8; 3])| {
+            let after = img.get_pixel(x, y).0;
+            before.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 16)
+                && !(after == [128; 3]
+                    && self.override_frames.iter().any(|&(l, t, r, b)| {
+                        x >= l
+                            && x < r
+                            && y >= t
+                            && y < b
+                            && (x == l || x + 1 == r || y == t || y + 1 == b)
+                    }))
+        };
+        result.damaged_edges = self.edges.iter().filter(edge_changed).count();
         #[cfg(test)]
         if std::env::var_os("HMI_DEBUG_CLEANUP").is_some() {
-            let changed: Vec<_> = self
-                .edges
-                .iter()
-                .filter(|&&(x, y, before)| {
-                    before
-                        .iter()
-                        .zip(img.get_pixel(x, y).0)
-                        .any(|(a, b)| a.abs_diff(b) > 16)
-                })
-                .take(60)
-                .collect();
+            let changed: Vec<_> = self.edges.iter().filter(edge_changed).take(60).collect();
             eprintln!("CHANGED EDGES {changed:?}");
         }
         for Readout {
@@ -814,6 +898,13 @@ impl Audit {
 }
 
 pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &Report) {
+    if cleanup.navigation_left {
+        report.experion_chrome_detected = true;
+        report
+            .reasons
+            .push("barra de navegação ainda visível antes da conversão para cinza".into());
+    }
+    cleanup.colors.report(report);
     for &(uid, status, label) in &cleanup.pending_regions {
         report.findings.push(crate::experion_theme::QualityFinding {
             reason: if status {
@@ -827,6 +918,22 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
             region_uid: Some(uid),
         });
     }
+    if !cleanup.inverse_findings.is_empty() {
+        let reason = "tinta residual em campo invertido";
+        report
+            .reasons
+            .push(format!("{reason}: {}", cleanup.inverse_findings.len()));
+        for &(rect, pixels) in &cleanup.inverse_findings {
+            report
+                .pixel_findings
+                .push(crate::experion_theme::PixelFinding {
+                    component: None,
+                    reason: reason.into(),
+                    rect,
+                    pixels,
+                });
+        }
+    }
     if !cleanup.mode_findings.is_empty() {
         let reason = "modo de operação sem confirmação";
         report
@@ -836,6 +943,7 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
             report
                 .pixel_findings
                 .push(crate::experion_theme::PixelFinding {
+                    component: None,
                     reason: reason.into(),
                     rect,
                     pixels,
@@ -851,6 +959,7 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
             report
                 .pixel_findings
                 .push(crate::experion_theme::PixelFinding {
+                    component: None,
                     reason: reason.into(),
                     rect,
                     pixels,
@@ -872,7 +981,7 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
     report.damaged_protected_pixels += cleanup.damaged_protected;
     report.static_edge_pixels_checked = cleanup.checked_edges;
     report.damaged_static_edge_pixels = cleanup.damaged_edges;
-    report.remaining_numeric_regions = cleanup.remaining_values;
+    report.remaining_numeric_regions = cleanup.remaining_values + cleanup.inverse_findings.len();
     report.remaining_dynamic_regions =
         cleanup.remaining_status + cleanup.pending_status + cleanup.mode_findings.len();
     report.unreviewed_numeric_regions = cleanup.pending;
@@ -912,6 +1021,21 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
 mod tests {
     use super::*;
     use crate::model::{Region, Source};
+    #[test]
+    fn a_missing_terminal_pixel_is_restored_without_extending_the_signal() {
+        let mut img = RgbImage::from_pixel(40, 16, Rgb([192; 3]));
+        for x in 8..=18 {
+            img.put_pixel(x, 5, Rgb([95; 3]));
+        }
+        let audit = Audit {
+            edges: vec![(19, 5, [95; 3]), (20, 5, [95; 3]), (25, 5, [95; 3])],
+            ..Default::default()
+        };
+        audit.restore_tips(&mut img);
+        assert_eq!(img.get_pixel(19, 5).0, [95; 3]);
+        assert_eq!(img.get_pixel(20, 5).0, [192; 3]);
+        assert_eq!(audit.finish(&img).damaged_edges, 2);
+    }
     #[test]
     fn t29_real_sampling_exhaustion_blocks_globally_with_no_invented_region() {
         let mut image = RgbImage::from_pixel(320, 80, image::Rgb([192; 3]));

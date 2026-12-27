@@ -1,11 +1,15 @@
 //! Local verification of canvas override badges. A clipped spelling or a closed
 //! instrument-adjacent frame schedules recognition; two agreeing canonical
-//! readings prove removal of the occurrence, including its rim.
+//! readings establish the occurrence and its rim, independently of removal.
 use super::*;
 
 const LIMIT: usize = 16;
 const CANDIDATE_LIMIT: usize = 64;
 const MARGIN: u32 = 40;
+const MAX_SEARCH_AREA: usize = 256_000;
+// Preserve the old worst-case work (128 full-size searches), without
+// charging the entire allowance for every small or duplicate tag.
+const SEARCH_BUDGET: usize = 128 * MAX_SEARCH_AREA;
 
 struct Window {
     frame: BoxN,
@@ -57,7 +61,36 @@ fn context(rect: BoxN, detections: &[Detection], (w, h): (u32, u32)) -> bool {
             && (d.rect.x + d.rect.w * 0.5 - rect.x - rect.w * 0.5).abs() * w as f32 <= glyph * 7.
             && (d.rect.y + d.rect.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32 <= glyph * 7.
     });
-    (tag && ((reading && unit) || timer)) || pump_state
+    if (tag && ((reading && unit) || timer)) || pump_state {
+        return true;
+    }
+    // A compact SUO row can lack an individually visible tag. Require
+    // the limit to its left, timer and MOS to its right, and a
+    // readout above. This only schedules recognition inside a closed frame.
+    if !(timer && reading && unit) {
+        return false;
+    }
+    let same_row = |d: &Detection| {
+        d.confidence >= 0.9
+            && near(d)
+            && (d.rect.y + d.rect.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32 <= glyph * 0.55
+    };
+    let limit = detections.iter().any(|d| {
+        same_row(d)
+            && d.rect.x + d.rect.w <= rect.x + rect.w * 0.1
+            && numeric::parse_numeric_reading(&d.text).is_some_and(|p| !p.has_unit_suffix)
+    });
+    let mos = detections
+        .iter()
+        .any(|d| same_row(d) && d.rect.x > rect.x + rect.w && d.text.trim() == "MOS");
+    limit
+        && mos
+        && detections.iter().any(|d| {
+            d.confidence >= 0.9
+                && near(d)
+                && d.rect.y + d.rect.h * 0.5 < rect.y
+                && numeric::parse_numeric_reading(&d.text).is_some()
+        })
 }
 
 fn source_frame(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, [u8; 3])> {
@@ -178,7 +211,7 @@ pub(crate) fn canvas_override_frame(
     Some((frame, background))
 }
 
-fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage, BoxN)> {
+pub(super) fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage, BoxN)> {
     let (frame, background) = source_frame(rgb, seed)?;
     let (w, h) = rgb.dimensions();
     let (left, top, right, bottom) = frame.to_pixel_rect(w, h);
@@ -241,24 +274,45 @@ fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage, BoxN)> {
     }
     let readout = crate::cv::readout::Readout::new(&surface, body, [235; 3], Some(bottom - top));
     let words = readout.word_boxes(surface.dimensions());
-    let [word] = words.as_slice() else {
-        return None;
+    let word = match words.as_slice() {
+        [word] => *word,
+        _ => {
+            // Low-contrast strokes can be split or inadvertently discarded by
+            // connected-component selection. Re-read the *closed* field only.
+            // This crop schedules inference, not a positive recognition.
+            let span = (b..d)
+                .filter(|&y| {
+                    (a..c).filter(|&x| surface.get_pixel(x, y)[0] < 140).count() * 10
+                        >= (c - a) as usize
+                })
+                .count();
+            if span * 2 < (d - b) as usize {
+                return None;
+            }
+            body
+        }
     };
-    Some((frame, surface, *word))
+    Some((frame, surface, word))
 }
 
 /// Locate bounded neutral frames near instrument tags even when their faint
 /// letters were not detected. Geometry only schedules OCR; it never removes.
-fn unread_frames(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
+fn unread_frames(
+    rgb: &RgbImage,
+    detections: &[Detection],
+    cancel: &AtomicBool,
+) -> Result<Vec<BoxN>> {
     let (w, h) = rgb.dimensions();
     let canvas = processing::dominant(rgb);
     let mut frames: Vec<BoxN> = Vec::new();
     let mut flood = crate::cv::components::FloodFill::default();
-    for tag in detections
-        .iter()
-        .filter(|d| d.confidence >= 0.9 && normalize_tag(&d.text).is_some())
-        .take(128)
-    {
+    let mut remaining = SEARCH_BUDGET;
+    let mut searched = std::collections::HashSet::new();
+    for tag in detections {
+        check_cancel(cancel)?;
+        if !(tag.confidence >= 0.9 && normalize_tag(&tag.text).is_some()) {
+            continue;
+        }
         let (a, b, c, d) = tag.rect.to_pixel_rect(w, h);
         let glyph = d - b;
         if !(8..=96).contains(&glyph) {
@@ -271,9 +325,15 @@ fn unread_frames(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
             (d + glyph * 6).min(h),
         );
         let (sw, sh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-        if sw * sh > 256_000 {
+        // The component size checks below depend on glyph height. Only
+        // identical searches are redundant, even when tags share a name.
+        let area = sw * sh;
+        if area > MAX_SEARCH_AREA || !searched.insert((x0, y0, x1, y1, glyph)) {
             continue;
         }
+        remaining = remaining
+            .checked_sub(area)
+            .context("Limite de área da revisão de inibições atingido")?;
         let ink = |x: usize, y: usize| {
             let p = rgb.get_pixel(x0 + x as u32, y0 + y as u32).0;
             processing::px_sat(p) <= 18 && p.iter().zip(canvas).any(|(a, b)| a.abs_diff(b) >= 18)
@@ -312,16 +372,17 @@ fn unread_frames(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
                     continue;
                 }
                 frames.push(frame);
-                if frames.len() >= CANDIDATE_LIMIT {
-                    return frames;
-                }
+                ensure!(
+                    frames.len() <= CANDIDATE_LIMIT,
+                    "Limite de quadros da revisão de inibições atingido"
+                );
             }
         }
     }
-    frames
+    Ok(frames)
 }
 
-fn windows(rgb: &RgbImage, detections: &[Detection]) -> Vec<Window> {
+fn windows(rgb: &RgbImage, detections: &[Detection], cancel: &AtomicBool) -> Result<Vec<Window>> {
     let mut output: Vec<Window> = Vec::new();
     let seeds = detections
         .iter()
@@ -332,7 +393,7 @@ fn windows(rgb: &RgbImage, detections: &[Detection]) -> Vec<Window> {
                     || canonical(&d.text).is_some())
         })
         .map(|d| d.rect)
-        .chain(unread_frames(rgb, detections));
+        .chain(unread_frames(rgb, detections, cancel)?);
     for seed in seeds {
         let Some((frame, _, _)) = framed_word(rgb, seed) else {
             continue;
@@ -345,11 +406,12 @@ fn windows(rgb: &RgbImage, detections: &[Detection]) -> Vec<Window> {
             continue;
         }
         output.push(Window { frame });
-        if output.len() >= CANDIDATE_LIMIT {
-            break;
-        }
+        ensure!(
+            output.len() <= CANDIDATE_LIMIT,
+            "Limite da revisão de inibições atingido"
+        );
     }
-    output
+    Ok(output)
 }
 
 fn agrees(line: &Detection, proof: &Detection) -> bool {
@@ -368,7 +430,7 @@ pub(super) fn recover(
     cancel: &AtomicBool,
 ) -> Result<Vec<Detection>> {
     check_cancel(cancel)?;
-    let windows = windows(rgb, detections);
+    let windows = windows(rgb, detections, cancel)?;
     if windows.is_empty() {
         return Ok(vec![]);
     }
@@ -433,7 +495,26 @@ pub(super) fn recover(
                     && canonical(&line.text).is_some()
             });
             let _timing = timing::stage("canvas_override_recovery");
-            for mut proof in paddle::page(models, patch, &[], cancel)? {
+            let mut proofs = paddle::page(models, patch, &[], cancel)?;
+            // A faint stroke sometimes disappears at 3x. Only retry a closed
+            // badge that the line reader identified, never a competing word.
+            if let Some(line) = initial_line.filter(|line| {
+                proofs
+                    .iter()
+                    .all(|p| p.confidence < 0.9 || !content.contains_center(p.rect))
+                    && matches!(line.text.trim(), "ASUO" | "MSUO")
+            }) {
+                let reduced = image::imageops::resize(
+                    patch,
+                    patch.width() / 2,
+                    patch.height() / 2,
+                    image::imageops::FilterType::Triangle,
+                );
+                let mut retry = paddle::page(models, &reduced, &[], cancel)?;
+                retry.retain(|p| agrees(line, p));
+                proofs.extend(retry);
+            }
+            for mut proof in proofs {
                 #[cfg(test)]
                 if std::env::var_os("HMI_DEBUG_FIELD_MODES").is_some() {
                     eprintln!("CANVAS OVERRIDE PAGE {proof:?}");
@@ -491,15 +572,13 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
         {
             continue;
         }
+        let text = canonical(&line.text).expect("canonical override");
         verified.push(Region {
-            text: canonical(&line.text).expect("canonical override"),
+            remove: matches!(text.as_str(), "SBY" | "DTY"),
+            text,
             rect: frame,
             kind: Kind::Status,
             manual: false,
-            remove: !matches!(
-                line.text.trim().to_ascii_uppercase().as_str(),
-                "MOS" | "UCP" | "LCP"
-            ),
             numeric_only: false,
             number_bbox: None,
             confidence: Some(line.confidence),
@@ -508,9 +587,6 @@ pub(super) fn apply(regions: &mut Vec<Region>, detections: &[Detection], rgb: &R
             removal_requested: false,
             review_choice: None,
         });
-        if verified.len() >= CANDIDATE_LIMIT {
-            break;
-        }
     }
     regions.retain(|region| {
         region.manual
@@ -613,6 +689,38 @@ mod tests {
     }
 
     #[test]
+    fn small_searches_still_find_a_badge_beyond_the_first_128_instruments() {
+        let (rgb, mut detections) = fixture();
+        detections.remove(0); // No badge word in the first OCR pass.
+        let cancel = AtomicBool::new(false);
+        let expected = unread_frames(&rgb, &detections, &cancel).unwrap();
+        assert_eq!(expected.len(), 1);
+        let mut crowded: Vec<_> = (410..538)
+            .map(|x| {
+                let mut tag = detections[0].clone();
+                tag.rect.x = x as f32 / 640.;
+                tag
+            })
+            .collect();
+        // These search windows are all to the right of the badge.
+        assert!(unread_frames(&rgb, &crowded, &cancel).unwrap().is_empty());
+        crowded.extend(detections);
+        assert_eq!(unread_frames(&rgb, &crowded, &cancel).unwrap(), expected);
+    }
+
+    #[test]
+    fn duplicate_windows_do_not_spend_search_budget_and_cancel_stops_discovery() {
+        let (rgb, mut detections) = fixture();
+        detections.remove(0);
+        let cancel = AtomicBool::new(false);
+        let expected = unread_frames(&rgb, &detections, &cancel).unwrap();
+        detections.extend(vec![detections[0].clone(); 1000]);
+        assert_eq!(unread_frames(&rgb, &detections, &cancel).unwrap(), expected);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(unread_frames(&rgb, &detections, &cancel).is_err());
+    }
+
+    #[test]
     fn white_override_keeps_the_first_stem_next_to_a_narrow_source_bevel() {
         let (mut rgb, mut detections) = fixture();
         detections.remove(0);
@@ -640,7 +748,7 @@ mod tests {
             &font,
             "MOS",
         );
-        let agenda = windows(&rgb, &detections);
+        let agenda = windows(&rgb, &detections, &AtomicBool::new(false)).unwrap();
         assert_eq!(agenda.len(), 1);
         let (_, surface, word) = framed_word(&rgb, agenda[0].frame).unwrap();
         let (a, b, c, d) = word.to_pixel_rect(surface.width(), surface.height());
@@ -654,7 +762,7 @@ mod tests {
     #[test]
     fn override_agenda_requires_a_closed_source_frame_and_instrument_context() {
         let (mut rgb, detections) = fixture();
-        let agenda = windows(&rgb, &detections);
+        let agenda = windows(&rgb, &detections, &AtomicBool::new(false)).unwrap();
         assert_eq!(agenda.len(), 1);
         let frame = agenda[0].frame;
         for y in 104..107 {
@@ -665,24 +773,64 @@ mod tests {
                 );
             }
         }
-        assert!(windows(&rgb, &detections[..1]).is_empty());
+        assert!(windows(&rgb, &detections[..1], &AtomicBool::new(false))
+            .unwrap()
+            .is_empty());
         let no_tag: Vec<_> = detections
             .iter()
             .filter(|d| d.text != "PI-1001")
             .cloned()
             .collect();
-        assert!(windows(&rgb, &no_tag).is_empty());
+        assert!(windows(&rgb, &no_tag, &AtomicBool::new(false))
+            .unwrap()
+            .is_empty());
         for y in 100..154 {
             for x in 150..154 {
                 rgb.put_pixel(x, y, image::Rgb([192; 3]));
             }
         }
         assert!(
-            windows(&rgb, &detections).is_empty(),
+            windows(&rgb, &detections, &AtomicBool::new(false))
+                .unwrap()
+                .is_empty(),
             "A loose line is not a closed badge"
         );
     }
 
+    #[test]
+    fn a_compact_override_row_without_tag_needs_all_its_neighbors() {
+        let line = |text: &str, x: f32, y: f32, w: f32| Detection {
+            text: text.into(),
+            rect: BoxN {
+                x: x / 600.,
+                y: y / 300.,
+                w: w / 600.,
+                h: 33. / 300.,
+            },
+            char_boxes: vec![],
+            confidence: 0.99,
+            engine: Engine::Paddle,
+        };
+        let frame = BoxN {
+            x: 150. / 600.,
+            y: 150. / 300.,
+            w: 112. / 600.,
+            h: 48. / 300.,
+        };
+        let evidence = [
+            line("6.4", 85., 156., 50.),
+            line("0.0", 195., 95., 55.),
+            line("Barg", 265., 95., 75.),
+            line("00:30", 290., 156., 80.),
+            line("MOS", 405., 156., 70.),
+        ];
+        assert!(context(frame, &evidence, (600, 300)));
+        for i in 0..evidence.len() {
+            let mut short = evidence.to_vec();
+            short.remove(i);
+            assert!(!context(frame, &short, (600, 300)));
+        }
+    }
     #[test]
     fn msu_never_becomes_a_global_spelling_replacement() {
         let (rgb, mut detections) = fixture();
@@ -698,7 +846,14 @@ mod tests {
 
     #[test]
     fn unread_faint_and_filled_override_frames_only_schedule_independent_recognition() {
-        for (text, fill, ink) in [("MOS", 192, 166), ("MOS", 128, 255), ("MSUO", 192, 166)] {
+        for (text, fill, ink) in [
+            ("MOS", 192, 166),
+            ("MOS", 128, 255),
+            ("MSUO", 192, 166),
+            ("ASUO", 128, 255),
+            ("DTY", 128, 255),
+            ("SBY", 192, 166),
+        ] {
             let (mut rgb, mut detections) = fixture();
             detections.remove(0); // The page detector did not find the badge letters.
             for y in 100..154 {
@@ -720,7 +875,7 @@ mod tests {
                 &font,
                 text,
             );
-            let agenda = windows(&rgb, &detections);
+            let agenda = windows(&rgb, &detections, &AtomicBool::new(false)).unwrap();
             assert_eq!(agenda.len(), 1, "Missed {text} on {fill}");
             let frame = agenda[0].frame;
             let (_, surface, _) = framed_word(&rgb, frame).unwrap();
@@ -765,11 +920,14 @@ mod tests {
             assert_eq!(regions.len(), 1);
             assert_eq!(regions[0].text, text);
             assert!(regions[0].independently_confirmed);
-            assert_eq!(regions[0].remove, text != "MOS");
+            assert_eq!(regions[0].remove, matches!(text, "SBY" | "DTY"));
+            assert!(!regions[0].removal_requested);
             assert!(canvas_override_frame(&rgb, regions[0].rect, text).is_some());
             let mut no_context = detections.clone();
             no_context.retain(|d| normalize_tag(&d.text).is_none());
-            assert!(windows(&rgb, &no_context).is_empty());
+            assert!(windows(&rgb, &no_context, &AtomicBool::new(false))
+                .unwrap()
+                .is_empty());
         }
         for protected in ["LL", "HH", "Barg", "MOS CONTROL"] {
             assert!(canonical(protected).is_none());
@@ -890,7 +1048,7 @@ mod tests {
         assert!(unchanged
             .iter()
             .any(|r| r.text == "MSU" && r.kind == Kind::Label && !r.remove));
-        let frame = windows(&rgb, &detections)[0].frame;
+        let frame = windows(&rgb, &detections, &AtomicBool::new(false)).unwrap()[0].frame;
         let mut proof = detections[0].clone();
         proof.text = "MSUO".into();
         proof.rect = frame;
@@ -904,7 +1062,8 @@ mod tests {
             .iter()
             .find(|r| r.kind == Kind::Status && r.text == "MSUO")
             .unwrap();
-        assert!(status.remove && status.independently_confirmed);
+        assert!(!status.remove && status.independently_confirmed);
+        assert_eq!(status.review_choice, Some(crate::model::ReviewChoice::Keep));
         assert_eq!(status.rect, frame);
         assert!(!verified
             .iter()
@@ -942,12 +1101,18 @@ mod tests {
             .collect();
         eprintln!(
             "Canvas override windows: {}",
-            windows(&rgb, &detections).len()
+            windows(&rgb, &detections, &AtomicBool::new(false))
+                .unwrap()
+                .len()
         );
         if std::env::var_os("HMI_DEBUG_FIELD_MODES").is_some() {
             let out = directory.join("ocr-patches");
             std::fs::create_dir_all(&out).unwrap();
-            for (i, window) in windows(&rgb, &detections).iter().enumerate() {
+            for (i, window) in windows(&rgb, &detections, &AtomicBool::new(false))
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
                 let (_, surface, word) = framed_word(&rgb, window.frame).unwrap();
                 surface.save(out.join(format!("{i}-surface.png"))).unwrap();
                 let (a, b, c, d) = word.to_pixel_rect(surface.width(), surface.height());

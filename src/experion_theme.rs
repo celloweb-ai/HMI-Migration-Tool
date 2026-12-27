@@ -6,14 +6,21 @@ mod borders;
 mod gauges;
 mod palette;
 mod qa_locations;
+pub(crate) fn station_button_bounds(img: &RgbImage, page: &Page) -> Vec<BoxN> {
+    station_controls::rows(img, page)
+        .into_iter()
+        .flat_map(|r| r.buttons)
+        .collect()
+}
 mod station_controls;
+pub(crate) use station_controls::navigation_name;
 mod title_toolbar;
 pub use borders::remove_colored_borders;
 pub(crate) use borders::Reference as BorderReference;
 use image::{Rgb, RgbImage};
 pub use palette::apply_experion_monochrome;
 use std::collections::VecDeque;
-pub(crate) use title_toolbar::clean_title_toolbar;
+pub(crate) use title_toolbar::{clean_title_toolbar, navigation};
 
 fn collect_protect_boxes(page: &Page) -> Vec<BoxN> {
     page.regions
@@ -196,6 +203,17 @@ fn station_canvas(img: &RgbImage) -> [u8; 3] {
 }
 
 fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
+    let top = scan_experion_chrome_top(img, y_offset, false);
+    if top > 0 || y_offset > 0 {
+        top
+    } else {
+        // A full Station window places its process banner below the menus and
+        // tabs. Only the complete pagination pattern can justify a deeper cut.
+        scan_experion_chrome_top(img, y_offset, true)
+    }
+}
+
+fn scan_experion_chrome_top(img: &RgbImage, y_offset: usize, extended: bool) -> usize {
     let w = img.width() as usize;
     let canvas = station_canvas(img);
     let h = (img.height() as usize).saturating_sub(y_offset);
@@ -203,7 +221,7 @@ fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
         return 0;
     }
     let scale = crate::cv::Scale::for_viewport(w, h);
-    let scan_h = (h * 16 / 100).min(h);
+    let scan_h = (h * if extended { 25 } else { 16 } / 100).min(h);
     let step_x = (w / 320).max(1);
     let mut c0_frac = vec![0.0_f32; scan_h];
     let mut banner_frac = vec![0.0_f32; scan_h];
@@ -251,7 +269,7 @@ fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
 
     let min_banner_h = (h * 22 / 1000).max(scale.pixels(16.));
     let start_lo = h * 2 / 100;
-    let start_hi = (h * 13 / 100).min(scan_h);
+    let start_hi = (h * if extended { 22 } else { 13 } / 100).min(scan_h);
     let mut y = start_lo;
     while y < start_hi {
         if banner_frac[y] >= 0.55 && c0_frac[y] < 0.80 {
@@ -271,7 +289,14 @@ fn detect_experion_chrome_top_from(img: &RgbImage, y_offset: usize) -> usize {
                             .iter()
                             .filter(|&&f| f >= 0.70)
                             .count();
-                        if steady >= scale.pixels(4.) {
+                        if steady >= scale.pixels(4.)
+                            && (!extended
+                                || title_toolbar::navigation(img, (y_offset + cand_y) as u32)
+                                    .is_some_and(|nav| {
+                                        nav.top >= (y_offset + b_start) as u32
+                                            && nav.bottom <= (y_offset + cand_y) as u32
+                                    }))
+                        {
                             return cand_y;
                         }
                     }
@@ -1033,6 +1058,23 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
                 .collect();
             wall_levels.sort_unstable();
             let wall_level = wall_levels[wall_levels.len() / 2];
+            // The outer contour can be several pixels thick after PDF
+            // rasterization. Measure both rails independently over the full
+            // chamber so a local tick cannot become a vertical wall.
+            let rail = |x: usize| {
+                (miny..=maxy).all(|y| {
+                    let p = src.get_pixel(x as u32, y as u32).0;
+                    sat(p) <= 12 && tone.luma(p).abs_diff(wall_level) <= 3
+                })
+            };
+            let depth = (in_w / 4).min(12);
+            let in_x0 = in_x0 + (in_x0..in_x0 + depth).take_while(|&x| rail(x)).count();
+            let in_x1 = in_x1
+                - (in_x1 - depth..in_x1)
+                    .rev()
+                    .take_while(|&x| rail(x))
+                    .count();
+            let in_w = in_x1 - in_x0;
             let cap_row = |y: usize| {
                 (in_x0..in_x1)
                     .filter(|&x| {
@@ -1303,6 +1345,8 @@ pub struct QualityFinding {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PixelFinding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component: Option<[u8; 32]>,
     pub reason: String,
     /// Original source coordinates, before crop, rotation and letterbox.
     pub rect: BoxN,
@@ -1446,6 +1490,7 @@ pub(crate) fn run_qa_gate_for_settings(
                 }
                 if let Some(rect) = geometry.unmap_rect(rect) {
                     report.pixel_findings.push(PixelFinding {
+                        component: None,
                         reason: reason.into(),
                         rect,
                         pixels,
@@ -2060,7 +2105,8 @@ pub(crate) fn station_control_candidates(
                         && (lr.y + lr.h * 0.5 - p.y - p.h * 0.5).abs() <= p.h
                 });
             let controller_prefix = controller_prefixes.iter().any(|(i, _)| *i == idx);
-            let delimiter = matches!(r.kind, Kind::Label | Kind::Value)
+            let delimiter = (r.kind == Kind::Label
+                || r.kind == Kind::Value && !r.independently_confirmed)
                 && matches!(r.text.trim(), ":" | "1" | "I" | "|")
                 && controller_prefixes.iter().any(|(_, p)| {
                     lr.h <= p.h * 0.5
@@ -2079,6 +2125,15 @@ pub(crate) fn station_control_candidates(
                 station_controls::colon_shadow(
                     &page.regions[*index],
                     *caption,
+                    r,
+                    lr,
+                    (w as u32, h as u32),
+                )
+            }) || raster_rows.iter().any(|row| {
+                station_controls::row_shadow(
+                    &page.regions[row.prefix_index],
+                    row.buttons,
+                    page,
                     r,
                     lr,
                     (w as u32, h as u32),
@@ -2288,6 +2343,11 @@ pub(crate) fn apply_station_candidates(
             wy0 = wy0.min(b as usize);
             wx1 = wx1.max(c as usize);
             wy1 = wy1.max(d as usize);
+        }
+        // With a proved button pair, never seed a flood fill in the
+        // neighbouring process panel. Its rails need not have OCR boxes.
+        if !raster_group.is_empty() || !proved_prefixes.is_empty() {
+            wx0 = wx0.max(sx0.saturating_sub(1));
         }
         // Clip window against any non-matching nearby label/tag (`MODULE 4P`, pipes below, etc.).
         // Use the same native-pixel guard as is_protected_pt below: a glyph-scaled
@@ -2632,6 +2692,27 @@ mod tests {
             candidates.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
             vec![0, 1, 2, 3]
         );
+        let mut merged = page.clone();
+        merged.regions = vec![page.regions[0].clone(), page.regions[3].clone()];
+        let pair = station_control_candidates(&source, &merged, &[]);
+        assert_eq!(
+            pair.len(),
+            2,
+            "merged CTRL plus a framed peer needs no duplicate OCR token"
+        );
+        let mut after = source.clone();
+        for y in 60..86 {
+            for x in 748..890 {
+                after.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        assert!(station_controls::evidence(&after, &merged, &[])
+            .iter()
+            .any(|r| r.0 == 1));
+        apply_station_candidates(&mut after, &merged, &pair);
+        assert!(station_controls::evidence(&after, &merged, &[]).is_empty());
+        merged.regions[1].manual = true;
+        assert!(station_control_candidates(&source, &merged, &[]).is_empty());
         // The duplicated CTRL may precede its peer while the compound and partial
         // appear later. Source proof and complete erasure cannot depend on
         // OCR result ordering; every pixel outside the controls stays exact.
@@ -3808,6 +3889,243 @@ mod tests {
             );
             assert!(qa.passed);
             assert_eq!(image, source);
+        }
+    }
+
+    fn full_station_window(factor: u32) -> RgbImage {
+        let (w, h) = (2000 * factor, 1000 * factor);
+        let mut img = RgbImage::from_pixel(w, h, Rgb([192; 3]));
+        for y in 0..180 * factor {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([190; 3]));
+            }
+        }
+        // The menus/tabs precede a separate process banner deeper than 16%.
+        for y in 150 * factor..170 * factor {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([205; 3]));
+            }
+        }
+        for y in 180 * factor..216 * factor {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        for i in 0..13 {
+            if i == 10 {
+                continue;
+            }
+            for x in (1430 + i * 40) * factor..(1442 + i * 40) * factor {
+                for y in 188 * factor..203 * factor {
+                    img.put_pixel(x, y, Rgb([150, 166, 172]));
+                }
+            }
+        }
+        img.put_pixel(1835 * factor, 196 * factor, Rgb([0; 3]));
+        img
+    }
+
+    #[test]
+    fn full_station_window_requires_pagination_before_extending_the_chrome_search() {
+        for factor in [1, 2] {
+            let mut image = full_station_window(factor);
+            assert_eq!(scan_experion_chrome_top(&image, 0, false), 0);
+            assert_eq!(detect_experion_chrome_top(&image), 216 * factor as usize);
+            image.put_pixel(1835 * factor, 196 * factor, Rgb([221; 3]));
+            assert_eq!(
+                detect_experion_chrome_top(&image),
+                0,
+                "A pale process band is insufficient without pagination"
+            );
+            let image = RgbImage::from_fn(2000 * factor, 1000 * factor, |_, y| {
+                Rgb([if (180 * factor..216 * factor).contains(&y) {
+                    221
+                } else {
+                    192
+                }; 3])
+            });
+            assert_eq!(detect_experion_chrome_top(&image), 0);
+        }
+    }
+
+    #[test]
+    fn full_station_preparation_keeps_the_real_title_module_units_and_protected_source() {
+        use crate::model::Source;
+        let mut image = full_station_window(1);
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        imageproc::drawing::draw_text_mut(
+            &mut image,
+            Rgb([0; 3]),
+            90,
+            8,
+            38.,
+            &font,
+            "Station - Default - Process.htm",
+        );
+        imageproc::drawing::draw_text_mut(
+            &mut image,
+            Rgb([0; 3]),
+            620,
+            182,
+            28.,
+            &font,
+            "PROCESS OVERVIEW",
+        );
+        imageproc::drawing::draw_text_mut(
+            &mut image,
+            Rgb([0; 3]),
+            1740,
+            235,
+            16.,
+            &font,
+            "MODULE 5P",
+        );
+        imageproc::drawing::draw_text_mut(&mut image, Rgb([0; 3]), 900, 520, 16., &font, "m3/hr");
+        for x in 40..1960 {
+            image.put_pixel(x, 500, Rgb([70; 3]));
+        }
+        let mut page = Page::new(
+            0,
+            "full station".into(),
+            Source::Image("fixture.png".into()),
+        );
+        page.regions = vec![
+            navigation_label_for_audit(
+                "Station - Default - Process.htm",
+                [90, 8, 1000, 45],
+                image.dimensions(),
+            ),
+            navigation_label_for_audit("PROCESS OVERVIEW", [620, 182, 440, 30], image.dimensions()),
+            navigation_label_for_audit("MODULE 5P", [1740, 235, 150, 25], image.dimensions()),
+        ];
+        let dark = |p: [u8; 3]| sat(p) <= 24 && luma(p) < 100;
+        let count = (180..216)
+            .flat_map(|y| (0..1300).map(move |x| (x, y)))
+            .filter(|&(x, y)| dark(image.get_pixel(x, y).0))
+            .count();
+        assert!(count > 100);
+        let (prepared, geometry, title_height) = crate::processing::prepare_canvas(
+            &image::DynamicImage::ImageRgb8(image.clone()),
+            &page,
+            &Settings::default(),
+        );
+        assert!(geometry.crop.1 >= 180 && geometry.crop.1 < 216);
+        assert_eq!(
+            prepared
+                .pixels()
+                .take(prepared.width() as usize * title_height as usize)
+                .filter(|p| dark(p.0))
+                .count(),
+            count,
+            "All real title ink remains; the taller Station caption does not"
+        );
+        assert_eq!(
+            title_toolbar::residual_title_toolbar_pixels(&prepared, title_height, &[]),
+            0
+        );
+        for y in 216..geometry.crop.1 + geometry.crop.3 {
+            for x in geometry.crop.0..geometry.crop.0 + geometry.crop.2 {
+                assert_eq!(
+                    prepared.get_pixel(x - geometry.crop.0, y - geometry.crop.1),
+                    image.get_pixel(x, y)
+                );
+            }
+        }
+        for manual in [false, true] {
+            let mut protected = page.clone();
+            let mut r = navigation_label_for_audit("keep", [0, 8, 2000, 40], image.dimensions());
+            if manual {
+                r.manual = true;
+                r.remove = false;
+            } else {
+                r.kind = Kind::Protect;
+            }
+            protected.regions.push(r);
+            let (kept, geometry, _) = crate::processing::prepare_canvas(
+                &image::DynamicImage::ImageRgb8(image.clone()),
+                &protected,
+                &Settings::default(),
+            );
+            assert_eq!(geometry.crop, (0, 0, 2000, 1000));
+            assert_eq!(kept, image);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the private native inspection corpus and HMI_STATION_CASES"]
+    fn local_station_chrome_preserves_native_title_and_process_pixels() {
+        use crate::model::Source;
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HMI_STATION_QA_ROOT").expect("Set HMI_STATION_QA_ROOT"),
+        );
+        let cases =
+            std::env::var("HMI_STATION_CASES").expect("Set comma-separated HMI_STATION_CASES");
+        for key in cases.split(',') {
+            let folder = root.join(key);
+            let mut session: crate::session::Session = serde_json::from_reader(
+                std::fs::File::open(folder.join("review-session.pivision")).unwrap(),
+            )
+            .unwrap();
+            let mut page = session.pages.remove(0);
+            let source_crop = page.crop;
+            page.regions = page
+                .regions
+                .into_iter()
+                .filter_map(|mut r| {
+                    r.rect = r.rect.clipped_local(source_crop)?;
+                    Some(r)
+                })
+                .collect();
+            page.crop = BoxN::default();
+            page.source = Source::Image(folder.join("original-crop.png"));
+            let image = image::open(page.source.path()).unwrap().to_rgb8();
+            let canvas = detect_experion_chrome_top(&image) as u32;
+            assert!(canvas > 0, "Station process canvas not found in {key}");
+            let nav = navigation(&image, canvas).expect("Complete Station navigation");
+            let dark = |p: [u8; 3]| sat(p) <= 24 && luma(p) < 100;
+            let mut title_ink = 0;
+            for y in nav.top..nav.bottom {
+                for x in 0..image.width() * 2 / 3 {
+                    title_ink += usize::from(dark(image.get_pixel(x, y).0));
+                }
+            }
+            let (prepared, geometry, title_height) = crate::processing::prepare_canvas(
+                &image::DynamicImage::ImageRgb8(image.clone()),
+                &page,
+                &Settings::default(),
+            );
+            assert!(geometry.crop.1 >= nav.top && geometry.crop.1 < canvas);
+            let remaining_ink = prepared
+                .pixels()
+                .take(prepared.width() as usize * title_height as usize)
+                .filter(|p| dark(p.0))
+                .count();
+            assert_eq!(remaining_ink, title_ink, "Real title ink: {key}");
+            assert_eq!(
+                title_toolbar::residual_title_toolbar_pixels(&prepared, title_height, &[]),
+                0,
+                "Toolbar: {key}"
+            );
+            let mut changed = 0;
+            for y in canvas..geometry.crop.1 + geometry.crop.3 {
+                for x in geometry.crop.0..geometry.crop.0 + geometry.crop.2 {
+                    let before = image.get_pixel(x, y).0;
+                    let after = prepared
+                        .get_pixel(x - geometry.crop.0, y - geometry.crop.1)
+                        .0;
+                    if before != after {
+                        assert!(
+                            before[0] < 90 && before[1] > 100 && before[2] > 100,
+                            "Process pixel changed in {key} at({x},{y}):{before:?}->{after:?}"
+                        );
+                        changed += 1;
+                    }
+                }
+            }
+            eprintln!("{key}: source {:?}, crop {:?}, title {title_ink}/{remaining_ink}, {changed} peripheral cyan pixels neutralized",image.dimensions(),geometry.crop);
         }
     }
 

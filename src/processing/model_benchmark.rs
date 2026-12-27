@@ -24,7 +24,7 @@ fn export_model_comparison_baseline() -> Result<()> {
         if destination.join("complete.json").is_file() {
             let cached: serde_json::Value =
                 serde_json::from_slice(&fs::read(destination.join("complete.json"))?)?;
-            anyhow::ensure!(cached["version"]==env!("CARGO_PKG_VERSION") && cached["model_identity"]==serde_json::json!(crate::neutral_fill::identity()),
+            anyhow::ensure!(cached["pipeline"] == crate::model::PIPELINE_VERSION && cached["rgb_sha256"] == sample["rgb_sha256"] && cached["version"]==env!("CARGO_PKG_VERSION") && cached["model_identity"]==serde_json::json!(crate::neutral_fill::identity()),
                 "Baseline from another render version: use a new dataset directory; immutable prior evidence was preserved");
             continue;
         }
@@ -57,7 +57,11 @@ fn export_model_comparison_baseline() -> Result<()> {
             prepared.dimensions() == cleaned.image.dimensions(),
             "Native geometry mismatch"
         );
-        prepared.save(destination.join("prepared.png"))?;
+        let (x, y, w, h) = geometry.crop;
+        original
+            .crop_imm(x, y, w, h)
+            .to_rgb8()
+            .save(destination.join("prepared.png"))?;
         cleaned.image.save(destination.join("current-native.png"))?;
         if let Some(mask) = cleaned.protected_mask {
             mask.save(destination.join("protected.png"))?;
@@ -92,6 +96,7 @@ fn fit_model_comparison_candidates() -> Result<()> {
     );
     let run =
         PathBuf::from(std::env::var_os("HMI_MODEL_RUN_ROOT").context("Set HMI_MODEL_RUN_ROOT")?);
+    use sha2::{Digest, Sha256};
     let mut reports = Vec::new();
     for split in ["validation", "test"] {
         let comparison = run.join(format!("comparison-{split}"));
@@ -147,6 +152,7 @@ fn fit_model_comparison_candidates() -> Result<()> {
             reports.push(serde_json::json!({
                 "sample": sid.to_string_lossy(), "split": split,
                 "baseline_preview_pixel_exact": true,
+                "candidate_native_sha256": format!("{:x}", Sha256::digest(fs::read(directory.join("candidate-native.png"))?)),
                 "final_dimensions": candidate.dimensions(),
                 "protected_final_pixels": report.protected_pixels_checked,
                 "extra_protected_final_changes": protected_changes,

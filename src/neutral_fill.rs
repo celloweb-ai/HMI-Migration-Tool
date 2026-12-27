@@ -1,7 +1,11 @@
 //! The embedded fill model can propose neutral surface edits, never text removal.
 //! This controller is shared by preview and export and keeps all source contours.
 mod controller;
+mod drawings;
 mod engine;
+mod static_plans;
+mod structure;
+pub(crate) use static_plans::StaticPlans;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +17,7 @@ use sha2::{Digest, Sha256};
 pub(crate) const MODEL_SHA256: &str =
     "b55f5c408c16b1906ad6ba5b20bbcb1080ba80ed461961829efabcda685dab64";
 pub(crate) const POLICY_ID: &str =
-    "neutral-fill-v12/core5-rim1-text-title-veto/stream1024-plan256/cpu/v3";
+    "neutral-fill-v12/core5-rim1-text-title-veto/stream1024-plan256/framed-raster/cpu/v8";
 const MODEL: &[u8] = include_bytes!("../assets/models/neutral_fill_v12.onnx");
 const PATCH: usize = 192;
 const THRESHOLD: f64 = 0.95;
@@ -27,11 +31,32 @@ const MAX_COMPONENT_HEIGHT: usize = 160;
 const MAX_PLAN_PIXELS: usize = MAX_PLAN_REGIONS * MAX_COMPONENT_WIDTH * MAX_COMPONENT_HEIGHT;
 
 #[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct Oversized {
+    /// Unresolved components only. Proven no-ops are reported separately.
+    pub total: usize,
+    pub intact_rules: Vec<[u32; 4]>,
+    pub static_symbols: Vec<[u32; 4]>,
+    pub neutralized_bars: Vec<[u32; 4]>,
+    pub areas: Vec<([u32; 4], usize)>,
+}
+impl std::fmt::Display for Oversized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(&([x, y, w, h], _)) = self.areas.first() else {
+            return f.write_str("Preenchimento fora do limite.");
+        };
+        write!(f,"Preenchimento fora do limite em ({x}, {y}), {w} × {h} px. Revise os componentes localizados ({}/{}).", self.areas.len(),self.total)
+    }
+}
+impl std::error::Error for Oversized {}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub(crate) struct Report {
+    pub static_plans: Vec<static_plans::FrameProof>,
     pub eligible: usize,
     pub inferences: usize,
     pub cache_hits: usize,
     pub changed_pixels: usize,
+    pub oversized: Oversized,
     pub error: Option<String>,
 }
 
@@ -56,22 +81,39 @@ pub(crate) fn apply(
     );
     let mut protected = protected.clone();
     controller::protect_text(&mut protected, page, geometry)?;
+    // Station selectors can have a full dark face and no OCR token
+    // on the second button. Their own cleanup owns both physical frames.
+    for button in crate::experion_theme::station_button_bounds(source, page) {
+        let (a, b, c, d) = button.to_pixel_rect(source.width(), source.height());
+        for y in b..d {
+            for x in a..c {
+                protected.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+    }
     let mut plan = EditPlan::default();
     let mut frame: Option<[u8; 32]> = None;
-    controller::visit_candidates(source, current, &protected, |candidate| {
-        let digest = *frame.get_or_insert_with(|| {
-            let mut hasher = Sha256::new();
-            hasher.update(source.width().to_le_bytes());
-            hasher.update(source.height().to_le_bytes());
-            hasher.update(source.as_raw());
-            hasher.finalize().into()
-        });
-        plan.examine(candidate, |candidate| {
-            // Never retain the engine lock while scanning the next component.
-            let mut engine = engine::shared()?;
-            engine.score(source, candidate, digest)
-        })
-    })?;
+    let observations = controller::visit_page(
+        source,
+        current,
+        &protected,
+        drawings::legend(page, geometry),
+        |candidate| {
+            let digest = *frame.get_or_insert_with(|| {
+                let mut hasher = Sha256::new();
+                hasher.update(source.width().to_le_bytes());
+                hasher.update(source.height().to_le_bytes());
+                hasher.update(source.as_raw());
+                hasher.finalize().into()
+            });
+            plan.examine(candidate, |candidate| {
+                // Never retain the engine lock while scanning the next component.
+                let mut engine = engine::shared()?;
+                engine.score(source, candidate, digest)
+            })
+        },
+    )?;
+    plan.report.oversized = observations;
     Ok(plan.apply(current))
 }
 
@@ -96,7 +138,7 @@ impl EditPlan {
     ) -> Result<()> {
         ensure!(
             self.report.eligible < MAX_PROPOSALS,
-            "A imagem excede o limite de propostas de preenchimento ({MAX_PROPOSALS}); revise uma área menor"
+            "A imagem excede o limite de propostas de preenchimento ({MAX_PROPOSALS}) em {:?}. Revise uma área menor", candidate.bounds
         );
         self.report.eligible += 1;
         let (confidence, cached) = score(candidate)?;
@@ -112,7 +154,7 @@ impl EditPlan {
         if confidence >= THRESHOLD {
             ensure!(
                 self.accepted.len() < MAX_PLAN_REGIONS,
-                "A imagem excede o limite de regiões de preenchimento aprovadas ({MAX_PLAN_REGIONS}); revise uma área menor"
+                "A imagem excede o limite de regiões de preenchimento aprovadas ({MAX_PLAN_REGIONS}) em {:?}. Revise uma área menor", candidate.bounds
             );
             ensure!(
                 candidate.editable.len() <= MAX_PLAN_PIXELS - self.editable_pixels,

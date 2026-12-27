@@ -1,10 +1,14 @@
 # HMI Migration Tool — Guia de uso
 
+Na versão 4.1.8, a revisão permite conferir as leituras e os indicadores antes de exportar o fundo do sinótico. As unidades permanecem na imagem e os valores originais vinculados às tags ficam em Tags.xlsx.
+
+Consulte os [critérios de normalização](QA_PIPELINE_33.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
+
 ## Comece aqui
 
 O HMI Migration Tool prepara fundos de sinóticos para a montagem de objetos no PI Vision. O fluxo tem quatro etapas: Selecionar telas → Delimitar display → Revisar → Exportar.
 
-A limpeza padrão é automática, preservando geometria, identificadores estáticos, contornos e unidades. O perfil de saída é fixo em 3072 × 1806 px, com proporções preservadas. Cada tela recebe PNG sem perdas e JPG de qualidade 100; o mesmo ZIP inclui Tags.xlsx.
+A limpeza padrão é automática, preservando geometria, identificadores estáticos, contornos e unidades. O perfil de saída padrão é 3072 × 1806 px, com proporções preservadas. Cada tela recebe um PNG sem perdas. O ZIP também inclui Tags.xlsx e, por padrão, uma cópia JPG de qualidade 100.
 
 ### Seu primeiro pacote
 
@@ -12,7 +16,7 @@ A limpeza padrão é automática, preservando geometria, identificadores estáti
 2. Avance para Delimitar display, confira o recorte de cada tela e inclua o título do sinótico.
 3. Clique em Confirmar recortes. A preparação começa automaticamente; acompanhe o OCR e as comparações prontas.
 4. Em Revisar, confira Original e Normalizada nos dois painéis. Use Mostrar revisão quando precisar conferir ou corrigir uma pendência.
-5. Clique em Validar e continuar. Quando a revisão estiver aprovada, confira a etapa Exportar, clique em Exportar ZIP e escolha o destino.
+5. Clique em Validar e continuar ou em Continuar com avisos. Na etapa Exportar, confira o resumo, clique em Exportar ZIP e escolha o destino.
 
 Os arquivos de origem são preservados. Salve uma sessão antes de encerrar ou iniciar outro trabalho para retomar recortes e correções de análise.
 
@@ -60,7 +64,7 @@ O recorte deve conter o sinótico e seu título, deixando de fora logotipos do d
 - Precisão e inclinação oferece X, Y, largura e altura em px ou %. Corrija a inclinação manual somente quando necessário.
 - A limpeza da interface da estação retira barras e bordas comprovadas, preservando o título. Confira o enquadramento na comparação.
 
-O recorte é livre. O app encaixa o conteúdo proporcionalmente no perfil fixo; não é necessário forçar 16:9 ou escolher resolução.
+O recorte é livre. O app preserva a proporção ao encaixar o conteúdo na resolução escolhida.
 
 Clique em Confirmar recortes depois de conferir as selecionadas. A ação valida os recortes, abre a revisão e inicia automaticamente a preparação do lote.
 
@@ -82,7 +86,7 @@ Se uma tela falhar, leia o erro antes de repetir. Reanalisar recupera uma análi
 
 Ao entrar nesta etapa, a revisão fica recolhida e Original e Normalizada aparecem em Dois painéis. Isso também vale ao voltar à etapa ou retomar uma sessão na revisão. Use Mostrar revisão para abrir a lateral. Se houver uma pendência, esse comando recebe destaque pulsante; abrir um item mostra seus detalhes e o destaque na imagem original.
 
-Confira cada selecionada na comparação. A limpeza retira leituras confirmadas com prova numérica e modos M/M*/MSUO/ASUO/SBY/DTY. MOS é preservado em retângulo cinza claro. Unidades e alarmes L/LL/H/HH presentes na origem são sempre mantidos, inclusive em sessões antigas. Texto ou caixa genérica sem prova não autoriza apagar outros números estáticos.
+Compare cada tela selecionada com a original. A limpeza retira leituras numéricas confirmadas e as indicações dinâmicas M, M*, SBY e DTY. As caixas **MOS, ASUO e MSUO** conservam a sigla e a moldura completa, inclusive a borda superior. A limpeza retira o realce de ativação e a contagem regressiva. Confira essas caixas também ao abrir uma sessão antiga.
 
 Em tabelas identificadas de limites de nível, os números são retirados, mantendo siglas, sinais de igualdade, unidades e grade. Nos painéis TRIP MULTIPLIER e STANDBY SELECTOR identificados, a limpeza esvazia os campos variáveis e mantém títulos, legendas e molduras. Referências de equipamentos reconhecidas nesses campos continuam no inventário de tags.
 
@@ -92,7 +96,7 @@ Campos compostos são separados por geometria numérica comprovada ou pela tinta
 
 ### Cabeçalho, fila e editor
 
-O cabeçalho identifica a tela atual, sua preparação, a qualidade vigente e o progresso do lote. Uma tela pronta pode ser revisada enquanto outras continuam em preparação. Bloqueios conhecidos em outras telas aparecem separadamente; a análise restante pode revelar novos problemas. Qualidade desatualizada não equivale a aprovação.
+O cabeçalho identifica a tela atual, sua preparação, a qualidade vigente e o progresso do lote. Uma tela pronta pode ser revisada enquanto outras continuam em preparação. Os avisos das outras telas aparecem separadamente. A análise restante pode revelar novos problemas. Sem avisos automáticos não certifica cobertura integral do OCR nem substitui a conferência visual. Qualidade desatualizada não equivale a aprovação.
 
 - Pendências desta tela reúne problemas de origem, preparação, reconhecimento e qualidade. A orientação vem antes dos itens e indica o que conferir. Sem pendências, a navegação desaparece: confira a imagem normalizada e continue. Ver elementos detectados é uma consulta secundária; Voltar às pendências retoma a revisão das exceções.
 - O escopo é sempre Esta tela. Anterior e Próxima, com o contador da ocorrência, aparecem somente quando há mais de uma pendência. Alt+↑/↓ funciona com a fila focada. Use as setas de telas para outro sinótico. A validação do lote continua verificando todas as selecionadas.
@@ -100,7 +104,9 @@ O cabeçalho identifica a tela atual, sua preparação, a qualidade vigente e o 
 - Uma associação opcional incerta pode ficar em branco. Ela não bloqueia, por si só, a exportação nem autoriza apagar pixels.
 - Ver tags abre uma consulta temporária. Voltar à revisão preserva o contexto. Diagnóstico, O que é preservado? e Regras da estação ficam em Ajuda.
 
-Não há escolhas rotineiras de Manter/Retirar nem remoção coletiva por categoria. Corrija somente as exceções apontadas pela análise. As proteções automáticas e de sessões antigas continuam válidas. A imagem preparada representa o sistema em repouso: equipamentos desligados, tanques vazios, alarmes inativos, inibições desativadas e comandos não acionados. Preenchimentos dinâmicos escuros reconhecidos ficam cinza-claros; textos, contornos, graduações e unidades permanecem. PSD usa letras pretas sobre cinza claro quando o preenchimento é comprovado; ESD/PSD/HIPPS mantêm sua identificação.
+Corrija na fila somente as exceções apontadas pela análise. As proteções automáticas e as de sessões antigas continuam válidas.
+
+O fundo reserva espaço para os dados que a equipe vai inserir no PI Vision. Um campo vazio não indica que o equipamento esteja desligado, o tanque vazio ou o alarme inativo. A limpeza clareia os preenchimentos dinâmicos reconhecidos e conserva textos fixos, contornos, graduações e unidades.
 
 ## Comparar e editar regiões
 
@@ -111,21 +117,25 @@ A revisão não oferece seleção pela imagem, desenho, criação de regiões ou
 ### Corrigir um item
 
 1. Use Mostrar revisão, abra a ocorrência na fila ou navegue com Anterior e Próxima. A região pisca na original; não é necessário informar coordenadas.
-2. Confira o texto, a classificação e o tratamento previsto. Corrija apenas quando o reconhecimento estiver errado.
+2. Confira o texto, o tipo reconhecido e o tratamento previsto. **Corrigir classificação** expande as opções somente quando o tipo estiver errado. Corrija apenas quando o reconhecimento estiver errado.
 3. Em um Valor composto, Separar valor e unidade mostra o número a retirar e a unidade a preservar. Sem prova segura, nada é apagado.
 4. Reconhecer texto nesta região atende uma leitura existente com texto vazio e sem confirmação numérica. A resposta entra no rascunho e não substitui uma edição mais recente.
-5. Associação para o inventário permite conferir Tag e Unidade. Um vínculo opcional pode ficar vazio; mudar somente o vínculo não confirma a retirada de pixels.
-6. Aceitar análise confirma conteúdo estático. Remover aplica a retirada prevista para leitura ou estado dinâmico. Remover resíduo neutraliza somente o componente colorido comprovado pela qualidade. Essas ações recalculam a prévia e o QA; não ignoram bloqueios. Use Ver elementos detectados para consultar também os itens já tratados, que aparecem em outra cor. Desfazer reverte uma decisão.
+5. **Vínculos do inventário · opcional** permite conferir Tag, Unidade e função da leitura. A seção começa recolhida. Um vínculo opcional pode ficar vazio; mudar somente o vínculo não confirma a retirada de pixels.
+6. Aceitar análise confirma conteúdo estático. Remover aplica a retirada prevista para leitura ou estado dinâmico. Remover resíduo neutraliza somente o componente colorido comprovado pela qualidade. Essas ações recalculam a prévia e o QA. Use Ver elementos detectados para consultar também os itens já tratados, que aparecem em outra cor. Desfazer reverte uma decisão.
 
 As edições permanecem em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, inventário ou ZIP. Ao sair de uma edição alterada, o app permite confirmar, descartar ou continuar editando. Não existe exclusão de marcação como substituto para remover um resíduo da imagem.
 
 ## Tratamento automático da imagem
 
-A saída normalizada aceita somente branco, preto e tons de cinza. Essa regra é obrigatória na prévia, no PNG e no JPG, inclusive para sessões antigas com fundos coloridos. A imagem original permanece disponível para comparação. MOS e placas UCP/LCP são preservados com letras escuras em retângulo cinza claro. O QA avalia as cores da imagem final e mantém a verificação de resíduos e contornos na origem.
+A prévia, o PNG e o JPG usam somente branco, preto e tons de cinza, inclusive em sessões antigas com fundos coloridos. A imagem original permanece disponível para comparação. As placas MOS, ASUO, MSUO, UCP e LCP mantêm letras escuras em fundo cinza claro. O QA avalia as cores finais e confere resíduos e contornos com base na origem.
 
-Letras de comando, como A, R, U e O, recebem quadrados individuais com borda preta, fundo cinza claro e a letra original em preto. Placas PSD/ESD/HIPPS conservam seu identificador em preto e fundo cinza claro. Alarmes L, LL, H e HH presentes na origem permanecem na imagem.
+Cada letra de comando A, R, U ou O mantém seu desenho original em preto dentro de um quadrado de borda preta e fundo cinza claro. As placas PSD, ESD e HIPPS conservam seu identificador em preto sobre cinza claro.
 
-Em SET @, o número seguinte é retirado; SET @ e a unidade são preservados. Estados reconhecidos em campos próprios, como NORMAL, ACTVTD, ALARM, STOP, DISABLE e N_AVAILABLE, são esvaziados. As legendas fixas e os contornos dos quadros permanecem. Indicadores de exclamação são retirados por completo, e o seletor CTRL entre estações é removido também quando aparece fora do cabeçalho.
+O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a leitura, a moldura e o símbolo de prioridade confirmam uma indicação de alarme ativo. As mesmas letras permanecem em limites fixos, legendas e unidades. Em caso de dúvida, compare o indicador completo com a captura.
+
+Em SET @, o programa preserva a legenda e a unidade e retira a leitura dinâmica confirmada. Uma pressão de abertura impressa junto à tag completa de uma PSV pode ser uma anotação de engenharia. O mesmo vale para um ajuste ao lado de BASE LINE vinculado a uma única PCV. Confira o contexto antes de corrigir a análise.
+
+O programa limpa estados reconhecidos em campos próprios, como NORMAL, ACTVTD, ALARM, STOP, DISABLE e N_AVAILABLE. As legendas fixas e as molduras permanecem. A limpeza também retira indicadores de exclamação e o seletor CTRL entre estações quando reconhecido fora do cabeçalho.
 
 A preparação não exige escolher modos, alarmes ou unidades. Preenchimentos escuros só passam a claros quando o formato e o contexto comprovam o componente; a proximidade de uma tag não autoriza apagar outro símbolo. Contornos, textos, tubulações, unidades e áreas Proteger continuam preservados.
 
@@ -147,17 +157,17 @@ Prefira uma origem nítida: ampliar ou tratar a imagem não recupera detalhes au
 
 ## 4. Exportar e conferir o pacote
 
-Na quarta etapa, Exportar, confira o resumo do lote e clique em Exportar ZIP. O app acompanha a fila e verifica origem, recorte, análise, política automática e QA. Se houver bloqueio, use Revisar impedimentos e confira a tela ou região indicada.
+Na quarta etapa, confira o resumo e clique em Exportar ZIP. O lote inclui as telas que reprovaram no QA e as que têm pendências de análise. O relatório indica quais foram exportadas com avisos. Para localizar uma ocorrência antes de exportar, volte à etapa Revisar e use Revisar avisos.
 
-Verificação de qualidade (QA) é a análise automática: confere dimensão final, proteções, contornos e resíduos detectados. Ela ajuda a localizar problemas e complementa a sua conferência visual.
+O QA verifica a dimensão final, as proteções, os contornos e os resíduos. Uma reprovação continua visível após a exportação. A geração do ZIP mantém as pendências e as decisões sobre os pixels. Confira os avisos antes do uso operacional.
 
-Após a aprovação, escolha nome e pasta do ZIP. Cancelar o destino permite continuar a revisão. Use um nome novo se o destino já existir.
+A preparação das telas precisa estar completa. Confira os arquivos de origem, os recortes e a análise quando o aplicativo pedir nova validação. Uma solicitação de apagar um valor que não tem máscara numérica confirmada precisa ser corrigida. Cancelar o destino permite continuar a revisão. Use um nome novo se o destino já existir.
 
 ### Conteúdo do ZIP
 
 - displays/: um PNG sem perdas e um JPG de qualidade 100 por tela efetivamente exportada.
 - Tags.xlsx: tags, valores originais, unidades, coordenadas e nomes dos arquivos correspondentes.
-- As imagens usam 3072 × 1806 px, com proporções preservadas e margens quando necessárias. PNG e JPG acompanham o mesmo pacote.
+- Por padrão, as imagens usam 3072 × 1806 px, com proporções preservadas e margens quando necessárias. Para incluir apenas PNG e planilha, marque **Omitir a cópia JPG com perdas** em Ajustes do lote.
 
 O PNG preserva os pixels da prévia normalizada. JPG continua com perdas mesmo em qualidade 100; prefira PNG para maior fidelidade de texto e traços.
 
@@ -175,7 +185,7 @@ Para editar regiões em planilha ou integrar outro fluxo, use Arquivo → Invent
 
 Reimporte por Importar inventário… na mesma revisão. Use o inventário para corrigir análises e coordenadas finais, normalizadas ou em pixels; se alterar as duas representações, elas precisam concordar. Unidades e identificadores estáticos não podem ser reclassificados para retirada. Campos de decisão obedecem à política automática. Preserve identidades, revisão, assinatura da origem, campos source_* e o campo geometry. Não reaproveite linhas de regiões excluídas. Inventários antigos incompatíveis devem ser reexportados. Uma importação rejeitada não aplica parte das alterações.
 
-Os campos unit, value e policy_action são derivados e servem somente para consulta: editá-los não muda a revisão. Corrija associações em Associação para o inventário. No CSV, preserve text_encoding; essa marca permite recuperar com segurança o texto escapado contra fórmulas. O XLSX conserva esses campos como texto.
+Os campos unit, value e policy_action são derivados e servem somente para consulta: editá-los não muda a revisão. Corrija associações em Vínculos do inventário · opcional. No CSV, preserve text_encoding; essa marca permite recuperar com segurança o texto escapado contra fórmulas. O XLSX conserva esses campos como texto.
 
 ## Sessões e recuperação
 
@@ -191,7 +201,7 @@ Preferências reúne idioma, tema e Armazenamento local. Ações que aguardam o 
 
 Em Preferências → Armazenamento local, Desativar cache em disco (somente RAM) mantém temporários de OCR e miniaturas na memória. Ao encerrar, esses temporários são perdidos. Limpar cache de OCR apaga o reconhecimento armazenado em RAM e no disco; uma próxima análise pode precisar refazê-lo. Essa ação não apaga origens, sessões ou ZIPs e não desfaz a revisão salva.
 
-A orientação abaixo das etapas acompanha o trabalho: adicionar e selecionar, conferir e confirmar os recortes, revisar somente as exceções e salvar o ZIP. Revisar pendências abre diretamente um impedimento conhecido. Continuar para exportação aparece quando a revisão vigente já está aprovada. Recolher revisão amplia as imagens; Mostrar revisão devolve o painel sem perder o contexto.
+Use Revisar avisos para consultar os achados. Continuar com avisos permite seguir para o resumo sem resolver cada ocorrência. Continuar para exportação aparece quando o lote já foi validado. Recolher revisão amplia as imagens; Mostrar revisão devolve o painel sem perder o contexto.
 
 ### Privacidade dos documentos
 
@@ -213,7 +223,7 @@ Compare em 100% com a origem. Confira caixa, tipo, confirmação e associações
 
 ### Exportação bloqueada, Excel vazio ou resultado antigo
 
-Leia o bloqueio e use Revisar impedimentos para corrigir a análise sem autorizar máscaras genéricas. Para tags ausentes, confira se a análise terminou e os identificadores aparecem em Ver tags. Ajuste classificação ou associações. Confira o lote exportado e abra Tags.xlsx no ZIP novo, não em um resultado anterior.
+Confira a mensagem de erro e a disponibilidade da origem e do destino. Avisos de QA permitem exportar. Para tags ausentes, confira se a análise terminou e os identificadores aparecem em Ver tags. Ajuste classificação ou associações. Confira o lote exportado e abra Tags.xlsx no ZIP novo, não em um resultado anterior.
 
 ### O app não inicia no Windows
 

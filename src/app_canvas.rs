@@ -75,23 +75,29 @@ impl App {
             return;
         };
         if review {
-            if self.focus.is_some_and(|id| self.preparation_pending(id)) {
-                ui.label(tr("Atualizando comparação da revisão atual…"));
-                if self.cleaned.is_none() {
-                    let view = crate::viewer::show(
-                        ui,
-                        "preparing-original",
-                        &tr("ORIGINAL"),
-                        &original,
-                        &mut self.original_view,
-                        true,
-                        false,
-                    );
-                    self.original_interaction(ui, &view, true);
-                    return;
+            let Some(normalized) = self.cleaned.clone() else {
+                ui.label(tr(
+                    if self.focus.is_some_and(|id| self.preparation_pending(id)) {
+                        "Atualizando comparação da revisão atual…"
+                    } else {
+                        "Normalização indisponível. Confira a análise."
+                    },
+                ));
+                if !self.preview_error.is_empty() {
+                    ui.colored_label(palette().warning, tr(&self.preview_error));
                 }
-            }
-            let normalized = self.cleaned.clone().unwrap_or(original.clone());
+                let view = crate::viewer::show(
+                    ui,
+                    "preparing-original",
+                    &tr("ORIGINAL"),
+                    &original,
+                    &mut self.original_view,
+                    true,
+                    false,
+                );
+                self.original_interaction(ui, &view, true);
+                return;
+            };
             if self.review_comparison {
                 let before = self.comparison_original.clone().unwrap_or(original);
                 ui.label(RichText::new(tr("Arraste a divisória para comparar · Arraste a imagem para mover · Ctrl+roda: zoom")).small().color(palette().muted));

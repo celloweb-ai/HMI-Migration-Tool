@@ -498,8 +498,8 @@ impl App {
         self.schedule_preparation();
         self.finish_prepared_validation();
     }
-    fn finish_prepared_validation(&mut self) {
-        if self.review_draft_dirty() || !self.preparation.waiting_validation {
+    pub(super) fn finish_prepared_validation(&mut self) {
+        if self.busy || self.review_draft_dirty() || !self.preparation.waiting_validation {
             return;
         }
         if let Some((id, message)) = self.pages.iter().filter(|p| p.selected).find_map(|p| {
@@ -556,6 +556,82 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::regression::{app, source};
+    #[test]
+    fn final_preparation_while_inventory_is_busy_defers_then_dispatches_validation() {
+        for success in [true, false] {
+            let ctx = egui::Context::default();
+            let (mut app, out, work) = app(&ctx);
+            let source = source("validation-during-inventory");
+            app.pages = (0..2)
+                .map(|id| {
+                    let mut page = Page::new(id, format!("Tela {id}"), source.clone());
+                    page.selected = true;
+                    page
+                })
+                .collect();
+            app.set_focus(0);
+            app.advance_workflow();
+            app.advance_workflow();
+            let mut queued = jobs(&work);
+            assert_eq!(queued.len(), 2);
+            let mut first = queued.remove(0);
+            complete_with_ocr(&mut app, &ctx, &mut first, vec![compound()]);
+            assert!(app.has_selected_inventory_cached());
+            let preparation = queued.remove(0);
+
+            app.validate_preparation();
+            assert!(app.preparation.waiting_validation);
+            assert!(app.validation_request.is_none());
+            app.dispatch(Task::ExportInventory(
+                app.selected(),
+                app.settings.clone(),
+                PathBuf::from("fixture-inventory.csv"),
+            ));
+            assert!(app.busy);
+            let foreground = work.try_iter().collect::<Vec<_>>();
+            assert_eq!(
+                foreground
+                    .iter()
+                    .filter(|(_, task)| matches!(task, Task::ExportInventory(..)))
+                    .count(),
+                1
+            );
+
+            // The last background result must preserve the deferred intent while
+            // foreground work owns dispatch, rather than recording an unsent job.
+            complete(&mut app, &ctx, preparation);
+            assert!(app.preparation.waiting_validation);
+            assert!(app.validation_request.is_none());
+            assert!(app.workspace.validation_job.is_none());
+            assert!(work
+                .try_iter()
+                .all(|(_, task)| !matches!(task, Task::ValidateReview(..))));
+
+            let result = if success {
+                Ok(PathBuf::from("fixture-inventory.csv"))
+            } else {
+                Err("Inventory fixture failure".into())
+            };
+            out.send((app.project_generation, Message::InventoryExported(result)))
+                .unwrap();
+            app.receive(&ctx);
+            assert_eq!(
+                work.try_iter()
+                    .filter(|(_, task)| matches!(task, Task::ValidateReview(..)))
+                    .count(),
+                1
+            );
+            assert!(app.busy);
+            assert!(app.validation_request.is_some());
+            assert_eq!(app.workspace.validation_job, app.validation_request);
+            assert!(!app.preparation.waiting_validation);
+            app.receive(&ctx);
+            assert!(work
+                .try_iter()
+                .all(|(_, task)| !matches!(task, Task::ValidateReview(..))));
+            std::fs::remove_file(source.path()).unwrap();
+        }
+    }
     #[test]
     fn ocr_activity_tracks_recognition_not_cache_reuse_and_stops_on_cancel() {
         let ctx = egui::Context::default();

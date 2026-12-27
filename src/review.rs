@@ -10,14 +10,34 @@ mod regression;
 
 pub fn optional_indicator(region: &Region) -> bool {
     region.kind == Kind::Status
-        && matches!(
-            region.text.trim().to_ascii_uppercase().as_str(),
-            "M" | "M*" | "ASUO" | "MSUO"
-        )
+        && matches!(region.text.trim().to_ascii_uppercase().as_str(), "M" | "M*")
+}
+
+/// A role is an explicit reviewer decision. Position alone cannot distinguish
+/// the measured value from a setpoint on the same instrument.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadoutRole {
+    #[default]
+    Unspecified,
+    #[serde(rename = "PV")]
+    Pv,
+    #[serde(rename = "SP")]
+    Sp,
+}
+impl ReadoutRole {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unspecified => "",
+            Self::Pv => "PV",
+            Self::Sp => "SP",
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct ReadoutLink {
+    #[serde(default)]
+    pub role: ReadoutRole,
     pub value: BoxN,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_uid: Option<u64>,
@@ -30,6 +50,7 @@ pub struct ReadoutLink {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Occurrence {
+    pub role: ReadoutRole,
     pub value: usize,
     pub tag: Option<usize>,
     pub unit: Option<usize>,
@@ -127,6 +148,7 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
             manual.insert(
                 value,
                 Occurrence {
+                    role: link.role,
                     value,
                     tag: resolve(link.tag_uid, link.tag, Kind::Tag),
                     unit,
@@ -189,6 +211,7 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
                     }))
                 });
             Occurrence {
+                role: ReadoutRole::default(),
                 value: index,
                 tag,
                 unit,
@@ -205,6 +228,11 @@ impl Policy {
         let mut page = page.clone();
         page.apply_operational_policy();
         Self { page }
+    }
+    /// Pending analysis preserves the region. Only an active request to erase
+    /// an unproven numeric mask violates the removal contract.
+    pub fn invalid_removal(&self, index: usize) -> bool {
+        self.page.regions[index].blocks_export()
     }
     pub fn issue(&self, index: usize) -> Option<&'static str> {
         let r = self.page.regions.get(index)?;

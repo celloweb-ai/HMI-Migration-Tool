@@ -215,8 +215,8 @@ impl App {
                             match topic {
                                 ReviewHelp::Preservation => {
                                     ui.heading(tr("O que é preservado?"));
-                                    ui.label(tr("Leituras confirmadas são retiradas automaticamente. MOS permanece em retângulo cinza claro. Alarmes L / LL / H / HH, unidades, tags, títulos e contornos são sempre preservados."));
-                                    ui.label(tr("O fundo representa o sistema em repouso: equipamentos desligados, tanques vazios, alarmes inativos, inibições desativadas e comandos não acionados."));
+                                    ui.label(tr("O fundo mantém unidades, tags, títulos e contornos. As caixas MOS, ASUO e MSUO conservam as siglas e as bordas. A limpeza retira os realces ativos e a contagem regressiva."));
+                                    ui.label(tr("O fundo reserva espaço para os dados do PI Vision. A limpeza retira leituras e indicações de alarme confirmadas. L, LL, H e HH permanecem nas legendas e nos limites fixos."));
                                     ui.label(tr("Preenchimentos dinâmicos cinza-escuros reconhecidos ficam cinza-claros. Linhas, símbolos, números de etapas e legendas estáticas não são apagados por sua cor."));
                                     ui.label(tr("As proteções automáticas e as proteções de sessões antigas continuam válidas. A pendência selecionada pisca somente na original; a normalizada exibe os pixels de saída."));
                                     ui.label(tr("O inventário e Tags.xlsx mantêm os textos originais e os vínculos inequívocos. Uma associação opcional vazia não autoriza limpeza nem impede exportação."));

@@ -20,19 +20,22 @@ pub(super) struct Problem {
     pub origin: Origin,
     pub uid: Option<u64>,
     pub rect: Option<BoxN>,
+    pub component: Option<[u8; 32]>,
     pub message: String,
 }
 pub(super) struct ProblemCache {
     pub at: Instant,
-    pub revision: u64,
+    pub key: Option<[u8; 32]>,
     pub settings: Settings,
     pub records: Vec<Problem>,
     pub ready: usize,
 }
 impl App {
     pub(super) fn review_problems(&mut self, batch: bool) -> Vec<Problem> {
+        let key = self.workflow_key();
         if let Some(cache) = self.workspace.problem_cache.as_ref().filter(|c| {
-            c.revision == self.content_rev
+            key.is_some()
+                && c.key == key
                 && c.settings == self.settings
                 && c.at.elapsed() < Duration::from_secs(1)
         }) {
@@ -62,34 +65,43 @@ impl App {
             let path = self.pages[id].source.path().to_path_buf();
             let missing = !self.source_exists_cached(&path);
             let page = &self.pages[id];
-            let mut add =
-                |origin: Origin, uid: Option<u64>, message: String, rect: Option<BoxN>| {
-                    if !problems.iter().any(|p: &Problem| {
-                        p.page == id && p.uid == uid && p.message == message && p.rect == rect
-                    }) {
-                        problems.push(Problem {
-                            page: id,
-                            epoch: page.review_epoch,
-                            source: page.source.clone(),
-                            version: page.source.version().ok(),
-                            crop: page.crop,
-                            origin,
-                            uid,
-                            rect,
-                            message,
-                        });
-                    }
-                };
+            let mut add = |origin: Origin,
+                           uid: Option<u64>,
+                           message: String,
+                           rect: Option<BoxN>,
+                           component: Option<[u8; 32]>| {
+                if !problems.iter().any(|p: &Problem| {
+                    p.page == id
+                        && p.uid == uid
+                        && p.message == message
+                        && p.rect == rect
+                        && p.component == component
+                }) {
+                    problems.push(Problem {
+                        page: id,
+                        epoch: page.review_epoch,
+                        source: page.source.clone(),
+                        version: page.source.version().ok(),
+                        crop: page.crop,
+                        origin,
+                        uid,
+                        rect,
+                        component,
+                        message,
+                    });
+                }
+            };
             if missing {
                 add(
                     Origin::Source,
                     None,
                     tr("Arquivo de origem não encontrado. Confira o caminho desta tela."),
                     None,
+                    None,
                 );
             }
             if let Some(error) = self.preparation_failure(id) {
-                add(Origin::Preparation, None, error, None);
+                add(Origin::Preparation, None, error, None, None);
             }
             let regional = worker::regional_issues(page, &self.settings);
             for issue in &regional {
@@ -97,6 +109,7 @@ impl App {
                     Origin::Region,
                     issue.region.map(|i| page.regions[i].uid),
                     issue.message.clone(),
+                    None,
                     None,
                 );
             }
@@ -129,6 +142,7 @@ impl App {
                                     locations.len()
                                 ),
                                 Some(finding.rect),
+                                finding.component,
                             );
                         }
                         continue;
@@ -137,6 +151,7 @@ impl App {
                         Origin::Quality,
                         issue.region.map(|i| page.regions[i].uid),
                         issue.message,
+                        None,
                         None,
                     );
                 }
@@ -166,14 +181,14 @@ impl App {
                     {
                         continue;
                     }
-                    add(Origin::Validation, uid, issue.message.clone(), None);
+                    add(Origin::Validation, uid, issue.message.clone(), None, None);
                 }
             }
         }
         problems.sort_by_key(|p| (p.origin.clone(), p.page, p.uid));
         self.workspace.problem_cache = Some(ProblemCache {
             at: Instant::now(),
-            revision: self.content_rev,
+            key,
             settings: self.settings.clone(),
             records: problems.clone(),
             ready,
@@ -283,7 +298,16 @@ impl App {
             self.highlighted_bbox = problem.rect;
             self.workspace.problem = Some((problem.page, problem.uid, problem.message.clone()));
             if let Some(rect) = problem.rect {
-                self.workspace.pixel_problem = Some(problem.clone());
+                if self.prepared_quality(problem.page).is_some_and(|q| {
+                    q.pixel_findings.iter().any(|f| {
+                        f.component.is_some()
+                            && f.component == problem.component
+                            && f.rect == rect
+                            && problem.message.starts_with(&f.reason)
+                    })
+                }) {
+                    self.workspace.pixel_problem = Some(problem.clone());
+                }
                 self.review_comparison = false;
                 self.align_region_views(rect);
                 if self.preview_geometry.is_none() {
@@ -342,6 +366,9 @@ impl App {
     }
 
     pub(super) fn remove_pixel_problem(&mut self) {
+        self.resolve_pixel_problem(false);
+    }
+    pub(super) fn resolve_pixel_problem(&mut self, keep: bool) {
         let Some(problem) = self.workspace.pixel_problem.clone() else {
             return;
         };
@@ -362,14 +389,21 @@ impl App {
             .prepared_quality(problem.page)
             .and_then(|qa| {
                 qa.pixel_findings.iter().find(|f| {
-                    Some(f.rect) == problem.rect && problem.message.starts_with(&f.reason)
+                    f.component == problem.component
+                        && Some(f.rect) == problem.rect
+                        && problem.message.starts_with(&f.reason)
                 })
             })
             .cloned();
         let Some(finding) = finding else {
             return;
         };
+        if finding.component.is_none() {
+            return;
+        }
         let request = PixelCleanup {
+            component: finding.component,
+            keep,
             rect: finding.rect,
             reason: finding.reason,
             source: problem.source,
@@ -385,7 +419,11 @@ impl App {
         self.workspace.problem = None;
         self.review_committed(Some(problem.page));
         self.set_notice(
-            tr("Remoção solicitada. Conferindo o resultado e preservando unidades e contornos."),
+            tr(if keep {
+                "Componente estático confirmado. Conferindo o resultado."
+            } else {
+                "Remoção solicitada. Conferindo o resultado e preservando unidades e contornos."
+            }),
             NoticeKind::Info,
         );
     }

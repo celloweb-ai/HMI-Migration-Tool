@@ -73,6 +73,7 @@ pub(super) fn clear_confirmed_canvas_ink(
     units: &[BoxN],
     canvas: [u8; 3],
     static_points: &[(u32, u32)],
+    max_chroma: u8,
 ) {
     let (w, h) = img.dimensions();
     let (a, b, c, d) = rect.to_pixel_rect(w, h);
@@ -82,7 +83,7 @@ pub(super) fn clear_confirmed_canvas_ink(
     for y in b..d {
         for x in a..c {
             let p = img.get_pixel(x, y).0;
-            if px_sat(p) <= 24
+            if px_sat(p) <= max_chroma
                 && color_dist(p, canvas) >= 6.
                 && static_points.binary_search(&(x, y)).is_err()
                 && !px_protected(x as usize, y as usize, w as usize, h as usize, hard, units)

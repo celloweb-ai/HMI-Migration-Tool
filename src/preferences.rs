@@ -9,11 +9,21 @@ use std::{
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the per-user application data directory under `%LOCALAPPDATA%` (or temp dir fallback).
+/// Use the OS configuration directory. Keep the existing LOCALAPPDATA
+/// location on Windows so existing projects and preferences remain readable.
 pub fn app_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    fn absolute(key: &str) -> Option<PathBuf> {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
+    #[cfg(target_os = "windows")]
+    let root = absolute("LOCALAPPDATA").or_else(|| absolute("APPDATA"));
+    #[cfg(target_os = "macos")]
+    let root = absolute("HOME").map(|p| p.join("Library/Application Support"));
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let root = absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|p| p.join(".config")));
+    root.unwrap_or_else(std::env::temp_dir)
         .join(crate::branding::APP_NAME)
 }
 

@@ -75,6 +75,91 @@ fn existing_draft(app: &mut App, page: usize, kind: Kind, text: &str) {
     app.pages[page].regions.push(region(kind, text));
     app.open_region_draft(page, index);
 }
+
+#[test]
+fn optional_inventory_tools_preserve_the_review_draft_guard() {
+    crate::localization::set_language(Language::Portuguese);
+    let (ctx, mut app, _work, _out) = fixture(2);
+    existing_draft(&mut app, 0, Kind::Value, "12.3");
+    let mut repeated = region(Kind::Value, "12.3");
+    repeated.uid = app.pages[0].regions[0].uid;
+    app.pages[1].regions.push(repeated);
+    let before: Vec<_> = app.pages.iter().map(|p| p.regions.clone()).collect();
+    let mut shapes = Vec::new();
+    for _ in 0..3 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    assert!(regression::ux_text_centers(&shapes, "Função da leitura").is_empty());
+    assert!(regression::ux_text_centers(&shapes, "Separar valor e unidade").is_empty());
+    assert!(regression::ux_text_centers(&shapes, "Reconhecer texto nesta região").is_empty());
+    let header = regression::ux_text_centers(&shapes, "Vínculos do inventário · opcional");
+    assert_eq!(header.len(), 1);
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut app,
+            regression::ux_pointer_events(header[0], pressed),
+        );
+    }
+    for _ in 0..24 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    assert!(
+        !app.review_draft_dirty(),
+        "Opening optional tools must not edit data"
+    );
+    assert_eq!(regression::ux_text_centers(&shapes, "PV").len(), 1);
+    app.close_review_editor();
+    app.set_focus(1);
+    app.open_region_draft(1, 0);
+    for _ in 0..3 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    assert!(
+        regression::ux_text_centers(&shapes, "PV").is_empty(),
+        "An equal UID on another page must not inherit an open section"
+    );
+    let header = regression::ux_text_centers(&shapes, "Vínculos do inventário · opcional");
+    assert_eq!(header.len(), 1);
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut app,
+            regression::ux_pointer_events(header[0], pressed),
+        );
+    }
+    for _ in 0..24 {
+        shapes = frame(&ctx, &mut app, vec![]);
+    }
+    let pv = regression::ux_text_centers(&shapes, "PV");
+    assert_eq!(pv.len(), 1, "Inventory associations remain reachable");
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut app,
+            regression::ux_pointer_events(pv[0], pressed),
+        );
+    }
+    assert!(app.review_draft_dirty());
+    assert!(app.guard_review(Action::Advance));
+    assert_eq!(app.step, 2);
+    assert_eq!(
+        app.pages
+            .iter()
+            .map(|p| p.regions.clone())
+            .collect::<Vec<_>>(),
+        before,
+        "A draft is not an implicit commit"
+    );
+    app.discard_review_drafts();
+    assert_eq!(
+        app.pages
+            .iter()
+            .map(|p| p.regions.clone())
+            .collect::<Vec<_>>(),
+        before
+    );
+}
 fn frame(
     ctx: &egui::Context,
     app: &mut App,
@@ -91,6 +176,227 @@ fn frame(
         },
     )
     .shapes
+}
+
+#[test]
+fn reviewed_alarm_action_matches_render_policy_and_never_erases_limits() {
+    for (text, expected) in [
+        ("ALARM", "remove_status"),
+        ("TRIP", "remove_status"),
+        ("HH", "preserved"),
+        ("MOS", "preserved"),
+    ] {
+        let (ctx, mut app, _work, _out) = fixture(1);
+        existing_draft(&mut app, 0, Kind::Alarm, text);
+        let expected_action = if expected == "preserved" {
+            "Aceitar análise"
+        } else {
+            "Remover"
+        };
+        let shapes = frame(&ctx, &mut app, vec![]);
+        let button = regression::ux_text_centers(&shapes, expected_action);
+        assert!(app.apply_region_draft(), "{text}");
+        let page = &app.pages[0];
+        assert_eq!(
+            crate::processing::removal_action(&page.regions[0], page, &app.settings),
+            expected,
+            "{text}"
+        );
+        assert_eq!(button.len(), 1, "{text}");
+    }
+}
+
+fn proved_alarm(word: &str) -> Region {
+    let mut alarm = region(Kind::ActiveAlarm, word);
+    alarm.independently_confirmed = true;
+    alarm.confidence = None; // A proved slot does not require a text-detector score.
+    alarm.remove = true;
+    alarm.removal_requested = true;
+    alarm
+}
+
+#[test]
+fn proved_active_alarm_editor_shows_and_commits_removal_with_unchanged_proof() {
+    for word in ["L", "LL", "H", "HH"] {
+        let (ctx, mut app, _work, _out) = fixture(1);
+        app.pages[0].regions.push(proved_alarm(word));
+        let uid = app.pages[0].regions[0].uid;
+        app.open_region_draft(0, 0);
+        let shapes = frame(&ctx, &mut app, vec![]);
+        assert_eq!(
+            regression::ux_text_centers(&shapes, "Remover").len(),
+            1,
+            "{word}"
+        );
+        assert!(app.apply_region_draft());
+        let page = &app.pages[0];
+        let alarm = &page.regions[0];
+        assert_eq!(alarm.uid, uid);
+        assert_eq!(alarm.kind, Kind::ActiveAlarm);
+        assert!(alarm.manual && alarm.independently_confirmed);
+        assert_eq!(alarm.review_choice, Some(ReviewChoice::Remove));
+        assert!(crate::safety::active_alarm(alarm));
+        assert_eq!(
+            crate::processing::removal_action(alarm, page, &app.settings),
+            "remove_status"
+        );
+        let session = page.source.path().with_extension("active-alarm.pivision");
+        crate::session::write_session_file(&session, &app.pages, &app.settings).unwrap();
+        let reopened = crate::session::load_validated_session(&session).unwrap();
+        assert!(crate::safety::active_alarm(&reopened.pages[0].regions[0]));
+        std::fs::remove_file(session).unwrap();
+    }
+}
+
+#[test]
+fn explicit_alarm_removal_can_reverse_keep_or_pending_without_changing_its_glyph() {
+    for choice in [ReviewChoice::Keep, ReviewChoice::Pending] {
+        let (_, mut app, _work, _out) = fixture(1);
+        let mut alarm = proved_alarm("LL");
+        alarm.choose(choice);
+        alarm.apply_operational_policy();
+        assert!(!crate::safety::active_alarm(&alarm));
+        app.pages[0].regions.push(alarm);
+        assert_eq!(
+            crate::processing::removal_action(
+                &app.pages[0].regions[0],
+                &app.pages[0],
+                &app.settings
+            ),
+            "preserved"
+        );
+        app.open_region_draft(0, 0);
+        assert!(app.workspace.draft.as_ref().unwrap().requests_removal());
+        assert!(app.apply_region_draft());
+        assert!(crate::safety::active_alarm(&app.pages[0].regions[0]));
+        assert_eq!(
+            app.history.len(),
+            1,
+            "Reversing Keep is a committed transaction"
+        );
+        app.undo();
+        assert_eq!(app.pages[0].regions[0].review_choice, Some(choice));
+        assert!(!crate::safety::active_alarm(&app.pages[0].regions[0]));
+        app.redo();
+        assert!(crate::safety::active_alarm(&app.pages[0].regions[0]));
+    }
+}
+
+#[test]
+fn changed_alarm_text_kind_geometry_or_missing_proof_cannot_authorize_removal() {
+    for scenario in 0..7 {
+        let (_, mut app, _work, _out) = fixture(1);
+        let mut alarm = proved_alarm("L");
+        if scenario == 4 {
+            alarm.independently_confirmed = false;
+            alarm.choose(ReviewChoice::Pending);
+        }
+        app.pages[0].regions.push(alarm);
+        if scenario == 5 {
+            app.pages[0].analyzed = false;
+        }
+        app.open_region_draft(0, 0);
+        let draft = app.workspace.draft.as_mut().unwrap();
+        match scenario {
+            0 => draft.value.text = "H".into(),
+            1 => draft.value.kind = Kind::Alarm,
+            2 => draft.value.kind = Kind::Unit,
+            3 => draft.value.rect.x += 0.01,
+            6 => draft.value.kind = Kind::Status,
+            _ => {}
+        }
+        assert!(!draft.requests_removal(), "{scenario}");
+        assert!(app.apply_region_draft());
+        let page = &app.pages[0];
+        let alarm = &page.regions[0];
+        assert!(!crate::safety::active_alarm(alarm), "{scenario}");
+        assert_eq!(
+            crate::processing::removal_action(alarm, page, &app.settings),
+            "preserved",
+            "{scenario}"
+        );
+        assert!(
+            !alarm.independently_confirmed,
+            "Changed or stale evidence was discarded: {scenario}"
+        );
+    }
+}
+
+#[test]
+fn reviewed_alarm_removes_only_its_native_glyph_and_preserves_a_limit_liter_and_pipe() {
+    let (_, mut app, _work, _out) = fixture(1);
+    let mut source = image::RgbImage::from_pixel(256, 128, image::Rgb([192; 3]));
+    let glyph = |image: &mut image::RgbImage, x| {
+        for j in 32..56 {
+            for i in x..x + 14 {
+                if i < x + 4 || j >= 52 {
+                    image.put_pixel(i, j, image::Rgb([0; 3]));
+                }
+            }
+        }
+    };
+    for x in [75, 160, 212] {
+        glyph(&mut source, x);
+    }
+    for x in 12..244 {
+        source.put_pixel(x, 96, image::Rgb([0; 3]));
+    }
+    source.save(app.pages[0].source.path()).unwrap();
+    app.pages[0].analysis_source_version = app.pages[0].source.version().ok();
+    app.pages[0].confirm_crop();
+    let mut alarm = proved_alarm("L");
+    let native = |x| BoxN {
+        x: x as f32 / 256.,
+        y: 32. / 128.,
+        w: 14. / 256.,
+        h: 24. / 128.,
+    };
+    alarm.rect = native(75);
+    let mut limit = region(Kind::Alarm, "L");
+    limit.rect = native(160);
+    let mut liter = region(Kind::Unit, "L");
+    liter.rect = native(212);
+    let mut pipe = region(Kind::Protect, "");
+    pipe.rect = BoxN {
+        x: 12. / 256.,
+        y: 95. / 128.,
+        w: 232. / 256.,
+        h: 3. / 128.,
+    };
+    app.pages[0].regions = vec![alarm, limit, liter, pipe];
+    app.open_region_draft(0, 0);
+    assert!(app.apply_region_draft());
+    let settings = Settings {
+        remove_colored_borders: false,
+        trim_system_chrome: false,
+        clean_experion_controls: false,
+        contrast: false,
+        deskew: false,
+        ..app.settings.clone()
+    };
+    let image = image::DynamicImage::ImageRgb8(source.clone());
+    // The legacy clean() test helper omits model/finishing passes. Use the
+    // production native path, including the proved-slot finishing pass.
+    let (removed, _) =
+        crate::processing::clean_with_trace(&image, &app.pages[0], &settings, |_, _| {});
+    assert_eq!(removed.dimensions(), source.dimensions());
+    for y in 0..source.height() {
+        for x in 0..source.width() {
+            if (74..90).contains(&x) && (31..57).contains(&y) {
+                assert_eq!(removed.get_pixel(x, y).0, [192; 3]);
+            } else {
+                assert_eq!(
+                    removed.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "Untargeted ({x},{y})"
+                );
+            }
+        }
+    }
+    app.pages[0].regions[0].choose(ReviewChoice::Keep);
+    let (kept, _) =
+        crate::processing::clean_with_trace(&image, &app.pages[0], &settings, |_, _| {});
+    assert_eq!(kept, source);
 }
 
 #[test]
@@ -131,6 +437,84 @@ fn guided_review_empty_state_has_no_disabled_navigation_or_duplicate_filter() {
 }
 
 #[test]
+fn advisory_qa_pending_region_does_not_show_a_clean_header_or_prevent_continuing() {
+    let (ctx, mut app, _work, _out) = fixture(1);
+    let mut label = region(Kind::Label, "ASUO");
+    label.review_choice = Some(ReviewChoice::Pending);
+    app.pages[0].regions.push(label);
+    app.fixture_prepared(0, qa());
+    let shapes = frame(&ctx, &mut app, vec![]);
+    assert!(
+        !regression::ux_text_centers(&shapes, "Verificação de qualidade com avisos").is_empty()
+    );
+    assert!(regression::ux_text_centers(&shapes, "Sem avisos automáticos nesta tela").is_empty());
+    assert_eq!(app.advance_label(), "Continuar com avisos");
+}
+
+#[test]
+fn advisory_qa_advances_with_visible_warnings_and_preserves_the_session_stamp() {
+    let (ctx, mut app, work, _out) = fixture(2);
+    let mut report = qa();
+    report.passed = false;
+    report.reasons = vec!["auditoria de limpeza atingiu o limite de amostragem".into()];
+    app.fixture_prepared(0, report);
+    let mut r = region(Kind::Label, "ASUO");
+    r.review_choice = Some(ReviewChoice::Pending);
+    app.pages[1].regions.push(r);
+    app.fixture_prepared(1, qa());
+    assert_eq!(app.review_problems(true).len(), 2);
+    app.advance_workflow();
+    let (pages, settings, revision, cached) = work
+        .try_iter()
+        .find_map(|(_, task)| match task {
+            Task::ValidateReview(p, s, r, c) => Some((p, s, r, c)),
+            _ => None,
+        })
+        .expect("QA must allow validation of the prepared batch");
+    let checked =
+        worker::validate_review(pages, &settings, &Default::default(), cached, |_, _, _| {})
+            .unwrap();
+    assert_eq!(checked.issues.len(), 2);
+    app.receive_validation(revision, Ok(checked));
+    assert_eq!(app.step, 3);
+    assert_eq!(app.checked_workflow_limit(), 3);
+    let stamp = app.workflow().approval.unwrap();
+    assert_eq!(
+        stamp,
+        export::review_configuration(&app.selected(), &app.settings)
+    );
+    let shapes = ctx
+        .run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120., 850.))),
+                ..Default::default()
+            },
+            |ctx| {
+                app.footer(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| app.export_page(ui));
+            },
+        )
+        .shapes;
+    assert_eq!(
+        regression::ux_text_centers(&shapes, "Exportar ZIP").len(),
+        1
+    );
+    assert!(
+        !regression::ux_text_centers(&shapes, "Exportação disponível com avisos de QA").is_empty()
+    );
+    assert!(!regression::ux_text_centers(
+        &shapes,
+        "Telas com pendências no lote: 2. Todas serão incluídas no ZIP."
+    )
+    .is_empty());
+    assert!(regression::ux_text_centers(&shapes, "Revisão aprovada para exportação").is_empty());
+    assert!(app.begin_export_to("example.zip".into()));
+    assert!(work
+        .try_iter()
+        .any(|(_, t)| matches!(t,Task::Export(p,_,_,ref s) if p.len()==2 && s==&stamp)));
+}
+
+#[test]
 fn guided_review_navigation_follows_the_heading_and_preserves_the_new_draft() {
     let (ctx, mut app, work, _out) = fixture(1);
     for text in ["12,5 bar", "44,0 bar"] {
@@ -145,9 +529,10 @@ fn guided_review_navigation_follows_the_heading_and_preserves_the_new_draft() {
     let heading = regression::ux_text_centers(&shapes, "Pendências desta tela")[0];
     let next = regression::ux_text_centers(&shapes, "Próxima")[0];
     assert!(heading.y < next.y);
-    assert_eq!(app.advance_label(), "Revisar pendências");
+    assert_eq!(app.advance_label(), "Continuar com avisos");
     app.workspace.collapsed = true;
-    app.advance_workflow();
+    let pending = app.review_problems(true).remove(0);
+    app.focus_problem(&pending);
     assert!(!app.workspace.collapsed);
     assert!(
         work.try_iter()
@@ -233,6 +618,7 @@ fn t12_t13_t27_shared_split_preserves_uid_links_unit_and_one_undo() {
         app.pages[0].regions = vec![r.clone(), tag, unit];
         let tag_rect = app.pages[0].regions[1].rect;
         app.pages[0].readout_links.push(crate::review::ReadoutLink {
+            role: crate::review::ReadoutRole::Sp,
             value: r.rect,
             value_uid: Some(uid),
             tag: Some(tag_rect),
@@ -254,6 +640,7 @@ fn t12_t13_t27_shared_split_preserves_uid_links_unit_and_one_undo() {
         assert_eq!(app.pages[0].regions[2].uid, unit_uid);
         assert!(!app.pages[0].regions[2].remove);
         let link = &app.pages[0].readout_links[0];
+        assert_eq!(link.role, crate::review::ReadoutRole::Sp);
         assert_eq!(
             (link.tag_uid, link.unit_uid),
             (Some(tag_uid), Some(unit_uid))
@@ -307,9 +694,14 @@ fn t14_association_only_does_not_confirm_numeric_ink() {
     app.open_region_draft(0, 0);
     let d = app.workspace.draft.as_mut().unwrap();
     d.tag = Some(tag_uid);
+    d.role = crate::review::ReadoutRole::Pv;
     d.association_changed = true;
     assert!(app.apply_region_draft());
     assert_eq!(app.pages[0].regions[0], value);
+    assert_eq!(
+        app.pages[0].readout_links[0].role,
+        crate::review::ReadoutRole::Pv
+    );
     assert_eq!(app.pages[0].readout_links[0].tag_uid, Some(tag_uid));
 }
 
@@ -663,8 +1055,9 @@ fn t32_queue_uses_export_intersection_and_tags_use_output_geometry() {
         h: 0.04,
     };
     app.pages[0].regions = vec![value.clone(), literal, outside];
+    assert!(export::validate_for_export(&app.selected(), &app.settings).is_empty());
     assert_eq!(
-        export::validate_for_export(&app.selected(), &app.settings).len(),
+        worker::regional_issues(&app.pages[0], &app.settings).len(),
         1
     );
     assert!(app
@@ -826,9 +1219,9 @@ fn t01_t03_t25_header_distinguishes_screen_quality_and_partial_batch() {
     for label in [
         "Tela 3 de 8",
         "Imagem preparada",
-        "Qualidade aprovada nesta tela",
+        "Sem avisos automáticos nesta tela",
         "Lote · 5 de 8 preparadas",
-        "1 tela com bloqueios conhecidos fora desta tela",
+        "1 outra tela com avisos",
     ] {
         assert!(
             !regression::ux_text_centers(&shapes, label).is_empty(),
@@ -843,7 +1236,7 @@ fn t01_t03_t25_header_distinguishes_screen_quality_and_partial_batch() {
         "Prévia em edição · qualidade ainda não validada"
     )
     .is_empty());
-    assert!(regression::ux_text_centers(&shapes, "Qualidade aprovada nesta tela").is_empty());
+    assert!(regression::ux_text_centers(&shapes, "Sem avisos automáticos nesta tela").is_empty());
 }
 
 #[test]
@@ -1104,11 +1497,13 @@ fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_expli
     };
     qa.pixel_findings = vec![
         crate::experion_theme::PixelFinding {
+            component: Some([42; 32]),
             reason: "pixels vermelhos residuais".into(),
             rect: first,
             pixels: 20,
         },
         crate::experion_theme::PixelFinding {
+            component: Some([42; 32]),
             reason: "pixels vermelhos residuais".into(),
             rect: second,
             pixels: 20,
@@ -1202,4 +1597,28 @@ fn t21_pipeline_upgrade_revalidates_legacy_analysis_and_keeps_manual_regions() {
     assert!(!page.analyzed && page.needs_ocr());
     assert_eq!(page.crop, crop);
     assert_eq!(page.regions, expected);
+}
+
+#[test]
+fn validation_after_external_source_change_cannot_advance_or_override_the_review() {
+    let (_, mut app, _, _out) = fixture(1);
+    let pages = app.selected();
+    let configuration = export::review_configuration(&pages, &app.settings);
+    let revision = app.content_rev;
+    app.validation_request = Some(revision);
+    app.workspace.validation_job = Some(revision);
+    app.busy = true;
+    std::fs::write(app.pages[0].source.path(), b"replacement file").unwrap();
+    app.receive_validation(
+        revision,
+        Ok(worker::ValidatedReview {
+            pages,
+            issues: Vec::new(),
+            configuration,
+        }),
+    );
+    assert!(!app.busy && app.validation_request.is_none());
+    assert!(app.review_validation.is_none());
+    assert_eq!(app.step, 2);
+    assert!(app.workflow_limit() < 3);
 }

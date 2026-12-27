@@ -7,6 +7,11 @@ pub(crate) struct Reference {
 }
 
 impl Reference {
+    #[cfg(test)]
+    pub(crate) fn test_replacements(pixels: Vec<(u32, u32, [u8; 3])>) -> Self {
+        Self { pixels }
+    }
+
     pub(crate) fn capture(source: &RgbImage, page: &Page, settings: &Settings) -> Self {
         let mut cleaned = source.clone();
         super::remove_colored_borders(&mut cleaned, page, settings);
@@ -24,6 +29,10 @@ impl Reference {
         self.pixels.iter().map(|&(x, y, _)| (x, y))
     }
 
+    pub(crate) fn exclude(&mut self, mut owned: impl FnMut(u32, u32) -> bool) {
+        self.pixels.retain(|&(x, y, _)| !owned(x, y));
+    }
+
     pub(crate) fn apply(&self, image: &mut RgbImage, page: &Page) {
         let protected = collect_protect_boxes(page);
         let (w, h) = (image.width() as usize, image.height() as usize);
@@ -33,6 +42,64 @@ impl Reference {
             }
         }
     }
+}
+
+/// An alarm border may overprint a narrow table rule. Only restore ink on
+/// pixels already classified for removal. The entire intervening run must
+/// have one color, with long, identical thin leads on both sides.
+fn underlying_rule(source: &RgbImage, mask: &[bool], x: usize, y: usize) -> Option<[u8; 3]> {
+    let (w, h) = (source.width() as usize, source.height() as usize);
+    let lead = (w.min(h) / 120).clamp(8, 24);
+    let p = source.get_pixel(x as u32, y as u32).0;
+    if sat(p) < 48 {
+        return None;
+    }
+    for vertical in [false, true] {
+        let (along, across, len, span) = if vertical { (y, x, h, w) } else { (x, y, w, h) };
+        if across < 4 || across + 4 >= span {
+            continue;
+        }
+        let index = |u, v| if vertical { v + u * w } else { u + v * w };
+        let pixel = |u: usize, v: usize| {
+            let i = index(u, v);
+            source.get_pixel((i % w) as u32, (i / w) as u32).0
+        };
+        let covered = |u| mask[index(u, across)] && pixel(u, across) == p;
+        let (mut first, mut end) = (along, along + 1);
+        while first > 0 && end - first <= 6 * lead && covered(first - 1) {
+            first -= 1;
+        }
+        while end < len && end - first <= 6 * lead && covered(end) {
+            end += 1;
+        }
+        if first < lead || end + lead > len || end - first > lead * 6 {
+            continue;
+        }
+        let ink = pixel(first - 1, across);
+        if sat(ink) > 12 || luma(ink) > 100 {
+            continue;
+        }
+        if [first - lead..first, end..end + lead]
+            .into_iter()
+            .all(|side| {
+                side.clone()
+                    .all(|u| !mask[index(u, across)] && pixel(u, across) == ink)
+                    && side
+                        .filter(|&u| {
+                            [across - 4, across + 4].into_iter().all(|v| {
+                                let flank = pixel(u, v);
+                                sat(flank) <= 18 && luma(flank) >= 180
+                            })
+                        })
+                        .count()
+                        * 4
+                        >= lead * 3
+            })
+        {
+            return Some(ink);
+        }
+    }
+    None
 }
 
 /// Remove colored SCADA alarm/status highlight borders (cyan/blue, yellow/amber, red, green,
@@ -488,6 +555,10 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
             if !border_mask[y * w + x] {
                 continue;
             }
+            if let Some(ink) = underlying_rule(&src, &border_mask, x, y) {
+                img.put_pixel(x as u32, y as u32, Rgb(ink));
+                continue;
+            }
             let mut h_run = 1usize;
             for step in 1..=scale.pixels(4.) {
                 if x >= step && border_mask[y * w + (x - step)] {
@@ -583,6 +654,43 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_status_border_crossing_a_rule_keeps_only_source_proved_ink() {
+        let mut source = RgbImage::from_pixel(1000, 600, Rgb([192; 3]));
+        for x in 20..300 {
+            source.put_pixel(x, 100, Rgb([0; 3]));
+        }
+        for x in 100..141 {
+            for y in 100..125 {
+                if x == 100 || x == 140 || y == 100 || y == 124 {
+                    source.put_pixel(x, y, Rgb([0, 180, 190]));
+                }
+            }
+        }
+        let page = Page::new(
+            0,
+            "grid".into(),
+            crate::model::Source::Image("grid.png".into()),
+        );
+        let clean = |source: &RgbImage| {
+            let mut img = source.clone();
+            Reference::capture(source, &page, &Settings::default()).apply(&mut img, &page);
+            img
+        };
+        let result = clean(&source);
+        assert_eq!(result.get_pixel(124, 100).0, [0; 3]);
+        assert_eq!(result.get_pixel(124, 99).0, [192; 3]);
+        let vertical = image::imageops::rotate90(&source);
+        assert_eq!(clean(&vertical).get_pixel(499, 124).0, [0; 3]);
+        let mut no_lead = source.clone();
+        no_lead.put_pixel(145, 100, Rgb([192; 3]));
+        assert_ne!(clean(&no_lead).get_pixel(124, 100).0, [0; 3]);
+        source.put_pixel(126, 100, Rgb([192; 3]));
+        let open = clean(&source);
+        assert_eq!(open.get_pixel(126, 100).0, [192; 3]);
+        assert_ne!(open.get_pixel(124, 100).0, [0; 3]);
+    }
+
     fn two_readout_frames() -> RgbImage {
         let mut image = RgbImage::from_pixel(640, 320, Rgb([192; 3]));
         for left in [100, 350] {

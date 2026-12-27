@@ -23,7 +23,7 @@ impl App {
                     self.reset_project_state();
                     self.session_path = Some(path);
                     self.range = range_text(&self.pages);
-                    self.dirty = false;
+                    self.mark_saved();
                     if !self.pages.is_empty() {
                         self.set_focus(0);
                     }
@@ -60,6 +60,7 @@ impl App {
         self.preview_inflight = false;
         self.undo_coalescing.reset();
         self.thumbs.clear();
+        self.thumbnail_revisions.clear();
         self.lru.clear();
         self.visible_thumbs.clear();
         let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
@@ -101,6 +102,24 @@ impl App {
         }
     }
 
+    // Only persisted project data participates, not selection, viewport,
+    // preparation tickets, or the transient review epoch touched by undo.
+    fn project_digest(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        serde_json::to_writer(
+            &mut digest,
+            &(&self.session_path, &self.pages, &self.settings),
+        )
+        .ok()?;
+        Some(digest.finalize().into())
+    }
+    pub(super) fn mark_saved(&mut self) {
+        self.saved_content = self.project_digest();
+        self.dirty = false;
+        self.undo_coalescing.reset();
+    }
+
     pub(super) fn snapshot(&mut self) {
         self.undo_coalescing.reset();
         self.push_snapshot(self.settings.clone());
@@ -127,8 +146,8 @@ impl App {
 
     /// Like [`Self::snapshot`] but collapses a continuous gesture (slider/DragValue drags that
     /// edit every frame) into a single undo step instead of flooding the 20-slot history.
-    pub(super) fn snapshot_coalesced(&mut self) {
-        if !self.undo_coalescing.should_snapshot(u64::MAX) {
+    pub(super) fn snapshot_coalesced(&mut self, control: u64) {
+        if !self.undo_coalescing.should_snapshot(control) {
             self.dirty = true;
             self.bump_content();
         } else {
@@ -188,6 +207,7 @@ impl App {
         self.text_edit_session = None;
         if !same_sources {
             self.thumbs.clear();
+            self.thumbnail_revisions.clear();
             self.lru.clear();
             self.visible_thumbs.clear();
             let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
@@ -238,6 +258,7 @@ impl App {
         }
         self.bump_content();
         self.invalidate();
+        self.dirty = self.saved_content.is_none() || self.project_digest() != self.saved_content;
     }
 
     pub(super) fn save(&mut self) {
@@ -259,7 +280,7 @@ impl App {
             ) {
                 Ok(()) => {
                     self.session_path = Some(path);
-                    self.dirty = false;
+                    self.mark_saved();
                     self.set_notice(
                         tr("Sessão salva. Os arquivos de origem permanecem nos caminhos originais."),
                         NoticeKind::Success,
@@ -326,7 +347,7 @@ impl App {
             self.set_focus(0);
         }
         self.session_path = Some(path);
-        self.dirty = false;
+        self.mark_saved();
         self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
         self.restore_workflow(workflow);
         Ok(true)
@@ -341,7 +362,7 @@ impl App {
             self.settings = Settings::default();
             self.session_path = None;
             self.reset_project_state();
-            self.dirty = false;
+            self.mark_saved();
         }
     }
     pub(super) fn open(&mut self) {

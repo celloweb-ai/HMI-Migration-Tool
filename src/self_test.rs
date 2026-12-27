@@ -53,6 +53,15 @@ pub fn run(directory: &Path) -> Result<()> {
     let native = ingest::extract_pdf_text_tokens(&pdf_page.source, BoxN::default())?;
     ensure!(!native.is_empty(), "PDFium não extraiu o texto nativo");
     ocr::analyze(&mut pdf_page)?;
+    ensure!(
+        pdf_page
+            .regions
+            .iter()
+            .filter(|r| r.kind == Kind::Tag && r.text.contains("PT-301A"))
+            .count()
+            == 1,
+        "A tag nativa deve aparecer uma única vez após a fusão com o OCR raster"
+    );
 
     let settings = Settings {
         resolution: crate::model::OutputResolution::FullHd1920x1080,
@@ -169,7 +178,7 @@ pub fn run(directory: &Path) -> Result<()> {
         directory.join("self-test.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"), "passed": true,
-            "checks": ["paddle_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "batch_export", "png_dimensions", "jpeg_dimensions", "tags_workbook", "complete_bundle", "no_overwrite", "generic_region_block", "cancel_cleanup", "pixel_fidelity", "psd_preservation", "uniform_background_no_halos", "final_coordinates", "geometry_qa_gate"],
+            "checks": ["paddle_runtime", "image_ocr", "native_pdf_text", "pdf_ocr", "native_tag_unique", "batch_export", "png_dimensions", "jpeg_dimensions", "tags_workbook", "complete_bundle", "no_overwrite", "generic_region_block", "cancel_cleanup", "pixel_fidelity", "psd_preservation", "uniform_background_no_halos", "final_coordinates", "geometry_qa_gate"],
             "exported": report.exported, "tags": report.tags
         }))?,
     )?;

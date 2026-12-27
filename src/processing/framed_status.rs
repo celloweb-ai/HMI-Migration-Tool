@@ -8,6 +8,110 @@ pub(super) struct Reference {
     descenders: Vec<(u32, u32, [u8; 3])>,
 }
 
+// The border classifier may see a colored subpixel of a letter as a tiny
+// border and sample adjacent black ink for restoration. Give the proved
+// status frame sole ownership there. Reference::erase still checks source
+// contours, hard protections and units. Exterior color stays with borders.
+pub(super) fn reserve_text(
+    borders: &mut crate::experion_theme::BorderReference,
+    frames: &[Option<Reference>],
+    page: &Page,
+    (w, h): (u32, u32),
+) {
+    let fields = frames
+        .iter()
+        .zip(&page.regions)
+        .filter_map(|(frame, r)| {
+            let frame = frame.as_ref()?;
+            let rect = if r.text == "BAD" {
+                frame.bounds
+            } else {
+                crate::numeric::discrete_state_key(&r.text)?;
+                r.rect.clipped_local(page.crop)?.to_pixel_rect(w, h)
+            };
+            Some((frame, rect))
+        })
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return;
+    }
+    borders.exclude(|x, y| {
+        fields.iter().any(|&(frame, (a, b, c, d))| {
+            let (l, t, r, u) = frame.bounds;
+            x >= a
+                && x < c
+                && y >= b
+                && y < d
+                && x >= l
+                && x < r
+                && y >= t
+                && y < u
+                && !frame.external_color[((y - t) * (r - l) + x - l) as usize]
+        })
+    });
+}
+
+// Signal drawn through the middle of a timer. A clear continuation on
+// both sides of the glyphs must identify every interrupted column. Audit
+// the reconstructed stroke independently of the erased timer surface.
+fn crossed_timer(src: &RgbImage, rect: BoxN, text: &str) -> Option<Reference> {
+    if text.len() != 8
+        || text.split(':').count() != 3
+        || !text
+            .split(':')
+            .all(|p| p.len() == 2 && p.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (x, y, r, b) = rect.to_pixel_rect(src.width(), src.height());
+    let (w, h) = (r - x, b - y);
+    if !(24..=80).contains(&h) || !(3 * h..=6 * h).contains(&w) {
+        return None;
+    }
+    let mut strokes = vec![];
+    let mut skip = vec![false; (w * h) as usize];
+    let mut flat = 0;
+    let mut count = 0;
+    let mut prev = None;
+    for i in x..r {
+        let line = |j| src.get_pixel(i, j).0 == [95; 3];
+        let ink = |j| src.get_pixel(i, j).0.into_iter().all(|c| c <= 95);
+        if (y..b).any(|j| px_sat(src.get_pixel(i, j).0) > 0) {
+            return None;
+        }
+        flat += (y..b)
+            .filter(|&j| src.get_pixel(i, j).0 == [192; 3])
+            .count();
+        let Some(t) = (y..y + h / 4).find(|&j| line(j)) else {
+            continue;
+        };
+        let Some(d) = (b - h / 4..b).rev().find(|&j| line(j)) else {
+            continue;
+        };
+        if !(t..=d).all(ink) || !(t..t + h / 10).all(line) || !(d + 1 - h / 10..=d).all(line) {
+            return None;
+        }
+        if prev.is_some_and(|p| i != p + 1) {
+            return None;
+        }
+        prev = Some(i);
+        count += 1;
+        for j in t..=d {
+            skip[((j - y) * w + i - x) as usize] = true;
+            strokes.push((i, j, [95; 3]));
+        }
+    }
+    if !(2..=h / 6).contains(&count) || flat * 2 < (w * h) as usize {
+        return None;
+    }
+    Some(Reference {
+        bounds: (x, y, r, b),
+        background: [192; 3],
+        external_color: skip,
+        descenders: strokes,
+    })
+}
+
 impl Reference {
     /// Account bytes as eight-byte reference points, preserving the existing
     /// audit budget without storing every cell pixel as (x,y,RGB) twice.
@@ -56,6 +160,75 @@ impl Reference {
     }
 
     pub(super) fn capture(source: &RgbImage, rect: BoxN, text: &str) -> Option<Self> {
+        if let Some(frame) = (text == "BAD")
+            .then(|| crate::ocr::discrete_fields::failed_readout(source, rect))
+            .flatten()
+        {
+            let (w, h) = source.dimensions();
+            let (l, t) = (
+                (frame.x * w as f32).round() as u32,
+                (frame.y * h as f32).round() as u32,
+            );
+            let (fw, fh) = (
+                (frame.w * w as f32).round() as u32,
+                (frame.h * h as f32).round() as u32,
+            );
+            return Some(Self {
+                bounds: (l, t, l + fw, t + fh),
+                background: source.get_pixel(l, t).0,
+                external_color: vec![false; (fw * fh) as usize],
+                descenders: Vec::new(),
+            });
+        }
+        if text == "NORMAL" {
+            if let Some(bounds @ (l, t, u, d)) =
+                crate::ocr::inverse_fields::normal_cell(source, rect)
+            {
+                return Some(Self {
+                    bounds,
+                    background: [0; 3],
+                    external_color: vec![false; ((u - l) * (d - t)) as usize],
+                    descenders: vec![],
+                });
+            }
+        }
+        if let Some(timer) = crossed_timer(source, rect, text) {
+            return Some(timer);
+        }
+        // Existing full-frame targets include their thin outline. A separately
+        // proved inner target may erase only the interior next to a signal.
+        if matches!(text, "MSUO" | "ASUO")
+            && crate::ocr::canvas_override_frame(source, rect, text).is_none()
+        {
+            if let Some((bounds, fill)) = crate::ocr::badge_interior(source, rect) {
+                let (l, t, r, b) = bounds;
+                let (x, y, u, d) = rect.to_pixel_rect(source.width(), source.height());
+                if [x.abs_diff(l), y.abs_diff(t), u.abs_diff(r), d.abs_diff(b)]
+                    .into_iter()
+                    .all(|v| v <= 2)
+                {
+                    let mut external_color = Vec::with_capacity(((r - l) * (b - t)) as usize);
+                    let mut descenders = vec![];
+                    for j in t..b {
+                        for i in l..r {
+                            let p = source.get_pixel(i, j).0;
+                            let signal = fill == 192 && p[0] < 150;
+                            external_color.push(signal);
+                            if signal {
+                                descenders.push((i, j, p));
+                            }
+                        }
+                    }
+                    descenders.sort_unstable();
+                    return Some(Self {
+                        bounds,
+                        background: [192; 3],
+                        external_color,
+                        descenders,
+                    });
+                }
+            }
+        }
         let bounds_and_surface = if crate::numeric::discrete_state_key(text).is_some() {
             crate::ocr::discrete_fields::bright_frame(source, rect).map(|frame| {
                 // This component is the light interior, excluding the real
@@ -247,6 +420,92 @@ fn underscore_descenders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn border_restoration_cannot_repaint_antialias_ink_inside_a_confirmed_status() {
+        let mut source = RgbImage::from_pixel(640, 260, Rgb([192; 3]));
+        for y in 100..154 {
+            for x in 80..440 {
+                source.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        // A colored signal crosses the cell edge. The subpixel strokes
+        // within the text are isolated from this signal.
+        for x in 58..270 {
+            source.put_pixel(x, 120, Rgb([0, 191, 191]));
+        }
+        for x in [222, 241, 262] {
+            for y in 126..138 {
+                source.put_pixel(x, y, Rgb([0, 45, 122]));
+            }
+        }
+        let rect = BoxN {
+            x: 210. / 640.,
+            y: 106. / 260.,
+            w: 200. / 640.,
+            h: 41. / 260.,
+        };
+        let mut page = Page::new(
+            0,
+            "status and border".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            rect,
+            kind: Kind::Status,
+            text: "MANUAL".into(),
+            remove: true,
+            independently_confirmed: true,
+            manual: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            review_choice: None,
+            removal_requested: true,
+        });
+        let frames = [Some(
+            Reference::capture(&source, rect, "MANUAL").expect("closed frame"),
+        )];
+        let frame = frames[0].as_ref().unwrap();
+        let mut replacements = vec![(260, 120, [192; 3]), (50, 125, [150; 3])];
+        for x in [222, 241, 262] {
+            for y in 126..138 {
+                replacements.push((x, y, [45; 3]));
+            }
+        }
+        let mut borders = crate::experion_theme::BorderReference::test_replacements(replacements);
+        reserve_text(&mut borders, &frames, &page, source.dimensions());
+        assert_eq!(
+            borders.coordinates().collect::<Vec<_>>(),
+            vec![(260, 120), (50, 125)]
+        );
+        let mut cleaned = source.clone();
+        frame.erase(&mut cleaned, &[], &[], &[]);
+        borders.apply(&mut cleaned, &page);
+        assert!(!frame.remaining(&cleaned));
+        assert_eq!(cleaned.get_pixel(260, 120).0, [192; 3]);
+        assert_eq!(cleaned.get_pixel(50, 125).0, [150; 3]);
+        for y in 126..138 {
+            cleaned.put_pixel(222, y, Rgb([45; 3]));
+        }
+        assert!(
+            frame.remaining(&cleaned),
+            "Restored status ink must still fail QA"
+        );
+        let mut guarded = source.clone();
+        let unit = BoxN {
+            x: 240. / 640.,
+            y: 125. / 260.,
+            w: 3. / 640.,
+            h: 16. / 260.,
+        };
+        frame.erase(&mut guarded, &[], &[unit], &[(262, 130)]);
+        borders.apply(&mut guarded, &page);
+        assert_eq!(guarded.get_pixel(241, 130), source.get_pixel(241, 130));
+        assert_eq!(guarded.get_pixel(262, 130), source.get_pixel(262, 130));
+        assert_eq!(guarded.get_pixel(222, 130).0, [221; 3]);
+    }
 
     #[test]
     fn a_confirmed_discrete_field_clears_its_low_underscore_and_keeps_the_complete_frame() {
@@ -446,5 +705,148 @@ mod tests {
                 assert_eq!(after.get_pixel(x, y), pixel);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    #[test]
+    fn bad_and_failed_readout_need_separate_dashes_intact_edges_and_clear_paper() {
+        let mut image = RgbImage::from_pixel(640, 320, Rgb([192; 3]));
+        let bbox = |x: f32, y: f32, w: f32, h: f32| BoxN {
+            x: x / 640.,
+            y: y / 320.,
+            w: w / 640.,
+            h: h / 320.,
+        };
+        let bad = bbox(384., 132., 110., 40.);
+        let tag = bbox(304., 67., 192., 39.);
+        for x in 96..504 {
+            for y in 118..184 {
+                let tone = if (100..500).contains(&x) && (121..181).contains(&y) {
+                    221
+                } else {
+                    150
+                };
+                image.put_pixel(x, y, Rgb([tone; 3]));
+            }
+        }
+        for x in [390, 425, 460] {
+            for i in x..x + 24 {
+                for y in 137..167 {
+                    image.put_pixel(i, y, Rgb([0; 3]));
+                }
+            }
+        }
+        for x in [180, 212, 244, 276] {
+            for i in x..x + 32 {
+                for y in 157..160 {
+                    let p = if i < x + 4 {
+                        [228, 122, 45]
+                    } else if i >= x + 28 {
+                        [255, 86, 157]
+                    } else {
+                        [255, 0, 0]
+                    };
+                    image.put_pixel(i, y, Rgb(p));
+                }
+            }
+        }
+        let proven = |im: &RgbImage| crate::ocr::proven_bad_field(im, bad, std::iter::once(tag));
+        assert!(proven(&image).is_some());
+        assert!(crate::ocr::proven_bad_field(&image, bad, std::iter::empty()).is_none());
+        let proof = Reference::capture(&image, bad, "BAD").unwrap();
+        assert!(proof.remaining(&image));
+        let mut after = image.clone();
+        proof.erase(&mut after, &[], &[], &[]);
+        assert!(!proof.remaining(&after));
+        for (x, y, p) in image.enumerate_pixels() {
+            if (100..500).contains(&x) && (121..181).contains(&y) {
+                assert_eq!(after.get_pixel(x, y).0, [221; 3]);
+            } else {
+                assert_eq!(after.get_pixel(x, y), p);
+            }
+        }
+        let mut guarded = image.clone();
+        proof.erase(
+            &mut guarded,
+            &[bbox(390., 134., 25., 35.)],
+            &[bbox(210., 152., 32., 12.)],
+            &[(269, 158)],
+        );
+        for (x, y) in [(400, 150), (222, 158), (269, 158)] {
+            assert_eq!(guarded.get_pixel(x, y), image.get_pixel(x, y));
+        }
+        for variant in 0..5 {
+            let mut changed = image.clone();
+            match variant {
+                0 => {
+                    for x in 180..308 {
+                        changed.put_pixel(x, 158, Rgb([255, 0, 0]));
+                    }
+                }
+                1 => {
+                    for y in 96..210 {
+                        changed.put_pixel(162, y, Rgb([95; 3]));
+                    }
+                }
+                2 => changed.put_pixel(206, 120, Rgb([192; 3])),
+                3 => {
+                    for x in 182..335 {
+                        changed.put_pixel(x, 142, Rgb([90; 3]));
+                    }
+                }
+                _ => {
+                    for y in 153..165 {
+                        for x in 180..308 {
+                            changed.put_pixel(x, y, Rgb([255, 0, 0]));
+                        }
+                    }
+                }
+            }
+            assert!(proven(&changed).is_none(), "variant {variant}");
+            assert!(
+                Reference::capture(&changed, bad, "BAD").is_none(),
+                "variant {variant}"
+            );
+        }
+    }
+    #[test]
+    fn crossing_requires_continuation_and_rejects_text_over_the_wire() {
+        let mut im = RgbImage::from_pixel(256, 128, Rgb([192; 3]));
+        let area = BoxN {
+            x: 0.25,
+            y: 0.375,
+            w: 0.5,
+            h: 0.25,
+        };
+        for x in 64..192 {
+            for y in 60..68 {
+                im.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for x in 100..104 {
+            for y in (30..60).chain(68..96) {
+                im.put_pixel(x, y, Rgb([95; 3]));
+            }
+        }
+        assert!(crossed_timer(&im, area, "04:00").is_none());
+        let proof = crossed_timer(&im, area, "04:00:00").unwrap();
+        assert!(proof.remaining(&im));
+        let mut after = im.clone();
+        proof.erase(&mut after, &[], &[], &[]);
+        assert!(!proof.remaining(&after));
+        for y in 30..96 {
+            assert_eq!(after.get_pixel(100, y).0, [95; 3]);
+        }
+        after.put_pixel(100, 65, Rgb([0; 3]));
+        assert!(proof.remaining(&after));
+        for x in 100..104 {
+            for y in 68..96 {
+                im.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        assert!(crossed_timer(&im, area, "04:00:00").is_none());
     }
 }

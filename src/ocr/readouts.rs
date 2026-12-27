@@ -108,7 +108,7 @@ impl Recovered {
     }
 }
 
-fn unresolved_unit(text: &str) -> Option<String> {
+pub(super) fn unresolved_unit(text: &str) -> Option<String> {
     let text = text.trim();
     if numeric::parse_numeric_reading(text).is_some() {
         return None;
@@ -822,7 +822,6 @@ fn recover_ambiguous_prefix(
     };
     let glyph_count = recognized.chars().filter(|c| !c.is_whitespace()).count();
     if word.confidence < 0.9
-        || window.shadow.confidence < 0.9
         || original.chars().filter(|c| !c.is_whitespace()).count() != glyph_count
     {
         return Ok(None);
@@ -836,6 +835,30 @@ fn recover_ambiguous_prefix(
         return Ok(None);
     };
     let (w, h) = rgb.dimensions();
+    // If page OCR was weak, require the detector to re-read the literal
+    // suffix in isolation. Neither the tag nor an O authorizes a zero.
+    if window.shadow.confidence < 0.9 {
+        if !matches!(original, "O" | "o")
+            || window.shadow.confidence < 0.85
+            || !matches!(recognized, "0" | "O" | "o")
+        {
+            return Ok(None);
+        }
+        let (l, t, r, b) = unit_ink.to_pixel_rect(w, h);
+        let (patch, _) = prepare_clean_ocr_patch(
+            rgb,
+            (l as usize, t as usize, r - l, b - t),
+            3,
+            40,
+            (540, 240),
+        );
+        if !paddle::page(models, &patch, &[], cancel)?
+            .iter()
+            .any(|p| p.confidence >= 0.9 && p.text.trim().eq_ignore_ascii_case(unit))
+        {
+            return Ok(None);
+        }
+    }
     let (a, b, c, d) = numeric_ink.to_pixel_rect(w, h);
     let pad = ((d - b) / 6).clamp(2, 12);
     let (left, top) = (a.saturating_sub(pad), b.saturating_sub(pad));

@@ -9,7 +9,7 @@ import onnx
 from onnx import TensorProto, helper
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from promote import promote
+from promote import promote, _rewrite_metadata, check_comparison
 
 
 def fixture(path, value=1):
@@ -31,7 +31,7 @@ class PromotionContract(unittest.TestCase):
             source = Path(directory)/'source.onnx'
             target = Path(directory)/'bundle.onnx'
             digest = fixture(source)
-            report = promote(source, target, digest)
+            report = _rewrite_metadata(source, target, digest, "fixture")
             original = onnx.load(source)
             bundled = onnx.load(target)
             self.assertEqual(bundled.model_version, 12)
@@ -47,7 +47,7 @@ class PromotionContract(unittest.TestCase):
             self.assertEqual(bundled.SerializeToString(), original.SerializeToString())
             self.assertTrue(report['computational_graph_unchanged'])
             before = target.read_bytes()
-            self.assertEqual(promote(source, target, digest), report)
+            self.assertEqual(_rewrite_metadata(source, target, digest, "fixture"), report)
             self.assertEqual(target.read_bytes(), before)
 
     def test_unexpected_digest_rejects_before_creating_a_bundle(self):
@@ -58,6 +58,26 @@ class PromotionContract(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'digest'):
                 promote(source, target, '0'*64)
             self.assertFalse(target.exists())
+
+    def test_missing_evaluation_blocks_promotion_before_any_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)/"source.onnx"
+            target = Path(directory)/"bundle.onnx"
+            with self.assertRaisesRegex(ValueError, "evidence"):
+                promote(source, target, fixture(source))
+            self.assertFalse(target.exists())
+
+    def test_aggregate_cannot_hide_missing_or_damaged_screens(self):
+        identity = dict(model_sha256="a", controller_sha256="b",
+                        dependencies_sha256={}, reference_model_sha256=None)
+        row = dict(identity, sample="x", extra_changes_on_preserve_pixels=1,
+                   extra_changes_on_protected_pixels=0, extra_changes_on_dark_ink=0)
+        summary = dict(results=[row], screens=1, split="validation", threshold=.95)
+        data = [dict(id="x", split="validation")]
+        with self.assertRaisesRegex(ValueError, "damage"):
+            check_comparison(summary, "validation", data, identity)
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            check_comparison(summary, "validation", data+[dict(id="y", split="validation")], identity)
 
     def test_existing_different_graph_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -70,7 +90,7 @@ class PromotionContract(unittest.TestCase):
             onnx.save(other, target)
             before = target.read_bytes()
             with self.assertRaises(FileExistsError):
-                promote(source, target, digest)
+                _rewrite_metadata(source, target, digest, "fixture")
             self.assertEqual(target.read_bytes(), before)
 
 

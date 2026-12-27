@@ -30,7 +30,8 @@ impl Plan {
             .filter(|r| {
                 r.kind == Kind::Tag
                     && r.confidence.unwrap_or(0.) >= 0.85
-                    && crate::ocr::is_measurement_tag(&r.text)
+                    && (crate::ocr::is_measurement_tag(&r.text)
+                        || crate::ocr::is_digital_state_tag(&r.text))
             })
             .filter_map(|r| r.rect.clipped_local(page.crop))
             .collect();
@@ -256,6 +257,28 @@ mod tests {
             removal_requested: false,
             review_choice: None,
         };
+        // Invalid placeholders also appear in digital status fields. The
+        // instrument class only schedules the same four-sided field proof;
+        // it never supplies a mask, a state name or an assumed value.
+        for name in ["XY-1001A-99", "XA-1001-99", "XS-1001-99"] {
+            let mut digital = p.clone();
+            digital.regions.push(crate::model::Region {
+                text: name.into(),
+                ..anchor.clone()
+            });
+            let mut result = source.clone();
+            let proof = Plan::capture(&source, &digital);
+            assert!(proof.point_count() > 0, "{name}");
+            proof.erase(&mut result);
+            assert_eq!(result.get_pixel(300, 176).0, [221; 3]);
+            for (x, y, pixel) in source.enumerate_pixels() {
+                if !(244..436).contains(&x) || !(175..178).contains(&y) {
+                    assert_eq!(result.get_pixel(x, y), pixel, "{name}");
+                }
+            }
+            digital.regions[0].confidence = Some(0.6);
+            assert_eq!(Plan::capture(&source, &digital).point_count(), 0);
+        }
         p.regions.push(anchor.clone());
         let mut clean = source.clone();
         let reference = Plan::capture(&source, &p);

@@ -119,6 +119,101 @@ pub(crate) fn bright_frame(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     best.map(|(_, r)| r)
 }
 
+/// In a failed readout the value is replaced by several red dashes, followed
+/// by BAD. The area outside those two marks must be clear, with four intact
+/// walls. A continuous line, a signal into the cell or an extra unit fails.
+pub(crate) fn failed_readout(rgb: &RgbImage, bad: BoxN) -> Option<BoxN> {
+    let (w, h) = rgb.dimensions();
+    let frame = bright_frame(rgb, bad)?;
+    let (a, b, c, d) = bad.to_pixel_rect(w, h);
+    let g = d - b;
+    let (l, t) = (
+        (frame.x * w as f32).round() as u32,
+        (frame.y * h as f32).round() as u32,
+    );
+    let r = l + (frame.w * w as f32).round() as u32;
+    let u = t + (frame.h * h as f32).round() as u32;
+    if !(16..=110).contains(&g)
+        || l == 0
+        || t == 0
+        || r >= w
+        || u >= h
+        || a < l + (r - l) / 2
+        || c > r
+        || r - c > g / 2
+        || b < t
+        || d > u
+        || !(g..=g * 4).contains(&(c - a))
+    {
+        return None;
+    }
+    let wall = |x, y| {
+        let q = rgb.get_pixel(x, y).0;
+        processing::px_sat(q) < 12 && (60..=180).contains(&processing::luma(q))
+    };
+    if !(l..r).all(|x| wall(x, t - 1) && wall(x, u))
+        || !(t..u).all(|y| wall(l - 1, y) && wall(r, y))
+    {
+        return None;
+    }
+    let paper = rgb.get_pixel(l, t).0;
+    if processing::px_sat(paper) > 10 || processing::luma(paper) < 205 {
+        return None;
+    }
+    let mut baseline = None;
+    let mut thickness = 0;
+    let mut ink = 0;
+    for y in t..u {
+        let mut cores = Vec::new();
+        let mut colored = false;
+        for x in l..r {
+            let p = rgb.get_pixel(x, y).0;
+            if p.iter().zip(paper).all(|(&v, q)| v.abs_diff(q) <= 4) {
+                continue;
+            }
+            if (a.saturating_sub(2)..c + 2).contains(&x) && (b..d).contains(&y) {
+                if processing::luma(p) < 125 {
+                    ink += 1;
+                }
+                continue;
+            }
+            if x < l + g / 2
+                || x + g / 2 >= a
+                || !(b + g / 3..d - g / 8).contains(&y)
+                || p[0] < 210
+                || p[1] > 150
+                || p[2] > 175
+            {
+                return None;
+            }
+            colored = true;
+            if p[1] < 24 && p[2] < 24 {
+                cores.push(x);
+            }
+        }
+        if !colored {
+            continue;
+        }
+        let runs = cores.chunk_by(|a, b| b - a == 1).collect::<Vec<_>>();
+        if !(3..=8).contains(&runs.len())
+            || runs.iter().any(|s| {
+                !(g / 3..=g).contains(&(s.len() as u32)) || s.len().abs_diff(runs[0].len()) > 2
+            })
+            || runs
+                .windows(2)
+                .any(|s| !(2..=g / 2).contains(&(s[1][0] - s[0][s[0].len() - 1])))
+        {
+            return None;
+        }
+        let first = *baseline.get_or_insert(y);
+        if y != first + thickness {
+            return None;
+        }
+        thickness += 1;
+    }
+    (ink >= g && (1..=g / 6).contains(&thickness)).then_some(frame)
+}
+
 fn pump_pair(rgb: &RgbImage, d: &Detection, all: &[Detection]) -> Option<BoxN> {
     let text = d.text.split_whitespace().collect::<String>();
     if d.confidence < 0.85 || !matches!(text.as_str(), "A" | "R" | "AR") {
@@ -283,16 +378,19 @@ fn erased_alert_fragment(
     cleaned: &RgbImage,
     origin: (u32, u32),
 ) -> bool {
-    // A down-pointing cyan warning can be read as the voltage unit V. Only
+    // A cyan warning can be read as the voltage unit V or a small t. Only
     // this very weak, compact hint inside an independently reread digital
     // field is eligible; actual colored alert ink must also have disappeared.
-    let voltage_hint = d.text.trim() == "V"
-        && d.confidence < 0.5
+    let marker_hint = (d.text.trim() == "V" && d.confidence < 0.5
+        || (d.text.trim() == "t"
+            && d.confidence < 0.7
+            && d.engine != Engine::PdfNative
+            && d.rect.x + d.rect.w <= frame.x + frame.w * 0.35))
         && confidence >= d.confidence + 0.05
         && frame.contains_center(d.rect)
         && d.rect.h <= frame.h * 2.
         && d.rect.w * original.width() as f32 <= frame.h * original.height() as f32 * 1.6;
-    if !voltage_hint
+    if !marker_hint
         && (d.confidence >= 0.85
             || !weaker_word_fragment(d, frame, confidence, original.dimensions()))
     {
@@ -319,7 +417,7 @@ fn erased_alert_fragment(
             }
         }
     }
-    changed >= 6 && changed * 5 >= ink * 3 && (!voltage_hint || changed_color >= 6)
+    changed >= 6 && changed * 5 >= ink * 3 && (!marker_hint || changed_color >= 6)
 }
 
 pub(super) fn recover(
@@ -486,7 +584,15 @@ pub(super) fn recover(
                         "A" | "R" | "AR"
                     )
                 } else {
-                    d.text.trim().eq_ignore_ascii_case(seed.text.trim())
+                    // G18 10.3.4. Two new agreeing reads of the same
+                    // digital field may retire a clipped raster hint. Neither
+                    // proximity nor the spelling TRIF supplies the word TRIP.
+                    (word == "TRIP"
+                        && d.engine != Engine::PdfNative
+                        && d.text.trim().eq_ignore_ascii_case("TRIF")
+                        && d.confidence < proof_confidence
+                        && d.rect.iou(target) >= 0.6)
+                        || d.text.trim().eq_ignore_ascii_case(seed.text.trim())
                         || (matches!(classify(&d.text), Kind::Label | Kind::Status)
                             && alerts.has_marker_in(d.rect)
                             && numeric::discrete_marker_hint(&d.text).is_some_and(|hint| {

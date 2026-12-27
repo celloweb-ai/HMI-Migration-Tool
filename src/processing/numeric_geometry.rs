@@ -2,6 +2,9 @@
 //! neighboring faceplate border must not be analyzed as part of the reading.
 use super::*;
 
+mod diagonal;
+mod valve_wedge;
+
 fn digit_columns(readout: &crate::cv::readout::Readout, threshold: u8) -> usize {
     let w = readout.source.width() as usize;
     let mut spans = vec![None::<(usize, usize)>; w];
@@ -33,6 +36,7 @@ fn digit_columns(readout: &crate::cv::readout::Readout, threshold: u8) -> usize 
 }
 
 pub(super) fn refine(image: &RgbImage, page: &mut Page) {
+    engineering_legend::refine(image, page);
     let canvas = dominant(image);
     let (w, h) = image.dimensions();
     for r in page
@@ -82,6 +86,9 @@ pub(super) fn canvas_contours(
     region: &crate::model::Region,
 ) -> Vec<(u32, u32)> {
     let digits = region.text.trim();
+    if digits.eq_ignore_ascii_case("NaN") {
+        return diagonal::split(image, page, region).map_or_else(Vec::new, |s| s.contour);
+    }
     if region.manual
         || !region.independently_confirmed
         || digits.is_empty()
@@ -126,6 +133,14 @@ pub(super) fn canvas_contours(
     if units != 1 && !side_instrument {
         return Vec::new();
     }
+    // The OCR box can straddle the bottom point of a valve and its
+    // percentage. Register the proved wedge with the normal edge audit.
+    // Every pixel of the numeric band still goes through residual QA.
+    if units == 1 && region.confidence.unwrap_or_default() >= 0.98 {
+        if let Some(points) = valve_wedge::prove(image, (x0, y0, x1, y1), digits) {
+            return points;
+        }
+    }
     let canvas = dominant(image);
     let tone = crate::cv::Tone::for_region(image, rect);
     if luma(canvas) < 180 || color_dist(canvas, tone.canvas()) > 12. {
@@ -133,9 +148,8 @@ pub(super) fn canvas_contours(
     }
     let readout = crate::cv::readout::Readout::new(image, rect, canvas, None);
     if side_instrument {
-        let spine = side_signal_spine(image, rect, digits, &readout, canvas);
-        if !spine.is_empty() {
-            return spine;
+        if let Some(spine) = side_signal_spine(image, rect, digits, &readout, canvas) {
+            return spine.pixels;
         }
     }
     let (sw, sh) = (
@@ -187,6 +201,102 @@ pub(super) fn canvas_contours(
     points
 }
 
+struct SideSignal {
+    pixels: Vec<(u32, u32)>,
+    fringe: u32,
+}
+
+/// A dashed signal can terminate at a field immediately below the reading.
+/// Require a train already proved in the immutable source, two complete lead
+/// dashes and two matching dashes through the reading. Keep the actual source
+/// ink at intersections. Never paint a new dash or close an intentional gap.
+fn overprinted_dashes(image: &RgbImage, rect: BoxN, canvas: [u8; 3]) -> Option<SideSignal> {
+    let (a, b, c, d) = rect.to_pixel_rect(image.width(), image.height());
+    let glyph = d - b;
+    let source = signals::dashed_vertical(image, rect, &[]);
+    let &(left, top) = source.first()?;
+    let right = source.last()?.0;
+    let width = right - left + 1;
+    let ink = image.get_pixel(left, top).0;
+    if left <= a
+        || right + 1 >= c
+        || width > glyph / 8
+        || !(85..=145).contains(&luma(ink))
+        || px_sat(ink) > 12
+        || px_sat(canvas) > 12
+    {
+        return None;
+    }
+    let mut leads = Vec::new();
+    let mut run = 0;
+    for y in top..b {
+        if (left..=right)
+            .all(|x| source.binary_search(&(x, y)).is_ok() && image.get_pixel(x, y).0 == ink)
+        {
+            run += 1;
+        } else if run > 0 {
+            if run >= glyph / 4 {
+                leads.push(run);
+            }
+            run = 0;
+        }
+    }
+    let [.., prior, length] = leads.as_slice() else {
+        return None;
+    };
+    if prior.abs_diff(*length) > 2 {
+        return None;
+    }
+    let mut points = Vec::new();
+    let mut spans = 0;
+    let mut y = b;
+    let gray = |y| {
+        (left..=right)
+            .all(|x| image.get_pixel(x, y).0 == ink && source.binary_search(&(x, y)).is_ok())
+    };
+    while y < d {
+        if (left..=right).all(|x| image.get_pixel(x, y).0 == canvas) {
+            y += 1;
+            continue;
+        }
+        let start = y;
+        while y < d && gray(y) {
+            y += 1;
+        }
+        let cross = y;
+        while y < d
+            && (left - 1..=right + 1).all(|x| {
+                let p = image.get_pixel(x, y).0;
+                px_sat(p) <= 18 && luma(p) <= 80
+            })
+        {
+            y += 1;
+        }
+        let end = y;
+        while y < d && gray(y) {
+            y += 1;
+        }
+        let anchor = width.max(3);
+        if cross - start < anchor
+            || y - end < anchor
+            || !(1..=glyph / 8).contains(&(end - cross))
+            || (y - start).abs_diff(*length) > 2
+        {
+            return None;
+        }
+        for j in start..y {
+            for x in left..=right {
+                points.push((x, j));
+            }
+        }
+        spans += 1;
+    }
+    (spans >= 2).then_some(SideSignal {
+        pixels: points,
+        fringe: glyph.div_ceil(16).clamp(2, 4),
+    })
+}
+
 /// A gray signal can cross a black digit and connect it to the source line.
 /// Prove all black glyphs separately, then protect only narrow columns whose
 /// gray trajectory exists above and below the reading, never the whole digit.
@@ -196,7 +306,7 @@ fn side_signal_spine(
     digits: &str,
     readout: &crate::cv::readout::Readout,
     canvas: [u8; 3],
-) -> Vec<(u32, u32)> {
+) -> Option<SideSignal> {
     let (w, h) = image.dimensions();
     let (a, b, c, d) = rect.to_pixel_rect(w, h);
     let glyph = d - b;
@@ -215,12 +325,12 @@ fn side_signal_spine(
     let strong = crate::cv::readout::Readout::new(&contrast, local, canvas, Some(glyph));
     let count = digit_columns(&strong, 80);
     if count != digits.bytes().filter(|c| c.is_ascii_digit()).count() {
-        return Vec::new();
+        return None;
     }
     let top = b.saturating_sub(glyph);
     let bottom = (d + glyph).min(h);
     if b - top < glyph / 2 || bottom - d < glyph / 2 {
-        return Vec::new();
+        return None;
     }
     let gray = |x, y| {
         let p = image.get_pixel(x, y).0;
@@ -275,7 +385,16 @@ fn side_signal_spine(
             }
         }
     }
-    out
+    if !out.is_empty() {
+        return Some(SideSignal {
+            pixels: out,
+            fringe: 2,
+        });
+    }
+    if count >= 3 && digits.contains(['.', ',']) {
+        return overprinted_dashes(image, rect, canvas);
+    }
+    None
 }
 
 /// Recover the glyph pixels that a crossing gray signal joined to a static
@@ -286,6 +405,9 @@ pub(super) fn side_glyphs(
     page: &Page,
     region: &crate::model::Region,
 ) -> Vec<(u32, u32)> {
+    if region.text.trim().eq_ignore_ascii_case("NaN") {
+        return diagonal::split(image, page, region).map_or_else(Vec::new, |s| s.glyphs);
+    }
     let Some(rect) = region.effective_numeric_rect().clipped_local(page.crop) else {
         return Vec::new();
     };
@@ -310,9 +432,10 @@ pub(super) fn side_glyphs(
     }
     let canvas = dominant(image);
     let readout = crate::cv::readout::Readout::new(image, rect, canvas, None);
-    if side_signal_spine(image, rect, &region.text, &readout, canvas).is_empty() {
+    let Some(spine) = side_signal_spine(image, rect, &region.text, &readout, canvas) else {
         return Vec::new();
-    }
+    };
+    let radius = spine.fringe;
     let (a, b, c, d) = rect.to_pixel_rect(image.width(), image.height());
     let mut out = Vec::new();
     for y in b..d {
@@ -321,8 +444,8 @@ pub(super) fn side_glyphs(
             if px_sat(p) > 24 || color_dist(p, canvas) < 6. {
                 continue;
             }
-            let glyph = (y.saturating_sub(2).max(b)..=(y + 2).min(d - 1)).any(|yy| {
-                (x.saturating_sub(2).max(a)..=(x + 2).min(c - 1))
+            let glyph = (y.saturating_sub(radius).max(b)..=(y + radius).min(d - 1)).any(|yy| {
+                (x.saturating_sub(radius).max(a)..=(x + radius).min(c - 1))
                     .any(|xx| luma(image.get_pixel(xx, yy).0) <= 80)
             });
             if glyph {
@@ -336,6 +459,126 @@ pub(super) fn side_glyphs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_side_reading_crossing_the_final_two_dashes_keeps_every_signal_pixel() {
+        let mut source = RgbImage::from_pixel(512, 512, Rgb([192; 3]));
+        for (start, end) in [(130, 157), (163, 190), (196, 223), (230, 256)] {
+            for y in start..end {
+                for x in 235..238 {
+                    source.put_pixel(x, y, Rgb([95; 3]));
+                }
+            }
+        }
+        // A separate field interrupts the train immediately below the value.
+        for x in 198..420 {
+            for y in 263..320 {
+                source.put_pixel(x, y, Rgb([if y < 266 { 150 } else { 221 }; 3]));
+            }
+        }
+        for y in 210..240 {
+            for x in 151..157 {
+                source.put_pixel(x, y, Rgb([0; 3]));
+            }
+            if y >= 236 {
+                for x in 218..222 {
+                    source.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+            for left in [173, 196, 228, 251] {
+                for x in left..left + 17 {
+                    if !(213..236).contains(&y) || x < left + 4 || x >= left + 13 {
+                        source.put_pixel(x, y, Rgb([0; 3]));
+                    }
+                }
+            }
+        }
+        for y in 215..232 {
+            for x in 245..249 {
+                source.put_pixel(x, y, Rgb([126; 3]));
+            }
+        }
+        let rect = BoxN {
+            x: 144. / 512.,
+            y: 192. / 512.,
+            w: 130. / 512.,
+            h: 64. / 512.,
+        };
+        let value = crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Value,
+            text: "100.00".into(),
+            rect,
+            manual: false,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(rect),
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: true,
+            review_choice: None,
+        };
+        let tag = crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "PI-1001-12".into(),
+            rect: BoxN {
+                x: 392. / 512.,
+                y: 202. / 512.,
+                w: 100. / 512.,
+                h: 40. / 512.,
+            },
+            remove: false,
+            removal_requested: false,
+            numeric_only: false,
+            number_bbox: None,
+            ..value.clone()
+        };
+        let mut page = Page::new(
+            0,
+            "side reading".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions = vec![value, tag];
+        let settings = Settings {
+            remove_values: true,
+            remove_dynamic_status: false,
+            trim_system_chrome: false,
+            deskew: false,
+            ..Settings::default()
+        };
+        let contour = canvas_contours(&source, &page, &page.regions[0]);
+        assert_eq!(contour.len(), 3 * (27 + 26));
+        assert!(contour.contains(&(236, 211)) && !contour.contains(&(236, 225)));
+        let clean = super::super::clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings);
+        for (x, y, pixel) in source.enumerate_pixels() {
+            if (144..274).contains(&x) && (192..256).contains(&y) && !(235..238).contains(&x) {
+                assert_eq!(clean.get_pixel(x, y).0, [192; 3], "ink at {x},{y}");
+            } else {
+                assert_eq!(clean.get_pixel(x, y), pixel, "structure at {x},{y}");
+            }
+        }
+        let audit = |after: &RgbImage| {
+            validation::Audit::capture(&source, &page, &settings, 0).finish(after)
+        };
+        let qa = audit(&clean);
+        assert_eq!(qa.remaining_values + qa.damaged_edges, 0);
+        let mut failed = clean;
+        failed.put_pixel(236, 211, Rgb([192; 3]));
+        for y in 213..231 {
+            failed.put_pixel(252, y, Rgb([0; 3]));
+        }
+        let qa = audit(&failed);
+        assert!(qa.remaining_values > 0 && qa.damaged_edges > 0);
+        let mut broken = source.clone();
+        broken.put_pixel(236, 211, Rgb([192; 3]));
+        assert!(overprinted_dashes(&broken, rect, [192; 3]).is_none());
+        for y in 130..157 {
+            for x in 235..238 {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        assert!(overprinted_dashes(&source, rect, [192; 3]).is_none());
+    }
     #[test]
     fn a_black_process_line_is_not_numeric_ink_and_cannot_hide_a_real_residue() {
         use imageproc::drawing::draw_text_mut;

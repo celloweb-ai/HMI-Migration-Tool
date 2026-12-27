@@ -10,14 +10,32 @@ pub(super) struct Figure {
     pub paragraph: Option<usize>,
 }
 
+fn include_figure(pictures: &mut Vec<Figure>, bytes: &mut usize, figure: Figure) -> Result<()> {
+    *bytes = bytes
+        .checked_add(std::mem::size_of::<Figure>())
+        .and_then(|total| total.checked_add(figure.member.len()))
+        .filter(|&total| total <= MAX_DOCX_LAYOUT_BYTES)
+        .context("Metadados de figuras DOCX excedem 8 MiB")?;
+    anyhow::ensure!(
+        pictures.len() < crate::session::MAX_PAGES,
+        "O DOCX excede o limite de páginas da sessão"
+    );
+    pictures.push(figure);
+    Ok(())
+}
+
 pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<Vec<Figure>> {
     let mut reader = Reader::from_reader(xml);
     let mut pictures = Vec::new();
+    let mut metadata_bytes = 0usize;
     let mut current: Option<Figure> = None;
     let mut paragraphs = Vec::new();
     let mut next_paragraph = 0;
+    let mut structure = XmlStructure::default();
     loop {
-        match reader.read_event()? {
+        let event = reader.read_event()?;
+        structure.check(&event)?;
+        match event {
             Event::Empty(e) if e.local_name().as_ref() == b"p" => {
                 next_paragraph += 1;
             }
@@ -26,7 +44,17 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
                     paragraphs.push(next_paragraph);
                     next_paragraph += 1;
                 }
+                b"imagedata" => include_figure(
+                    &mut pictures,
+                    &mut metadata_bytes,
+                    Figure {
+                        member: "VML (conversão necessária)".into(),
+                        paragraph: paragraphs.last().copied(),
+                        ..Default::default()
+                    },
+                )?,
                 b"pic" => {
+                    anyhow::ensure!(current.is_none(), "Figura DOCX aninhada");
                     current = Some(Figure {
                         paragraph: paragraphs.last().copied(),
                         ..Figure::default()
@@ -35,6 +63,13 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
                 b"blip" => {
                     if let Some(figure) = &mut current {
                         if let Some(member) = blip_embed_target(&e, reader.decoder(), targets)? {
+                            anyhow::ensure!(
+                                metadata_bytes
+                                    .checked_add(std::mem::size_of::<Figure>())
+                                    .and_then(|total| total.checked_add(member.len()))
+                                    .is_some_and(|total| total <= MAX_DOCX_LAYOUT_BYTES),
+                                "Metadados de figuras DOCX excedem 8 MiB"
+                            );
                             figure.member = member.clone();
                         }
                     }
@@ -80,14 +115,18 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
                 paragraphs.pop();
             }
             Event::End(e) if e.local_name().as_ref() == b"pic" => {
-                if let Some(figure) = current.take().filter(|f| !f.member.is_empty()) {
-                    pictures.push(figure);
+                if let Some(figure) = current.take() {
+                    include_figure(&mut pictures, &mut metadata_bytes, figure)?;
                 }
             }
             Event::Eof => break,
             _ => (),
         }
     }
+    anyhow::ensure!(
+        current.is_none() && paragraphs.is_empty(),
+        "Estrutura DOCX truncada"
+    );
     Ok(pictures)
 }
 
@@ -156,6 +195,20 @@ pub(super) fn apply(image: DynamicImage, transform: DocxTransform) -> Result<Dyn
 mod tests {
     use super::*;
     #[test]
+    fn incomplete_outer_document_never_admits_a_finished_picture() {
+        assert!(figures(
+            br#"<document><pic><blip embed="x"/></pic>"#,
+            &HashMap::new()
+        )
+        .is_err());
+        let xml = br#"<document><pic><blip embed="x"/></pic><imagedata id="v"/></document>"#;
+        let found = figures(xml, &HashMap::new()).unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].member.is_empty());
+        assert!(found[1].member.starts_with("VML"));
+    }
+
+    #[test]
     fn repeated_media_retains_each_crop_and_rotation() {
         let targets = HashMap::from([("img".into(), "word/media/a.png".into())]);
         let xml = br#"<root><pic><blip embed="img"/><srcRect l="25000" r="25000"/><xfrm rot="5400000"/></pic><pic><blip embed="img"/><xfrm flipH="1"/></pic></root>"#;
@@ -172,5 +225,18 @@ mod tests {
         let flipped = apply(image, figures[1].transform).unwrap().to_rgba8();
         assert_eq!(flipped.dimensions(), (8, 4));
         assert_eq!(flipped.get_pixel(0, 0).0, [140, 0, 0, 255]);
+    }
+
+    #[test]
+    fn layout_metadata_is_bounded_before_repeating_large_relationship_targets() {
+        let target = "a".repeat(MAX_DOCX_LAYOUT_BYTES + 1);
+        let targets = HashMap::from([("x".into(), target)]);
+        let error = figures(
+            br#"<document><pic><blip embed="x"/></pic></document>"#,
+            &targets,
+        )
+        .err()
+        .expect("A single huge relationship must not be cloned into the figure list");
+        assert!(format!("{error:#}").contains("8 MiB"));
     }
 }

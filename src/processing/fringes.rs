@@ -2,6 +2,7 @@
 //! alarm letters also support clipped OCR boxes; crossing lines and keeps survive.
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct Glyphs {
     background: [u8; 3],
     components: Vec<Vec<(u32, u32, [u8; 3])>>,
@@ -24,6 +25,32 @@ impl Glyphs {
             if removed {
                 for &(x, y, _) in component {
                     img.put_pixel(x, y, Rgb(self.background));
+                }
+            }
+        }
+    }
+    pub fn finish_subpixels(&self, image: &mut RgbImage) {
+        for component in &self.components {
+            if !component
+                .iter()
+                .any(|&(x, y, p)| luma(p) < 145 && image.get_pixel(x, y).0 == self.background)
+            {
+                continue;
+            }
+            for &(x, y, p) in component {
+                if x > 0
+                    && x + 1 < image.width()
+                    && px_sat(p) >= 20
+                    && image.get_pixel(x, y).0 == p
+                    && p.iter()
+                        .zip(self.background)
+                        .filter(|(a, b)| **a == *b)
+                        .count()
+                        >= 2
+                    && image.get_pixel(x - 1, y).0 == self.background
+                    && image.get_pixel(x + 1, y).0 == self.background
+                {
+                    image.put_pixel(x, y, Rgb(self.background));
                 }
             }
         }
@@ -245,9 +272,100 @@ fn capture_inner(
     }
 }
 
+// In a compressed screen the upper range can be printed on bare canvas
+// with the OCR box touching an alarm rail. Require a clear horizontal gap
+// and both outer flanks before isolating this one line of digits.
+pub(super) fn upper_range(img: &RgbImage, rect: BoxN, canvas: [u8; 3]) -> Option<BoxN> {
+    let (w, h) = img.dimensions();
+    let (l, t, r, b) = rect.to_pixel_rect(w, h);
+    let height = b - t;
+    if !(18..=100).contains(&height)
+        || !(height..=6 * height).contains(&(r - l))
+        || l == 0
+        || r >= w
+    {
+        return None;
+    }
+    let on_canvas = |x, y| color_dist(img.get_pixel(x, y).0, canvas) <= 12.;
+    let rail = (t + height * 2 / 3..b).find(|&y| {
+        (l..r)
+            .filter(|&x| px_sat(img.get_pixel(x, y).0) >= 48)
+            .count()
+            * 2
+            > (r - l) as usize
+    })?;
+    // Anti-aliasing from an adjacent colored band can tint the
+    // separation row. No dark glyph or pipe may cross either flank.
+    let gap = (t + height / 2..=(rail + 2).min(b - 1)).find(|&y| {
+        (l..r).all(|x| luma(img.get_pixel(x, y).0) >= luma(canvas).saturating_sub(44))
+    })?;
+    let top = (t..t + height / 2).find(|&y| (l..r).all(|x| on_canvas(x, y)))?;
+    if !(top..=gap).all(|y| {
+        [l, r]
+            .into_iter()
+            .all(|x| luma(img.get_pixel(x, y).0).abs_diff(luma(canvas)) <= 30)
+    }) {
+        return None;
+    }
+    let ink = (top..gap)
+        .flat_map(|y| (l..r).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let p = img.get_pixel(x, y).0;
+            px_sat(p) <= 24 && luma(p) < luma(canvas).saturating_sub(40)
+        })
+        .count();
+    (ink * 10 > ((r - l) * (gap - top)) as usize).then_some(BoxN {
+        x: rect.x,
+        y: top as f32 / h as f32,
+        w: rect.w,
+        h: (gap - top) as f32 / h as f32,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipped_range_erases_tinted_digits_and_stops_at_the_separate_alarm_rail() {
+        let mut image = RgbImage::from_pixel(160, 100, Rgb([192; 3]));
+        let bounds = BoxN {
+            x: 20. / 160.,
+            y: 0.2,
+            w: 120. / 160.,
+            h: 0.6,
+        };
+        for x in 30..130 {
+            for y in 34..62 {
+                if x % 20 < 10 {
+                    image.put_pixel(x, y, Rgb(if y >= 60 { [130, 91, 124] } else { [50; 3] }));
+                }
+            }
+        }
+        for x in 30..150 {
+            for y in 65..73 {
+                image.put_pixel(x, y, Rgb([202, 46, 203]));
+            }
+        }
+        let mut crossed = image.clone();
+        for y in 0..100 {
+            crossed.put_pixel(49, y, Rgb([0; 3]));
+        }
+        assert!(upper_range(&crossed, bounds, [192; 3]).is_none());
+        let text = upper_range(&image, bounds, [192; 3]).unwrap();
+        positions::clear_confirmed_canvas_ink(
+            &mut image,
+            text,
+            &[],
+            &[],
+            [192; 3],
+            &[(46, 38)],
+            60,
+        );
+        assert_eq!(image.get_pixel(46, 38).0, [50; 3]);
+        assert_eq!(image.get_pixel(45, 61).0, [192; 3]);
+        assert_eq!(image.get_pixel(45, 65).0, [202, 46, 203]);
+    }
+
     #[test]
     fn confirmed_gray_canvas_limit_is_text_while_crossing_lines_and_keeps_survive() {
         let mut image = RgbImage::from_pixel(240, 160, Rgb([192; 3]));

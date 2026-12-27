@@ -145,6 +145,7 @@ mod operational_policy_tests {
         assert!(crate::export::validate_for_export(&[page], &settings).is_empty());
     }
 }
+mod annunciators;
 mod appearance;
 mod area;
 mod filters;
@@ -161,9 +162,14 @@ pub(crate) use fills::light_surface;
 mod geometry;
 mod placeholders;
 mod positions;
+mod profiles;
 mod pump_states;
 pub(crate) use pump_states::{mode_letter_ids, normalize_mode_labels};
+mod engineering_legend;
 mod field_markers;
+mod finishing;
+mod inverse_audit;
+pub(crate) mod last_good;
 mod numeric_geometry;
 mod pumps;
 #[cfg(test)]
@@ -172,6 +178,7 @@ mod review_cleanup;
 mod selector_fields;
 mod selectors;
 mod signals;
+mod source_marks;
 mod status_boxes;
 mod title;
 mod unresolved;
@@ -722,7 +729,8 @@ fn region_is_removable(region: &crate::model::Region, page: &Page, settings: &Se
     if crate::safety::is_safety(region) {
         return crate::safety::removable(region, settings);
     }
-    (value_removal_enabled(region, settings) && region.authorized_for_removal())
+    (settings.remove_dynamic_status && crate::safety::active_alarm(region))
+        || (value_removal_enabled(region, settings) && region.authorized_for_removal())
         || ((if region.manual {
             region.remove
         } else {
@@ -762,7 +770,7 @@ pub(crate) fn removal_action(
     }
     match region.kind {
         Kind::Unit => "remove_unit",
-        Kind::Status => "remove_status",
+        Kind::Status | Kind::ActiveAlarm => "remove_status",
         _ => "remove_value",
     }
 }
@@ -773,6 +781,9 @@ fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) 
     }
     match region.kind {
         Kind::Alarm | Kind::Interlock => true,
+        Kind::ActiveAlarm => {
+            !settings.remove_dynamic_status || !crate::safety::active_alarm(region)
+        }
         Kind::Protect | Kind::Tag => true,
         Kind::Label => {
             settings.preserve_static_labels
@@ -782,7 +793,10 @@ fn region_is_hard_protected(region: &crate::model::Region, settings: &Settings) 
         Kind::Unit => region.manual && !region.remove,
         Kind::Status => !(status_removal_enabled(region, settings) && region.remove),
         Kind::Value => {
-            !(value_removal_enabled(region, settings) && region.remove)
+            matches!(
+                region.review_choice,
+                Some(crate::model::ReviewChoice::Keep | crate::model::ReviewChoice::Pending)
+            ) || !(value_removal_enabled(region, settings) && region.remove)
                 && (region.manual || region.confidence.unwrap_or(1.0) >= 0.75)
         }
     }
@@ -934,8 +948,9 @@ pub(crate) fn clean_with_trace(
     page: &Page,
     settings: &Settings,
     mut trace: impl FnMut(&str, &RgbImage),
-) -> RgbImage {
-    clean_with_geometry_impl(original, page, settings, Some(&mut trace), true).image
+) -> (RgbImage, Option<crate::neutral_fill::Report>) {
+    let cleaned = clean_with_geometry_impl(original, page, settings, Some(&mut trace), true);
+    (cleaned.image, cleaned.neutral_fill)
 }
 
 type TraceCallback<'a> = Option<&'a mut dyn FnMut(&str, &RgbImage)>;
@@ -1025,9 +1040,23 @@ fn render_cleaned(
     validation::apply(&mut qa, &cleaned.cleanup_validation);
     if let Some(fill) = &cleaned.neutral_fill {
         if let Some(error) = &fill.error {
-            qa.reasons.push(format!(
-                "Preenchimentos: {error}. Tente preparar a tela novamente."
-            ));
+            let reason = format!("Preenchimentos: {error}");
+            let (x, y, _, _) = cleaned.geometry.crop;
+            let (sw, sh) = cleaned.geometry.source_size;
+            for &([left, top, width, height], pixels) in &fill.oversized.areas {
+                qa.pixel_findings.push(crate::experion_theme::PixelFinding {
+                    reason: reason.clone(),
+                    component: None,
+                    pixels,
+                    rect: BoxN {
+                        x: (x + left) as f32 / sw as f32,
+                        y: (y + top) as f32 / sh as f32,
+                        w: width as f32 / sw as f32,
+                        h: height as f32 / sh as f32,
+                    },
+                });
+            }
+            qa.reasons.push(reason);
             qa.passed = false;
         }
         if fill.changed_pixels > 0 {
@@ -1083,13 +1112,14 @@ pub(crate) fn reading_geometry(
 }
 
 /// Resolve a compound field using existing numeric geometry or source-ink
-/// separation. A suffix is always a separate, protected Unit in product output.
+/// separation. Protect engineering units. An independently confirmed
+/// valve position is a single dynamic status, audited by refresh_positions.
 pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
     let mut page = source.clone();
     page.apply_operational_policy();
     let mut rgb = None;
     let mut units = Vec::new();
-    let existing_units: Vec<_> = page
+    let mut existing_units: Vec<_> = page
         .regions
         .iter()
         .filter(|r| r.kind == Kind::Unit)
@@ -1102,6 +1132,24 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
         let Some(unit) = parsed.unit_suffix else {
             continue;
         };
+        if region.kind == Kind::Status
+            && !region.manual
+            && region.independently_confirmed
+            && region.remove
+            && unit == "%"
+            && (0.0..=100.0).contains(&parsed.canonical_value)
+            && source.regions.iter().any(|t| {
+                let a = t.rect.local(source.crop);
+                let b = region.rect.local(source.crop);
+                t.kind == Kind::Tag
+                    && t.confidence.unwrap_or_default() >= 0.85
+                    && (crate::model::is_valve_tag(&t.text) || t.text.starts_with("PDCV-"))
+                    && (a.h * 1.5..=a.h.max(b.h) * 7.).contains(&(b.y - a.y))
+                    && (a.x + a.w * 0.5 - b.x - b.w * 0.5).abs() < a.w * 0.5
+            })
+        {
+            continue;
+        }
         let confirmed = (region.kind == Kind::Value
             && (region.numeric_only || region.removal_requested))
             || (region.kind == Kind::Status
@@ -1129,6 +1177,7 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
                     && (engineering.rect.contains_center(*rect)
                         || engineering.rect.iou(*rect) >= 0.35)
             }) {
+                existing_units.push((engineering.text.clone(), engineering.rect));
                 units.push(engineering);
             }
         } else {
@@ -1145,10 +1194,9 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
         .iter()
         .any(|r| !r.manual && r.independently_confirmed && r.authorized_for_removal())
     {
-        numeric_geometry::refine(
-            rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3])),
-            &mut page,
-        );
+        let image = rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3]));
+        numeric_geometry::refine(image, &mut page);
+        crate::ocr::retire_value_fragments(image, &mut page.regions);
     }
     if page.regions != source.regions {
         page.touch_review();
@@ -1159,6 +1207,14 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
 fn station_bounds_with_title(img: &RgbImage, page: &Page) -> ((u32, u32, u32, u32), u32) {
     let mut trim = crate::experion_theme::station_chrome_bounds(img);
     let canvas_top = trim.1;
+    if let Some(navigation) = crate::experion_theme::navigation(img, canvas_top) {
+        // A verified Station banner separates tabs above it from the title.
+        // The caller still vetoes this entire crop on a protected overlap.
+        let bottom = trim.1 + trim.3;
+        trim.1 = navigation.top;
+        trim.3 = bottom - trim.1;
+        return (trim, navigation.bottom - trim.1);
+    }
     if trim.1 > 0 {
         let (fw, fh) = (img.width() as f32, img.height() as f32);
         let title = page
@@ -1207,11 +1263,24 @@ pub(crate) fn prepare_canvas(
         return (img, geometry, 0);
     }
     let base_crop = geometry::crop_pixels((original.width(), original.height()), page.crop);
-    let (trim, mut title_height) = if settings.trim_system_chrome {
+    let (mut trim, mut title_height) = if settings.trim_system_chrome {
         station_bounds_with_title(&img, page)
     } else {
         ((0, 0, img.width(), img.height()), 0)
     };
+    // The user crop is authoritative. Veto automatic trim if it clips even
+    // part of an explicit protection, before any source pixels are discarded.
+    if page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
+        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .map(|r| r.to_pixel_rect(img.width(), img.height()))
+        .any(|(a, b, c, d)| a < trim.0 || b < trim.1 || c > trim.0 + trim.2 || d > trim.1 + trim.3)
+    {
+        trim = (0, 0, img.width(), img.height());
+        title_height = 0;
+    }
     let actual_crop = (base_crop.0 + trim.0, base_crop.1 + trim.1, trim.2, trim.3);
     if trim != (0, 0, img.width(), img.height()) {
         img = imageops::crop_imm(&img, trim.0, trim.1, trim.2, trim.3).to_image();
@@ -1296,7 +1365,13 @@ fn clean_with_geometry_impl(
             neutral_fill: None,
         };
     }
-    let fill_source = (use_model && settings.remove_dynamic_status).then(|| img.clone());
+    // Sample the immutable source at the actual crop. Neither title repaint
+    // nor inversion can become the reference for an explicit preservation.
+    let source_pixels = || {
+        let (x, y, w, h) = geometry.crop;
+        crate::ingest::opaque(&original.crop_imm(x, y, w, h), [255; 3])
+    };
+    let fill_source = (use_model && settings.remove_dynamic_status).then(source_pixels);
 
     let cleanup_version = page.source.version().ok();
     let cleanup_requests: Vec<_> = page
@@ -1311,6 +1386,29 @@ fn clean_with_geometry_impl(
     if geometry.source_crop() != page.crop {
         adjusted_page.to_mut().crop = geometry.source_crop();
     }
+    let explicit = adjusted_page
+        .regions
+        .iter()
+        .any(|r| r.kind == Kind::Protect || r.manual && !r.remove)
+        .then(|| {
+            protection::Reference::capture(
+                &fill_source
+                    .as_ref()
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| std::borrow::Cow::Owned(source_pixels())),
+                &adjusted_page,
+            )
+        })
+        .flatten();
+    let inverse_reference = if settings.remove_values {
+        inverse_audit::Reference::capture(
+            fill_source.as_ref().unwrap_or(&img),
+            &adjusted_page,
+            validation::INVERSE_BUDGET,
+        )
+    } else {
+        Default::default()
+    };
     let inverse_fields = settings
         .remove_dynamic_status
         .then(|| crate::ocr::inverse_fields::Plan::capture(&img, adjusted_page.as_ref()));
@@ -1331,6 +1429,10 @@ fn clean_with_geometry_impl(
     }
     let page = adjusted_page.as_ref();
 
+    let static_plans = fill_source
+        .as_ref()
+        .map(|source| crate::neutral_fill::StaticPlans::capture(source, page));
+
     let status_squares = settings
         .remove_dynamic_status
         .then(|| status_boxes::Squares::capture(&img, page));
@@ -1340,9 +1442,18 @@ fn clean_with_geometry_impl(
         .then(|| field_markers::Plan::capture(&img, page));
     let marker_budget = field_markers.as_ref().map_or(0, |m| m.point_count());
     emit_trace(&mut trace, "capturing-audit", &img);
-    let mut cleanup_audit =
-        validation::Audit::capture_reserved(&img, page, settings, title_height, marker_budget);
+    let mut cleanup_audit = validation::Audit::capture_reserved(
+        &img,
+        page,
+        settings,
+        title_height,
+        marker_budget,
+        explicit,
+        inverse_reference,
+    );
     emit_trace(&mut trace, "captured-audit", &img);
+    let navigation_left = settings.trim_system_chrome
+        && crate::experion_theme::navigation(&img, title_height).is_some();
     let mut source_static_points = cleanup_audit.static_points();
     let source_status_frames: Vec<_> =
         page.regions
@@ -1407,7 +1518,11 @@ fn clean_with_geometry_impl(
             {
                 return false;
             }
-            if r.kind == Kind::Value && !r.manual && settings.remove_values {
+            if r.kind == Kind::Value
+                && !r.manual
+                && r.review_choice.is_none()
+                && settings.remove_values
+            {
                 let overlapped_by_removable = page.regions.iter().any(|o| {
                     o.kind == Kind::Value
                         && o.authorized_for_removal()
@@ -1461,7 +1576,15 @@ fn clean_with_geometry_impl(
 
     // Step 1: Pixel-accurate ink removal and local indicator background infill
     // BEFORE colored border cleanup, monochrome conversion, or global background transfer.
-    let border_reference = crate::experion_theme::BorderReference::capture(&img, page, settings);
+    let border_page = crate::safety::border_page(page, &safety_snapshots, img.dimensions());
+    let mut border_reference =
+        crate::experion_theme::BorderReference::capture(&img, &border_page, settings);
+    framed_status::reserve_text(
+        &mut border_reference,
+        &source_status_frames,
+        page,
+        img.dimensions(),
+    );
     source_static_points.extend(border_reference.coordinates());
     source_static_points.sort_unstable();
     source_static_points.dedup();
@@ -1482,6 +1605,10 @@ fn clean_with_geometry_impl(
         if !remove_this {
             continue;
         }
+        // Active alarm types are erased only inside their proved slot at finishing.
+        if region.kind == Kind::ActiveAlarm {
+            continue;
+        }
         let target = if region.kind == Kind::Unit || region.kind == Kind::Status {
             region.rect.clipped_local(page.crop)
         } else {
@@ -1498,6 +1625,29 @@ fn clean_with_geometry_impl(
                 &source_static_points,
             );
             continue;
+        }
+        if region.kind == Kind::Value
+            && region.independently_confirmed
+            && region.authorized_for_removal()
+            && !region.manual
+            && region.confidence.unwrap_or(0.) >= 0.95
+            && region.text.contains('.')
+            && region.text.chars().filter(char::is_ascii_digit).count() >= 4
+        {
+            // Compression bleeds the rail colour into the last row
+            // of digit pixels. Only this isolated band admits tinted ink.
+            if let Some(upper) = fringes::upper_range(&img, target, position_canvas) {
+                positions::clear_confirmed_canvas_ink(
+                    &mut img,
+                    upper,
+                    &hard_protected_boxes,
+                    &soft_unit_boxes,
+                    position_canvas,
+                    &source_static_points,
+                    60,
+                );
+                continue;
+            }
         }
         let table_number = positions::confirmed_level_number(&img, page, region);
         let canvas_bad = region.kind == Kind::Status
@@ -1522,7 +1672,8 @@ fn clean_with_geometry_impl(
                 position_canvas,
                 &source_static_points,
             );
-            if table_number || canvas_bad {
+            if table_number || canvas_bad || positions::confirmed_canvas_number(&img, page, region)
+            {
                 positions::clear_confirmed_canvas_ink(
                     &mut img,
                     target,
@@ -1530,6 +1681,7 @@ fn clean_with_geometry_impl(
                     &soft_unit_boxes,
                     position_canvas,
                     &source_static_points,
+                    24,
                 );
             }
             continue;
@@ -1548,10 +1700,26 @@ fn clean_with_geometry_impl(
             };
             // Fringe completion must honor the same source-proved contour
             // pixels as the main eraser and the final cleanup audit.
+            let unfiltered =
+                (region.kind == Kind::Value && region.independently_confirmed && !region.manual)
+                    .then(|| captured.clone());
             captured.exclude_structural(|point| source_static_points.binary_search(&point).is_ok());
-            captured
+            (captured, unfiltered)
         });
         if region.kind == Kind::Status {
+            if !region.manual
+                && region.independently_confirmed
+                && region.confidence.unwrap_or_default() >= 0.90
+                && matches!(region.text.trim(), "M*" | "A*")
+            {
+                faceplate::clear_mode_star(
+                    &mut img,
+                    target,
+                    &hard_protected_boxes,
+                    &soft_unit_boxes,
+                    &source_static_points,
+                );
+            }
             clean_status_badge_box(
                 &mut img,
                 target,
@@ -1587,14 +1755,21 @@ fn clean_with_geometry_impl(
                 img.put_pixel(x, y, Rgb(position_canvas));
             }
         }
-        if let Some(fringes) = fringes {
+        if let Some((fringes, unfiltered)) = fringes {
             if region.kind == Kind::Alarm
+                || (region.kind == Kind::Value
+                    && region.independently_confirmed
+                    && region.authorized_for_removal()
+                    && !region.manual)
                 || (region.kind == Kind::Status
                     && (region.independently_confirmed
                         || (region.confidence.unwrap_or(0.) >= 0.85
                             && crate::numeric::is_dynamic_status_text(&region.text))))
             {
                 fringes.erase_confirmed(&mut img);
+                if let Some(original) = unfiltered {
+                    original.finish_subpixels(&mut img);
+                }
             } else {
                 fringes.finish(&mut img);
             }
@@ -1621,7 +1796,7 @@ fn clean_with_geometry_impl(
     }
     emit_trace(&mut trace, "numeric-masks", &img);
     if settings.remove_colored_borders {
-        border_reference.apply(&mut img, page);
+        border_reference.apply(&mut img, &border_page);
     }
 
     emit_trace(&mut trace, "colored-borders", &img);
@@ -1664,9 +1839,7 @@ fn clean_with_geometry_impl(
         .collect();
     crate::experion_theme::apply_station_candidates(&mut img, page, &candidates);
 
-    review_cleanup::apply(&mut img, page, &cleanup_requests);
     let safety_records = crate::safety::restore(&mut img, &safety_snapshots, settings);
-    cleanup_audit.restore_explicit(&mut img);
     if settings.remove_dynamic_status {
         fills::neutralize(&mut img, page);
     }
@@ -1678,9 +1851,8 @@ fn clean_with_geometry_impl(
     if let Some(fields) = &selector_fields {
         fields.protect(&mut protected_mask);
     }
-    if let Some(squares) = status_squares {
+    if let Some(squares) = &status_squares {
         squares.apply(&mut img);
-        squares.protect(&mut protected_mask);
     }
     if let Some(fields) = &inverse_fields {
         fields.protect(&mut protected_mask);
@@ -1702,6 +1874,16 @@ fn clean_with_geometry_impl(
                 }
             }
         }
+    }
+    // The general label mask below also covers the red background between
+    // white letters. Recover the note first, with explicit protections active.
+    let mut printed_inks = Vec::new();
+    if let Some(source) = fill_source
+        .as_ref()
+        .filter(|_| settings.remove_dynamic_status && settings.remove_colored_borders)
+    {
+        finishing::notes::normalize(source, &mut img, &protected_mask, page);
+        printed_inks = engineering_legend::printed_inks(source, &protected_mask, page);
     }
     // Preserve identified semantic colors; neutral strokes still adapt to a
     // dark background. Short ambiguous mode labels require a review decision.
@@ -1728,6 +1910,76 @@ fn clean_with_geometry_impl(
             }
         }
     }
+    cleanup_audit.restore_explicit(&mut img);
+    // The process stroke can cross a previously cleaned square. Rebuild
+    // it before freezing that square, after the explicit and safety guards.
+    // A local review decision is bound to the component produced by
+    // the complete pipeline below. Skipping any of these passes would
+    // change other components and invalidate the decision itself.
+    if let Some(source) = fill_source.as_ref() {
+        cleanup_audit.restore_tips(&mut img);
+        signals::restore_crossings(source, &mut img, &protected_mask);
+        cleanup_audit.restore_explicit(&mut img);
+    }
+    if let Some(squares) = &status_squares {
+        squares.protect(&mut protected_mask);
+    }
+    if let (Some(plans), Some(source)) = (&static_plans, &fill_source) {
+        plans.preserve(source, &mut img, &mut protected_mask);
+    }
+    // Only the exact semantic mask can veto a component. Filter support
+    // is deliberately added after model inference and color verification.
+    // Normalize in the source palette, before adapting its surfaces to the
+    // requested background. Otherwise a gray source fill could reintroduce
+    // source-colored pixels on a customized canvas.
+    let neutral_fill = fill_source.as_ref().map(|source| {
+        emit_trace(&mut trace, "before-annunciators", &img);
+        annunciators::normalize(source, &mut img, &protected_mask);
+        emit_trace(&mut trace, "before-neutral-fill-v12", &img);
+        let result = crate::neutral_fill::apply(source, &mut img, &protected_mask, page, &geometry);
+        emit_trace(&mut trace, "after-neutral-fill-v12", &img);
+        inverse_audit::finish_numbers(source, &mut img, &protected_mask, page, settings);
+        finishing::apply(source, &mut img, &protected_mask, page, settings);
+        source_marks::apply(source, &mut img, &protected_mask, page, settings);
+        profiles::clean(source, &mut img, &mut protected_mask, page);
+        // The operational cleanup also runs without the optional contrast
+        // preset. Classify printed examples before auditing source colours.
+        engineering_legend::normalize(source, &mut img, &protected_mask, page);
+        engineering_legend::neutralize_inks(source, &mut img, printed_inks);
+        emit_trace(&mut trace, "neutral-fill-v12", &img);
+        let mut report = result.unwrap_or_else(|error| crate::neutral_fill::Report {
+            oversized: error
+                .downcast_ref::<crate::neutral_fill::Oversized>()
+                .cloned()
+                .unwrap_or_default(),
+            error: Some(format!("{error:#}")),
+            ..crate::neutral_fill::Report::default()
+        });
+        if let Some(plans) = &static_plans {
+            report.static_plans = plans.proofs.clone();
+        }
+        report
+    });
+    // Audit the complete cleanup, including the model, before intentional
+    // palette/contrast changes and geometric resampling.
+    cleanup_audit.restore_explicit(&mut img);
+    let mut colors =
+        if use_model && (settings.remove_dynamic_status || settings.experion_monochrome) {
+            review_cleanup::audit(
+                &mut img,
+                page,
+                &cleanup_requests,
+                &protected_mask,
+                &geometry,
+            )
+        } else {
+            Default::default()
+        };
+    if let Some(source) = fill_source {
+        let (lost, limited) = signals::lost_segments(&source, &img, page.crop, 1000);
+        colors.lost_segments = lost;
+        colors.limited |= limited;
+    }
     // Preserve enough source context for the Lanczos support at the final
     // scale; otherwise a new canvas can bleed into protected AA edge pixels.
     let scale = (geometry.fitted.2 as f32 / geometry.rotated_size.0.max(1) as f32)
@@ -1741,21 +1993,11 @@ fn clean_with_geometry_impl(
             support,
         );
     }
-    // Normalize in the source palette, before adapting its surfaces to the
-    // requested background. Otherwise a gray source fill could reintroduce
-    // source-colored pixels on a customized canvas.
-    let neutral_fill = fill_source.map(|source| {
-        let result =
-            crate::neutral_fill::apply(&source, &mut img, &protected_mask, page, &geometry);
-        emit_trace(&mut trace, "neutral-fill-v12", &img);
-        result.unwrap_or_else(|error| crate::neutral_fill::Report {
-            error: Some(format!("{error:#}")),
-            ..crate::neutral_fill::Report::default()
-        })
-    });
-    // Audit the complete cleanup, including the model, before intentional
-    // palette/contrast changes and geometric resampling.
     let mut cleanup_validation = cleanup_audit.finish(&img);
+    cleanup_validation.navigation_left = navigation_left;
+    cleanup_validation.limited |=
+        colors.limited || inverse_fields.as_ref().is_some_and(|p| p.limited);
+    cleanup_validation.colors = colors;
     if let Some(markers) = &field_markers {
         cleanup_validation.limited |= markers.limited || markers.point_count() > 65_536;
         for (rect, count) in markers.remaining(&img) {
@@ -2849,6 +3091,59 @@ fn remove_ink_with_layout(
         }
     }
 
+    // A padded OCR box can cross the boundary of a dark instrument plate.
+    // Flood only flat exterior runs from the perimeter. Interior white digits
+    // have the same contrast, but a dark rim separates them from this canvas.
+    if luma(bg_plane.eval_u8(((cx0 + cx1) / 2) as u32, ((cy0 + cy1) / 2) as u32)) < 96 {
+        let pixel = |i: usize| {
+            img.get_pixel((sx0 + i % sw) as u32, (sy0 + i / sw) as u32)
+                .0
+        };
+        let mut seen = vec![false; sw * sh];
+        let mut stack = Vec::new();
+        let perimeter = (0..sw)
+            .flat_map(|x| [x, (sh - 1) * sw + x])
+            .chain((0..sh).flat_map(|y| [y * sw, (y + 1) * sw - 1]));
+        for seed in perimeter {
+            if seen[seed] {
+                continue;
+            }
+            let color = pixel(seed);
+            if luma(color) < 128 || px_sat(color) > 24 {
+                continue;
+            }
+            let (x, y) = (seed % sw, seed / sw);
+            let run = (core_h / 2).clamp(4, 16);
+            let step = if (y == 0 || y + 1 == sh) && x + run <= sw {
+                1
+            } else if (x == 0 || x + 1 == sw) && y + run <= sh {
+                sw
+            } else {
+                continue;
+            };
+            let flat = |i| pixel(i).iter().zip(color).all(|(&a, b)| a.abs_diff(b) <= 7);
+            if !(1..run).all(|k| flat(seed + k * step)) {
+                continue;
+            }
+            stack.push(seed);
+            seen[seed] = true;
+            while let Some(i) = stack.pop() {
+                remove_mask[i] = false;
+                let (x, y) = (i % sw, i / sw);
+                for j in [
+                    i - usize::from(x > 0),
+                    i + usize::from(x + 1 < sw),
+                    i - sw * usize::from(y > 0),
+                    i + sw * usize::from(y + 1 < sh),
+                ] {
+                    if !seen[j] && flat(j) {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+    }
     if !remove_mask.iter().any(|&v| v) {
         return;
     }
@@ -3921,6 +4216,36 @@ pub(crate) fn luma(pixel: [u8; 3]) -> u8 {
 mod tests {
     use super::*;
     #[test]
+    fn inverted_plate_does_not_spill_into_surrounding_gray_canvas() {
+        let mut source = RgbImage::from_pixel(150, 70, Rgb([192; 3]));
+        for y in 25..45 {
+            for x in 40..110 {
+                source.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        for y in 28..42 {
+            for x in 50..58 {
+                if !(52..56).contains(&x) || !(30..40).contains(&y) {
+                    source.put_pixel(x, y, Rgb([225; 3]));
+                }
+            }
+        }
+        let target = BoxN {
+            x: 36. / 150.,
+            y: 24. / 70.,
+            w: 32. / 150.,
+            h: 22. / 70.,
+        };
+        remove_ink_with_protection(&mut source, target, &[], &[], &[]);
+        for (x, y, p) in source.enumerate_pixels() {
+            if !(40..110).contains(&x) || !(25..45).contains(&y) {
+                assert_eq!(p.0, [192; 3], "outside at ({x},{y})");
+            }
+        }
+        assert!(source.get_pixel(51, 32)[0] < 90);
+    }
+
+    #[test]
     fn numeric_cleanup_retains_units_and_background_across_silver_isa_and_dark_sources() {
         for (background, ink) in [
             ([192; 3], [20; 3]),
@@ -4425,9 +4750,18 @@ mod tests {
             trim_system_chrome: false,
             ..heuristic_settings()
         };
-        let output = clean(&DynamicImage::ImageRgb8(source), &page, &settings);
-        assert_eq!(output.get_pixel(114, 36).0, [25; 3]);
-        assert_eq!(output.get_pixel(142, 36).0, [217; 3]);
+        let source = DynamicImage::ImageRgb8(source);
+        for (manual, choice) in [
+            (true, None),
+            (false, Some(crate::model::ReviewChoice::Keep)),
+            (false, Some(crate::model::ReviewChoice::Pending)),
+        ] {
+            page.regions[1].manual = manual;
+            page.regions[1].review_choice = choice;
+            let output = clean(&source, &page, &settings);
+            assert_eq!(output.get_pixel(114, 36).0, [25; 3]);
+            assert_eq!(output.get_pixel(142, 36).0, [217; 3]);
+        }
     }
     #[test]
     fn only_checked_values_are_removed_with_crop_and_overlapping_masks() {

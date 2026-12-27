@@ -15,12 +15,19 @@ use std::{
     },
 };
 
+mod alarm_slots;
+pub(crate) use alarm_slots::measuring_point;
+mod context;
+pub(crate) use context::{badge_interior, enclosure};
+mod counts;
 mod deskew;
 mod device;
 pub(crate) mod discrete_fields;
 mod engine_cache;
+mod field_checks;
 mod fire_zones;
 mod fusion;
+mod indicators;
 mod paddle;
 use fusion::fuse_detections_with_verifier;
 pub(crate) use fusion::proven_bad_field;
@@ -30,13 +37,21 @@ mod overrides;
 pub(crate) use overrides::canvas_override_frame;
 pub(crate) mod inverse_fields;
 mod level_tables;
+mod local_fields;
+mod metering;
 pub(crate) mod progress;
+mod qualified_readings;
+pub(crate) use qualified_readings::retire_value_fragments;
 mod readouts;
 mod recognition_cache;
 mod recovery;
+mod refine;
 mod safety_badges;
 mod setpoints;
 mod side_readings;
+mod suo;
+mod symbols;
+mod tag_lines;
 mod timing;
 pub(crate) use timing::last_report as last_timing_report;
 pub(crate) fn clear_memory_cache() {
@@ -64,7 +79,7 @@ pub(crate) fn recognition_identity() -> Vec<u8> {
         .collect();
     serde_json::to_vec(&(
         paddle::ENGINE_ID,
-        "oar-ocr-0.11.0/recognition-2",
+        "oar-ocr-0.11.0/recognition-4",
         root,
         revisions,
         std::env::var_os("HMI_MIGRATION_FORCE_CPU"),
@@ -129,7 +144,7 @@ pub fn normalize_tag(text: &str) -> Option<String> {
             .as_str()
             .to_ascii_uppercase()
             .replace('_', "-")
-            .replace(' ', "");
+            .replace(char::is_whitespace, "");
         if !tag.chars().any(|c| c.is_ascii_alphabetic()) || !tag.chars().any(|c| c.is_ascii_digit())
         {
             continue;
@@ -223,7 +238,9 @@ pub fn shared_ort_environment(models: &Path) -> Result<ort::environment::Environ
     if let Some(env) = ENV.get() {
         return Ok(env.clone());
     }
-    let mut runtime = device::runtime_dir(models);
+    let runtime = device::runtime_dir(models);
+    #[cfg(windows)]
+    let mut runtime = runtime;
     #[cfg(windows)]
     if runtime != models && runtime.join("DirectML.dll").is_file() {
         use std::os::windows::ffi::OsStrExt;
@@ -1222,6 +1239,16 @@ fn expand_detection_with_reading(
     }]
 }
 
+/// Deduplication is stricter than the overlap used to find nearby evidence.
+/// Two different labels can share padded detection margins at a tile edge.
+fn same_occurrence(a: BoxN, b: BoxN) -> bool {
+    a.iou(b) > 0.45
+        || (a.contains_center(b)
+            && b.contains_center(a)
+            && a.w.min(b.w) >= a.w.max(b.w) * 0.5
+            && a.h.min(b.h) >= a.h.max(b.h) * 0.5)
+}
+
 fn overlaps(a: BoxN, b: BoxN) -> bool {
     a.iou(b) >= 0.20 || a.contains_center(b) || b.contains_center(a)
 }
@@ -1421,17 +1448,19 @@ pub(crate) fn recognize_with_pdf(
 ) -> Result<(Vec<Region>, Option<f32>)> {
     check_cancel(cancel)?;
     let _session = timing::start();
-    let mut rgb = img.to_rgb8();
+    let original_rgb = img.to_rgb8();
+    let mut rgb = std::borrow::Cow::Borrowed(&original_rgb);
     let models = models_dir();
     let cache = models
         .as_deref()
         .and_then(|models| recognition_cache::Entry::for_input(&rgb, &pdf_tokens, models));
-    if let Some(result) = cache.as_ref().and_then(|entry| entry.load()) {
+    if let Some(mut result) = cache.as_ref().and_then(|entry| entry.load()) {
         check_cancel(cancel)?;
         timing::cache_hit();
         if result.1.is_none() {
             timing::warning("Inclinação indeterminada: confira o ajuste manual.".into());
         }
+        refine::apply(&rgb, &mut result.0, models.as_deref(), cancel)?;
         return Ok(result);
     }
     let mut detections = Vec::new();
@@ -1446,7 +1475,7 @@ pub(crate) fn recognize_with_pdf(
             });
         }
     }
-    let mut pills = detect_indicator_pill_boxes(&rgb);
+    let pills;
     let mut complete = true;
     if let Some(models) = &models {
         match paddle::page(models, &rgb, &pdf_tokens, cancel) {
@@ -1459,8 +1488,26 @@ pub(crate) fn recognize_with_pdf(
             Err(error) => return Err(error),
         }
         check_cancel(cancel)?;
-        inverse_fields::Plan::from_detections(&rgb, &detections).apply(&mut rgb);
+        let inverse = inverse_fields::Plan::from_detections(&original_rgb, &detections);
+        if inverse.limited {
+            complete = false;
+            timing::warning("Revisão de campos invertidos excedeu o limite.".into());
+        }
+        inverse.apply(rgb.to_mut());
         pills = detect_indicator_pill_boxes(&rgb);
+        // Look for missed rows from the source layout before deciding roles.
+        // On inference failure this page must not enter the completed cache.
+        detections.extend(
+            indicators::recover(models, &rgb, &detections, &pills, cancel)
+                .context("OCR parcial na conferência de indicadores")?,
+        );
+        if let Err(error) = counts::verify(models, &original_rgb, &mut detections, cancel) {
+            check_cancel(cancel)?;
+            complete = false;
+            timing::warning(format!(
+                "Releitura incompleta das legendas de MOS: {error:#}"
+            ));
+        }
         match safety_badges::recover(models, &rgb, &detections, cancel) {
             Ok(seals) => detections.extend(seals),
             Err(error) => {
@@ -1523,15 +1570,26 @@ pub(crate) fn recognize_with_pdf(
             }
         }
     } else {
-        ensure!(
-            !detections.is_empty(),
-            "Modelos PaddleOCR ausentes; execute tools/fetch_assets.py"
-        );
+        anyhow::bail!("OCR incompleto: modelos PaddleOCR ausentes; execute tools/fetch_assets.py");
+    }
+    check_cancel(cancel)?;
+    if !complete {
+        let warnings = timing::last_report()
+            .map(|r| r.warnings.join(" · "))
+            .unwrap_or_default();
+        anyhow::bail!("OCR parcial. Repita a análise. {warnings}");
     }
     let regions = {
         check_cancel(cancel)?;
         let _timing = timing::stage("fusion");
-        fuse_detections_with_verifier(detections, &rgb, &pills)
+        let mut rows = fuse_detections_with_verifier(detections, &rgb, &pills);
+        field_checks::verify(
+            models.as_deref().context("Modelos OCR ausentes")?,
+            &rgb,
+            &mut rows,
+            cancel,
+        )?;
+        rows
     };
     let angle = {
         let _timing = timing::stage("deskew_cv");
@@ -1541,11 +1599,13 @@ pub(crate) fn recognize_with_pdf(
         timing::warning("Inclinação indeterminada: confira o ajuste manual.".into());
     }
     check_cancel(cancel)?;
-    if complete {
-        if let Some(cache) = cache {
-            cache.store(&regions, angle);
-        }
+    if let Some(cache) = cache {
+        cache.store(&regions, angle);
     }
+    let mut regions = regions;
+    // Match the immutable source used by the cache-hit path. Contrast patches
+    // are detection hints, not evidence of the original plate or unit geometry.
+    refine::apply(&original_rgb, &mut regions, models.as_deref(), cancel)?;
     Ok((regions, angle))
 }
 
@@ -1565,7 +1625,7 @@ pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
     let original = ingest::load_native(&page.source)?;
     check_cancel(cancel)?;
     let cropped = processing::crop(&original, page.crop);
-    let pdf_tokens = ingest::extract_pdf_text_tokens(&page.source, page.crop).unwrap_or_default();
+    let pdf_tokens = ingest::extract_pdf_text_tokens(&page.source, page.crop)?;
     let (mut regions, angle) = recognize_with_pdf(&cropped, pdf_tokens, cancel)?;
     for r in &mut regions {
         r.rect = r.rect.global(page.crop);
@@ -2006,6 +2066,14 @@ mod tests {
         );
     }
 
+    // These five operator-selected fixtures validate a specific figure,
+    // separate from the composite-page automatic crop regression tests.
+    fn reference_figure(source: &crate::model::Source) -> crate::model::BoxN {
+        ingest::suggest_pdf_figure_crop(source)
+            .unwrap()
+            .expect("Expected one dominant reference figure")
+    }
+
     #[test]
     #[ignore]
     fn validate_mp_separator_page_114() {
@@ -2025,12 +2093,7 @@ mod tests {
             page: 113, // 1-based page 114
         };
         let mut page = Page::new(0, "MP SEPARATOR · Pág. 114".into(), source.clone());
-        let thumb = ingest::load(&source, 1600).unwrap();
-        let crop_box = ingest::largest_pdf_image_crop(&source)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| processing::auto_crop(&thumb));
-        page.set_crop(crop_box);
+        page.set_crop(reference_figure(&source));
 
         analyze(&mut page).unwrap();
 
@@ -2170,12 +2233,7 @@ mod tests {
             page: 87, // 1-based page 88: L2-11-PRO-004 ELECTROSTATIC TREATER
         };
         let mut page = Page::new(0, "ELECTROSTATIC TREATER · Pág. 88".into(), source.clone());
-        let thumb = ingest::load(&source, 1600).unwrap();
-        let crop_box = ingest::largest_pdf_image_crop(&source)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| processing::auto_crop(&thumb));
-        page.set_crop(crop_box);
+        page.set_crop(reference_figure(&source));
 
         analyze(&mut page).unwrap();
 
@@ -2289,12 +2347,7 @@ mod tests {
             page: 118, // 1-based page 119: L3-11-PRO-004 ET FLASH VESSEL
         };
         let mut page = Page::new(0, "ET FLASH VESSEL · Pág. 119".into(), source.clone());
-        let thumb = ingest::load(&source, 1600).unwrap();
-        let crop_box = ingest::largest_pdf_image_crop(&source)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| processing::auto_crop(&thumb));
-        page.set_crop(crop_box);
+        page.set_crop(reference_figure(&source));
 
         analyze(&mut page).unwrap();
 
@@ -2428,12 +2481,7 @@ mod tests {
             "COMPACT FLOTATION CELL - 1ST STAGE C · Pág. 147".into(),
             source.clone(),
         );
-        let thumb = ingest::load(&source, 1600).unwrap();
-        let crop_box = ingest::largest_pdf_image_crop(&source)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| processing::auto_crop(&thumb));
-        page.set_crop(crop_box);
+        page.set_crop(reference_figure(&source));
 
         analyze(&mut page).unwrap();
 
@@ -2559,12 +2607,7 @@ mod tests {
             page: 92, // 1-based page 93
         };
         let mut page = Page::new(0, "Page 93".into(), source.clone());
-        let thumb = ingest::load(&source, 1600).unwrap();
-        let crop_box = ingest::largest_pdf_image_crop(&source)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| processing::auto_crop(&thumb));
-        page.set_crop(crop_box);
+        page.set_crop(reference_figure(&source));
 
         analyze(&mut page).unwrap();
 

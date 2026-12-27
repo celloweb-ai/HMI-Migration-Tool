@@ -89,7 +89,7 @@ pub struct App {
     settings: Settings,
     step: usize,
     workflow_reached: usize,
-    workflow_cache: std::cell::Cell<Option<(u64, usize)>>,
+    workflow_cache: std::cell::Cell<Option<([u8; 32], usize)>>,
     review_validation: Option<worker::ValidatedReview>,
     validation_request: Option<u64>,
     preparation: app_preparation::Preparation,
@@ -107,13 +107,14 @@ pub struct App {
     undo_coalescing: crate::history::Coalescer,
     scroll_to_page: Option<usize>,
     thumb_zoom: Option<usize>,
-    thumb_zoom_tex: Option<(usize, TextureHandle)>,
+    thumb_zoom_tex: Option<(usize, worker::ImageRevision, TextureHandle)>,
+    thumbnail_revisions: HashMap<usize, worker::ImageRevision>,
     thumb_zoom_loading: Option<usize>,
     thumb_zoom_view: crate::viewer::ViewState,
     tx: worker::TaskSender,
     rx: worker::MessageReceiver,
     project_generation: u64,
-    pending_import: Option<bool>,
+    pending_import: Option<(bool, Option<&'static str>)>,
     cancel: Arc<AtomicBool>,
     busy: bool,
     foreground_ocr: bool,
@@ -155,10 +156,11 @@ pub struct App {
     errors: Vec<String>,
     show_errors: bool,
     report: Option<ExportReport>,
-    cached_export_current: Option<(u64, bool)>,
+    cached_export_current: Option<([u8; 32], bool)>,
     pixels: Option<image::RgbImage>,
     session_path: Option<PathBuf>,
     dirty: bool,
+    saved_content: Option<[u8; 32]>,
     confirm_close: bool,
     content_rev: u64,
     cached_has_inventory: Option<(u64, bool)>,
@@ -262,6 +264,7 @@ impl App {
             scroll_to_page: None,
             thumb_zoom: None,
             thumb_zoom_tex: None,
+            thumbnail_revisions: HashMap::new(),
             thumb_zoom_loading: None,
             thumb_zoom_view: Default::default(),
             tx,
@@ -313,6 +316,7 @@ impl App {
             pixels: None,
             session_path: None,
             dirty: false,
+            saved_content: None,
             confirm_close: false,
             content_rev: 0,
             cached_has_inventory: None,
@@ -323,43 +327,15 @@ impl App {
             demo_temp_paths: Vec::new(),
         }
     }
-    fn preferences_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
+    fn preferences_controls(&mut self, ui: &mut egui::Ui) {
         let before = self.preferences.clone();
-        if compact {
-            let p = palette();
-            if ui_kit::anim_toggle_pill(
-                ui,
-                "theme-dark",
-                self.preferences.theme == Theme::Dark,
-                tr("Escuro"),
-                p.accent_alt,
-                34.0,
-                "Alternar para o tema escuro",
-            )
-            .clicked()
-            {
-                self.preferences.theme = Theme::Dark;
-            }
-            if ui_kit::anim_toggle_pill(
-                ui,
-                "theme-light",
-                self.preferences.theme == Theme::Light,
-                tr("Claro"),
-                palette().accent,
-                34.0,
-                "Alternar para o tema claro",
-            )
-            .clicked()
-            {
-                self.preferences.theme = Theme::Light;
-            }
-            ui.add_space(4.);
-            let combo = egui::ComboBox::from_id_salt(ui.id().with("interface-language"))
-                .width(86.)
-                .height(34.)
+        ui.horizontal(|ui| {
+            ui.label(tr("Idioma"));
+            egui::ComboBox::from_id_salt(ui.id().with("interface-language"))
+                .width(195.)
                 .selected_text(match self.preferences.language {
-                    Language::Portuguese => "pt-BR",
-                    Language::English => "en-US",
+                    Language::Portuguese => "Português (Brasil) · pt-BR",
+                    Language::English => "English (US) · en-US",
                 })
                 .soft_show_ui(ui, |ui| {
                     ui.soft_selectable_value(
@@ -372,41 +348,16 @@ impl App {
                         Language::English,
                         "English (US) · en-US",
                     );
-                });
-            combo
+                })
                 .response
                 .help_on_hover(tr("Alterar idioma da interface (pt-BR / en-US)"));
-        } else {
-            ui.horizontal(|ui| {
-                ui.label(tr("Idioma"));
-                egui::ComboBox::from_id_salt(ui.id().with("interface-language"))
-                    .width(195.)
-                    .selected_text(match self.preferences.language {
-                        Language::Portuguese => "Português (Brasil) · pt-BR",
-                        Language::English => "English (US) · en-US",
-                    })
-                    .soft_show_ui(ui, |ui| {
-                        ui.soft_selectable_value(
-                            &mut self.preferences.language,
-                            Language::Portuguese,
-                            "Português (Brasil) · pt-BR",
-                        );
-                        ui.soft_selectable_value(
-                            &mut self.preferences.language,
-                            Language::English,
-                            "English (US) · en-US",
-                        );
-                    })
-                    .response
-                    .help_on_hover(tr("Alterar idioma da interface (pt-BR / en-US)"));
-                ui.separator();
-                ui.label(tr("Tema"));
-                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"))
-                    .help_on_hover(tr("Alternar para o tema claro"));
-                ui.soft_selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"))
-                    .help_on_hover(tr("Alternar para o tema escuro"));
-            });
-        }
+            ui.separator();
+            ui.label(tr("Tema"));
+            ui.soft_selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"))
+                .help_on_hover(tr("Alternar para o tema claro"));
+            ui.soft_selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"))
+                .help_on_hover(tr("Alternar para o tema escuro"));
+        });
         self.cache_controls(ui);
         if before != self.preferences {
             self.preferences.apply(ui.ctx());
@@ -492,10 +443,9 @@ impl App {
                     .small()
                     .color(palette().muted),
                 );
-                self.preferences_controls(ui, false);
                 ui.label(
                     RichText::new(tr(
-                        "As preferências de idioma e tema são salvas automaticamente.",
+                        "Idioma, tema e armazenamento local estão em Preferências.",
                     ))
                     .small()
                     .color(palette().muted),
@@ -609,8 +559,7 @@ impl App {
             page.touch_review();
         }
         self.preparation.dirty = true;
-        self.rev += 1;
-        self.preview_due = Some(Instant::now() + Duration::from_millis(120));
+        self.preview_only();
         self.bump_content();
     }
     fn bump_content(&mut self) {
@@ -798,7 +747,7 @@ impl App {
             self.set_notice(tr(msg), NoticeKind::Warning);
         }
         let start = if replace { 0 } else { self.pages.len() };
-        self.pending_import = Some(replace);
+        self.pending_import = Some((replace, warn));
         self.dispatch(Task::Import(chosen, start));
     }
     fn dialog_import(&mut self) {
@@ -836,8 +785,9 @@ impl App {
         self.set_focus(i);
         self.thumb_zoom = Some(i);
         self.thumb_zoom_view.fit();
-        if self.thumb_zoom_tex.as_ref().is_none_or(|(id, _)| *id != i)
-            && self.thumb_zoom_loading != Some(i)
+        if self.thumb_zoom_tex.as_ref().is_none_or(|(id, key, _)| {
+            *id != i || *key != worker::image_revision(&self.pages[i].source)
+        }) && self.thumb_zoom_loading != Some(i)
         {
             self.thumb_zoom_loading = Some(i);
             let _ = self.send_task(Task::LoadZoom(i, self.pages[i].source.clone()));
@@ -887,6 +837,15 @@ impl App {
     /// the window never stays stuck in `busy` and can still be closed normally.
     fn recover_worker(&mut self, ctx: &egui::Context) {
         self.interrupt_preparation();
+        self.workspace.validation_job = None;
+        self.validation_request = None;
+        self.workspace.ocr = None;
+        self.pending_import = None;
+        self.foreground_ocr = false;
+        self.foreground_ocr_progress = Default::default();
+        self.progress = Default::default();
+        self.pending_zoom = None;
+        self.thumbs.retain(|_, image| image.is_some());
         self.busy = false;
         self.search_busy = false;
         self.preview_inflight = false;
@@ -919,7 +878,7 @@ impl App {
             match msg {
                 Message::Imported(mut pages, errors) => {
                     self.busy = false;
-                    let Some(replace) = self.pending_import.take() else {
+                    let Some((replace, warning)) = self.pending_import.take() else {
                         continue;
                     };
                     let total =
@@ -967,24 +926,33 @@ impl App {
                     if self.focus.is_none() && !self.pages.is_empty() {
                         self.set_focus(old.min(self.pages.len() - 1));
                     }
-                    self.set_notice(
-                        tr(format!(
-                            "{} itens disponíveis. Marque as telas que deseja incluir no lote.",
-                            self.pages.len()
-                        )),
-                        NoticeKind::Info,
-                    );
+                    if let Some(msg) = warning {
+                        self.set_notice(tr(msg), NoticeKind::Warning);
+                    } else {
+                        self.set_notice(
+                            tr(format!(
+                                "{} itens disponíveis. Marque as telas que deseja incluir no lote.",
+                                self.pages.len()
+                            )),
+                            NoticeKind::Info,
+                        );
+                    }
                     for e in errors {
                         self.error(e);
                     }
                 }
-                Message::Thumbnail(id, source, result) => {
+                Message::Thumbnail(id, source, revision, result) => {
                     if self.pages.get(id).is_none_or(|p| p.source != source) {
                         continue;
                     }
                     if !self.visible_thumbs.contains(&id) {
                         continue;
                     }
+                    if revision != worker::image_revision(&source) {
+                        self.visible_thumbs.clear();
+                        continue;
+                    }
+                    self.thumbnail_revisions.insert(id, revision);
                     match result {
                         Ok(img) => {
                             let rgba = img.to_rgba8();
@@ -1014,15 +982,25 @@ impl App {
                     self.lru.push_back(id);
                     self.trim_thumbnails();
                 }
-                Message::ZoomLoaded(id, source, result) => {
-                    if self.thumb_zoom_loading == Some(id) {
-                        self.thumb_zoom_loading = None;
+                Message::ZoomLoaded(id, source, revision, result) => {
+                    if self.thumb_zoom_loading != Some(id) {
+                        continue;
                     }
-                    if self.pages.get(id).is_some_and(|p| p.source == source) {
+                    self.thumb_zoom_loading = None;
+                    if self.thumb_zoom == Some(id)
+                        && self.pages.get(id).is_some_and(|p| p.source == source)
+                    {
+                        if revision != worker::image_revision(&source) {
+                            self.open_thumb_zoom(id);
+                            continue;
+                        }
                         match result {
                             Ok(img) => {
-                                self.thumb_zoom_tex =
-                                    Some((id, texture(ctx, &format!("thumb-zoom-{id}"), &img)));
+                                self.thumb_zoom_tex = Some((
+                                    id,
+                                    revision,
+                                    texture(ctx, &format!("thumb-zoom-{id}"), &img),
+                                ));
                             }
                             Err(e) => {
                                 if self.thumb_zoom == Some(id) {
@@ -1081,6 +1059,17 @@ impl App {
                             qa_gate,
                             filters_applied,
                         }) => {
+                            if let Some(version) = source_version {
+                                if self
+                                    .focus
+                                    .and_then(|i| self.pages.get(i))
+                                    .and_then(|p| p.source.version().ok())
+                                    != Some(version)
+                                {
+                                    self.invalidate_view();
+                                    continue;
+                                }
+                            }
                             self.set_preview_geometry(geometry);
                             // OCR and its pixels belong to this exact revision. Apply both together;
                             // an independent Updated message would invalidate and discard the image.
@@ -1177,6 +1166,32 @@ impl App {
                         self.foreground_ocr_progress.update(detail);
                     }
                 }
+                Message::FigureSuggested(id, source, old, result) => {
+                    self.busy = false;
+                    if self.cancel.load(Ordering::Relaxed)
+                        || !self
+                            .pages
+                            .get(id)
+                            .is_some_and(|p| p.source == source && p.crop == old)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok((version,_)) if source.version().ok()!=Some(version)=>self.set_notice(tr("O PDF mudou. Solicite outra sugestão."),NoticeKind::Warning),
+                        Ok((_,Some(rect)))=>{
+                            if old!=rect {
+                                self.snapshot();
+                                self.pages[id].set_crop(rect);
+                                self.selected_region=None;
+                                self.highlighted_bbox=None;
+                                self.invalidate();
+                            }
+                            self.set_notice(tr("Confira a figura e as margens antes de confirmar. Ctrl+Z desfaz o recorte."),NoticeKind::Info);
+                        }
+                        Ok((_,None))=>self.set_notice(tr("Não foi possível isolar uma figura principal. Ajuste o recorte manualmente."),NoticeKind::Warning),
+                        Err(error)=>self.error(error),
+                    }
+                }
                 Message::Updated(page) => {
                     let id = page.id;
                     if let Some(p) = self.pages.get_mut(id) {
@@ -1260,15 +1275,15 @@ impl App {
                     self.busy = false;
                     match result {
                         Ok(report) => {
-                            let kind = if report.failed > 0 {
+                            let kind = if report.failed > 0 || report.qa_warning_screens > 0 {
                                 NoticeKind::Warning
                             } else {
                                 NoticeKind::Success
                             };
                             self.set_notice(
                                 tr(format!(
-                                    "ZIP gerado: {} de {} telas; {} falhas.",
-                                    report.exported, report.requested, report.failed
+                                    "ZIP gerado com {} de {} telas · {} com avisos de QA · {} falhas de exportação",
+                                    report.exported, report.requested, report.qa_warning_screens,report.failed
                                 )),
                                 kind,
                             );
@@ -1282,6 +1297,9 @@ impl App {
             }
         }
         self.schedule_preparation();
+        // Background preparation may finish while a foreground task owns dispatch.
+        // Retry the preserved validation intent after consuming foreground results.
+        self.finish_prepared_validation();
         if self.preview_due.is_some_and(|t| t <= Instant::now())
             && !self.preview_inflight
             && !self.busy
@@ -1324,6 +1342,7 @@ impl App {
             };
             if let Some(id) = self.lru.remove(index) {
                 self.thumbs.remove(&id);
+                self.thumbnail_revisions.remove(&id);
             }
         }
     }
@@ -1336,6 +1355,21 @@ impl App {
             .into_iter()
             .filter(|i| *i < self.pages.len())
             .collect();
+        let mut stale = false;
+        for id in &visible {
+            if self
+                .thumbnail_revisions
+                .get(id)
+                .is_some_and(|v| *v != worker::image_revision(&self.pages[*id].source))
+            {
+                self.thumbs.remove(id);
+                self.thumbnail_revisions.remove(id);
+                stale = true;
+            }
+        }
+        if stale {
+            self.visible_thumbs.clear();
+        }
         if self.busy || self.visible_thumbs == visible {
             return;
         }
@@ -1420,7 +1454,7 @@ impl App {
                             }
                         });
                         ui.menu_button(tr("Preferências"), |ui| {
-                            self.preferences_controls(ui, false);
+                            self.preferences_controls(ui);
                         });
                         self.file_menu(ui);
                         ui.label(
@@ -1458,16 +1492,15 @@ impl App {
                         "Etapa 1: abrir PDF, DOCX ou imagens e marcar páginas",
                         "Etapa 2: recortar somente a área do display e listar números",
                         "Etapa 3: conferir a imagem e resolver somente as pendências de análise",
-                        "Etapa 4: conferir o pacote e salvar PNG, JPG e tags em Excel no ZIP",
+                        "Etapa 4: conferir o pacote e salvar imagens e tags em Excel no ZIP",
                     ];
                     for (i, label) in STEPS.iter().enumerate() {
                         let active = self.step == i;
                         let enabled = self.navigation_allowed(i);
                         let response = ui
                             .add_enabled_ui(enabled, |ui| {
-                                ui_kit::anim_toggle_pill(
+                                ui_kit::workflow_step(
                                     ui,
-                                    &format!("nav-step-{i}"),
                                     active,
                                     format!(
                                         "{} {} · {}",
@@ -1553,8 +1586,8 @@ impl App {
                 if self.step==2 {
                     let problems=self.review_problems(true);
                     if !problems.is_empty(){ui.horizontal_wrapped(|ui|{
-                        ui.label(RichText::new(tr(format!("{} impedimentos conhecidos no lote",problems.len()))).strong());
-                        if ui.soft_small_button(tr("Revisar impedimentos")).clicked(){self.remember_review_context();self.focus_problem(&problems[0]);}
+                        ui.label(RichText::new(tr(format!("{} avisos no lote",problems.len()))).strong());
+                        if ui.soft_small_button(tr("Revisar avisos")).clicked(){self.remember_review_context();self.focus_problem(&problems[0]);}
                     });}
                 }
                 ui.horizontal(|ui| {
@@ -1609,14 +1642,14 @@ impl App {
                             match self.step {
                                 0 => "Abre o enquadramento das telas selecionadas. A seleção pode ser alterada ao voltar.",
                                 1 => "Confirma os recortes e inicia automaticamente o OCR necessário. A tela em foco é preparada primeiro.",
-                                2 => "Verifica a revisão e abre o resumo da exportação. Se houver um bloqueio, localiza a tela e a região que precisam de correção.",
+                                2 => "Verifica o lote e abre o resumo da exportação. Os avisos de QA permanecem disponíveis para revisão.",
                                 _ => "Escolha onde salvar o ZIP com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx. A revisão precisa continuar válida.",
                             }
                         };
                         if self.step < 3 {
                         let action_label = self.advance_label();
                         let prompt_advance = self.step < 2 || self.workspace.pane == app_review_workspace::Pane::Queue
-                            && self.workspace.draft.is_none() && self.review_problems(false).is_empty()
+                            && self.workspace.draft.is_none()
                             && self.focus.is_some_and(|id| self.preparation_ready(id));
                         let next_response=ui
                             .soft_add_enabled(
@@ -1821,7 +1854,7 @@ impl App {
             if r.changed() {
                 match parse_range(&self.range, self.pages.len()) {
                     Ok(ids) => {
-                        self.snapshot_coalesced();
+                        self.snapshot_coalesced(u64::MAX);
                         for (i, p) in self.pages.iter_mut().enumerate() {
                             p.selected = ids.contains(&i);
                         }
@@ -2238,12 +2271,26 @@ impl App {
         if id >= self.pages.len() || self.show_about || self.show_help || self.confirm_close {
             return;
         }
+        let revision = worker::image_revision(&self.pages[id].source);
+        if self
+            .thumb_zoom_tex
+            .as_ref()
+            .is_some_and(|(tid, key, _)| *tid == id && *key != revision)
+        {
+            self.thumb_zoom_tex = None;
+            self.open_thumb_zoom(id);
+        }
         let tex_opt = self
             .thumb_zoom_tex
             .as_ref()
-            .filter(|(tid, _)| *tid == id)
-            .map(|(_, t)| t.clone())
-            .or_else(|| self.thumbs.get(&id).and_then(|t| t.clone()));
+            .filter(|(tid, key, _)| *tid == id && *key == revision)
+            .map(|(_, _, t)| t.clone())
+            .or_else(|| {
+                self.thumbs
+                    .get(&id)
+                    .filter(|_| self.thumbnail_revisions.get(&id) == Some(&revision))
+                    .and_then(|t| t.clone())
+            });
         let mut close = false;
         let mut nav_target = None;
         let mut jump_to_crop = false;
@@ -2606,7 +2653,7 @@ impl App {
                         b.h = b.h.min((1.0 - b.y).max(0.001));
                     }
                     if b != old && b.valid() {
-                        self.snapshot_coalesced();
+                        self.snapshot_coalesced(i as u64 * 2);
                         self.pages[i].set_crop(b);
                         self.selected_region = None;
                         self.highlighted_bbox = None;
@@ -2622,7 +2669,7 @@ impl App {
                         .inner
                         .changed()
                     {
-                        self.snapshot_coalesced();
+                        self.snapshot_coalesced(i as u64 * 2 + 1);
                         self.pages[i].angle = angle;
                         self.pages[i].manual_angle = true;
                         self.invalidate();
@@ -2653,6 +2700,11 @@ impl App {
                             tr("Enquadramento proporcional aplicado ao lote. Confira páginas de formatos diferentes."),
                             NoticeKind::Success,
                         );
+                    }
+                    if matches!(self.pages[i].source, Source::Pdf{..}) && ui.soft_add_enabled(!self.busy,egui::Button::new(tr("Sugerir recorte da figura")))
+                        .help_on_hover(tr("Usa os limites da imagem principal no PDF. Confira se há notas, legendas ou outras telas fora do recorte."))
+                        .clicked(){
+                        self.dispatch(Task::SuggestFigure(i,self.pages[i].source.clone(),old));
                     }
                     if ui
                         .soft_add_enabled(!self.busy, egui::Button::new(tr("Usar página inteira")))
@@ -2812,7 +2864,8 @@ impl eframe::App for App {
                 // Escape never interrupts a running job; use the "Cancelar" button.
             } else if (self.workspace.draft.is_some()
                 || self.selected_region.is_some()
-                || self.highlighted_bbox.is_some())
+                || self.highlighted_bbox.is_some()
+                || self.workspace.pixel_problem.is_some())
                 && !self.guard_review(app_review_workspace::Action::CloseEditor)
             {
                 self.close_review_editor();
@@ -2870,6 +2923,18 @@ impl eframe::App for App {
             });
         if !self.busy && !modal_open && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let screen = ctx.content_rect();
+            let hint = ctx.input(|i| {
+                let paths = i
+                    .raw
+                    .hovered_files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect::<Option<Vec<_>>>();
+                paths
+                    .as_deref()
+                    .map(drop_hint)
+                    .unwrap_or("Solte os arquivos para importar")
+            });
             egui::Area::new(egui::Id::new("drop-overlay"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(screen.min)
@@ -2888,8 +2953,8 @@ impl eframe::App for App {
                     painter.text(
                         card.center() - Vec2::new(0., 16.),
                         egui::Align2::CENTER_CENTER,
-                        tr("Solte os arquivos para importar"),
-                        egui::FontId::proportional(20.),
+                        tr(hint),
+                        egui::FontId::proportional(18.),
                         palette().accent,
                     );
                     painter.text(
@@ -3057,6 +3122,31 @@ fn box_rect(b: BoxN, canvas: Rect) -> Rect {
         Vec2::new(b.w * canvas.width(), b.h * canvas.height()),
     )
 }
+fn drop_hint(paths: &[PathBuf]) -> &'static str {
+    match classify_import_paths(paths) {
+        (chosen, _, _) if chosen.is_empty() => "Formato sem suporte",
+        (_, true, Some(_)) => "Só o primeiro documento será importado",
+        (_, true, None) => "Solte para importar o documento",
+        (_, false, Some(_)) => "Só as imagens aceitas serão importadas",
+        _ => "Solte para importar as imagens",
+    }
+}
+
+#[test]
+fn drop_preview_matches_the_files_the_importer_will_accept() {
+    let hint = |names: &[&str]| drop_hint(&names.iter().map(PathBuf::from).collect::<Vec<_>>());
+    assert_eq!(hint(&["other.dat"]), "Formato sem suporte");
+    assert_eq!(
+        hint(&["other.dat", "a.png"]),
+        "Só as imagens aceitas serão importadas"
+    );
+    assert_eq!(
+        hint(&["a.png", "doc.PDF"]),
+        "Só o primeiro documento será importado"
+    );
+    assert_eq!(hint(&["a.png", "b.tif"]), "Solte para importar as imagens");
+}
+
 fn classify_import_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, bool, Option<&'static str>) {
     let is_doc_ext = |p: &std::path::Path| {
         p.extension()
@@ -3080,7 +3170,9 @@ fn classify_import_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, bool, Option<&'sta
         return (vec![first_doc.clone()], true, warn);
     }
     let imgs: Vec<PathBuf> = paths.iter().filter(|p| is_img_ext(p)).cloned().collect();
-    (imgs, false, None)
+    let warn = (imgs.len() < paths.len())
+        .then_some("Arquivos sem suporte foram ignorados. Confira as imagens selecionadas.");
+    (imgs, false, warn)
 }
 
 fn open_folder(path: &std::path::Path) {
@@ -3090,6 +3182,14 @@ fn open_folder(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_file_drop_reports_unsupported_entries_without_losing_valid_images() {
+        let paths = vec![PathBuf::from("ok.PNG"), PathBuf::from("notes.txt")];
+        let (chosen, _, warning) = classify_import_paths(&paths);
+        assert_eq!(chosen, &paths[..1]);
+        assert!(warning.is_some());
+    }
 
     #[test]
     fn single_doc_vs_multi_image_import_classification() {

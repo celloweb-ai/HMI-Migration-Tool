@@ -50,6 +50,270 @@ impl<'a> Plane<'a> {
     }
 }
 
+/// Look for a broken horizontal or vertical stroke with two surviving,
+/// collinear achromatic anchors. Only a *continuous* colored run in the raw
+/// source can be missing. Never bridge intentional gaps or draw new pixels.
+pub(super) fn lost_segments(
+    original: &RgbImage,
+    cleaned: &RgbImage,
+    crop: BoxN,
+    capacity: usize,
+) -> (Vec<BoxN>, bool) {
+    if original.dimensions() != cleaned.dimensions() {
+        return (Vec::new(), true);
+    }
+    let mut missing = Vec::new();
+    for transposed in [false, true] {
+        let src = Plane {
+            image: original,
+            transposed,
+        };
+        let dst = Plane {
+            image: cleaned,
+            transposed,
+        };
+        let (w, h) = (src.width(), src.height());
+        // A long lead on both sides rules out isolated letters and small icons.
+        let lead = (w.min(h) / 120).clamp(8, 24);
+        for y in 2..h.saturating_sub(2) {
+            let mut x = lead;
+            while x < w.saturating_sub(lead) {
+                if px_sat(src.get_pixel(x, y).0) < 48 {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < w && px_sat(src.get_pixel(x, y).0) >= 48 {
+                    x += 1;
+                }
+                if x + lead > w {
+                    break;
+                }
+                let mid = (start + x) / 2;
+                let canvas = src.get_pixel(mid, y - 2).0;
+                let ink = src.get_pixel(start - 1, y).0;
+                if px_sat(canvas) > 18
+                    || px_sat(ink) > 18
+                    || luma(ink).abs_diff(luma(canvas)) < 50
+                    || !same_color(canvas, src.get_pixel(mid, y + 2).0)
+                {
+                    continue;
+                }
+                let anchored = (start - lead..start).chain(x..x + lead).all(|i| {
+                    same_color(ink, src.get_pixel(i, y).0) && same_color(ink, dst.get_pixel(i, y).0)
+                });
+                // A perpendicular colored frame can also have a long
+                // *canvas* on both ends and a dark line across its centre.
+                // Only accept anchors that are themselves distinct strokes.
+                // A dark or light stroke must have flanks on both sides.
+                let flanked = |i| {
+                    let different = |v| !same_color(ink, src.get_pixel(i, v).0);
+                    (y.saturating_sub(8)..y).any(different)
+                        && (y + 1..(y + 9).min(h)).any(different)
+                };
+                if anchored
+                    && flanked(start - lead / 2)
+                    && flanked(x + lead / 2)
+                    && (start..x).any(|i| same_color(canvas, dst.get_pixel(i, y).0))
+                {
+                    if missing.len() == capacity {
+                        return (missing, true);
+                    }
+                    missing.push(
+                        src.rect(BoxN {
+                            x: start as f32 / w as f32,
+                            y: (y - 2) as f32 / h as f32,
+                            w: (x - start) as f32 / w as f32,
+                            h: 5. / h as f32,
+                        })
+                        .global(crop),
+                    );
+                }
+            }
+        }
+    }
+    (missing, false)
+}
+
+/// Restore a short crossing only where the source contains continuous
+/// colored ink, two unchanged collinear rails and a quiet background on
+/// both sides. A genuinely broken source has no crossing to restore.
+pub(super) fn restore_crossings(source: &RgbImage, out: &mut RgbImage, mask: &image::GrayImage) {
+    let (gaps, limited) = lost_segments(source, out, BoxN::default(), 1000);
+    if limited {
+        return;
+    }
+    let (w, h) = source.dimensions();
+    for gap in gaps {
+        let width = (gap.w * w as f32).round() as u32;
+        let height = (gap.h * h as f32).round() as u32;
+        let x = (gap.x * w as f32).round() as u32;
+        let y = (gap.y * h as f32).round() as u32;
+        for vertical in [false, true] {
+            if (!vertical && height != 5) || (vertical && width != 5) {
+                continue;
+            }
+            let (a, b, n) = if vertical {
+                (y, x + 2, height)
+            } else {
+                (x, y + 2, width)
+            };
+            if n == 0 || a < 8 || a + n + 8 > if vertical { h } else { w } {
+                continue;
+            }
+            if n > 12 && !overlaid_grid(source, out, mask, vertical, a, b, n) {
+                continue;
+            }
+            // A raster stroke can be several pixels thick. Each parallel
+            // row needs its own uninterrupted source run and both rails.
+            for b in b.saturating_sub(2)..=(b + 2).min(if vertical { w } else { h } - 1) {
+                let xy = |v| if vertical { (b, v) } else { (v, b) };
+                let get = |img: &RgbImage, i| {
+                    let (x, y) = xy(i);
+                    img.get_pixel(x, y).0
+                };
+                let ink = get(source, a - 1);
+                if px_sat(ink) > 18
+                    || !(a - 8..a)
+                        .chain(a + n..a + n + 8)
+                        .all(|i| same_color(get(source, i), ink) && same_color(get(out, i), ink))
+                {
+                    continue;
+                }
+                if !(a..a + n).all(|i| {
+                    let (x, y) = xy(i);
+                    let c = get(out, i);
+                    mask.get_pixel(x, y)[0] == 0
+                        && px_sat(get(source, i)) >= 48
+                        && px_sat(c) <= 18
+                        && (same_color(c, ink) || luma(c).abs_diff(luma(ink)) >= 50)
+                }) {
+                    continue;
+                }
+                for i in a..a + n {
+                    let (x, y) = xy(i);
+                    out.put_pixel(x, y, Rgb(ink));
+                }
+            }
+        }
+    }
+}
+
+/// A coloured alarm frame can cover an entire section of a black table
+/// rule. For a long span require both corners of that frame on the same
+/// side, three identical unbroken rails and a clean, flat opposite flank.
+/// Do not extend the short-crossing heuristic to arbitrary gaps.
+fn overlaid_grid(
+    src: &RgbImage,
+    out: &RgbImage,
+    mask: &image::GrayImage,
+    vertical: bool,
+    a: u32,
+    b: u32,
+    n: u32,
+) -> bool {
+    let plane = Plane {
+        image: src,
+        transposed: vertical,
+    };
+    if n > 128 || b < 2 || b + 2 >= plane.height() {
+        return false;
+    }
+    let get = |x, y| plane.get_pixel(x, y).0;
+    let ink = get(a - 1, b);
+    let frame = get(a, b);
+    if px_sat(ink) > 12 || luma(ink) > 90 || px_sat(frame) < 48 {
+        return false;
+    }
+    for j in b - 1..=b + 1 {
+        let xy = |i| if vertical { (j, i) } else { (i, j) };
+        if !(a - 8..a).chain(a + n..a + n + 8).all(|i| {
+            let (x, y) = xy(i);
+            same_color(get(i, j), ink) && same_color(out.get_pixel(x, y).0, ink)
+        }) || !(a..a + n).all(|i| {
+            let (x, y) = xy(i);
+            same_color(get(i, j), frame)
+                && mask.get_pixel(x, y)[0] == 0
+                && same_color(out.get_pixel(x, y).0, get(a + n / 2, b - 2))
+        }) {
+            return false;
+        }
+    }
+    let bg = get(a + n / 2, b - 2);
+    px_sat(bg) <= 12
+        && luma(bg) > 155
+        && (a..a + n).all(|i| same_color(get(i, b - 2), bg) && same_color(get(i, b + 2), bg))
+        && [b.checked_sub(2), Some(b + 2)]
+            .into_iter()
+            .flatten()
+            .any(|j| {
+                let l = if j < b { b.saturating_sub(10) } else { b + 2 };
+                let r = if j < b {
+                    b - 1
+                } else {
+                    (b + 11).min(plane.height())
+                };
+                // A rounded corner can move the perpendicular rail out
+                // by its own thickness. Require both matching 8-pixel arms.
+                r - l >= 8
+                    && [a - 1, a + n].into_iter().enumerate().all(|(end, i)| {
+                        same_color(get(i, j), frame)
+                            && (0..=4).any(|d| {
+                                let row = if end == 0 { i - d } else { i + d };
+                                let start = if j < b { b.saturating_sub(14) } else { b + 2 };
+                                let stop = if j < b {
+                                    b - 1
+                                } else {
+                                    (b + 15).min(plane.height())
+                                };
+                                (start..stop)
+                                    .filter(|&v| same_color(get(row, v), frame))
+                                    .count()
+                                    >= 8
+                            })
+                    })
+            })
+}
+
+#[cfg(test)]
+#[test]
+fn restore_a_grid_covered_by_one_alarm_frame_only_with_intact_rails() {
+    let mut source = RgbImage::from_pixel(200, 180, Rgb([192; 3]));
+    let mut cleaned = source.clone();
+    let mut guard = image::GrayImage::new(200, 180);
+    for y in 0..180 {
+        for x in 59..62 {
+            source.put_pixel(x, y, Rgb([0; 3]));
+            cleaned.put_pixel(x, y, Rgb([0; 3]));
+        }
+    }
+    for y in 50..129 {
+        for x in 59..62 {
+            source.put_pixel(x, y, Rgb([255, 198, 39]));
+            cleaned.put_pixel(x, y, Rgb([192; 3]));
+        }
+    }
+    let before = cleaned.clone();
+    restore_crossings(&source, &mut cleaned, &guard);
+    assert_eq!(cleaned, before);
+    for x in 62..160 {
+        for y in [49, 129] {
+            source.put_pixel(x, y, Rgb([255, 198, 39]));
+        }
+    }
+    guard.put_pixel(61, 78, image::Luma([255]));
+    restore_crossings(&source, &mut cleaned, &guard);
+    assert_eq!(cleaned, before);
+    guard.put_pixel(61, 78, image::Luma([0]));
+    restore_crossings(&source, &mut cleaned, &guard);
+    assert!((50..129).all(|y| (59..62).all(|x| cleaned.get_pixel(x, y).0 == [0; 3])));
+    assert_eq!(cleaned.get_pixel(62, 80).0, [192; 3]);
+    let mut broken = before.clone();
+    source.put_pixel(60, 69, Rgb([192; 3]));
+    restore_crossings(&source, &mut broken, &guard);
+    assert_eq!(broken, before);
+}
+
 fn same_color(a: [u8; 3], b: [u8; 3]) -> bool {
     a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3)
 }
@@ -855,5 +1119,77 @@ mod tests {
         let (image, target, _) = profile(87);
         let exclusion = rect(85, 100, 15, 160, image.dimensions());
         assert!(dashed_vertical(&image, target, &[exclusion]).is_empty());
+    }
+}
+
+#[test]
+fn interrupted_colored_stroke_needs_review_but_an_open_contact_stays_open() {
+    let mut source = RgbImage::from_pixel(120, 60, Rgb([192; 3]));
+    for x in 5..115 {
+        source.put_pixel(
+            x,
+            30,
+            if (45..60).contains(&x) {
+                Rgb([230, 30, 10])
+            } else {
+                Rgb([20; 3])
+            },
+        );
+    }
+    let mut cleaned = source.clone();
+    for x in 45..60 {
+        cleaned.put_pixel(x, 30, Rgb([192; 3]));
+    }
+    for rot in [false, true] {
+        let rotate = |img: &RgbImage| {
+            if rot {
+                imageops::rotate90(img)
+            } else {
+                img.clone()
+            }
+        };
+        let before = rotate(&source);
+        let after = rotate(&cleaned);
+        let (locations, limited) = lost_segments(&before, &after, BoxN::default(), 100);
+        assert_eq!(locations.len(), 1);
+        assert!(!limited);
+        assert!(lost_segments(&before, &after, BoxN::default(), 0).1);
+        assert!(lost_segments(&after, &after, BoxN::default(), 100)
+            .0
+            .is_empty());
+        assert!(lost_segments(&before, &before, BoxN::default(), 100)
+            .0
+            .is_empty());
+    }
+    source.put_pixel(52, 30, Rgb([192; 3]));
+    assert!(lost_segments(&source, &cleaned, BoxN::default(), 100)
+        .0
+        .is_empty());
+}
+
+#[cfg(test)]
+mod crossing_tests {
+    use super::*;
+    #[test]
+    fn guarded_or_original_gaps_are_never_joined() {
+        let mut src = RgbImage::from_pixel(130, 70, Rgb([192; 3]));
+        for x in 10..120 {
+            src.put_pixel(x, 35, Rgb([0; 3]));
+        }
+        let mut dst = src.clone();
+        for x in 60..64 {
+            src.put_pixel(x, 35, Rgb([255, 198, 39]));
+            dst.put_pixel(x, 35, Rgb([192; 3]));
+        }
+        let mut mask = image::GrayImage::new(130, 70);
+        let untouched = dst.clone();
+        restore_crossings(&untouched, &mut dst, &mask);
+        assert_eq!(dst, untouched);
+        mask.put_pixel(62, 35, image::Luma([255]));
+        restore_crossings(&src, &mut dst, &mask);
+        assert_eq!(dst, untouched);
+        mask.put_pixel(62, 35, image::Luma([0]));
+        restore_crossings(&src, &mut dst, &mask);
+        assert!((60..64).all(|x| dst.get_pixel(x, 35).0 == [0; 3]));
     }
 }

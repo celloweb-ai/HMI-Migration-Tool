@@ -19,12 +19,9 @@ pub struct PreparedPage {
 }
 pub fn preparation_key(page: &Page, settings: &Settings) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
-        &page.source,
-        page.source.version()?,
-        page.crop,
+        analysis_key(page)?,
+        crate::neutral_fill::identity(),
         page.manual_angle.then_some(page.angle),
-        crate::model::PIPELINE_VERSION,
-        ocr::recognition_identity(),
         settings.trim_system_chrome,
     ))?)
 }
@@ -52,6 +49,7 @@ fn ensure_ocr_report(
     mut recognize: impl FnMut(&mut Page, &AtomicBool) -> anyhow::Result<()>,
     mut report: impl FnMut(AnalysisPhase),
 ) -> anyhow::Result<()> {
+    ocr::check_cancel(cancel)?;
     if !page.needs_ocr() {
         report(AnalysisPhase::Reusing);
         return Ok(());
@@ -65,11 +63,19 @@ fn ensure_ocr_report(
         recognized.crop = page.crop;
         report(AnalysisPhase::Recognizing);
         recognize(&mut recognized, cancel)?;
+        ocr::check_cancel(cancel)?;
+        anyhow::ensure!(
+            !recognized.needs_ocr() && analysis_key(&recognized)? == key,
+            "OCR incompleto ou entrada alterada. Repita a análise."
+        );
         *cache = Some((key, recognized));
     } else {
         report(AnalysisPhase::Reusing);
     }
-    let recognized = &cache.as_ref().unwrap().1;
+    ocr::check_cancel(cancel)?;
+    let (_, recognized) = cache
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("OCR indisponível"))?;
     page.apply_ocr_result(
         recognized.regions.clone(),
         recognized.angle,
@@ -107,7 +113,14 @@ pub(super) fn prepare_with_progress(
     ensure_ocr(&mut job.page, analysis, &job.cancel, &mut report)?;
     // Return the raw recognition too: decisions may have changed in the UI while
     // the worker was running, including a generic region resolved to a number.
-    let ocr_regions = needs_ocr.then(|| analysis.as_ref().unwrap().1.regions.clone());
+    let ocr_regions = if needs_ocr {
+        let (_, recognized) = analysis
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("OCR indisponível"))?;
+        Some(recognized.regions.clone())
+    } else {
+        None
+    };
     if job.cancel.load(Ordering::Relaxed) {
         return Ok(PreparedPage {
             page: job.page,
@@ -147,6 +160,28 @@ pub(super) fn prepare_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_cancelled_or_missing_source_never_enters_reuse() {
+        let _lock = crate::privacy::cache_test_lock();
+        let source = Source::Image("assets/Demo_Separacao.jpg".into());
+        let mut page = Page::new(0, "partial".into(), source);
+        let cancel = AtomicBool::new(false);
+        let mut cache = None;
+        assert!(ensure_ocr_with(&mut page, &mut cache, &cancel, |_, _| Ok(())).is_err());
+        assert!(cache.is_none() && page.needs_ocr());
+        assert!(ensure_ocr_with(&mut page, &mut cache, &cancel, |p, c| {
+            p.apply_ocr_result(Vec::new(), 0., p.source.version()?);
+            c.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .is_err());
+        assert!(cache.is_none() && page.needs_ocr());
+        page.apply_ocr_result(Vec::new(), 0., page.source.version().unwrap());
+        assert!(!page.needs_ocr());
+        page.source = Source::Image("unavailable-input.png".into());
+        assert!(page.needs_ocr());
+        assert!(analysis_key(&page).is_err());
+    }
     #[test]
     fn progress_distinguishes_actual_recognition_from_both_forms_of_reuse() {
         let _cache = crate::privacy::cache_test_lock();

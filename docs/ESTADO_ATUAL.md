@@ -1,5 +1,9 @@
 # Estado atual — HMI Migration Tool
 
+A **versão 4.1.8** usa o pipeline 34, o cache de reconhecimento v32 e o modelo de preenchimento v12. Consulte as [notas da versão](RELEASE_4.1.8.md), a [regressão das 45 telas](QA_PIPELINE_34.md), a [cobertura de OCR](COBERTURA_OCR.md) e o [fluxo de revisão e exportação](REVISAO_E_EXPORTACAO.md).
+
+## Histórico da 4.1.7
+
 **Versão 4.1.7:** pipeline 25 e reconhecimento v23. Na validação local anterior à promoção, passaram 551 testes unitários, um CLI, 17 testes Python e dez telas dirigidas com OCR e exportação reais. Veja [correções, comandos, achados e limites](CORRECOES_OCR_SETPOINTS_E_REVISAO.md) e as [notas da distribuição](RELEASE_4.1.7.md).
 
 Em 26/12/2026, os binários publicados da 4.1.7 concluíram também o ciclo real de instalação, reparo do executável e dos atalhos, quatro autotestes e desinstalação no Windows Sandbox, pelas rotas MSI e Setup EXE. Os 739 arquivos conferiram em cada fase. O [fluxo local](RELEASE_LOCAL_WINDOWS.md) preserva recibos, logs e hashes e dispensa o GitHub Actions para esses ensaios. Isso não valida automaticamente uma candidata de pipeline posterior com o mesmo número de versão.
@@ -52,7 +56,9 @@ Sessões antigas revalidam análises e migram decisões conflitantes para a pol�
 
 ## Política operacional atual
 
-Leituras confirmadas com prova numérica e modos M/M*/MSUO/ASUO seguem a retirada automática. MOS é preservado em retângulo cinza claro. Unidades e L/LL/H/HH são sempre preservados, inclusive em sessões antigas. Compostos exigem separação comprovada. Números estáticos, tags, identificadores, contornos e proteções existentes conservam prioridade.
+A limpeza retira leituras numéricas confirmadas e as indicações dinâmicas M, M*, SBY e DTY. As caixas **MOS, ASUO e MSUO** conservam a sigla e a moldura completa, inclusive a borda superior. A limpeza retira o realce de ativação e a contagem regressiva. A regra vale também para as sessões antigas. Um campo sem dados no fundo do PI Vision não permite deduzir o estado elétrico do equipamento.
+
+O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a leitura, a moldura e o símbolo de prioridade confirmam uma indicação de alarme ativo. As mesmas letras permanecem em limites fixos, legendas e unidades. A retirada de uma leitura composta exige que o programa consiga separar o número da unidade. Tags, textos de engenharia, contornos e regiões protegidas têm prioridade.
 
 Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros. Textos, unidades, contornos e graduações são preservados. Pendências trata exceções e correções da análise; opções rotineiras por ocorrência ou categoria foram retiradas. Ajuda por hover alcança botões, ícones e campos, inclusive desabilitados.
 
@@ -62,7 +68,7 @@ O aceite da política automática e da interface de quatro etapas do pipeline 17
 
 O Help foi substituído por um guia completo em português e inglês, incorporado dos mesmos arquivos Markdown do pacote. São 13 assuntos com índice adaptável, busca sem distinção de acentos, comandos de exemplo, solução de problemas e atalhos F1/Esc/Ctrl+F. As instruções distinguem a planilha Tags.xlsx do inventário editável e explicam seus campos de consulta. Os testes cobrem os dois idiomas e os 13 assuntos em duas dimensões de janela; a inspeção visual usa o executável portátil.
 
-A rodada 4.1.4 acrescenta regressões para alertas quadrados junto a válvulas, R/U/T/O vazados, ponteiro de nível achatado, preenchimentos cinza de válvulas, BAD, limites L/LL/H/HH e franjas numéricas. Essa rodada anterior validou limites confirmados selecionados. Na revisão atual, L/LL/H/HH voltaram a ser sempre preservados; os testes históricos descrevem a política da respectiva rodada. Consulte o [registro das correções gráficas](CORRECOES_GRAFICAS_4.1.4.md).
+A rodada 4.1.4 acrescentou regressões para alertas quadrados junto a válvulas, R/U/T/O vazados, ponteiro de nível achatado, preenchimentos cinza de válvulas, BAD, limites L/LL/H/HH e franjas numéricas. Essa rodada validou limites confirmados selecionados. Uma revisão posterior passou a preservar todas as marcações L/LL/H/HH. Esses testes históricos descrevem a política de cada rodada. Consulte o [registro das correções gráficas](CORRECOES_GRAFICAS_4.1.4.md).
 
 A suíte completa da base anterior à revisão final passou com **322 testes Rust**, **1 teste CLI** e **17 testes Python**, sem falhas. Os 14 testes Rust ignorados requerem execução explícita com assets, fixtures locais ou diagnóstico e não são contados nesses 322. A aceitação de preparação com OCR real foi executada separadamente e passou, verificando reaproveitamento e igualdade entre prévia e PNG exportado. `cargo fmt --all -- --check`, Clippy com `-D warnings` e a checagem de neutralidade passaram. A base de dependências não mudou; o CI mantém audit e deny com sua própria base atualizada. A [auditoria de ruídos](AUDITORIA_RUIDOS_4.1.4.md) registra 14 achados corrigidos e a verificação independente dos patches.
 
@@ -78,6 +84,6 @@ MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Men
 
 ## Distribuição e limites
 
-A distribuição [4.1.7](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.7) reúne ZIP portátil, MSI e Setup EXE compilados localmente a partir do pipeline 25 e reconhecimento v23. Checksums e relatórios acompanham os pacotes. GitHub, distribuição local e Google Drive recebem os mesmos bytes verificados; as versões anteriores são preservadas. As notas e o manifesto identificam o commit, a origem dos binários e o impedimento de cobrança ou limite de gastos que bloqueou o CI. A verificação dos payloads dos instaladores não é apresentada como teste de instalação e desinstalação em máquina descartável.
+A distribuição [4.1.8](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.8) inclui o ZIP portátil, o MSI e o Setup EXE para Windows x64. Confira os arquivos com o SHA-256 antes de instalar.
 
 O CI Windows mantém Rust 1.99.1, fmt, Clippy, testes Rust/Python, aceitação com OCR real, audit, deny, neutralidade, portátil e instaladores. Não foram adicionadas dependências Rust/Python. GPU/DirectML, hardware diferente e uso com operadores não foram certificados nesta rodada. Fixtures de cliente não integram o repositório.

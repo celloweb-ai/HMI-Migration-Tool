@@ -1,4 +1,4 @@
-param([switch]$ReleaseOnly)
+param([switch]$ReleaseOnly, [string]$ArtifactReport, [string]$Python = 'python')
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 if (Test-Path -LiteralPath '.dev/cargo-home') {
@@ -19,7 +19,7 @@ if ($rustHost -like '*windows-gnu') {
     }
 }
 $env:CARGO_INCREMENTAL = '0'
-python (Join-Path $PSScriptRoot 'fetch_assets.py') --offline
+& $Python (Join-Path $PSScriptRoot 'fetch_assets.py') --offline
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if (-not $ReleaseOnly) {
     cargo fmt --all -- --check
@@ -29,5 +29,21 @@ if (-not $ReleaseOnly) {
     cargo test --workspace --locked
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }
-cargo build --release --locked
-exit $LASTEXITCODE
+if (!$ArtifactReport) {
+    cargo build --release --locked
+    exit $LASTEXITCODE
+}
+# Cargo knows the effective target directory and triple, including .cargo/config.toml.
+$executables = @(cargo build --bin hmi-migration-tool --release --locked --message-format=json-render-diagnostics |
+    ForEach-Object {
+        $event = $_ | ConvertFrom-Json
+        if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq 'hmi-migration-tool' -and
+            $event.target.kind -contains 'bin' -and !$event.profile.test -and $event.executable) {
+            $event.executable
+        }
+    })
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+if ($executables.Count -ne 1) { throw 'Expected one Cargo release executable' }
+$binary = Get-Item -LiteralPath $executables[0] -ErrorAction Stop
+@{path=$binary.FullName; sha256=(Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash.ToLowerInvariant()} |
+    ConvertTo-Json | Set-Content -LiteralPath $ArtifactReport -Encoding UTF8

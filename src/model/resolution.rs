@@ -8,15 +8,19 @@ pub enum OutputResolution {
     FullHd1920x1080,
     Qhd2560x1440,
     Uhd3840x2160,
+    Wuxga1920x1200,
+    Template1908x1032,
 }
 
 impl OutputResolution {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::PiVision3072x1806,
         Self::Experion3702x1940,
         Self::FullHd1920x1080,
         Self::Qhd2560x1440,
         Self::Uhd3840x2160,
+        Self::Wuxga1920x1200,
+        Self::Template1908x1032,
     ];
     pub fn size(self) -> (u32, u32) {
         match self {
@@ -25,6 +29,8 @@ impl OutputResolution {
             Self::FullHd1920x1080 => (1920, 1080),
             Self::Qhd2560x1440 => (2560, 1440),
             Self::Uhd3840x2160 => (3840, 2160),
+            Self::Wuxga1920x1200 => (1920, 1200),
+            Self::Template1908x1032 => (1908, 1032),
         }
     }
 }
@@ -50,6 +56,8 @@ impl<'de> Deserialize<'de> for OutputResolution {
                 "Experion3702x1940" => Self::Experion3702x1940,
                 "FullHd1920x1080" => Self::FullHd1920x1080,
                 "Qhd2560x1440" => Self::Qhd2560x1440,
+                "Wuxga1920x1200" => Self::Wuxga1920x1200,
+                "Template1908x1032" => Self::Template1908x1032,
                 "Uhd3840x2160" => Self::Uhd3840x2160,
                 _ => return Err(serde::de::Error::custom("Resolução de saída desconhecida")),
             },
@@ -63,8 +71,7 @@ impl<'de> Deserialize<'de> for OutputResolution {
     }
 }
 
-/// Older sessions retain readable resolution names, but all product routes now
-/// migrate their settings to the single PI Vision output.
+/// The legacy field never changes output. Only an explicit output_canvas does.
 pub(super) fn pi_vision_only<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<OutputResolution, D::Error> {
@@ -93,5 +100,21 @@ mod tests {
         for invalid in ["6", "-1", "42", "\"8K\""] {
             assert!(serde_json::from_str::<OutputResolution>(invalid).is_err());
         }
+    }
+}
+
+#[test]
+fn canvas_requires_explicit_opt_in_and_survives_session_round_trip() {
+    use super::Settings;
+    let mut value = serde_json::to_value(Settings::default()).unwrap();
+    value.as_object_mut().unwrap().remove("output_canvas");
+    value["resolution"] = serde_json::json!("Uhd3840x2160");
+    let mut settings: Settings = serde_json::from_value(value).unwrap();
+    assert_eq!(settings.size(), (3072, 1806));
+    for preset in OutputResolution::ALL {
+        settings.output_canvas = Some(preset);
+        let saved = serde_json::to_vec(&settings.operational()).unwrap();
+        let loaded: Settings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(loaded.operational().size(), preset.size());
     }
 }

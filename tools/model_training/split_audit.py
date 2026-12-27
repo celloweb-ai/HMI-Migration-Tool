@@ -4,21 +4,36 @@ import hashlib
 import json
 from pathlib import Path
 
-import cv2
 import numpy as np
-from PIL import Image
+from novelty import fingerprint
+
+
+def validate_partitions(samples):
+    groups, ids, splits = {}, set(), set()
+    for sample in samples:
+        split = sample["split"]
+        sid = sample["id"]
+        if not sid or sid in ids or split not in {"train", "validation", "test"}:
+            raise ValueError("Repeated screen or invalid split")
+        ids.add(sid)
+        splits.add(split)
+        for key in ("document", "pdf_sha256", "family", "rgb_sha256", "scene"):
+            if key == "scene" and key not in sample:
+                continue
+            group = sample[key].strip().casefold()
+            if not group or groups.setdefault((key, group), split) != split:
+                raise ValueError(f"Missing or cross-split {key} at {sid}")
+    if len(splits) != 3:
+        raise ValueError("Require nonempty training, validation and test sets")
 
 
 def audit(root):
     manifest = json.loads((root / "manifest.json").read_text())
     samples = manifest["samples"]
+    validate_partitions(samples)
     fingerprints = {}
     for sample in samples:
-        gray = np.asarray(Image.open(root / sample["image"]).convert("L"))
-        # Ignore common application chrome and compare spatial foreground.
-        edge = cv2.Canny(gray[100:], 45, 100)
-        edge = cv2.resize(edge.astype(np.float32)/255, (96, 64), interpolation=cv2.INTER_AREA)
-        fingerprints[sample["id"]] = edge
+        fingerprints[sample["id"]] = fingerprint(root, sample)
     pairs = []
     for i, left in enumerate(samples):
         for right in samples[i+1:]:

@@ -122,6 +122,21 @@ const KNOWN_UNITS: &[&str] = &[
     "pct",
     "bar",
     "barg",
+    "bar g",
+    "ksm3/h",
+    "ksm³/h",
+    "am3/h",
+    "am³/h",
+    "mvar",
+    "mton",
+    "μm",
+    "μm pk",
+    "μm pp",
+    "µm pp",
+    "um pp",
+    "μm pk-pk",
+    "µm pk-pk",
+    "um pk-pk",
     "bara",
     "barg(g)",
     "bar(g)",
@@ -239,6 +254,10 @@ const KNOWN_UNITS: &[&str] = &[
     "deg",
     "degs",
     "mm/s",
+    "m/s",
+    "m/s2",
+    "m/s²",
+    "g",
     "um pk",
     "µm pk",
     "um",
@@ -257,12 +276,19 @@ const KNOWN_UNITS: &[&str] = &[
     "mg/l",
     "kg/m3",
     "kg/m³",
+    "kg/sm3",
+    "kg/sm³",
+    "kg/nm3",
+    "kg/nm³",
     "g/cm3",
     "g/cm³",
     "sg",
     "cp",
     "cst",
     "mol%",
+    "mol %",
+    "mole%",
+    "mole %",
     "vol%",
     "wt%",
     // Single-letter unit (only allowed when separated by whitespace from number)
@@ -428,6 +454,11 @@ fn normalize_unit_token(raw: &str) -> String {
         .trim()
         .replace('º', "°")
         .to_lowercase();
+    // A unit's internal typography is not a word boundary. The source can
+    // print the same vibration suffix as `μm pp` or `μmpp`; OCR may join it.
+    // Keep the original suffix for display/inventory and normalize only the
+    // vocabulary lookup, rather than teaching arbitrary prose as a unit.
+    let normalized = normalized.split_whitespace().collect::<String>();
     // The source's lower-case l is commonly recognized as upper-case I.
     // Limit the correction to this complete engineering suffix.
     if normalized == "iph" {
@@ -442,7 +473,15 @@ pub fn is_known_unit(raw: &str) -> bool {
     if norm.is_empty() {
         return false;
     }
-    KNOWN_UNITS.contains(&norm.as_str())
+    static KEYS: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        KNOWN_UNITS
+            .iter()
+            .map(|unit| normalize_unit_token(unit))
+            .collect()
+    })
+    .contains(&norm)
 }
 
 pub fn is_operational_state(raw: &str) -> bool {
@@ -546,7 +585,19 @@ fn parse_mantissa(mantissa: &str) -> Option<f64> {
 pub fn is_scada_mode_badge(tok: &str) -> bool {
     matches!(
         tok.to_ascii_uppercase().as_str(),
-        "M" | "A" | "C" | "L" | "B" | "H" | "LL" | "HH" | "SI" | "M*" | "MOS" | "ASUO" | "MSUO"
+        "M" | "A"
+            | "C"
+            | "L"
+            | "B"
+            | "H"
+            | "LL"
+            | "HH"
+            | "SI"
+            | "M*"
+            | "A*"
+            | "MOS"
+            | "ASUO"
+            | "MSUO"
     )
 }
 
@@ -854,22 +905,46 @@ pub fn is_standalone_numeric(raw: &str) -> bool {
     )
 }
 
+/// Compare the printed decimal digits. A tolerance proportional to the reading
+/// lets a one-digit difference disappear on a totalizer. Conversion to f64 alone
+/// also drops significant digits above 2^53. The parser already validated the
+/// grouping and made a single comma or dot a decimal separator.
+fn decimal_key(text: &str) -> Option<(bool, String, i64)> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, i64::from(e.parse::<i32>().ok()?)),
+        None => (text, 0),
+    };
+    let commas = mantissa.matches(',').count();
+    let dots = mantissa.matches('.').count();
+    let decimals = if commas + dots == 1 || (commas > 0 && dots > 0) {
+        mantissa.rsplit_once([',', '.'])?.1.len()
+    } else {
+        0
+    };
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let reduced = significant.trim_end_matches('0');
+    Some((
+        mantissa.starts_with('-'),
+        reduced.to_owned(),
+        exponent - decimals as i64 + (significant.len() - reduced.len()) as i64,
+    ))
+}
+
 pub fn numbers_agree(a: &ParsedNumeric, b: &ParsedNumeric) -> bool {
     if a.is_nan || b.is_nan {
         return a.is_nan && b.is_nan;
     }
-    let va = if a.canonical_value == 0.0 {
-        0.0
-    } else {
-        a.canonical_value
-    };
-    let vb = if b.canonical_value == 0.0 {
-        0.0
-    } else {
-        b.canonical_value
-    };
-    let scale = va.abs().max(vb.abs()).max(1.0);
-    (va - vb).abs() <= 1e-6 * scale
+    if a.numeric_text == b.numeric_text {
+        return a.canonical_value == b.canonical_value;
+    }
+    decimal_key(&a.numeric_text).is_some_and(|left| Some(left) == decimal_key(&b.numeric_text))
 }
 
 #[cfg(test)]
@@ -1022,6 +1097,30 @@ mod tests {
     }
 
     #[test]
+    fn grouped_and_decimal_readings_require_the_same_printed_value() {
+        let p = |s| parse_numeric_reading(s).unwrap();
+        for (left, right) in [
+            ("1,000,000.00", "1.000.001,00"),
+            ("0.000001", "0,000000"),
+            ("10.000.000,001", "10000000.002"),
+            ("9007199254740992", "9007199254740993"),
+        ] {
+            assert!(!numbers_agree(&p(left), &p(right)), "{left} versus {right}");
+        }
+        for (left, right) in [
+            ("1,000,000.01", "1.000.000,010"),
+            ("+0,001200", "1.20e-3"),
+            ("-0.0", "+0,000"),
+            ("12,500", "12.5"),
+        ] {
+            assert!(numbers_agree(&p(left), &p(right)), "{left} versus {right}");
+        }
+        for invalid in ["1.23,456.77", "1.23.456", "1,2.3", "1,000.00.0"] {
+            assert!(parse_numeric_reading(invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn agreement_handles_negative_zero_and_comma_decimal() {
         let a = parse_numeric_reading("−0.00").unwrap();
         let b = parse_numeric_reading("0,00").unwrap();
@@ -1096,6 +1195,15 @@ mod tests {
     }
 
     #[test]
+    fn starred_auto_and_manual_badges_do_not_break_the_engineering_unit() {
+        for badge in ["M*", "A*"] {
+            let reading = parse_numeric_reading(&format!("12.5 bar {badge}")).unwrap();
+            assert_eq!(reading.unit_suffix.as_deref(), Some("bar"));
+            assert_eq!(reading.numeric_text, "12.5");
+        }
+        assert!(parse_numeric_reading("12.5 bar X*").is_none());
+    }
+    #[test]
     fn multiword_unit_with_mode_badge_and_compact_arrow_prefix_parse_correctly() {
         let arrow = parse_numeric_reading("▼0.88 %").expect("compact triangle prefix");
         assert_eq!(arrow.numeric_text, "0.88");
@@ -1104,5 +1212,94 @@ mod tests {
         let multi = parse_numeric_reading("28.5 Deg C M").expect("multiword unit with badge");
         assert_eq!(multi.numeric_text, "28.5");
         assert_eq!(multi.unit_suffix.as_deref(), Some("Deg C"));
+    }
+}
+
+#[test]
+fn molar_percent_suffix_preserves_the_unit_and_rejects_descriptions() {
+    for suffix in ["mole %", "MOLE%", "mol %", "mol%"] {
+        let raw = format!("0.83 {suffix}");
+        let value = parse_numeric_reading(&raw).expect("molar percentage");
+        assert_eq!(value.numeric_text, "0.83");
+        assert_eq!(value.unit_suffix.as_deref(), Some(suffix));
+    }
+    for label in [
+        "0.83 mole",
+        "0.83 mole % MAX",
+        "LIMIT 0.83 mole %",
+        "0.83 molar %",
+    ] {
+        assert!(parse_numeric_reading(label).is_none(), "{label}");
+    }
+}
+
+#[test]
+fn joined_vibration_speed_and_standard_density_units_keep_the_printed_suffix() {
+    for unit in ["μmpp", "µm pp", "m/s", "m/s²", "g", "kg/Sm3", "kg/Nm³"] {
+        let raw = format!("-0.01 {unit}");
+        let parsed = parse_numeric_reading(&raw).unwrap_or_else(|| panic!("{raw}"));
+        assert_eq!(parsed.numeric_text, "-0.01");
+        assert_eq!(parsed.unit_suffix.as_deref(), Some(unit));
+    }
+    for label in [
+        "LIMIT 1 kg/Sm3",
+        "23 GAS",
+        "34 SPEED",
+        "0.58 μmpp MAX",
+        "20PUMP",
+    ] {
+        assert!(parse_numeric_reading(label).is_none(), "{label}");
+    }
+}
+
+#[test]
+fn unit_spellings_preserve_printed_suffix_and_number_for_69_readings() {
+    for unit in [
+        "bar g",
+        "MVAR",
+        "kSm3/h",
+        "kSm³/h",
+        "Am3/h",
+        "Am³/h",
+        "mTon",
+        "μm",
+        "μm pk",
+        "μm pp",
+        "µm pp",
+        "um pp",
+        "μm pk-pk",
+        "µm pk-pk",
+        "um pk-pk",
+        "bar(a)",
+        "barg",
+        "kPa",
+        "mbar",
+        "%",
+        "ppm",
+        "°C",
+        "bar",
+    ] {
+        for number in ["0", "NaN", "-2.5"] {
+            let text = format!("{number} {unit}");
+            let parsed = parse_numeric_reading(&text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(parsed.numeric_text, number, "{text}");
+            assert_eq!(parsed.unit_suffix.as_deref(), Some(unit), "{text}");
+        }
+    }
+    assert_eq!(
+        parse_numeric_reading("0.1MVAR")
+            .unwrap()
+            .unit_suffix
+            .as_deref(),
+        Some("MVAR")
+    );
+    for text in [
+        "PT-123",
+        "230 VAC nominal",
+        "3 ZZUnknown",
+        "SYSTEM 07",
+        "NANO",
+    ] {
+        assert!(parse_numeric_reading(text).is_none(), "{text}");
     }
 }

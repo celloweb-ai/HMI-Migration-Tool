@@ -61,7 +61,13 @@ pub(super) fn heading_box(image: &RgbImage, page: &Page, end: u32) -> Option<Box
                 && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 5
         })
         .filter_map(|r| r.rect.clipped_local(page.crop))
-        .filter(|r| (r.y + r.h * 0.5) * (h as f32) < end as f32 && r.w >= 0.04)
+        .filter(|r| {
+            (r.y + r.h * 0.5) * (h as f32) < end as f32
+                && (r.w >= 0.04
+                    || r.w >= 0.03
+                        && (0.25..=0.6).contains(&r.x)
+                        && r.h * h as f32 >= end as f32 * 0.35)
+        })
         .max_by(|a, b| a.h.total_cmp(&b.h).then(a.w.total_cmp(&b.w)));
     let raster = fallback_title(image, end);
     match (semantic, raster) {
@@ -78,6 +84,120 @@ pub(super) fn heading_box(image: &RgbImage, page: &Page, end: u32) -> Option<Box
     }
 }
 
+/// Station chrome can be cropped through the last few rows of the tab
+/// strip. Require repeating pairs of equal-width cells, intact coloured
+/// sides, several independent navigation labels above the crop and a
+/// blank gap before the heading. Copy the proven backing by column so
+/// the heading, crop and all process coordinates remain unchanged.
+fn clear_tab_ends(image: &mut RgbImage, page: &Page, title_top: u32) {
+    let (w, h) = image.dimensions();
+    if w < 800 || title_top < 6 || title_top >= h || title_top > h / 8 {
+        return;
+    }
+    let side = |p: [u8; 3]| matches!(p, [255, 198, 39] | [0, 191, 191]);
+    let blank = |p: [u8; 3]| p == [192; 3] || p == [221; 3];
+    let pixel = |x, y| image.get_pixel(x, y).0;
+    let mut bars = Vec::new();
+    let mut i = 0;
+    while i < w {
+        let c = pixel(i, 0);
+        if blank(c) {
+            i += 1;
+            continue;
+        }
+        if !side(c) || bars.len() >= 64 {
+            return;
+        }
+        let start = i;
+        while i < w && pixel(i, 0) == c {
+            i += 1;
+        }
+        if !(2..=10).contains(&(i - start)) {
+            return;
+        }
+        bars.push((start, i, c));
+    }
+    if bars.len() < 8 || !bars.len().is_multiple_of(2) {
+        return;
+    }
+    let span = bars[1].1 - bars[0].0;
+    if span < w / 30 || span > w / 8 || bars.last().unwrap().1 - bars[0].0 < w / 3 {
+        return;
+    }
+    let mut previous: Option<u32> = None;
+    for pair in bars.as_chunks::<2>().0 {
+        let [(a, b, p), (c, d, q)] = [pair[0], pair[1]];
+        if p != q || (d - a).abs_diff(span) > span / 16 || (b - a).abs_diff(d - c) > 2 {
+            return;
+        }
+        if let Some(last) = previous {
+            let step = a - last;
+            if step.abs_diff(span) > span / 8 && step.abs_diff(2 * span) > span / 8 {
+                return;
+            }
+        }
+        previous = Some(a);
+    }
+    let Some(depth) = (1..=24.min(title_top - 3)).find(|&j| !side(pixel(bars[0].0, j))) else {
+        return;
+    };
+    if depth < 3 || !(0..w * 9 / 10).all(|x| pixel(x, depth) == [221; 3]) {
+        return;
+    }
+    for x in 0..w {
+        let first = pixel(x, 0);
+        let backing = pixel(x, depth);
+        if !blank(backing) || pixel(x, depth + 1) != backing || pixel(x, depth + 2) != backing {
+            return;
+        }
+        for y in 0..depth {
+            let p = pixel(x, y);
+            if (side(first) && p != first) || (!side(first) && !blank(p)) {
+                return;
+            }
+        }
+    }
+    let mut aligned = 0;
+    for r in &page.regions {
+        let b = r.rect;
+        if b.clipped_local(page.crop)
+            .is_some_and(|local| local.y * (h as f32) < depth as f32)
+            && (r.manual
+                || r.review_choice.is_some()
+                || !matches!(r.kind, Kind::Label | Kind::Tag)
+                || b.y + b.h * 0.75 > page.crop.y)
+        {
+            return;
+        }
+    }
+    for pair in bars.as_chunks::<2>().0 {
+        if page.regions.iter().any(|r| {
+            let b = r.rect;
+            let cx = (b.x + b.w * 0.5 - page.crop.x) * w as f32 / page.crop.w;
+            let distance = (page.crop.y - b.y - b.h * 0.5) * h as f32 / page.crop.h;
+            !r.manual
+                && matches!(r.kind, Kind::Tag | Kind::Label)
+                && r.confidence.unwrap_or_default() >= 0.9
+                && cx > pair[0].1 as f32
+                && cx < pair[1].0 as f32
+                && distance > 0.
+                && distance < span as f32 / 3.
+                && b.w * w as f32 / page.crop.w < span as f32
+        }) {
+            aligned += 1;
+        }
+    }
+    if aligned < 3 {
+        return;
+    }
+    for x in 0..w {
+        let backing = *image.get_pixel(x, depth);
+        for y in 0..depth {
+            image.put_pixel(x, y, backing);
+        }
+    }
+}
+
 /// Translate the existing heading pixels, without resampling or substituting a
 /// font. Return its source box and integer horizontal displacement for geometry.
 pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Option<(BoxN, i32)> {
@@ -88,6 +208,7 @@ pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Optio
     let tone = crate::cv::Tone::new(image);
     let heading = heading_box(image, page, end)?;
     let (x0, y0, x1, y1) = heading.to_pixel_rect(w, h);
+    clear_tab_ends(image, page, y0);
     let pad = ((y1 - y0) / 10).clamp(1, 6);
     let (x0, y0, x1, y1) = (
         x0.saturating_sub(pad),
@@ -143,11 +264,7 @@ pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Optio
         .iter()
         .filter(|r| matches!(r.kind, Kind::Label | Kind::Tag) && r.confidence.unwrap_or(1.) >= 0.7)
         .filter_map(|r| r.rect.clipped_local(page.crop))
-        .any(|r| {
-            (r.y + r.h * 0.5) * h as f32 >= end as f32
-                && !heading.contains_center(r)
-                && r.iou(destination) > 0.
-        });
+        .any(|r| !heading.contains_center(r) && r.iou(destination) > 0.);
     if blocked || collision || !destination.valid() {
         return None;
     }
@@ -217,6 +334,97 @@ mod tests {
     use super::*;
     use ab_glyph::FontRef;
     use imageproc::drawing::draw_text_mut;
+    #[test]
+    fn clipped_tab_ends_require_matching_headers_and_a_clean_gap_above_the_title() {
+        let mut page = Page::new(
+            0,
+            "station".into(),
+            crate::model::Source::Image("station.png".into()),
+        );
+        page.crop = BoxN {
+            x: 0.,
+            y: 0.1,
+            w: 1.,
+            h: 0.9,
+        };
+        let mut src = RgbImage::from_pixel(1000, 450, Rgb([221; 3]));
+        for y in 0..6 {
+            for x in 0..1000 {
+                src.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        for y in 0..45 {
+            for x in 990..1000 {
+                src.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        for a in [80, 185, 290, 500] {
+            for x in [a, a + 96] {
+                for j in 0..6 {
+                    for i in x..x + 4 {
+                        src.put_pixel(
+                            i,
+                            j,
+                            if a < 300 {
+                                Rgb([255, 198, 39])
+                            } else {
+                                Rgb([0, 191, 191])
+                            },
+                        );
+                    }
+                }
+            }
+            page.regions.push(crate::model::Region {
+                text: "LT-1020".into(),
+                rect: BoxN {
+                    x: (a + 20) as f32 / 1000.,
+                    y: 30. / 500.,
+                    w: 0.06,
+                    h: 10. / 500.,
+                },
+                kind: Kind::Tag,
+                manual: false,
+                remove: false,
+                numeric_only: false,
+                number_bbox: None,
+                confidence: Some(0.99),
+                independently_confirmed: true,
+                uid: crate::model::new_region_id(),
+                removal_requested: false,
+                review_choice: None,
+            });
+        }
+        src.put_pixel(350, 20, Rgb([0; 3]));
+        let mut dst = src.clone();
+        clear_tab_ends(&mut dst, &page, 16);
+        for (x, y, p) in dst.enumerate_pixels() {
+            assert_eq!(p, src.get_pixel(x, y.max(6)));
+        }
+        for (x, y) in [(80, 1), (290, 5), (250, 8), (600, 3)] {
+            let mut damaged = src.clone();
+            damaged.put_pixel(x, y, Rgb([95; 3]));
+            let mut unchanged = damaged.clone();
+            clear_tab_ends(&mut unchanged, &page, 16);
+            assert_eq!(damaged, unchanged);
+        }
+        for kind in [Kind::Protect, Kind::Tag, Kind::Value] {
+            let mut process = page.clone();
+            let mut region = process.regions[0].clone();
+            region.rect.y = 0.102;
+            region.kind = kind;
+            process.regions.push(region);
+            let mut unchanged = src.clone();
+            clear_tab_ends(&mut unchanged, &process, 16);
+            assert_eq!(unchanged, src);
+        }
+        let mut unchanged = src.clone();
+        clear_tab_ends(&mut unchanged, &page, 8);
+        assert_eq!(unchanged, src);
+        page.regions.truncate(2);
+        clear_tab_ends(&mut unchanged, &page, 16);
+        assert_eq!(unchanged, src);
+    }
+
     #[test]
     fn a_dark_source_heading_keeps_its_light_letters_and_native_surface() {
         let mut image = RgbImage::from_pixel(1000, 400, Rgb([30; 3]));
