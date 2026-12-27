@@ -8,6 +8,24 @@ import vc_runtime
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_only_complete_vs2022_installations_supply_the_runtime(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ", {"ProgramFiles(x86)": tmp}
+        ), patch("vc_runtime.subprocess.check_output") as discover:
+            install = Path(tmp) / "VS Community"
+            payload = install / "VC/Redist/MSVC/14.44/x64/Microsoft.VC143.CRT"
+            payload.mkdir(parents=True)
+            for name in vc_runtime.FILES:
+                (payload / name).touch()
+            discover.return_value = "relative\n"
+            with self.assertRaises(FileNotFoundError):
+                vc_runtime.locate()
+            discover.return_value = f"{Path(tmp) / 'other'}\n{install}\n"
+            self.assertEqual(vc_runtime.locate(), payload)
+            command = discover.call_args.args[0]
+            self.assertEqual(command[command.index("-version") + 1], "[17.0,18.0)")
+            self.assertNotIn("-requires", command)
+
     def test_requires_a_single_complete_x64_payload_and_tracks_each_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

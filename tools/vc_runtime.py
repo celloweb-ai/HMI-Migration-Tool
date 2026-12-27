@@ -14,14 +14,21 @@ def locate():
     # Only the redistributable payload of the licensed VS installation.
     # Never use a copy from a developer's system directory or PATH.
     tool = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    # Some VS 2022 workloads include the CRT but don't register the standalone
+    # Redist component. Verify the actual files in each complete VS installation.
     result = subprocess.check_output([
-        str(tool), "-latest", "-products", "*", "-version", "[17.0,18.0)",
-        "-requires", "Microsoft.VisualStudio.Component.VC.Redist.14.Latest",
+        str(tool), "-products", "*", "-version", "[17.0,18.0)",
         "-property", "installationPath", "-utf8",
     ], encoding="utf-8").strip()
-    if not result:
-        raise FileNotFoundError("Install the Visual Studio 2022 C++ x64 redistributable component")
-    return select_payload(Path(result) / "VC/Redist/MSVC")
+    for location in result.splitlines():
+        root = Path(location.strip())
+        if not root.is_absolute():
+            continue
+        try:
+            return select_payload(root / "VC/Redist/MSVC")
+        except FileNotFoundError:
+            continue
+    raise FileNotFoundError("Install the Visual Studio 2022 C++ x64 redistributable component")
 
 
 def select_payload(root):
