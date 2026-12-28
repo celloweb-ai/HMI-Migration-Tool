@@ -3,7 +3,7 @@ use crate::model::BoxN;
 const GRID: u32 = 32;
 const MAX_CANDIDATES: usize = 4096;
 #[derive(Default)]
-pub(super) struct Spatial {
+pub(crate) struct Spatial {
     entries: Vec<(usize, BoxN)>,
     cells: Vec<Vec<usize>>,
     large: Vec<usize>,

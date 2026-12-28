@@ -378,6 +378,7 @@ pub(crate) fn discrete_state_key(raw: &str) -> Option<String> {
         word.as_str(),
         "NORMAL"
             | "TRIP"
+            | "TRIPPED"
             | "ALARM"
             | "STOP"
             | "STOPPED"

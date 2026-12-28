@@ -35,6 +35,89 @@ fn digit_columns(readout: &crate::cv::readout::Readout, threshold: u8) -> usize 
         .count()
 }
 
+// A signed single digit can be narrower than the height of its readout.
+// Remove only the connected band between two complete, blank rows.
+fn signed_digit_band(image: &RgbImage, rect: BoxN, text: &str) -> Option<BoxN> {
+    let [b'-' | b'+', b'0'..=b'9'] = text.trim().as_bytes() else {
+        return None;
+    };
+    let (w, h) = image.dimensions();
+    let (x, t, r, b) = rect.to_pixel_rect(w, h);
+    let height = b - t;
+    if !(24..=140).contains(&height) || r - x > height || r - x < height / 3 {
+        return None;
+    }
+    let blank = |j| (x..r).all(|i| image.get_pixel(i, j).0 == [221; 3]);
+    let top = (t..t + height / 3).rfind(|&j| blank(j) && blank(j + 1))? + 2;
+    let bottom = (t + height * 2 / 3..b).find(|&j| blank(j) && blank(j - 1))? - 1;
+    if bottom - top < height * 2 / 5
+        || bottom - top > height * 4 / 5
+        || !(top..bottom).all(|j| (x..r).any(|i| image.get_pixel(i, j)[0] < 128))
+    {
+        return None;
+    }
+    let columns: Vec<_> = (x..r)
+        .map(|i| {
+            (top..bottom)
+                .filter(|&j| image.get_pixel(i, j)[0] < 128)
+                .count()
+        })
+        .collect();
+    let groups = columns
+        .split(|n| *n == 0)
+        .filter(|g| !g.is_empty())
+        .collect::<Vec<_>>();
+    let [sign, digit] = groups.as_slice() else {
+        return None;
+    };
+    if sign.len() < 3
+        || digit.len() < 3
+        || *sign.iter().max()? * 3 > (bottom - top) as usize
+        || *digit.iter().max()? * 2 < (bottom - top) as usize
+    {
+        return None;
+    }
+    Some(BoxN {
+        y: top as f32 / h as f32,
+        h: (bottom - top) as f32 / h as f32,
+        ..rect
+    })
+}
+
+#[test]
+fn signed_band_excludes_rails_and_requires_two_shapes() {
+    let mut img = RgbImage::from_pixel(256, 256, image::Rgb([221; 3]));
+    let rect = BoxN {
+        x: 0.25,
+        y: 0.25,
+        w: 40. / 256.,
+        h: 64. / 256.,
+    };
+    for i in 64..104 {
+        for j in [64, 65, 120, 121] {
+            img.put_pixel(i, j, image::Rgb([150; 3]));
+        }
+    }
+    for j in 78..110 {
+        for i in 92..99 {
+            img.put_pixel(i, j, image::Rgb([0; 3]));
+        }
+    }
+    assert!(signed_digit_band(&img, rect, "-1").is_none());
+    for j in 92..96 {
+        for i in 67..81 {
+            img.put_pixel(i, j, image::Rgb([0; 3]));
+        }
+    }
+    assert_eq!(
+        signed_digit_band(&img, rect, "-1")
+            .unwrap()
+            .to_pixel_rect(256, 256),
+        (64, 78, 104, 110)
+    );
+    assert!(signed_digit_band(&img, rect, "-12").is_none());
+}
+
 pub(super) fn refine(image: &RgbImage, page: &mut Page) {
     engineering_legend::refine(image, page);
     let canvas = dominant(image);
@@ -53,6 +136,10 @@ pub(super) fn refine(image: &RgbImage, page: &mut Page) {
         // canvas below the faceplate. Identify the actual field inside them.
         let field = dominant(&imageops::crop_imm(image, x0, y0, x1 - x0, y1 - y0).to_image());
         if luma(field) < 180 || px_sat(field) > 24 || color_dist(field, canvas) < 14. {
+            continue;
+        }
+        if let Some(glyph) = signed_digit_band(image, rect, &r.text) {
+            r.number_bbox = Some(glyph);
             continue;
         }
         let readout = crate::cv::readout::Readout::new(image, rect, field, None);
@@ -297,6 +384,101 @@ fn overprinted_dashes(image: &RgbImage, rect: BoxN, canvas: [u8; 3]) -> Option<S
     })
 }
 
+/// A gray signal printed over a number can start its last three dashes
+/// just above the OCR box and end on the next field. In this case the field
+/// below cannot provide a full-height continuation. Require three complete,
+/// identical-width source dashes, each reaching the box and both flanks
+/// continuing outside it. Only the actual stroke becomes an audited edge.
+fn through_dashes(image: &RgbImage, rect: BoxN, canvas: [u8; 3]) -> Option<SideSignal> {
+    let (w, h) = image.dimensions();
+    let (l, t, r, b) = rect.to_pixel_rect(w, h);
+    let glyph = b - t;
+    if !(12..=128).contains(&glyph) || r - l < glyph {
+        return None;
+    }
+    let above = t.saturating_sub(glyph);
+    let below = (b + glyph).min(h);
+    for x in l + 1..r - 1 {
+        let ink = image.get_pixel(x, t).0;
+        if px_sat(ink) > 12
+            || !(85..=145).contains(&luma(ink))
+            || image.get_pixel(x - 1, t).0 == ink
+            || image.get_pixel(x, b - 1).0 != ink
+        {
+            continue;
+        }
+        let mut right = x + 1;
+        while right < r && image.get_pixel(right, t).0 == ink {
+            right += 1;
+        }
+        if right >= r || right - x > glyph / 8 {
+            continue;
+        }
+        let stroke = |y| (x..right).all(|i| image.get_pixel(i, y).0 == ink);
+        let mut first = t;
+        let mut end = b;
+        while first > above && stroke(first - 1) {
+            first -= 1;
+        }
+        while end < below && stroke(end) {
+            end += 1;
+        }
+        if first == above
+            || end == below
+            || t - first < glyph / 8
+            || end - b < glyph / 8
+            || t - first + end - b < glyph / 2
+        {
+            continue;
+        }
+        let mut spans = Vec::new();
+        let mut quiet = Vec::new();
+        let mut y = first;
+        while y < end && spans.len() < 3 {
+            let start = y;
+            while y < end
+                && stroke(y)
+                && image.get_pixel(x - 1, y).0 != ink
+                && image.get_pixel(right, y).0 != ink
+            {
+                y += 1;
+            }
+            spans.push((start, y));
+            if y == end {
+                break;
+            }
+            let gap = y;
+            while y < end && (x..right).all(|i| color_dist(image.get_pixel(i, y).0, canvas) <= 6.) {
+                y += 1;
+            }
+            if y - gap < 2 || y - gap > glyph / 5 {
+                break;
+            }
+            quiet.push(y - gap);
+        }
+        if y != end || spans.len() != 3 || quiet.len() != 2 || quiet[0].abs_diff(quiet[1]) > 1 {
+            continue;
+        }
+        let length = spans[0].1 - spans[0].0;
+        if !(glyph / 4..=glyph).contains(&length)
+            || spans.iter().any(|&(a, b)| (b - a).abs_diff(length) > 2)
+        {
+            continue;
+        }
+        let pixels = spans
+            .into_iter()
+            .flat_map(|(a, z)| {
+                (a.max(t)..z.min(b)).flat_map(move |j| (x..right).map(move |i| (i, j)))
+            })
+            .collect();
+        return Some(SideSignal {
+            pixels,
+            fringe: glyph.div_ceil(16).clamp(2, 4),
+        });
+    }
+    None
+}
+
 /// A gray signal can cross a black digit and connect it to the source line.
 /// Prove all black glyphs separately, then protect only narrow columns whose
 /// gray trajectory exists above and below the reading, never the whole digit.
@@ -326,6 +508,11 @@ fn side_signal_spine(
     let count = digit_columns(&strong, 80);
     if count != digits.bytes().filter(|c| c.is_ascii_digit()).count() {
         return None;
+    }
+    if count >= 3 && digits.contains(['.', ',']) {
+        if let Some(spine) = through_dashes(image, rect, canvas) {
+            return Some(spine);
+        }
     }
     let top = b.saturating_sub(glyph);
     let bottom = (d + glyph).min(h);
@@ -411,6 +598,9 @@ pub(super) fn side_glyphs(
     let Some(rect) = region.effective_numeric_rect().clipped_local(page.crop) else {
         return Vec::new();
     };
+    if let Some(fringe) = positions::clipped_digit_fringe(image, page, region, rect) {
+        return fringe;
+    }
     if !region.authorized_for_removal()
         || !region.independently_confirmed
         || !page.regions.iter().any(|tag| {
@@ -459,6 +649,106 @@ pub(super) fn side_glyphs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn side_value_across_three_gray_dashes_keeps_the_source_signal_under_qa() {
+        let mut source = RgbImage::from_pixel(512, 512, Rgb([192; 3]));
+        let mut expected = source.clone();
+        for (start, end) in [(170, 194), (200, 223), (229, 253)] {
+            for y in start..end {
+                for x in 242..245 {
+                    source.put_pixel(x, y, Rgb([95; 3]));
+                    expected.put_pixel(x, y, Rgb([95; 3]));
+                }
+            }
+        }
+        for y in 205..232 {
+            for x in 158..164 {
+                source.put_pixel(x, y, Rgb([0; 3]));
+            }
+            for left in [175, 196, 225, 248] {
+                for x in left..left + 17 {
+                    if !(208..229).contains(&y) || x < left + 4 || x >= left + 13 {
+                        source.put_pixel(x, y, Rgb([0; 3]));
+                    }
+                }
+            }
+            if y >= 228 {
+                for x in 216..219 {
+                    source.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        let rect = BoxN {
+            x: 148. / 512.,
+            y: 192. / 512.,
+            w: 123. / 512.,
+            h: 52. / 512.,
+        };
+        let value = crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Value,
+            text: "100.00".into(),
+            rect,
+            manual: false,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(rect),
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: true,
+            review_choice: None,
+        };
+        let tag = crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Tag,
+            text: "FI-1234-05".into(),
+            rect: BoxN {
+                x: 380. / 512.,
+                y: 198. / 512.,
+                w: 100. / 512.,
+                h: 40. / 512.,
+            },
+            remove: false,
+            removal_requested: false,
+            numeric_only: false,
+            number_bbox: None,
+            ..value.clone()
+        };
+        let mut page = Page::new(
+            0,
+            "Side dashes".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions = vec![value, tag];
+        let contour = canvas_contours(&source, &page, &page.regions[0]);
+        assert_eq!(contour.len(), 3 * (2 + 23 + 15));
+        assert!(contour.contains(&(243, 216)) && !contour.contains(&(243, 224)));
+        let settings = Settings {
+            remove_values: true,
+            remove_dynamic_status: false,
+            trim_system_chrome: false,
+            deskew: false,
+            ..Settings::default()
+        };
+        let audit =
+            |out: &RgbImage| validation::Audit::capture(&source, &page, &settings, 0).finish(out);
+        let cleaned =
+            super::super::clean(&DynamicImage::ImageRgb8(source.clone()), &page, &settings);
+        assert_eq!(cleaned, expected);
+        let qa = audit(&cleaned);
+        assert_eq!(qa.remaining_values + qa.damaged_edges, 0);
+        let mut broken = cleaned;
+        broken.put_pixel(243, 216, Rgb([192; 3]));
+        for y in 209..223 {
+            broken.put_pixel(241, y, Rgb([0; 3]));
+        }
+        let qa = audit(&broken);
+        assert!(qa.remaining_values > 0 && qa.damaged_edges > 0);
+        let mut incomplete = source;
+        incomplete.put_pixel(243, 216, Rgb([192; 3]));
+        assert!(through_dashes(&incomplete, rect, [192; 3]).is_none());
+    }
+
     #[test]
     fn a_side_reading_crossing_the_final_two_dashes_keeps_every_signal_pixel() {
         let mut source = RgbImage::from_pixel(512, 512, Rgb([192; 3]));

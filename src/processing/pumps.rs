@@ -8,6 +8,16 @@ struct Surface {
     points: Vec<(usize, usize)>,
 }
 
+fn inside_ellipse(s: &Surface) -> bool {
+    let (a, b, c, d) = s.bounds;
+    let (w, h) = ((c - a + 1) as f64, (d - b + 1) as f64);
+    s.points.iter().all(|&(x, y)| {
+        let dx = (2 * x).abs_diff(a + c) as f64 / w;
+        let dy = (2 * y).abs_diff(b + d) as f64 / h;
+        dx * dx + dy * dy <= 1.20
+    })
+}
+
 // Some rasters stretch both rings horizontally. For these pumps require
 // two co-centred, similarly stretched ellipses with a hollow outer shell.
 // An elongated rectangle, a status cell and an oval next to a circle fail
@@ -17,15 +27,6 @@ fn matching_ovals(outer: &Surface, inner: &Surface) -> bool {
     let (l, t, r, bottom) = inner.bounds;
     let (w, h) = (c - a + 1, d - b + 1);
     let (iw, ih) = (r - l + 1, bottom - t + 1);
-    let ellipse = |s: &Surface| {
-        let (a, b, c, d) = s.bounds;
-        let (w, h) = ((c - a + 1) as f64, (d - b + 1) as f64);
-        s.points.iter().all(|&(x, y)| {
-            let dx = (2 * x).abs_diff(a + c) as f64 / w;
-            let dy = (2 * y).abs_diff(b + d) as f64 / h;
-            dx * dx + dy * dy <= 1.20
-        })
-    };
     w > h
         && iw > ih
         && iw * 3 <= ih * 4
@@ -34,8 +35,6 @@ fn matching_ovals(outer: &Surface, inner: &Surface) -> bool {
         && (b + d).abs_diff(t + bottom) <= 4
         && outer.points.len() * 100 <= w * h * 65
         && (65 * iw * ih..=87 * iw * ih).contains(&(inner.points.len() * 100))
-        && ellipse(outer)
-        && ellipse(inner)
 }
 
 pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas: [u8; 3]) -> usize {
@@ -122,6 +121,7 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
                 || bw * 100 < bh * 80
                 || bw * 3 > bh * 4
                 || outer.points.len() * 100 < bw as usize * bh as usize * 35
+                || !inside_ellipse(outer)
             {
                 return None;
             }
@@ -143,6 +143,11 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
                         && (bw * 100 <= bh * 125 && iw * 100 <= ih * 125
                             || (prefix == "PBE" && matching_ovals(outer, v)))
                         && v.points.len() * 100 >= iw as usize * ih as usize * 35
+                        && symbol_catalog::pump_rings(
+                            (bw as usize, bh as usize),
+                            (iw as usize, ih as usize),
+                        )
+                        && inside_ellipse(v)
                         && (((l + rr) as f32 * 0.5 - center.0).abs()
                             + ((t + bb) as f32 * 0.5 - center.1).abs())
                             < glyph as f32 * 0.45
@@ -371,6 +376,43 @@ mod tests {
                 assert_eq!(image.get_pixel(x, y).0, want);
             }
         }
+    }
+
+    #[test]
+    fn concentric_squares_over_a_grid_line_are_not_a_pump() {
+        let mut image = RgbImage::from_pixel(240, 200, Rgb([192; 3]));
+        for y in 50u32..=128 {
+            for x in 81u32..=159 {
+                let radius = x.abs_diff(120u32).max(y.abs_diff(89u32));
+                image.put_pixel(
+                    x,
+                    y,
+                    Rgb([if matches!(radius, 15..=17 | 38..=39) {
+                        0
+                    } else {
+                        128
+                    }; 3]),
+                );
+            }
+        }
+        for x in 0..240 {
+            image.put_pixel(x, 138, Rgb([0; 3]));
+        }
+        let original = image.clone();
+        let mut page = Page::new(
+            0,
+            "panel".into(),
+            crate::model::Source::Image("unused.png".into()),
+        );
+        page.regions.push(
+            serde_json::from_value(serde_json::json!({
+                "kind":"Tag","text":"PBE-1234A","confidence":0.99,
+                "rect":{"x":0.3,"y":0.05,"w":0.4,"h":0.1}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(neutralize(&mut image, &page, &[], [192; 3]), 0);
+        assert_eq!(image, original);
     }
 
     #[test]

@@ -298,7 +298,7 @@ pub(crate) fn render_preview(
     page = processing::operational_page(&original, &page);
     let policy_changed = before != page.regions;
     let settings = settings.operational();
-    let processed = processing::render_final(&original, &page, &settings);
+    let (processed, comparison) = processing::render_for_preview(&original, &page, &settings);
     // A failed fill remains visible in QA. Keep the rolled-back image
     // and its diagnostic available to the reviewer and to --inspect.
     for record in &processed.safety_records {
@@ -312,9 +312,6 @@ pub(crate) fn render_preview(
             }
         }
     }
-    let comparison = processed
-        .geometry
-        .comparison(&original, settings.background.unwrap_or([192; 3]));
     let clean = processed.image;
     let qa = processed.qa;
     let report = processed.report;

@@ -1,6 +1,10 @@
 # Estado atual — HMI Migration Tool
 
-A **versão 4.1.8** usa o pipeline 34, o cache de reconhecimento v32 e o modelo de preenchimento v12. Consulte as [notas da versão](RELEASE_4.1.8.md), a [regressão das 45 telas](QA_PIPELINE_34.md), a [cobertura de OCR](COBERTURA_OCR.md) e o [fluxo de revisão e exportação](REVISAO_E_EXPORTACAO.md).
+Na **versão 4.1.9**, a normalização usa a geometria dos símbolos para conferir formas e conexões. A inspeção compara as leituras e unidades com os pixels finais. O aplicativo também verifica as imagens e a planilha dentro do ZIP temporário. Consulte as [notas da versão](RELEASE_4.1.9.md), os [critérios de inspeção](QA_4.1.9.md), a [cobertura do OCR](COBERTURA_OCR.md) e o [fluxo de revisão e exportação](REVISAO_E_EXPORTACAO.md).
+
+## Histórico da 4.1.8
+
+A **versão 4.1.8** usa o pipeline 34, o cache de reconhecimento v32 e o modelo de preenchimento v12. Veja as [notas dessa distribuição](RELEASE_4.1.8.md) e a [regressão do pipeline 34](QA_PIPELINE_34.md). Os resultados históricos correspondem à compilação indicada em cada registro.
 
 ## Histórico da 4.1.7
 
@@ -50,7 +54,7 @@ um CLI e 42 testes Python, com Clippy, assets offline e neutralidade aprovados.
 
 **Selecionar telas → Delimitar → Revisar → Exportar.** Confirmar recortes inicia a preparação automática, priorizando o foco. Comparações prontas são liberadas por tela. O OCR ativo usa indicador vermelho pulsante e barra de progresso do trabalho real; reaproveitamento e preparação da comparação têm fases próprias. A quarta etapa Exportar mostra o resumo do lote, revalida a revisão e pede o destino do ZIP.
 
-O pacote contém PNG sem perdas e JPG de qualidade 100 por tela, mais Tags.xlsx consolidado. O perfil é fixo em 3072 × 1806 px, com proporções preservadas. PNG usa os mesmos pixels da prévia. A planilha de tags é automática; inventário de edição CSV/XLSX/JSON continua secundário.
+O pacote contém um PNG sem perdas por tela e a planilha consolidada Tags.xlsx. A cópia JPG de qualidade 100 é opcional. O perfil padrão de 3072 × 1806 px pode ser alterado em Ajustes do lote. O encaixe preserva as proporções. O PNG usa os mesmos pixels da prévia. A exportação do inventário de edição em CSV, XLSX ou JSON é independente da planilha de tags.
 
 Sessões antigas revalidam análises e migram decisões conflitantes para a política automática. Inventários schema 2 usam UID e revisão; schema 1 precisa ser reexportado para edição. A antiga segmentação opcional permanece retirada. O v12 é automático e incorporado ao executável, com cache de inferência separado do OCR e a mesma proteção na prévia e na exportação. Modelos Paddle e ONNX Runtime continuam no pacote.
 
@@ -62,7 +66,7 @@ O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a 
 
 Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros. Textos, unidades, contornos e graduações são preservados. Pendências trata exceções e correções da análise; opções rotineiras por ocorrência ou categoria foram retiradas. Ajuda por hover alcança botões, ícones e campos, inclusive desabilitados.
 
-## Histórico de validação da versão publicada
+## Histórico de validação de versões anteriores
 
 O aceite da política automática e da interface de quatro etapas do pipeline 17 é identificado pela execução de CI que gera os pacotes. As notas da versão registram a fonte, os resultados e os hashes da distribuição. Os resultados históricos abaixo não substituem o aceite dessa mudança de produto. O renderer literal de referência continua disponível internamente para testes e comparações de fidelidade.
 
@@ -84,6 +88,6 @@ MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Men
 
 ## Distribuição e limites
 
-A distribuição [4.1.8](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.8) inclui o ZIP portátil, o MSI e o Setup EXE para Windows x64. Confira os arquivos com o SHA-256 antes de instalar.
+A distribuição [4.1.9](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.9) inclui o ZIP portátil, o MSI e o Setup EXE para Windows x64. Confira os arquivos com o SHA-256 antes de instalar.
 
-O CI Windows mantém Rust 1.99.1, fmt, Clippy, testes Rust/Python, aceitação com OCR real, audit, deny, neutralidade, portátil e instaladores. Não foram adicionadas dependências Rust/Python. GPU/DirectML, hardware diferente e uso com operadores não foram certificados nesta rodada. Fixtures de cliente não integram o repositório.
+O [fluxo local de distribuição](RELEASE_LOCAL_WINDOWS.md) descreve as verificações do portátil e dos instaladores. Os critérios de inspeção orientam a revisão de engenharia. A cobertura de OCR depende das referências disponíveis, e uma amostra parcial limita as conclusões às ocorrências verificadas. Os documentos privados ficam fora da distribuição.

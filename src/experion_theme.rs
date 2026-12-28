@@ -1353,8 +1353,30 @@ pub struct PixelFinding {
     pub pixels: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OccurrenceResult {
+    Cleared,
+    Preserved,
+    Protected,
+    Inconclusive,
+    Residual,
+    LostUnit,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OccurrenceCheck {
+    pub region_uid: u64,
+    pub kind: crate::model::Kind,
+    pub result: OccurrenceResult,
+    pub source_ink: usize,
+    pub retained_ink: usize,
+    pub overlapping_labels: Vec<u64>,
+}
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct QaGateReport {
+    pub inferred_state_fields: Vec<u64>,
+    pub occurrences: Vec<OccurrenceCheck>,
+    pub restored_protected_pixels: usize,
     pub station_candidates: Vec<u64>,
     pub passed: bool,
     pub dimensions: (u32, u32),
@@ -1650,6 +1672,9 @@ fn run_qa_gate_with_mask(
     }
 
     QaGateReport {
+        inferred_state_fields: Vec::new(),
+        occurrences: Vec::new(),
+        restored_protected_pixels: 0,
         station_candidates: Vec::new(),
         passed: reasons.is_empty(),
         dimensions,

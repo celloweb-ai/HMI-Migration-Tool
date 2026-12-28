@@ -171,16 +171,21 @@ mod finishing;
 mod inverse_audit;
 pub(crate) mod last_good;
 mod numeric_geometry;
+mod occurrences;
+mod pump_head;
 mod pumps;
 #[cfg(test)]
 mod regression;
 mod review_cleanup;
 mod selector_fields;
 mod selectors;
+mod sequence_status;
 mod signals;
 mod source_marks;
 mod status_boxes;
+mod symbol_catalog;
 mod title;
+mod twin_limits;
 mod unresolved;
 mod validation;
 mod valve_alarms;
@@ -970,6 +975,8 @@ pub(crate) struct Cleaned {
     pub title_height: u32,
     pub safety_records: Vec<crate::safety::SafetyRecord>,
     cleanup_validation: validation::Report,
+    inferred_state_fields: Vec<u64>,
+    state_suffixes: std::collections::HashMap<u64, BoxN>,
     station_candidates: Vec<u64>,
     protected_mask: Option<image::GrayImage>,
     neutral_fill: Option<crate::neutral_fill::Report>,
@@ -988,10 +995,26 @@ pub(crate) fn render_final(
     page: &Page,
     settings: &Settings,
 ) -> FinalFrame {
+    render_for_preview(original, page, settings).0
+}
+
+/// Run the same post-render checks for preview, inspection and export.
+/// Share the aligned original with the preview instead of resizing it twice.
+pub(crate) fn render_for_preview(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
+) -> (FinalFrame, RgbImage) {
     let page = operational_page(original, page);
     let settings = settings.operational();
-    let cleaned = clean_with_geometry_impl(original, &page, &settings, None, true);
-    render_cleaned(cleaned, &page, &settings, true)
+    let mut cleaned = clean_with_geometry_impl(original, &page, &settings, None, true);
+    let suffixes = std::mem::take(&mut cleaned.state_suffixes);
+    let mut rendered = render_cleaned(cleaned, &page, &settings);
+    let aligned = rendered
+        .geometry
+        .comparison(original, settings.background.unwrap_or([192; 3]));
+    occurrences::verify(&page, &settings, &aligned, &mut rendered, &suffixes);
+    (rendered, aligned)
 }
 
 pub(crate) fn render_reference_with_fill(
@@ -999,16 +1022,19 @@ pub(crate) fn render_reference_with_fill(
     page: &Page,
     settings: &Settings,
 ) -> FinalFrame {
-    let cleaned = clean_with_geometry_impl(original, page, settings, None, true);
-    render_cleaned(cleaned, page, settings, false)
+    let mut page = operational_page(original, page);
+    let mut settings = settings.operational();
+    settings.remove_values = false;
+    for region in &mut page.regions {
+        if region.kind == Kind::Value {
+            region.choose(crate::model::ReviewChoice::Keep);
+        }
+    }
+    let cleaned = clean_with_geometry_impl(original, &page, &settings, None, true);
+    render_cleaned(cleaned, &page, &settings)
 }
 
-fn render_cleaned(
-    cleaned: Cleaned,
-    page: &Page,
-    settings: &Settings,
-    grayscale: bool,
-) -> FinalFrame {
+fn render_cleaned(cleaned: Cleaned, page: &Page, settings: &Settings) -> FinalFrame {
     let bg = settings
         .background
         .unwrap_or_else(|| dominant(&cleaned.image));
@@ -1022,12 +1048,10 @@ fn render_cleaned(
     // QA sees the actual product pixels, after palette conversion and every
     // restoration/resampling pass. Native numeric and contour audits above
     // remain independent and retain their original source evidence.
-    if grayscale {
-        for pixel in image.pixels_mut() {
-            *pixel = Rgb([luma(pixel.0); 3]);
-        }
-        report.filters_applied.push("Saída em tons de cinza".into());
+    for pixel in image.pixels_mut() {
+        *pixel = Rgb([luma(pixel.0); 3]);
     }
+    report.filters_applied.push("Saída em tons de cinza".into());
 
     let mut qa = crate::experion_theme::run_qa_gate_for_settings(
         &image,
@@ -1038,6 +1062,7 @@ fn render_cleaned(
         report.protected_final_mask.as_ref(),
     );
     validation::apply(&mut qa, &cleaned.cleanup_validation);
+    qa.inferred_state_fields = cleaned.inferred_state_fields;
     if let Some(fill) = &cleaned.neutral_fill {
         if let Some(error) = &fill.error {
             let reason = format!("Preenchimentos: {error}");
@@ -1075,6 +1100,7 @@ fn render_cleaned(
         qa.passed = false;
     }
     qa.protected_pixels_checked += report.protected_pixels_checked;
+    qa.restored_protected_pixels = report.restored_protected_pixels;
     qa.damaged_protected_pixels += report.damaged_protected_pixels;
     if report.damaged_protected_pixels > 0 {
         qa.reasons
@@ -1117,6 +1143,7 @@ pub(crate) fn reading_geometry(
 pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
     let mut page = source.clone();
     page.apply_operational_policy();
+    pump_head::confirm(original, &mut page);
     let mut rgb = None;
     let mut units = Vec::new();
     let mut existing_units: Vec<_> = page
@@ -1189,12 +1216,23 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
         }
     }
     page.regions.extend(units);
+    if page.regions.iter().any(|r| {
+        r.kind == Kind::Label
+            && r.text.trim() == "M"
+            && r.review_choice == Some(crate::model::ReviewChoice::Pending)
+    }) {
+        occurrences::retire_mode_shadows(
+            rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3])),
+            &mut page,
+        );
+    }
     if page
         .regions
         .iter()
         .any(|r| !r.manual && r.independently_confirmed && r.authorized_for_removal())
     {
         let image = rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3]));
+        twin_limits::confirm(image, &mut page);
         numeric_geometry::refine(image, &mut page);
         crate::ocr::retire_value_fragments(image, &mut page.regions);
     }
@@ -1360,6 +1398,8 @@ fn clean_with_geometry_impl(
             title_height: 0,
             safety_records: vec![],
             cleanup_validation: validation::Report::default(),
+            inferred_state_fields: Vec::new(),
+            state_suffixes: Default::default(),
             station_candidates: Vec::new(),
             protected_mask: None,
             neutral_fill: None,
@@ -1409,6 +1449,11 @@ fn clean_with_geometry_impl(
     } else {
         Default::default()
     };
+    let state_suffixes = if settings.remove_dynamic_status {
+        sequence_status::erase(&mut img, &adjusted_page)
+    } else {
+        Default::default()
+    };
     let inverse_fields = settings
         .remove_dynamic_status
         .then(|| crate::ocr::inverse_fields::Plan::capture(&img, adjusted_page.as_ref()));
@@ -1418,8 +1463,20 @@ fn clean_with_geometry_impl(
     let selector_fields = settings
         .remove_dynamic_status
         .then(|| selector_fields::Plan::capture(&img, adjusted_page.as_ref()));
+    let mut inferred_state_fields = Vec::new();
     if let Some(fields) = &selector_fields {
         fields.assign_render_roles(adjusted_page.to_mut());
+        // Selector plans may turn an equipment tag into the current choice
+        // in a readout. Audit that occurrence while keeping the source tag.
+        for (render, source) in adjusted_page.regions.iter().zip(&page.regions) {
+            if render.uid == source.uid
+                && render.kind == Kind::Status
+                && render.remove
+                && (source.kind != Kind::Status || !source.remove)
+            {
+                inferred_state_fields.push(render.uid);
+            }
+        }
     }
     let command_cells = settings
         .remove_dynamic_status
@@ -1427,6 +1484,7 @@ fn clean_with_geometry_impl(
     if let Some(cells) = &command_cells {
         cells.assign_render_roles(adjusted_page.to_mut());
     }
+    inferred_state_fields.extend(occurrences::resolve(&img, &mut adjusted_page, settings));
     let page = adjusted_page.as_ref();
 
     let static_plans = fill_source
@@ -1455,6 +1513,9 @@ fn clean_with_geometry_impl(
     let navigation_left = settings.trim_system_chrome
         && crate::experion_theme::navigation(&img, title_height).is_some();
     let mut source_static_points = cleanup_audit.static_points();
+    let timers = settings
+        .remove_dynamic_status
+        .then(|| occurrences::timer::Plan::capture(&img, page, settings));
     let source_status_frames: Vec<_> =
         page.regions
             .iter()
@@ -1664,6 +1725,11 @@ fn clean_with_geometry_impl(
             || table_number
             || canvas_bad
         {
+            let chroma = if canvas_bad && region.confidence.unwrap_or(0.) >= 0.99 {
+                positions::isolated_bad_chroma(&img, target, position_canvas)
+            } else {
+                24
+            };
             positions::clean_canvas_position(
                 &mut img,
                 target,
@@ -1681,7 +1747,7 @@ fn clean_with_geometry_impl(
                     &soft_unit_boxes,
                     position_canvas,
                     &source_static_points,
-                    24,
+                    chroma,
                 );
             }
             continue;
@@ -1793,6 +1859,12 @@ fn clean_with_geometry_impl(
     }
     if let Some(fields) = &selector_fields {
         fields.erase(&mut img, &source_static_points);
+    }
+    if let Some(plan) = &timers {
+        plan.erase(&mut img, &source_static_points);
+    }
+    if settings.remove_values && settings.remove_dynamic_status {
+        positions::gauge::erase_unread(&mut img, page, position_canvas, &source_static_points);
     }
     emit_trace(&mut trace, "numeric-masks", &img);
     if settings.remove_colored_borders {
@@ -1946,6 +2018,9 @@ fn clean_with_geometry_impl(
         // preset. Classify printed examples before auditing source colours.
         engineering_legend::normalize(source, &mut img, &protected_mask, page);
         engineering_legend::neutralize_inks(source, &mut img, printed_inks);
+        if settings.remove_dynamic_status {
+            crate::safety::compressed_plate::apply(source, &mut img, &mut protected_mask, page);
+        }
         emit_trace(&mut trace, "neutral-fill-v12", &img);
         let mut report = result.unwrap_or_else(|error| crate::neutral_fill::Report {
             oversized: error
@@ -2073,6 +2148,8 @@ fn clean_with_geometry_impl(
         title_height,
         safety_records,
         cleanup_validation,
+        inferred_state_fields,
+        state_suffixes,
         station_candidates,
         neutral_fill,
         protected_mask: protected_mask

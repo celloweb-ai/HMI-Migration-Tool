@@ -218,7 +218,7 @@ impl App {
                     );
                     ui.label(format!(
                         "{} · {} × {} px",
-                        report.format.name(),
+                        tr(report.format.name()),
                         report.dimensions.0,
                         report.dimensions.1
                     ));

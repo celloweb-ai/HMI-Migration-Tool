@@ -1,4 +1,5 @@
 use super::*;
+mod interrupted;
 
 /// Keep the border proof intact while text cleanup changes neighboring ink.
 /// Only pixels the existing classifier actually removes are recorded.
@@ -225,8 +226,13 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         if explicitly_kept(c) {
             return false;
         }
-        if bw > max_w || bh > max_h || bw < scale.pixels(4.) || bh < scale.pixels(4.) {
+        if bw > max_w || bh > max_h || bw < scale.pixels(4.) {
             return false;
+        }
+        if bh < scale.pixels(4.) {
+            // A second crossing can detach a thin middle run. It may
+            // help join the sides, but never authorizes removal itself.
+            return interrupted::between_signals(&src, scale, [c.minx, c.miny, c.maxx, c.maxy]);
         }
         let fill = c.pts.len() as f32 / (bw * bh) as f32;
         if fill > 0.48 {

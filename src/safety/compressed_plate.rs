@@ -1,0 +1,221 @@
+//! Compressed Station screenshots have no exact palette. Measure each
+//! compartment separately, even when OCR grouped a stack as one token.
+use super::*;
+use crate::processing::luma;
+use image::{GrayImage, Luma};
+
+type Bounds = (u32, u32, u32, u32);
+
+fn frame(src: &RgbImage, x: u32, y: u32, span: u32) -> Option<Bounds> {
+    let (w, h) = src.dimensions();
+    if !(42..=136).contains(&span) || x < span || y < span / 2 || x + span >= w || y + span / 2 >= h
+    {
+        return None;
+    }
+    let v = |i, j| u32::from(luma(src.get_pixel(i, j).0));
+    let half = span / 4;
+    let horizontal = |j| (x - half..x + half).map(|i| v(i, j)).sum::<u32>() / (2 * half);
+    // The inner rails of two adjacent compartments can be only a few pixels apart.
+    let rail = |sign: i32| {
+        let mut best = (255, 0);
+        for offset in span / 10..=span * 3 / 8 {
+            let j = y.checked_add_signed(sign * offset as i32)?;
+            let level = horizontal(j);
+            if offset >= span / 5 && best.0 < 124 && level > 155 {
+                break;
+            }
+            if level < best.0 {
+                best = (level, j);
+            }
+        }
+        (best.0 < 124).then_some(best.1)
+    };
+    let (t, b) = (rail(-1)?, rail(1)?);
+    let height = b - t;
+    if !(18..=60).contains(&height) {
+        return None;
+    }
+    let vertical = |i| (t..b).map(|j| v(i, j)).sum::<u32>() / height;
+    let wall = |sign: i32| {
+        // A letter may be darker than a wall. Prefer the wall that faces
+        // a strip of clear background, not the nearest vertical stroke.
+        let (contrast, i) = (span / 3..=span * 2 / 3)
+            .map(|k| {
+                let i = if sign < 0 { x - k } else { x + k };
+                let outer = if sign < 0 { i - 6 } else { i + 6 };
+                (vertical(i) as i32 - vertical(outer) as i32, i)
+            })
+            .min()?;
+        (contrast < -32 && vertical(i) < 123).then_some(i)
+    };
+    let (l, r) = (wall(-1)?, wall(1)?);
+    let width = r - l;
+    if width * 10 < height * 18
+        || width * 10 > height * 29
+        || (l + r).abs_diff(2 * x) > height / 2
+        || vertical(l - 6) < 138
+        || vertical(r + 6) < 138
+    {
+        return None;
+    }
+    for j in [t, b] {
+        if (l..=r).filter(|&i| v(i, j) < 134).count() * 5 < width as usize * 4 {
+            return None;
+        }
+    }
+    Some((l - 1, t - 1, r + 2, b + 2))
+}
+
+fn restore(
+    src: &RgbImage,
+    dst: &mut RgbImage,
+    mask: &mut GrayImage,
+    page: &Page,
+    bounds: Bounds,
+    identified: bool,
+) -> bool {
+    let (l, t, r, b) = bounds;
+    if page.regions.iter().any(|region| {
+        (region.manual
+            || region.review_choice.is_some()
+            || matches!(region.kind, Kind::Unit | Kind::Protect))
+            && region.rect.clipped_local(page.crop).is_some_and(|rect| {
+                let (i, j, k, m) = rect.to_pixel_rect(src.width(), src.height());
+                i < r && j < b && k > l && m > t
+            })
+    }) {
+        return false;
+    }
+    let pad = ((b - t) / 8).max(3);
+    let mut tones = Vec::new();
+    let mut red = 0;
+    for y in t + pad..b - pad {
+        for x in l + pad..r - pad {
+            let p = src.get_pixel(x, y).0;
+            tones.push(luma(p));
+            red += usize::from(p[0] > p[1].saturating_add(55) && p[0] > p[2].saturating_add(55));
+        }
+    }
+    tones.sort_unstable();
+    let n = tones.len();
+    let (low, high) = (tones[n / 12], tones[n * 11 / 12]);
+    // Exclude the native solid palette, handled by RedSeal, and flat alarms.
+    if low < 20 || high < 107 || high.saturating_sub(low) < 44 || high == 255 {
+        return false;
+    }
+    let active = red * 2 > n;
+    if !identified {
+        // Without a reading require an active face containing three separate
+        // groups of ink and a narrow, centred stem leaving the base.
+        let x = (l + r) / 2;
+        if !active
+            || b + pad * 3 >= src.height()
+            || (b + 2..b + pad * 3)
+                .filter(|&j| {
+                    (x - pad..=x + pad).any(|i| luma(src.get_pixel(i, j).0) < 127)
+                        && [l + pad * 2, r - pad * 2]
+                            .iter()
+                            .all(|&i| luma(src.get_pixel(i, j).0) > 144)
+                })
+                .count()
+                < pad as usize
+        {
+            return false;
+        }
+    }
+    let inverse = active || (high > 197 && low > 108 && tones[n / 2] > 146);
+    let mut counts = [0u32; 3];
+    for y in t + pad..b - pad {
+        for x in l + pad..r - pad {
+            let p = luma(src.get_pixel(x, y).0);
+            if (if inverse {
+                p.saturating_sub(low)
+            } else {
+                high.saturating_sub(p)
+            }) as u32
+                * 4
+                > u32::from(high - low) * 3
+            {
+                counts[((x - l) * 3 / (r - l)) as usize] += 1;
+            }
+        }
+    }
+    if counts.iter().any(|&count| count < (n / 65) as u32) {
+        return false;
+    }
+    // Stretch measured coverage only. Do not replace or guess the inscription.
+    for y in t..b {
+        for x in l..r {
+            let edge = (x - l).min(r - 1 - x).min(y - t).min(b - 1 - y);
+            let tone = if edge < 3 {
+                32
+            } else if edge < pad {
+                221
+            } else {
+                let p = luma(src.get_pixel(x, y).0).clamp(low, high);
+                let level = if inverse { high - p } else { p - low };
+                (221 * u32::from(level) / u32::from(high - low)) as u8
+            };
+            dst.put_pixel(x, y, Rgb([tone; 3]));
+            mask.put_pixel(x, y, Luma([255]));
+        }
+    }
+    true
+}
+
+pub(crate) fn apply(src: &RgbImage, dst: &mut RgbImage, mask: &mut GrayImage, page: &Page) {
+    let mut done = Vec::<Bounds>::new();
+    let mut candidate = |x, y, span, identified| {
+        if done
+            .iter()
+            .any(|&(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+        {
+            return;
+        }
+        if let Some(bounds) = frame(src, x, y, span)
+            .filter(|&bounds| restore(src, dst, mask, page, bounds, identified))
+        {
+            done.push(bounds);
+        }
+    };
+    for region in &page.regions {
+        if region.kind != Kind::Interlock
+            || semantic_kind(&region.text) != Some(Kind::Interlock)
+            || region.confidence.unwrap_or_default() < 0.72
+        {
+            continue;
+        }
+        let Some(rect) = region.rect.clipped_local(page.crop) else {
+            continue;
+        };
+        let (l, t, r, b) = rect.to_pixel_rect(src.width(), src.height());
+        if b - t > r - l {
+            continue;
+        }
+        let x = (l + r) / 2;
+        if (b - t) * 3 > 2 * (r - l) {
+            candidate(x, t + (b - t) / 4, (r - l) * 4 / 5, true);
+            candidate(x, b - (b - t) / 4, (r - l) * 4 / 5, true);
+        } else {
+            candidate(x, (t + b) / 2, r - l, true);
+        }
+    }
+    // JPEG colour bleed often defeats OCR on active valves. A long run of
+    // imperfect red is a search seed only, never a reason to write pixels.
+    for (y, row) in src.rows().enumerate().step_by(6) {
+        let mut start = 0;
+        for (x, p) in row.enumerate() {
+            let x = x as u32;
+            if p[0] > p[1].saturating_add(38)
+                && p[0] > p[2].saturating_add(38)
+                && p.0 != [255, 0, 0]
+            {
+                continue;
+            }
+            if (42..=136).contains(&(x - start)) {
+                candidate((x + start) / 2, y as u32, x - start, false);
+            }
+            start = x + 1;
+        }
+    }
+}

@@ -186,6 +186,20 @@ mod tests {
         }
     }
     #[test]
+    fn review_location_and_file_names_survive_language_switches() {
+        for (source, english) in [
+            (
+                "pixels vermelhos residuais: 13 · Ponto 1/3",
+                "residual red pixels: 13 · Point 1/3",
+            ),
+            ("Revisão-01.pdf · Pág. 276", "Revisão-01.pdf · Page 276"),
+            ("PNG sem perdas + JPG + Excel", "Lossless PNG + JPG + Excel"),
+        ] {
+            assert_eq!(translate(Language::English, source, 0), english);
+            assert_eq!(translate(Language::Portuguese, english, 0), source);
+        }
+    }
+    #[test]
     fn language_switch_translates_dynamic_notices_without_altering_file_names() {
         let message = "Miniaturas de Relatório_Operação.pdf: Arquivo de origem não encontrado";
         let english = translate(Language::English, message, 0);

@@ -1,6 +1,6 @@
 # HMI Migration Tool — Guia de uso
 
-Na versão 4.1.8, a revisão permite conferir as leituras e os indicadores antes de exportar o fundo do sinótico. As unidades permanecem na imagem e os valores originais vinculados às tags ficam em Tags.xlsx.
+Na versão 4.1.9, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
 
 Consulte os [critérios de normalização](QA_PIPELINE_33.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
 
@@ -13,7 +13,7 @@ A limpeza padrão é automática, preservando geometria, identificadores estáti
 ### Seu primeiro pacote
 
 1. Use Adicionar arquivos e marque somente as telas que pretende migrar.
-2. Avance para Delimitar display, confira o recorte de cada tela e inclua o título do sinótico.
+2. Avance para Delimitar, confira o recorte de cada tela e inclua o título do sinótico.
 3. Clique em Confirmar recortes. A preparação começa automaticamente; acompanhe o OCR e as comparações prontas.
 4. Em Revisar, confira Original e Normalizada nos dois painéis. Use Mostrar revisão quando precisar conferir ou corrigir uma pendência.
 5. Clique em Validar e continuar ou em Continuar com avisos. Na etapa Exportar, confira o resumo, clique em Exportar ZIP e escolha o destino.
@@ -90,7 +90,7 @@ Compare cada tela selecionada com a original. A limpeza retira leituras numéric
 
 Em tabelas identificadas de limites de nível, os números são retirados, mantendo siglas, sinais de igualdade, unidades e grade. Nos painéis TRIP MULTIPLIER e STANDBY SELECTOR identificados, a limpeza esvazia os campos variáveis e mantém títulos, legendas e molduras. Referências de equipamentos reconhecidas nesses campos continuam no inventário de tags.
 
-As células de comando A/R e os demais grupos comprovados recebem contorno cinza e interior claro, conservando as letras da origem. A retirada dos controles da estação preserva os rótulos estáticos próximos, incluindo a indicação de módulo.
+Confira se as letras de comando das bombas ocupam as mesmas posições da origem. Compare também o título e a indicação de módulo depois da retirada dos controles da estação.
 
 Campos compostos são separados por geometria numérica comprovada ou pela tinta da origem. Se não houver separação segura, a retirada fica bloqueada para corrigir a análise. Tags, identificadores estáticos e áreas Proteger conservam prioridade.
 
@@ -129,13 +129,13 @@ As edições permanecem em rascunho até a confirmação. Descartar edição can
 
 A prévia, o PNG e o JPG usam somente branco, preto e tons de cinza, inclusive em sessões antigas com fundos coloridos. A imagem original permanece disponível para comparação. As placas MOS, ASUO, MSUO, UCP e LCP mantêm letras escuras em fundo cinza claro. O QA avalia as cores finais e confere resíduos e contornos com base na origem.
 
-Cada letra de comando A, R, U ou O mantém seu desenho original em preto dentro de um quadrado de borda preta e fundo cinza claro. As placas PSD, ESD e HIPPS conservam seu identificador em preto sobre cinza claro.
+Quando A e R ficam acima de O, as letras aparecem diretamente sobre o fundo, sem quadrados ou preenchimento escuro. No grupo com U e R acima de O, confira se a posição vazia continua livre. As placas PSD, ESD e HIPPS conservam o identificador em preto sobre cinza claro. Nas placas PSD, verifique os quatro lados da moldura e a ligação com a válvula.
 
 O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a leitura, a moldura e o símbolo de prioridade confirmam uma indicação de alarme ativo. As mesmas letras permanecem em limites fixos, legendas e unidades. Em caso de dúvida, compare o indicador completo com a captura.
 
 Em SET @, o programa preserva a legenda e a unidade e retira a leitura dinâmica confirmada. Uma pressão de abertura impressa junto à tag completa de uma PSV pode ser uma anotação de engenharia. O mesmo vale para um ajuste ao lado de BASE LINE vinculado a uma única PCV. Confira o contexto antes de corrigir a análise.
 
-O programa limpa estados reconhecidos em campos próprios, como NORMAL, ACTVTD, ALARM, STOP, DISABLE e N_AVAILABLE. As legendas fixas e as molduras permanecem. A limpeza também retira indicadores de exclamação e o seletor CTRL entre estações quando reconhecido fora do cabeçalho.
+O programa limpa estados reconhecidos em campos próprios, como NORMAL, ACTVTD, ALARM, STOP, DISABLE e N_AVAILABLE. Em uma faixa SEQ STATUS com a identificação do equipamento seguida de TRIPPED, a limpeza retira apenas TRIPPED. A legenda, a identificação e a moldura permanecem. A limpeza também retira indicadores de exclamação e o seletor CTRL entre estações quando reconhecido fora do cabeçalho.
 
 A preparação não exige escolher modos, alarmes ou unidades. Preenchimentos escuros só passam a claros quando o formato e o contexto comprovam o componente; a proximidade de uma tag não autoriza apagar outro símbolo. Contornos, textos, tubulações, unidades e áreas Proteger continuam preservados.
 
@@ -165,11 +165,13 @@ A preparação das telas precisa estar completa. Confira os arquivos de origem, 
 
 ### Conteúdo do ZIP
 
-- displays/: um PNG sem perdas e um JPG de qualidade 100 por tela efetivamente exportada.
+- A pasta displays/ contém um PNG sem perdas por tela exportada. Por padrão, inclui também um JPG de qualidade 100. Para exportar apenas as imagens PNG e a planilha, marque Omitir a cópia JPG com perdas.
 - Tags.xlsx: tags, valores originais, unidades, coordenadas e nomes dos arquivos correspondentes.
 - Por padrão, as imagens usam 3072 × 1806 px, com proporções preservadas e margens quando necessárias. Para incluir apenas PNG e planilha, marque **Omitir a cópia JPG com perdas** em Ajustes do lote.
 
-O PNG preserva os pixels da prévia normalizada. JPG continua com perdas mesmo em qualidade 100; prefira PNG para maior fidelidade de texto e traços.
+O PNG preserva os pixels da prévia normalizada. O JPG usa compressão com perdas mesmo em qualidade 100. Prefira o PNG para preservar o texto e os traços.
+
+Antes de salvar, o aplicativo abre o ZIP temporário e confere as imagens, as abas de Tags.xlsx e os vínculos entre a planilha e as imagens. Se essa conferência falhar, leia a mensagem e corrija a causa antes de tentar novamente. Essa verificação do pacote é independente dos avisos de revisão.
 
 Confira quantidade e caminho no relatório. Em Exportação parcial, examine as falhas: o ZIP não representa todas as selecionadas. Corrija e exporte novamente para outro nome. Abrir pasta de destino mostra onde foi salvo.
 
@@ -197,7 +199,9 @@ Arquivo → Nova sessão inicia outro trabalho após a confirmação de descarte
 
 ## Preferências e armazenamento local
 
-Preferências reúne idioma, tema e Armazenamento local. Ações que aguardam o operador recebem contorno pulsante; o texto permanece legível. A indicação do OCR e a ocorrência selecionada também pulsam. A ajuda acompanha o idioma escolhido: passe o mouse sobre o controle ou use Tab para focar a interrogação; clique também abre a explicação. Esc fecha a ajuda antes de sair da edição.
+Em Preferências → Idioma, clique em Português (Brasil) ou English (US). Os menus e a ajuda mudam na mesma sessão. O aplicativo salva a escolha para a próxima abertura. O texto dos documentos, as tags e as unidades permanecem no idioma de origem.
+
+Em Preferências, escolha também o tema e configure o armazenamento local. As ações que aguardam sua decisão recebem um contorno pulsante. A indicação do OCR e a ocorrência selecionada também pulsam. Para ver uma explicação, passe o mouse sobre o controle ou use Tab para focar a interrogação. Você também pode clicar nela. Esc fecha a ajuda antes de sair da edição.
 
 Em Preferências → Armazenamento local, Desativar cache em disco (somente RAM) mantém temporários de OCR e miniaturas na memória. Ao encerrar, esses temporários são perdidos. Limpar cache de OCR apaga o reconhecimento armazenado em RAM e no disco; uma próxima análise pode precisar refazê-lo. Essa ação não apaga origens, sessões ou ZIPs e não desfaz a revisão salva.
 

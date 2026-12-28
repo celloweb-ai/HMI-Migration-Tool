@@ -2,6 +2,14 @@
 
 Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a distribuição.
 
+## 4.1.9 — símbolos, revisão e verificação do ZIP
+
+- Português e inglês ficam visíveis em Preferências. A escolha atualiza a interface e o guia de uso na mesma sessão.
+- A prévia e a exportação usam as mesmas regras de aparência para válvulas, placas e comandos das bombas. A posição dos equipamentos e as conexões vêm do original.
+- A normalização distingue estados em campos de leitura de legendas fixas. Trata também sombras de OCR, dígitos junto à unidade de abertura e resíduos de abas na borda do título.
+- A inspeção registra o resultado de cada leitura verificada nos pixels finais. O exportador reabre o arquivo temporário e confere as imagens e a planilha antes de entregar o ZIP.
+- Consulte as [notas da versão](docs/RELEASE_4.1.9.md) e os [critérios de reconhecimento e verificação](docs/QA_4.1.9.md).
+
 ## 4.1.8 — revisão, OCR e normalização
 
 - O pipeline 34 reconhece leituras com sinal e a unidade scfh. Distingue legendas, limites fixos e estados operacionais pela evidência da imagem.

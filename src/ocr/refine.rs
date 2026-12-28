@@ -4,8 +4,10 @@ use super::*;
 use crate::model::ReviewChoice;
 use std::collections::HashSet;
 
+mod bad_fragments;
 mod clipped_text;
 mod flow_mode;
+mod mode_fragment;
 mod output_alarm;
 mod trip_hint;
 
@@ -541,6 +543,8 @@ pub(super) fn apply(
 ) -> Result<()> {
     let _stage = timing::stage("field_review");
     check_cancel(cancel)?;
+    bad_fragments::retire(rgb, rows);
+    mode_fragment::retire(rgb, rows);
     captions(rows, rgb);
     qualified_readings::apply(rgb, rows);
     context::resolve(rows, rgb);

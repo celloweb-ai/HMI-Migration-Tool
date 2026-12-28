@@ -22,6 +22,8 @@ use std::{
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+mod verification;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TagRow {
     pub region_id: usize,
@@ -110,35 +112,46 @@ pub(crate) fn output_tags(page: &Page, geometry: &processing::ImageGeometry) -> 
     rows
 }
 
+const TAG_HEADERS: [&str; 14] = [
+    "Tela",
+    "Tag",
+    "Valor original",
+    "Unidade",
+    "X normalizado",
+    "Y normalizado",
+    "Largura normalizada",
+    "Altura normalizada",
+    "X (px)",
+    "Y (px)",
+    "Largura (px)",
+    "Altura (px)",
+    "Arquivo PNG",
+    "Arquivo JPG",
+];
+const OCCURRENCE_HEADERS: [&str; 6] = [
+    "Linha em Tags",
+    "Arquivo PNG",
+    "UID tag",
+    "UID leitura",
+    "UID unidade",
+    "Função",
+];
+const MAX_TAG_ROWS: usize = 100_000;
+
 fn tag_workbook(
     rows: &[(TagRow, String)],
     dimensions: (u32, u32),
     png_only: bool,
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(
-        rows.len() <= 100_000,
+        rows.len() <= MAX_TAG_ROWS,
         "A planilha excede 100.000 ocorrências; exporte um lote menor"
     );
     let mut workbook = rust_xlsxwriter::Workbook::new();
     let sheet = workbook.add_worksheet();
     sheet.set_name("Tags")?;
     sheet.set_freeze_panes(1, 0)?;
-    let headers = [
-        "Tela",
-        "Tag",
-        "Valor original",
-        "Unidade",
-        "X normalizado",
-        "Y normalizado",
-        "Largura normalizada",
-        "Altura normalizada",
-        "X (px)",
-        "Y (px)",
-        "Largura (px)",
-        "Altura (px)",
-        "Arquivo PNG",
-        "Arquivo JPG",
-    ];
+    let headers = TAG_HEADERS;
     let header = rust_xlsxwriter::Format::new().set_bold();
     for (i, text) in headers.iter().enumerate() {
         sheet.write_string_with_format(0, i as u16, *text, &header)?;
@@ -182,17 +195,7 @@ fn tag_workbook(
     let ids = workbook.add_worksheet();
     ids.set_name("Ocorrências")?;
     ids.set_freeze_panes(1, 0)?;
-    for (i, name) in [
-        "Linha em Tags",
-        "Arquivo PNG",
-        "UID tag",
-        "UID leitura",
-        "UID unidade",
-        "Função",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (i, name) in OCCURRENCE_HEADERS.iter().enumerate() {
         ids.write_string_with_format(0, i as u16, *name, &header)?;
     }
     for (i, (tag, stem)) in rows.iter().enumerate() {
@@ -502,6 +505,7 @@ fn export_impl(
     }
     let partial = partial_zip_path(path);
     let file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(&partial)
@@ -510,6 +514,7 @@ fn export_impl(
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut tag_rows = Vec::new();
+    let mut screens = Vec::with_capacity(pages.len());
     let mut warnings = vec![];
     let mut exported = 0;
     let mut qa_warning_screens = 0;
@@ -522,6 +527,7 @@ fn export_impl(
         stem: String,
         jpeg: Vec<u8>,
         png_bytes: Vec<u8>,
+        proof: verification::ImageProof,
         tags: Vec<TagRow>,
         qa_warning: Option<String>,
         post_report: processing::PostProcessReport,
@@ -612,6 +618,7 @@ fn export_impl(
                 Ok(RenderedPage {
                     page: p,
                     stem,
+                    proof: verification::ImageProof::new(&output, &png_bytes, &encoded_jpg),
                     jpeg: encoded_jpg,
                     png_bytes,
                     tags: final_tags,
@@ -637,7 +644,12 @@ fn export_impl(
                     }
                     zip.start_file(format!("displays/{unique_stem}.png"), options)?;
                     zip.write_all(&rp.png_bytes)?;
+                    screens.push((unique_stem.clone(), rp.proof));
                     filters_seen.extend(rp.post_report.filters_applied);
+                    anyhow::ensure!(
+                        tag_rows.len().saturating_add(rp.tags.len()) <= MAX_TAG_ROWS,
+                        "A planilha excede 100.000 ocorrências. Exporte um lote menor."
+                    );
                     tag_rows.extend(rp.tags.into_iter().map(|tag| (tag, unique_stem.clone())));
                     if let Some(message) = rp.qa_warning {
                         qa_warning_screens += 1;
@@ -675,6 +687,16 @@ fn export_impl(
     let filters_summary: Vec<String> = filters_seen.into_iter().collect();
     let file = zip.finish()?;
     file.sync_all()?;
+    progress(total, total, "Conferindo imagens e planilha do ZIP…".into());
+    verification::verify(
+        &file,
+        &screens,
+        &workbook,
+        &tag_rows,
+        settings.size(),
+        settings.png_only,
+        &cancel,
+    )?;
     drop(file);
     if cancel.load(Ordering::Relaxed) {
         bail!("Exportação cancelada");

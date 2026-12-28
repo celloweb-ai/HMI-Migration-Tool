@@ -3,6 +3,12 @@ use crate::model::{BoxN, Kind, Page, Region, Settings};
 use image::{Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod compressed_plate;
+mod mos_corner;
+mod red_seal;
+mod valve_plate;
+pub(crate) use valve_plate::align_ambiguous_seals;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SealPolicy {
     #[default]
@@ -129,6 +135,7 @@ pub struct Snapshot {
     core: (u32, u32, u32, u32),
     mask: Vec<bool>,
     shared_mos_frame: Option<(u32, u32, u32, u32)>,
+    red_seal: Option<red_seal::RedSeal>,
 }
 
 fn should_neutralize(snapshot: &Snapshot, settings: &Settings, badge: &InactiveBadge) -> bool {
@@ -660,18 +667,19 @@ impl InactiveBadge {
             gray_filled.then(|| median(&mut gray_fill, snapshot.canvas))
         };
         let neutral_badge = uniform_plate(&snapshot.region);
-        let frame = fill
-            .and_then(|_| gray_frame.or_else(|| badge_frame(snapshot, surface)))
-            .or_else(|| {
-                (gray_majority && light_glyphs && !filled)
-                    .then(|| gray_mos_bands(snapshot))
-                    .flatten()
-            })
-            .or_else(|| {
-                neutral_badge
-                    .then(|| badge_frame(snapshot, surface))
-                    .flatten()
-            });
+        let frame = snapshot.red_seal.map(|seal| seal.bounds).or_else(|| {
+            fill.and_then(|_| gray_frame.or_else(|| badge_frame(snapshot, surface)))
+                .or_else(|| {
+                    (gray_majority && light_glyphs && !filled)
+                        .then(|| gray_mos_bands(snapshot))
+                        .flatten()
+                })
+                .or_else(|| {
+                    neutral_badge
+                        .then(|| badge_frame(snapshot, surface))
+                        .flatten()
+                })
+        });
         let surface = if fill.is_some_and(|p| crate::processing::px_sat(p) <= 18)
             && crate::processing::luma(surface) < 180
         {
@@ -911,9 +919,12 @@ impl InactiveBadge {
         p
     }
 
-    fn pixel_at(&self, p: [u8; 3], x: u32, y: u32) -> [u8; 3] {
+    fn pixel_at(&self, snapshot: &Snapshot, p: [u8; 3], x: u32, y: u32) -> [u8; 3] {
         if !self.contains(x, y) {
             return p;
+        }
+        if let Some(seal) = snapshot.red_seal {
+            return seal.pixel(&snapshot.pixels, x, y);
         }
         if !self.neutral_badge || !self.framed {
             return self.pixel(p, self.contains(x, y) && self.interior(x, y));
@@ -1259,6 +1270,21 @@ fn capture_region(
                     .then(|| shared_mos_frame(&pixels, core, canvas))
                     .flatten()
             })
+            .or_else(|| {
+                if region.manual || !identified || !region.text.trim().eq_ignore_ascii_case("MOS") {
+                    return None;
+                }
+                let bounds @ (l, t, r, b) = mos_corner::frame(&pixels, core)?;
+                (!page.regions.iter().any(|other| {
+                    (matches!(other.kind, Kind::Protect | Kind::Unit)
+                        || (other.manual && !other.remove))
+                        && other.rect.clipped_local(page.crop).is_some_and(|rect| {
+                            let (a, d, c, e) = rect.to_pixel_rect(w, h);
+                            a < x + r && c > x + l && d < y + b && e > y + t
+                        })
+                }))
+                .then_some(bounds)
+            })
             .or_else(|| faint_mos_rim(&pixels, core, canvas))
     } else {
         None
@@ -1272,6 +1298,30 @@ fn capture_region(
             mask[start..start + (right - left) as usize].fill(true);
         }
     }
+    let red_seal = if !region.manual
+        && region.kind == Kind::Interlock
+        && region
+            .text
+            .trim()
+            .trim_matches(['[', ']', '(', ')'])
+            .eq_ignore_ascii_case("PSD")
+        && (confirmed(region) || region.confidence.unwrap_or_default() >= 0.72)
+    {
+        red_seal::RedSeal::read(&pixels, &mask, core).filter(|seal| {
+            let (l, t, r, b) = seal.bounds;
+            !page.regions.iter().any(|other| {
+                (other.kind == Kind::Protect
+                    || (other.manual && !other.remove)
+                    || other.review_choice == Some(crate::model::ReviewChoice::Keep))
+                    && other.rect.clipped_local(page.crop).is_some_and(|rect| {
+                        let (a, d, c, e) = rect.to_pixel_rect(w, h);
+                        a < x + r && c > x + l && d < y + b && e > y + t
+                    })
+            })
+        })
+    } else {
+        None
+    };
     Some(Snapshot {
         region: region.clone(),
         x,
@@ -1281,6 +1331,7 @@ fn capture_region(
         core,
         mask,
         shared_mos_frame,
+        red_seal,
     })
 }
 
@@ -1427,7 +1478,13 @@ pub fn restore(
     settings: &Settings,
 ) -> Vec<SafetyRecord> {
     let mut records = Vec::new();
-    for snapshot in snapshots {
+    // A second, tighter OCR reading can clip one rail of the same plate.
+    // Finish with the complete source frame so input order cannot break it.
+    for snapshot in snapshots
+        .iter()
+        .filter(|s| s.red_seal.is_none())
+        .chain(snapshots.iter().filter(|s| s.red_seal.is_some()))
+    {
         let region = &snapshot.region;
         let safety = is_safety(region);
         if !safety {
@@ -1490,7 +1547,7 @@ pub fn restore(
                 continue;
             }
             if neutralize {
-                let inactive = badge.pixel_at(p, x, y);
+                let inactive = badge.pixel_at(snapshot, p, x, y);
                 changed |= inactive != p;
                 p = inactive;
             }
@@ -1525,7 +1582,7 @@ pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<Safet
                     (snapshot.mask[(y * snapshot.pixels.width() + x) as usize]
                         || badge.canonical_interior(x, y))
                         && (badge.fill.is_none() || badge.contains(x, y))
-                        && badge.pixel_at(p.0, x, y) != p.0
+                        && badge.pixel_at(&snapshot, p.0, x, y) != p.0
                 });
             let region = snapshot.region;
             let action = if neutralized {
@@ -1582,6 +1639,7 @@ mod tests {
             core: (50, 21, 165, 49),
             mask: vec![true; 220 * 90],
             shared_mos_frame: None,
+            red_seal: None,
         };
         let mut badge = InactiveBadge::from_snapshot(&s);
         badge.bounds = (17, 19, 180, 52);
@@ -1630,10 +1688,17 @@ mod tests {
         let mut rows = Vec::new();
         let mut current = source.clone();
         let records = restore(&mut current, &snapshots, &Settings::default());
-        for snapshot in snapshots
-            .iter()
-            .filter(|s| s.region.text.starts_with("UCP-") || s.region.text.starts_with("LCP-"))
-        {
+        compressed_plate::apply(
+            &source,
+            &mut current,
+            &mut image::GrayImage::new(w, h),
+            &page,
+        );
+        for snapshot in snapshots.iter().filter(|s| {
+            s.region.text.starts_with("UCP-")
+                || s.region.text.starts_with("LCP-")
+                || s.region.kind == Kind::Interlock
+        }) {
             let b = InactiveBadge::from_snapshot(snapshot);
             snapshot
                 .pixels
@@ -2146,6 +2211,50 @@ mod regression {
             }
         }
     }
+    #[test]
+    fn mos_owns_only_the_intersection_with_a_magenta_corner() {
+        let mut p = page("intersecting frames");
+        p.regions
+            .push(px_region("MOS", Kind::Status, 60, 14, 107, 54));
+        let mut src = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        for j in 15..69 {
+            for i in 60..167 {
+                let tone = if !(64..163).contains(&i) || !(19..65).contains(&j) {
+                    95
+                } else if (28..57).contains(&j) && (i - 60) % 32 < 10 {
+                    255
+                } else {
+                    128
+                };
+                src.put_pixel(i, j, Rgb([tone; 3]));
+            }
+        }
+        for j in 65..90 {
+            for i in 8..64 {
+                if j < 72 || i >= 57 {
+                    src.put_pixel(i, j, Rgb([255, 0, 255]));
+                }
+            }
+        }
+        let snapshots = capture(&src, &p);
+        let s = &snapshots[0];
+        let (l, t, r, b) = s.shared_mos_frame.unwrap();
+        assert_eq!((l + s.x, t + s.y, r + s.x, b + s.y), (60, 15, 167, 69));
+        let mut out = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        restore(&mut out, &snapshots, &settings());
+        assert!(out.pixels().all(|p| crate::processing::px_sat(p.0) == 0));
+        assert_eq!(out.get_pixel(60, 68).0, [128; 3]);
+        assert_eq!(out.get_pixel(59, 68).0, [192; 3]);
+        assert_eq!(out.get_pixel(60, 69).0, [192; 3]);
+        assert_eq!(out.get_pixel(93, 38).0, [0; 3]);
+        assert_eq!(out.get_pixel(83, 38).0, [221; 3]);
+        p.regions
+            .push(px_region("guard", Kind::Protect, 60, 64, 4, 6));
+        assert!(capture(&src, &p)[0].shared_mos_frame.is_none());
+        src.put_pixel(60, 55, Rgb([192; 3]));
+        assert!(mos_corner::frame(&src, (60, 14, 167, 68)).is_none());
+    }
+
     fn mos_under_alarm(line: [u8; 3]) -> (RgbImage, Page) {
         let mut source = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
         for y in 28..70 {
@@ -2283,6 +2392,142 @@ mod regression {
             assert!(
                 !InactiveBadge::from_snapshot(&snapshots[0]).framed,
                 "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_seal_requires_proof_and_respects_protected_pixels() {
+        let mut src = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        for y in 30..64 {
+            for x in 64..136 {
+                let face = if !(67..133).contains(&x) || !(33..61).contains(&y) {
+                    [34; 3]
+                } else if (36..56).contains(&y) && (x - 67) % 21 < 6 {
+                    [242, 144, 140]
+                } else {
+                    [207, 32, 30]
+                };
+                src.put_pixel(x, y, Rgb(face));
+            }
+        }
+        let mut p = page("compressed");
+        let normalize = |src: &RgbImage, p: &Page| {
+            let mut dst = src.clone();
+            compressed_plate::apply(src, &mut dst, &mut image::GrayImage::new(200, 100), p);
+            dst
+        };
+        assert_eq!(src, normalize(&src, &p));
+        for y in 64..85 {
+            src.put_pixel(100, y, Rgb([25; 3]));
+        }
+        let restored = normalize(&src, &p);
+        assert_eq!(restored.get_pixel(70, 40).0, [0; 3]);
+        assert_eq!(restored.get_pixel(78, 40).0, [221; 3]);
+        assert_eq!(restored.get_pixel(100, 70), src.get_pixel(100, 70));
+        p.regions
+            .push(px_region("protected", Kind::Protect, 78, 40, 3, 4));
+        assert_eq!(src, normalize(&src, &p));
+    }
+
+    #[test]
+    fn reversed_psd_overprint_keeps_four_rails_letters_and_valve_at_half_scale() {
+        for offset in [0, 1] {
+            let mut source = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+            let top = 20 + offset;
+            for y in top..top + 36 {
+                for x in 40..120 {
+                    let rail = !(43..117).contains(&x) || !(top + 3..top + 33).contains(&y);
+                    let glyph = (y < top + 4
+                        && ((50..69).contains(&x)
+                            || (73..89).contains(&x)
+                            || (93..110).contains(&x)))
+                        || (y < top + 26
+                            && ((50..54).contains(&x)
+                                || (73..77).contains(&x)
+                                || (93..97).contains(&x)));
+                    let coverage = if glyph {
+                        255
+                    } else if x == 54 && y < top + 26 {
+                        147
+                    } else {
+                        0
+                    };
+                    source.put_pixel(
+                        x,
+                        y,
+                        Rgb([if rail { coverage } else { 255 }, coverage, coverage]),
+                    );
+                }
+            }
+            for y in top + 36..90 {
+                source.put_pixel(80, y, Rgb([0; 3]));
+            }
+            let mut p = page("overprinted PSD");
+            p.regions
+                .push(px_region("PSD", Kind::Interlock, 35, top - 5, 85, 41));
+            let settings = Settings::default();
+            let snapshots = capture(&source, &p);
+            assert!(snapshots[0].red_seal.is_some());
+            let mut out = source.clone();
+            restore(&mut out, &snapshots, &settings);
+            for (x, y, before) in source.enumerate_pixels() {
+                if !(40..120).contains(&x) || !(top..top + 36).contains(&y) {
+                    assert_eq!(out.get_pixel(x, y), before, "Stem or background changed");
+                }
+            }
+            // The white overprint was a real part of the top of each letter.
+            assert_eq!(out.get_pixel(57, top + 5).0, [0; 3]);
+            assert_eq!(out.get_pixel(54, top + 10).0, [94; 3]);
+            assert_eq!(out.get_pixel(65, top + 10).0, [221; 3]);
+            let mut duplicate = p.clone();
+            duplicate
+                .regions
+                .push(px_region("PSD", Kind::Interlock, 40, top, 80, 35));
+            let mut same = source.clone();
+            restore(&mut same, &capture(&source, &duplicate), &settings);
+            assert_eq!(same, out);
+            let rotated = image::imageops::rotate270(&source);
+            let vertical =
+                red_seal::RedSeal::read(&rotated, &vec![true; 20000], (top, 80, top + 36, 160))
+                    .unwrap();
+            for y in 80..160 {
+                for x in top..top + 36 {
+                    assert_eq!(vertical.pixel(&rotated, x, y), out.get_pixel(199 - y, x).0);
+                }
+            }
+            let resized =
+                image::imageops::resize(&out, 100, 50, image::imageops::FilterType::Lanczos3);
+            for x in 20..60 {
+                for y in [11, 27] {
+                    assert!(
+                        (y - 1..=y + 1).any(|j| resized.get_pixel(x, j)[0] < 115),
+                        "broken horizontal rim at ({x},{y})"
+                    );
+                }
+            }
+            for y in 11..28 {
+                for x in [21, 58] {
+                    assert!(
+                        (x - 1..=x + 1).any(|i| resized.get_pixel(i, y)[0] < 115),
+                        "broken vertical rim at ({x},{y})"
+                    );
+                }
+            }
+            let mut damaged = source.clone();
+            damaged.put_pixel(41, top + 16, Rgb([192; 3]));
+            assert!(capture(&damaged, &p)[0].red_seal.is_none());
+            let mut manual = p.clone();
+            manual.regions[0].choose(crate::model::ReviewChoice::Keep);
+            let mut output = source.clone();
+            restore(&mut output, &capture(&source, &manual), &settings);
+            assert_eq!(output, source);
+            p.regions
+                .push(px_region("protected", Kind::Protect, 53, top + 1, 6, 5));
+            let seals = capture(&source, &p);
+            assert!(
+                seals[0].red_seal.is_none(),
+                "Protected lettering cannot be realigned"
             );
         }
     }

@@ -21,11 +21,20 @@ pub(super) fn prove(
         let p = img.get_pixel(i, j).0;
         px_sat(p) <= 24 && luma(p) <= threshold
     };
-    // A full-width continuation above the box, tapering towards the lower
-    // left, cannot be supplied by disconnected punctuation or a clipped zero.
-    let body = (y - h / 3..y)
-        .rev()
-        .find(|&j| (x..r).all(|i| ink(i, j, 155)))?;
+    // An OCR box can start at the last few pixels of the tip. In that case
+    // the full-width body is too high to sample. Require a continuous black
+    // side just outside the box and a solid taper ending on that side.
+    let shallow = x >= 2
+        && (y - h / 3..=y).all(|j| ink(x - 2, j, 50) && ink(x - 1, j, 50))
+        && ink(x, y, 50)
+        && (x + w / 4..r).all(|i| !ink(i, y, 145));
+    let body = if shallow {
+        y - h / 3
+    } else {
+        (y - h / 3..y)
+            .rev()
+            .find(|&j| (x..r).all(|i| ink(i, j, 155)))?
+    };
     let mut tip = Vec::new();
     let mut last = w;
     let mut start = 0;
@@ -37,6 +46,14 @@ pub(super) fn prove(
             break;
         }
         if n > last + 2 {
+            return None;
+        }
+        if shallow
+            && (n > last
+                || (j == body && n < w / 3)
+                || !(x..x + n).all(|i| ink(i, j, 145))
+                || !ink(x + n - 1, j, 50))
+        {
             return None;
         }
         last = n;
@@ -54,13 +71,21 @@ pub(super) fn prove(
             if px_sat(p) > 24 {
                 return None;
             }
-            if luma(p) <= 150 {
+            if luma(p) <= 150 && (!shallow || i < x + n) {
                 tip.push((i, j));
             }
         }
     }
     let gap = gap?;
-    if gap < y + h / 8 || start < w / 4 || last * 4 > start {
+    if shallow {
+        if gap <= y
+            || gap > y + h / 8
+            || !(y..gap).all(|j| ink(x - 1, j, 50) && ink(x - 2, j, 50))
+            || !(gap..gap + h / 8).any(|j| !ink(x - 1, j, 145))
+        {
+            return None;
+        }
+    } else if gap < y + h / 8 || start < w / 4 || last * 4 > start {
         return None;
     }
     let top = (gap..y + h / 2).find(|&j| (x..r).any(|i| ink(i, j, 139)))?;
@@ -114,6 +139,54 @@ pub(super) fn prove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shallow_tip_requires_a_solid_taper_and_every_digit_of_the_position() {
+        let mut img = RgbImage::from_pixel(144, 128, Rgb([192; 3]));
+        let rect = (40, 40, 99, 93);
+        // Two six-pixel rows from the valve corner enter the OCR box of
+        // "100", followed by a clean gap before the complete number.
+        for y in 23..45 {
+            for x in 37..40 {
+                img.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for y in 23..42 {
+            let width = 6 + 4 * ((41 - y) / 3);
+            for x in 40..40 + width {
+                let lum = if x + 5 >= 40 + width || y >= 39 {
+                    0
+                } else {
+                    128
+                };
+                img.put_pixel(x, y, Rgb([lum; 3]));
+            }
+        }
+        for y in 54..81 {
+            for x in 40..53 {
+                if x >= 46 || (60..63).contains(&y) {
+                    img.put_pixel(x, y, Rgb([26; 3]));
+                }
+            }
+            for x in [59, 82] {
+                for i in 0..16 {
+                    if !(4..12).contains(&i) || !(57..78).contains(&y) {
+                        img.put_pixel(x + i, y, Rgb([26; 3]));
+                    }
+                }
+            }
+        }
+        let tip = prove(&img, rect, "100").unwrap();
+        assert_eq!(tip.len(), 12);
+        assert!(tip.iter().all(|&(x, y)| x < 46 && y < 42));
+        assert!(prove(&img, rect, "00").is_none());
+        for (x, y, v) in [(39, 31, 192), (46, 30, 192), (43, 45, 0), (86, 87, 0)] {
+            let mut broken = img.clone();
+            broken.put_pixel(x, y, Rgb([v; 3]));
+            assert!(prove(&broken, rect, "100").is_none(), "({x}, {y})");
+        }
+    }
+
     #[test]
     fn proved_tip_never_owns_a_digit_or_a_connected_readout() {
         let mut img = RgbImage::from_pixel(192, 160, Rgb([192; 3]));

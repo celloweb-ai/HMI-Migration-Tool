@@ -1,6 +1,7 @@
 //! Red, filled state cells beside recognized equipment are active indications.
 //! Neutralize their fill and invert white lettering; preserve all raster geometry.
 use super::*;
+mod command_grid;
 
 #[cfg(test)]
 fn neutralize(img: &mut RgbImage, page: &Page) {
@@ -9,6 +10,8 @@ fn neutralize(img: &mut RgbImage, page: &Page) {
 }
 
 pub(super) fn neutralize_prepared(img: &mut RgbImage, page: &Page, cells: &CommandCells) {
+    // The original gray face is needed to recover inverse valve lettering.
+    crate::safety::align_ambiguous_seals(img, page);
     cells.apply(img);
     neutralize_other_cells(img, page);
     neutralize_trip_cells(img, page);
@@ -170,15 +173,17 @@ struct ModeBlock {
     height: u32,
     pitch_x: u32,
     pitch_y: u32,
-    rows: u32,
+    count: u32,
     cols: u32,
 }
 
 impl ModeBlock {
     fn cells(self) -> impl Iterator<Item = (u32, u32)> {
-        (0..self.rows).flat_map(move |row| {
-            (0..self.cols)
-                .map(move |col| (self.x + col * self.pitch_x, self.y + row * self.pitch_y))
+        (0..self.count).map(move |i| {
+            (
+                self.x + (i % self.cols) * self.pitch_x,
+                self.y + (i / self.cols) * self.pitch_y,
+            )
         })
     }
 
@@ -324,7 +329,7 @@ fn single_a_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
                     height: sh,
                     pitch_x: 0,
                     pitch_y: 0,
-                    rows: 1,
+                    count: 1,
                     cols: 1,
                 },
                 r.uid,
@@ -464,7 +469,7 @@ fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                     height: ch,
                     pitch_x: 0,
                     pitch_y: 0,
-                    rows: 1,
+                    count: 1,
                     cols: 1,
                 });
             }
@@ -484,7 +489,7 @@ fn ar_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
         .filter(|r| {
             !r.manual
                 && matches!(r.kind, Kind::Label | Kind::Status)
-                && r.confidence.unwrap_or(0.) >= 0.85
+                && r.confidence.unwrap_or(0.) >= 0.75
                 && r.text
                     .chars()
                     .filter(|c| !c.is_whitespace())
@@ -530,7 +535,7 @@ fn ar_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
         if joined {
             ra = a + (c - a) / 2;
         }
-        if sw < 7 || sw * 10 < sh * 6 || sw * 10 > sh * 13 {
+        if sw < 7 || sw * 10 < sh * 6 || sw * 10 > sh * 13 || ra + sw > w {
             continue;
         }
         if (!joined && (ra < c || ra - c > sh / 3))
@@ -612,16 +617,37 @@ fn ar_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                 .iter()
                 .any(|q: &ModeBlock| q.x.abs_diff(a) < 3 && q.y.abs_diff(b) < 3)
         {
-            blocks.push(ModeBlock {
+            let pair = ModeBlock {
                 x: a,
                 y: b,
                 width: sw,
                 height: sh,
                 pitch_x: ra - a,
                 pitch_y: 0,
-                rows: 1,
+                count: 2,
                 cols: 2,
-            });
+            };
+            if let Some(trio) = pair.ar_over_o(img) {
+                let lower = BoxN {
+                    x: a as f32 / w as f32,
+                    y: (b + trio.pitch_y) as f32 / h as f32,
+                    w: sw as f32 / w as f32,
+                    h: sh as f32 / h as f32,
+                };
+                if !page.regions.iter().any(|t| {
+                    (t.kind == Kind::Protect
+                        || t.kind == Kind::Unit
+                        || crate::safety::is_safety(t)
+                        || (t.manual && !t.remove))
+                        && t.rect
+                            .clipped_local(page.crop)
+                            .is_some_and(|q| q.iou(lower) > 0.)
+                }) {
+                    blocks.push(trio);
+                }
+            } else if r.confidence.unwrap_or_default() >= 0.85 {
+                blocks.push(pair);
+            }
         }
     }
     blocks
@@ -810,7 +836,7 @@ fn vertical_pair_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                         pitch_y: y - fb,
                         // Existing blower companion plates stay exact. Only
                         // its proved red command needs a replacement surface.
-                        rows: if tag.text.starts_with("CBE-") { 1 } else { 2 },
+                        count: if tag.text.starts_with("CBE-") { 1 } else { 2 },
                         cols: 1,
                     });
                 }
@@ -882,6 +908,20 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
             }
         }
         'grid: for &(sx, sy, sw, sh) in &seeds {
+            if let Some(trio) = ModeBlock::trio(img, sx, sy, sw, sh) {
+                if trio.cells().all(|(x, y)| {
+                    let cell = BoxN {
+                        x: x as f32 / w as f32,
+                        y: y as f32 / h as f32,
+                        w: sw as f32 / w as f32,
+                        h: sh as f32 / h as f32,
+                    };
+                    !protected.iter().any(|r| r.iou(cell) > 0.)
+                }) {
+                    blocks.push(trio);
+                    break 'grid;
+                }
+            }
             let pitches =
                 std::iter::once((sw, sh)).chain(seeds.iter().filter_map(|&(x, y, ww, hh)| {
                     let (dx, dy) = (x.abs_diff(sx), y.abs_diff(sy));
@@ -902,6 +942,18 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                         if a + pitch_x + sw > w || b + pitch_y + sh > h {
                             continue;
                         }
+                        let block = ModeBlock {
+                            x: a,
+                            y: b,
+                            width: sw,
+                            height: sh,
+                            pitch_x,
+                            pitch_y,
+                            count: 4,
+                            cols: 2,
+                        }
+                        .complete_red_row(img);
+                        let sh = block.height;
                         let bounds = BoxN {
                             x: a as f32 / w as f32,
                             y: b as f32 / h as f32,
@@ -934,7 +986,7 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                                     .clipped_local(page.crop)
                                     .is_some_and(|r| bounds.contains_center(r))
                         });
-                        if !letter_proof {
+                        if !letter_proof && !block.source_grid(img) {
                             continue;
                         }
                         let mut valid = true;
@@ -972,16 +1024,7 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                         if sw.min(sh) < 7 {
                             continue;
                         }
-                        blocks.push(ModeBlock {
-                            x: a,
-                            y: b,
-                            width: sw,
-                            height: sh,
-                            pitch_x,
-                            pitch_y,
-                            rows: 2,
-                            cols: 2,
-                        });
+                        blocks.push(block);
                         break 'grid;
                     }
                 }
@@ -1097,21 +1140,48 @@ impl CommandCells {
                 .cells()
                 .filter(|&(x, y)| !seen.contains(&(x, y, sw, sh)))
                 .collect();
+            // A second detector can find the same group with a slightly
+            // different extent. Never let it overpaint an accepted cell's
+            // rim or glyph. Exact duplicates are already filtered above.
+            if fresh.iter().any(|&(x, y)| {
+                seen.iter()
+                    .any(|&(l, t, w, h)| x < l + w && x + sw > l && y < t + h && y + sh > t)
+            }) {
+                continue;
+            }
             let area = u64::from(sw) * u64::from(sh) * fresh.len() as u64;
             if cells.len() + fresh.len() > MAX_CELLS || pixels + area > MAX_PIXELS {
                 continue;
             }
-            // Commands are inactive: use the same light cell surface for
-            // every real source letter, independently of its former state.
-            let canvas = [221; 3];
-            let inset = (sw / 14).max(1);
-            let edge = sw.min(sh).saturating_sub(inset * 2);
-            if edge < 5 {
+            // A/R above an unboxed O shares the original canvas. The other
+            // three-command layout starts on a red U and retains its cells.
+            let plain = block.count == 3
+                && block.cols == 2
+                && source.get_pixel(block.x + 1, block.y + 1).0 == [128; 3];
+            let canvas = if plain {
+                [192; 3]
+            } else {
+                symbol_catalog::Command::BACKGROUND
+            };
+            let Some(frame) = symbol_catalog::Command::fit(sw, sh) else {
                 continue;
-            }
-            let width = (edge / 18).max(1);
-            let border = Rgb([0; 3]);
+            };
+            let grid = block.source_grid(source);
+            let edge = frame.side;
+            let width = if grid {
+                frame.stroke.max(edge / 16)
+            } else {
+                frame.stroke
+            };
+            let border = Rgb(symbol_catalog::Command::FOREGROUND);
             for (left_source, top_source) in fresh {
+                if plain && top_source != block.y {
+                    let original =
+                        imageops::crop_imm(source, left_source, top_source, sw, sh).to_image();
+                    cells.push((left_source, top_source, original));
+                    seen.insert((left_source, top_source, sw, sh));
+                    continue;
+                }
                 let mut normalized = RgbImage::from_pixel(sw, sh, Rgb(canvas));
                 let base = source.get_pixel(left_source + 1, top_source + 1).0;
                 let saturated = px_sat(base) > 28;
@@ -1151,15 +1221,20 @@ impl CommandCells {
                         );
                     }
                 }
-                let (left, top) = (sw / 2 - edge / 2, sh / 2 - edge / 2);
-                for yy in top..top + edge {
-                    for xx in left..left + edge {
-                        if xx < left + width
-                            || xx >= left + edge - width
-                            || yy < top + width
-                            || yy >= top + edge - width
-                        {
-                            normalized.put_pixel(xx, yy, border);
+                if grid {
+                    command_grid::center(&mut normalized, &frame, width);
+                }
+                if !plain {
+                    let (left, top) = (frame.left, frame.top);
+                    for yy in top..top + edge {
+                        for xx in left..left + edge {
+                            if xx < left + width
+                                || xx >= left + edge - width
+                                || yy < top + width
+                                || yy >= top + edge - width
+                            {
+                                normalized.put_pixel(xx, yy, border);
+                            }
                         }
                     }
                 }
@@ -1324,7 +1399,9 @@ fn neutralize_other_cells(img: &mut RgbImage, page: &Page) {
                 for yy in b..=d {
                     for xx in a..=c {
                         let p = img.get_pixel(x0 + xx as u32, y0 + yy as u32).0;
-                        if !red(p) && !(px_sat(p) < 25 && luma(p) > 180) {
+                        // Pink antialiasing is still white lettering over pure red.
+                        let coverage = fill == [255, 0, 0] && p[0] == 255 && p[1] == p[2];
+                        if !coverage && !red(p) && !(px_sat(p) < 25 && luma(p) > 180) {
                             continue;
                         }
                         let alpha = ((p[1].saturating_sub(fill[1]) as f32

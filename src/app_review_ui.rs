@@ -164,8 +164,9 @@ impl App {
         if self.focus != Some(id) {
             return;
         }
-        ui.add(egui::Label::new(RichText::new(&self.pages[id].label).strong()).truncate())
-            .help_on_hover(self.pages[id].label.clone());
+        let page_label = tr(&self.pages[id].label);
+        ui.add(egui::Label::new(RichText::new(&page_label).strong()).truncate())
+            .help_on_hover(page_label);
         if ui.link(tr("Recolher revisão")).help_on_hover(tr("Amplia a área das imagens. Mostrar revisão reabre este painel sem perder a posição ou as decisões."))
             .clicked() {
             self.workspace.collapsed = true;

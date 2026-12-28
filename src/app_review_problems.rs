@@ -95,7 +95,7 @@ impl App {
                 add(
                     Origin::Source,
                     None,
-                    tr("Arquivo de origem não encontrado. Confira o caminho desta tela."),
+                    "Arquivo de origem não encontrado. Confira o caminho desta tela.".into(),
                     None,
                     None,
                 );
@@ -134,10 +134,9 @@ impl App {
                                 Origin::Quality,
                                 None,
                                 format!(
-                                    "{}: {} · {} {}/{}",
+                                    "{}: {} · Ponto {}/{}",
                                     finding.reason,
                                     finding.pixels,
-                                    tr("Ponto"),
                                     index + 1,
                                     locations.len()
                                 ),

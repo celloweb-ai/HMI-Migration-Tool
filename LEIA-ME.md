@@ -1,8 +1,8 @@
-# HMI Migration Tool 4.1.8 — Manual rápido
+# HMI Migration Tool 4.1.9 — Manual rápido
 
 Revise o fundo na escala de destino antes de inserir os dados dinâmicos no PI Vision. Confira os contornos e as unidades. Na aba Ocorrências, consulte a função PV ou SP e o identificador da unidade, quando disponíveis.
 
-O aplicativo prepara imagens de fundo de sinóticos industriais para PI Vision. No Windows 10/11 x64, siga o desbloqueio abaixo, extraia o pacote completo e mantenha as pastas de modelos e as DLLs junto ao executável. A distribuição 4.1.8 oferece ZIP portátil, MSI e Setup EXE; use uma das rotas de instalação. A ajuda completa abre por F1 ou Ajuda → Guia de uso, com índice e busca.
+O aplicativo prepara imagens de fundo de sinóticos industriais para o PI Vision. No Windows 10 ou 11 x64, escolha uma opção da versão 4.1.9. O MSI e o Setup EXE instalam o programa para o usuário atual. Para usar o ZIP portátil, siga as instruções abaixo e mantenha as pastas de modelos e as DLLs junto ao executável. A ajuda completa abre com F1 ou Ajuda → Guia de uso.
 
 ## Desbloqueio do pacote no Windows
 
@@ -11,7 +11,7 @@ O pacote é destinado ao uso interno. Use a origem autorizada pela organização
 1. Depois de baixar o ZIP pelo navegador e **antes de extrair**, abra suas Propriedades, marque **Desbloquear** e clique em Aplicar. A opção aparece quando o arquivo possui a marca de download. Em PowerShell, a alternativa é:
 
    ```powershell
-   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.8_Windows_x64_Portatil.zip'
+   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.9_Windows_x64_Portatil.zip'
    ```
 
 2. Extraia todo o ZIP. Se o download do Actions vier em um ZIP externo contendo o `Portatil.zip`, desbloqueie também o ZIP interno antes de extraí-lo.
@@ -24,22 +24,22 @@ A marca da Web (MOTW) é o fluxo NTFS `Zone.Identifier`, aplicado ao arquivo no 
 
 ### Outros canais internos
 
-Com GitHub CLI instalado e acesso ao repositório, obtenha o artefato pelo terminal:
+Com a CLI do GitHub instalada e acesso ao repositório, obtenha o portátil e os arquivos de conferência da versão 4.1.9 pelo terminal.
 
 ```powershell
-gh run download --repo celloweb-ai/HMI-Migration-Tool --name HMI-Migration-Tool-Windows-x64 --dir '.\downloads'
+gh release download v4.1.9 --repo celloweb-ai/HMI-Migration-Tool --pattern '*_Portatil.zip' --pattern 'SHA256SUMS.txt' --dir '.\downloads'
 ```
 
-Para selecionar uma execução específica, informe seu ID logo após `download`. O artefato contém o `Portatil.zip`; extraia o pacote e execute `Desbloquear.cmd`. O comando é uma alternativa ao download pelo navegador, não uma promessa de dispensa das políticas do Windows. Veja o [manual do GitHub CLI](https://cli.github.com/manual/gh_run_download).
+Compare o SHA-256 do ZIP com a linha correspondente em `SHA256SUMS.txt`. Depois, extraia o pacote e execute `Desbloquear.cmd`. Consulte o [manual da CLI do GitHub](https://cli.github.com/manual/gh_release_download).
 
 Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em um compartilhamento interno ou via Intune, validando integridade, permissões e regras de confiança da organização. O aplicativo não precisa baixar componentes durante o uso.
 
 ## Uso do aplicativo
 
-1. **Selecionar telas**: adicione as origens e marque o lote. TIFF multipágina deve ser separado em arquivos individuais.
-2. **Delimitar**: confira o recorte e o título; Confirmar recortes inicia a preparação automática.
-3. **Revisar**: compare origem e resultado. O OCR ativo tem indicador vermelho pulsante e barra de progresso do trabalho real. Pendências permite corrigir somente exceções de análise, regiões e associações.
-4. **Exportar**: confira o lote e use Exportar ZIP. Origem, recortes, preparação e QA são revalidados antes da escolha do destino.
+1. Em **Selecionar telas**, adicione as origens e marque as telas do lote. Separe as páginas de TIFF multipágina em arquivos individuais antes da importação.
+2. Em **Delimitar**, confira o recorte e o título. Use **Confirmar recortes** para iniciar a preparação automática.
+3. Em **Revisar**, compare a imagem original com a normalizada. Use **Mostrar revisão** para conferir as pendências da tela. Escolha **Validar e continuar** ou **Continuar com avisos**.
+4. Em **Exportar**, confira o lote e use **Exportar ZIP**. O aplicativo verifica as imagens e a planilha antes de salvar o arquivo. Confira no relatório as telas incluídas e os avisos.
 
 A limpeza retira leituras numéricas confirmadas e as indicações dinâmicas M, M*, SBY e DTY. As caixas **MOS, ASUO e MSUO** conservam a sigla e a moldura completa, inclusive a borda superior. A limpeza retira o realce de ativação e a contagem regressiva. As placas UCP e LCP também conservam a identificação.
 
@@ -49,7 +49,7 @@ Nas tabelas de limites de nível reconhecidas, a limpeza retira os valores e con
 
 A prévia e as imagens exportadas usam somente branco, preto e tons de cinza. A imagem original é preservada para comparação.
 
-Preenchimentos escuros comprovados em níveis, válvulas, atuadores e campos circulares passam a claros, mantendo contornos, textos e unidades. A identificação de ESD/PSD/HIPPS é preservada; PSD com preenchimento comprovado usa letras pretas sobre cinza claro.
+Preenchimentos escuros comprovados em níveis, válvulas, atuadores e campos circulares passam a claros, mantendo contornos, textos e unidades. Confira as placas ESD, PSD e HIPPS. A placa PSD deve ter texto preto sobre cinza claro e moldura completa. Nas bombas com A e R acima de O, as letras ficam diretamente sobre o fundo.
 
 Passe o cursor sobre botões, ícones e campos para obter ajuda, inclusive quando desabilitados. F1 abre o guia completo.
 
@@ -57,9 +57,9 @@ O ZIP contém um PNG sem perdas por tela e Tags.xlsx consolidado. A cópia JPG d
 
 O inventário de edição CSV/XLSX/JSON é secundário. A planilha de tags acompanha automaticamente o ZIP. Preserve identidades e geometria ao reimportar inventários; arquivos schema 1 precisam ser reexportados como schema 2 antes da edição.
 
-Arquivo reúne sessões e desfazer/refazer. Ajuda reúne orientações; Preferências reúne idioma e tema. Ctrl+Enter executa a ação principal. Os controles de comparação, zoom e navegação ficam junto às imagens.
+Em **Preferências → Idioma**, escolha **Português (Brasil)** ou **English (US)**. Os menus e a ajuda acompanham a escolha. Em **Preferências**, ajuste também o tema e o armazenamento local. Use **Arquivo** para salvar e reabrir sessões. Ctrl+Enter executa a ação principal da etapa.
 
-Cancelar preparação conserva resultados válidos. Tentar novamente recupera falhas. Uma revisão alterada ou reprovada não é publicada silenciosamente. Mantenha os documentos originais: a sessão os referencia, sem incorporá-los.
+Cancelar a preparação conserva os resultados válidos. Use **Tentar novamente** para recuperar falhas. Guarde os originais, pois a sessão referencia esses arquivos. Exportar com avisos mantém as pendências abertas para revisão.
 
 O modelo v12 de preenchimentos neutros está incorporado ao executável e atua automaticamente, preservando textos e áreas protegidas. Não exige configuração nem instalação separada. Os modelos OCR e o ONNX Runtime continuam necessários: não apague a pasta models nem as DLLs do pacote. Em caso de falha na preparação, confira os arquivos do pacote e use Tentar novamente na tela afetada.
 

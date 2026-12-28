@@ -1,5 +1,6 @@
 //! Cleanup of a complete source-proved status frame, rather than a text box.
 use super::*;
+mod dashed_timer;
 
 pub(super) struct Reference {
     bounds: (u32, u32, u32, u32),
@@ -55,6 +56,9 @@ pub(super) fn reserve_text(
 // both sides of the glyphs must identify every interrupted column. Audit
 // the reconstructed stroke independently of the erased timer surface.
 fn crossed_timer(src: &RgbImage, rect: BoxN, text: &str) -> Option<Reference> {
+    if text.len() == 5 {
+        return dashed_timer::capture(src, rect, text);
+    }
     if text.len() != 8
         || text.split(':').count() != 3
         || !text
@@ -229,7 +233,9 @@ impl Reference {
                 }
             }
         }
-        let bounds_and_surface = if crate::numeric::discrete_state_key(text).is_some() {
+        let bounds_and_surface = if crate::numeric::discrete_state_key(text).is_some()
+            || matches!(text.trim().to_ascii_uppercase().as_str(), "NONE" | "ALL")
+        {
             crate::ocr::discrete_fields::bright_frame(source, rect).map(|frame| {
                 // This component is the light interior, excluding the real
                 // frame. Recover its integral edges without an OCR rounding

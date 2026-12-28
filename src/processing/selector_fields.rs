@@ -71,7 +71,7 @@ impl Plan {
                         })
                 } else {
                     page.regions.iter().any(|r| {
-                        let up = r.text.trim().to_ascii_uppercase();
+                        let up = r.text.trim().to_ascii_uppercase().replace(' ', "_");
                         if !matches!(up.as_str(), "RESET" | "MUL_GRP_SEL" | "MUL_ENABLE") {
                             return false;
                         }
@@ -84,7 +84,7 @@ impl Plan {
                             && (caption.x + caption.w * 0.5 - cx).abs() <= field.w * 0.6
                             && page.regions.iter().any(|peer| {
                                 peer.uid != r.uid
-                                    && peer.text.trim().eq_ignore_ascii_case(&up)
+                                    && peer.text.trim().replace(' ', "_").eq_ignore_ascii_case(&up)
                                     && peer
                                         .rect
                                         .clipped_local(page.crop)

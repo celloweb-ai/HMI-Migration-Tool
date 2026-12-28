@@ -2,6 +2,9 @@
 //! glyph components without allowing a nearby valve to become an infill boundary.
 use super::*;
 
+pub(super) mod gauge;
+mod split_zero;
+
 pub(super) fn confirmed_level_number(
     source: &RgbImage,
     page: &Page,
@@ -66,6 +69,49 @@ pub(super) fn confirmed_level_number(
 /// Complete only the confirmed canvas text core. Unlike a field-chamber
 /// heuristic, this does not mistake a nearby table rule for a glyph boundary.
 /// Source-proved structures, units and explicit protections retain priority.
+// Subpixel text can have stronger chroma than an alarm. Only relax the
+// threshold in a separated BAD word with both polarities of the RGB ramp.
+pub(super) fn isolated_bad_chroma(img: &RgbImage, rect: BoxN, canvas: [u8; 3]) -> u8 {
+    let (x, y, r, b) = rect.to_pixel_rect(img.width(), img.height());
+    let h = b - y;
+    if !(16..=96).contains(&h) || !(h * 3 / 2..=h * 3).contains(&(r - x)) || canvas != [192; 3] {
+        return 24;
+    }
+    let gap = |j| (x..r).all(|i| img.get_pixel(i, j).0 == canvas);
+    let Some(first) = (y..y + h / 3).rev().find(|&j| gap(j)) else {
+        return 24;
+    };
+    let Some(last) = (b - h / 3..b).find(|&j| gap(j)) else {
+        return 24;
+    };
+    let mut edges = [0u32; 2];
+    let mut black = 0;
+    for j in y..b {
+        for i in x..r {
+            let p = img.get_pixel(i, j).0;
+            let [red, green, blue] = p;
+            if j <= first || j >= last {
+                if px_sat(p) > 24 {
+                    return 24;
+                }
+                continue;
+            }
+            if p.iter().any(|&c| c > canvas[0]) || px_sat(p) > 140 {
+                return 24;
+            }
+            black += u32::from(p == [0; 3]);
+            if red.abs_diff(blue) >= 60 && red.min(blue) <= green && green <= red.max(blue) {
+                edges[usize::from(red > blue)] += 1;
+            }
+        }
+    }
+    if black >= h && edges.iter().all(|&n| n >= h) {
+        140
+    } else {
+        24
+    }
+}
+
 pub(super) fn clear_confirmed_canvas_ink(
     img: &mut RgbImage,
     rect: BoxN,
@@ -146,6 +192,193 @@ pub(super) fn confirmed_canvas_number(
         })
 }
 
+fn clipped_position(
+    image: &RgbImage,
+    page: &Page,
+    region: &crate::model::Region,
+    rect: BoxN,
+) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = image.dimensions();
+    let (l, t, r, b) = rect.to_pixel_rect(w, h);
+    let height = b - t;
+    if region.manual
+        || region.kind != Kind::Value
+        || !region.independently_confirmed
+        || !region.authorized_for_removal()
+        || !matches!(region.text.trim(), "0" | "1")
+        || !(15..=128).contains(&height)
+        || (r - l) * 4 > height
+        || l <= 2 * height
+    {
+        return None;
+    }
+    let mid = (t + b) / 2;
+    let percent = page.regions.iter().any(|u| {
+        u.kind == Kind::Unit
+            && !u.remove
+            && u.text.trim() == "%"
+            && u.rect.clipped_local(page.crop).is_some_and(|q| {
+                let (a, top, _, bottom) = q.to_pixel_rect(w, h);
+                a >= r && a - r <= height / 4 && top <= mid && mid < bottom
+            })
+    });
+    if !percent
+        || !page.regions.iter().any(|tag| {
+            tag.kind == Kind::Tag
+                && tag.confidence.unwrap_or(0.) >= 0.85
+                && crate::model::is_valve_tag(&tag.text.to_ascii_uppercase())
+                && tag.rect.clipped_local(page.crop).is_some_and(|q| {
+                    let (a, _, c, d) = q.to_pixel_rect(w, h);
+                    d <= t && t - d <= height * 8 && (a + c).abs_diff(l + r) <= height * 12
+                })
+        })
+    {
+        return None;
+    }
+    Some((l, t, r, b))
+}
+
+/// Some resampled zeros are recognized as a narrow "1" on the right stroke.
+/// Prove a closed counter from the source before recovering the faint outer
+/// fringe on the opposite stroke. No expansion towards the percent sign.
+pub(super) fn clipped_digit_fringe(
+    image: &RgbImage,
+    page: &Page,
+    region: &crate::model::Region,
+    rect: BoxN,
+) -> Option<Vec<(u32, u32)>> {
+    let (l, t, r, b) = clipped_position(image, page, region, rect)?;
+    let height = b - t;
+    let mid = (t + b) / 2;
+    let bg = dominant(image);
+    if luma(bg) < 165 || px_sat(bg) > 16 {
+        return None;
+    }
+    let quiet = |x, y| color_dist(image.get_pixel(x, y).0, bg) <= 6.;
+    let dark = |x, y| {
+        let p = image.get_pixel(x, y).0;
+        px_sat(p) <= 16 && luma(p) <= luma(bg).saturating_sub(80)
+    };
+    let right = (l..r).find(|&x| dark(x, mid))?;
+    // Fractional OCR coordinates may put the first column of the right
+    // stroke just outside the box. Cross the counter before seeking its left.
+    let left = (l - height * 3 / 4..l)
+        .rev()
+        .skip_while(|&x| !quiet(x, mid))
+        .find(|&x| dark(x, mid))?;
+    let center = (right + left) / 2;
+    if right - left < height / 6 || !quiet(center, mid) || !quiet(center + 1, mid) {
+        return None;
+    }
+    let top = (t..mid).rev().find(|&y| dark(center, y))?;
+    let bottom = (mid + 1..b).find(|&y| dark(center, y))?;
+    if bottom - top < height / 3 || bottom - top > height * 9 / 10 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut rows = 0;
+    for y in top + 1..bottom {
+        if !dark(left, y) || !dark(right, y) {
+            continue;
+        }
+        let mut x = left;
+        while left - x < height / 5 && dark(x, y) {
+            x -= 1;
+        }
+        let end = x;
+        while end - x < height / 6 {
+            let p = image.get_pixel(x, y).0;
+            if px_sat(p) > 16 || luma(p) < luma(bg) - 70 || luma(p) > luma(bg) - 10 {
+                break;
+            }
+            x -= 1;
+        }
+        if end > x
+            && quiet(x, y)
+            && quiet(x - 1, y)
+            && (x + 1..=end).all(|a| quiet(a, top) && quiet(a, bottom))
+        {
+            out.extend((x + 1..=end).map(|a| (a, y)));
+            rows += 1;
+        }
+    }
+    (rows >= height / 4).then_some(out)
+}
+
+/// After infill, a resampled left stroke may leave a detached sliver.
+/// Require a single rectangular band with matching faded tips on both ends
+/// and a completely empty digit core. Uniform lines are never candidates.
+fn finish_clipped_positions(
+    image: &mut RgbImage,
+    page: &Page,
+    canvas: [u8; 3],
+    edges: &[(u32, u32)],
+) {
+    let (w, h) = image.dimensions();
+    for region in page.regions.iter().filter(|r| r.kind == Kind::Value) {
+        let Some(rect) = region.effective_numeric_rect().clipped_local(page.crop) else {
+            continue;
+        };
+        let Some((l, t, r, b)) = clipped_position(image, page, region, rect) else {
+            continue;
+        };
+        let height = b - t;
+        let mid = (t + b) / 2;
+        let start = l - height * 3 / 4;
+        let ink = |x, y| color_dist(image.get_pixel(x, y).0, canvas) > 6.;
+        let Some(a) = (start..l).find(|&x| ink(x, mid)) else {
+            continue;
+        };
+        let c = (a..l).find(|&x| !ink(x, mid)).unwrap_or(l);
+        let top = (t..mid).find(|&y| ink(a, y)).unwrap_or(mid);
+        let end = (mid..b).find(|&y| !ink(a, y)).unwrap_or(b);
+        if a < start + 2
+            || l - c < height / 5
+            || c - a > height / 6
+            || top < t + 2
+            || end + 2 > b
+            || end - top < height / 4
+            || end - top > height * 2 / 3
+            || (top + end).abs_diff(t + b) > height / 4
+        {
+            continue;
+        }
+        let shade = |x, y| luma(canvas).saturating_sub(luma(image.get_pixel(x, y).0));
+        let peak = shade(a, mid);
+        if !(24..=65).contains(&peak)
+            || !(10..=peak - 8).contains(&shade(a, top))
+            || shade(a, top).abs_diff(shade(a, end - 1)) > 3
+            || !(t..b).all(|y| {
+                (start..r).all(|x| {
+                    if (a..c).contains(&x) && (top..end).contains(&y) {
+                        px_sat(image.get_pixel(x, y).0) <= 8
+                            && (10..=peak + 3).contains(&shade(x, y))
+                            && shade(x, y).abs_diff(shade(a, y)) <= 3
+                            && edges.binary_search(&(x, y)).is_err()
+                    } else {
+                        !ink(x, y)
+                    }
+                })
+            })
+            || page
+                .regions
+                .iter()
+                .filter_map(|q| q.rect.clipped_local(page.crop))
+                .any(|q| {
+                    let (x, y, right, bottom) = q.to_pixel_rect(w, h);
+                    x < c && right > a && y < end && bottom > top
+                })
+        {
+            continue;
+        }
+        for y in top..end {
+            for x in a..c {
+                image.put_pixel(x, y, Rgb(canvas));
+            }
+        }
+    }
+}
+
 pub(super) fn clean_canvas_position(
     img: &mut RgbImage,
     rect: BoxN,
@@ -223,6 +456,147 @@ mod tests {
     use super::*;
     use ab_glyph::FontRef;
     use imageproc::drawing::draw_text_mut;
+
+    #[test]
+    fn bad_subpixels_need_both_polarities_and_separation_from_signal() {
+        let canvas = [192; 3];
+        let rect = BoxN {
+            x: 0.,
+            y: 0.,
+            w: 1.,
+            h: 1.,
+        };
+        let mut img = RgbImage::from_pixel(80, 40, Rgb(canvas));
+        for x in 0..80 {
+            img.put_pixel(x, 0, Rgb([95; 3]));
+        }
+        for x in [4, 22, 51] {
+            for y in 8..36 {
+                img.put_pixel(x, y, Rgb([75, 136, 192]));
+                img.put_pixel(x + 1, y, Rgb([0; 3]));
+                img.put_pixel(x + 2, y, Rgb([192, 164, 106]));
+            }
+        }
+        assert_eq!(isolated_bad_chroma(&img, rect, canvas), 140);
+        img.put_pixel(0, 10, Rgb([255, 0, 0]));
+        assert_eq!(isolated_bad_chroma(&img, rect, canvas), 24);
+        for y in 0..40 {
+            img.put_pixel(0, y, Rgb([95; 3]));
+        }
+        assert_eq!(isolated_bad_chroma(&img, rect, canvas), 24);
+    }
+
+    #[test]
+    fn clipped_valve_digit_recovers_only_the_left_antialias_strip() {
+        // A vertical valve with a percent unit. The OCR detected the right
+        // stroke of the zero as "1", leaving the left fringe outside its box.
+        let mut source = RgbImage::from_pixel(512, 256, Rgb([192; 3]));
+        let mut page = Page::new(
+            0,
+            "Valve".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let region = |kind, text: &str, x: f32, y: f32, w: f32, h: f32| crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind,
+            text: text.into(),
+            rect: BoxN {
+                x: x / 512.,
+                y: y / 256.,
+                w: w / 512.,
+                h: h / 256.,
+            },
+            manual: false,
+            remove: kind == Kind::Value,
+            numeric_only: kind == Kind::Value,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: kind == Kind::Value,
+            review_choice: None,
+        };
+        let value = region(Kind::Value, "1", 300., 100., 5., 40.);
+        page.regions = vec![
+            region(Kind::Tag, "PV-1020-05", 30., 13., 164., 32.),
+            value.clone(),
+            region(Kind::Unit, "%", 307., 105., 26., 30.),
+        ];
+        for y in 110..=134 {
+            for x in 287..303 {
+                if !(290..300).contains(&x) || y == 110 || y == 134 {
+                    source.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        for y in 114..131 {
+            for x in 283..287 {
+                source.put_pixel(x, y, Rgb([147; 3]));
+            }
+        }
+        for y in 70..170 {
+            source.put_pixel(251, y, Rgb([60; 3]));
+        }
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        draw_text_mut(&mut source, Rgb([0; 3]), 307, 105, 27., &font, "%");
+        let recovered = numeric_geometry::side_glyphs(&source, &page, &value);
+        assert_eq!(recovered.len(), 4 * 17);
+        assert!(recovered
+            .iter()
+            .all(|&(x, y)| (283..287).contains(&x) && (114..131).contains(&y)));
+        let mut shifted = value.clone();
+        shifted.rect.x += 1. / 512.;
+        assert_eq!(
+            numeric_geometry::side_glyphs(&source, &page, &shifted),
+            recovered
+        );
+
+        // The antialiasing that survives a partial mask is three columns
+        // wide, with paler ends. The valve stem and percent remain untouched.
+        let mut expected = source.clone();
+        for y in 100..140 {
+            for x in 270..305 {
+                expected.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        let mut masked = expected.clone();
+        for y in 114..131 {
+            let tone = if (118..128).contains(&y) { 147 } else { 166 };
+            for x in 283..286 {
+                masked.put_pixel(x, y, Rgb([tone; 3]));
+            }
+        }
+        let mut pinned = masked.clone();
+        gauge::erase_unread(&mut pinned, &page, [192; 3], &[(284, 120)]);
+        assert!(pinned == masked);
+        let mut uniform = masked.clone();
+        for y in 114..131 {
+            for x in 283..286 {
+                uniform.put_pixel(x, y, Rgb([147; 3]));
+            }
+        }
+        let line = uniform.clone();
+        gauge::erase_unread(&mut uniform, &page, [192; 3], &[]);
+        assert!(uniform == line);
+        gauge::erase_unread(&mut masked, &page, [192; 3], &[]);
+        assert!(masked == expected);
+        // A continuation past the digit is a line, even if it is equally faint.
+        let mut crossing = source.clone();
+        for y in 70..170 {
+            for x in 283..287 {
+                crossing.put_pixel(x, y, Rgb([147; 3]));
+            }
+        }
+        assert!(numeric_geometry::side_glyphs(&crossing, &page, &value).is_empty());
+        let mut open = source.clone();
+        for x in 290..300 {
+            open.put_pixel(x, 110, Rgb([192; 3]));
+        }
+        assert!(numeric_geometry::side_glyphs(&open, &page, &value).is_empty());
+        page.regions.pop();
+        assert!(numeric_geometry::side_glyphs(&source, &page, &value).is_empty());
+    }
 
     #[test]
     fn gray_level_table_numbers_clear_without_damaging_captions_mm_or_rules() {

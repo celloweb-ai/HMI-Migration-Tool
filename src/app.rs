@@ -331,27 +331,17 @@ impl App {
         let before = self.preferences.clone();
         ui.horizontal(|ui| {
             ui.label(tr("Idioma"));
-            egui::ComboBox::from_id_salt(ui.id().with("interface-language"))
-                .width(195.)
-                .selected_text(match self.preferences.language {
-                    Language::Portuguese => "Português (Brasil) · pt-BR",
-                    Language::English => "English (US) · en-US",
-                })
-                .soft_show_ui(ui, |ui| {
-                    ui.soft_selectable_value(
-                        &mut self.preferences.language,
-                        Language::Portuguese,
-                        "Português (Brasil) · pt-BR",
-                    );
-                    ui.soft_selectable_value(
-                        &mut self.preferences.language,
-                        Language::English,
-                        "English (US) · en-US",
-                    );
-                })
-                .response
-                .help_on_hover(tr("Alterar idioma da interface (pt-BR / en-US)"));
-            ui.separator();
+            // The preferences menu already owns the popup. A nested combo
+            // can close it before the selected value reaches this frame.
+            for (language, label) in [
+                (Language::Portuguese, "Português (Brasil)"),
+                (Language::English, "English (US)"),
+            ] {
+                ui.soft_selectable_value(&mut self.preferences.language, language, label)
+                    .help_on_hover(tr("Alterar idioma da interface (pt-BR / en-US)"));
+            }
+        });
+        ui.horizontal(|ui| {
             ui.label(tr("Tema"));
             ui.soft_selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"))
                 .help_on_hover(tr("Alternar para o tema claro"));
@@ -361,6 +351,8 @@ impl App {
         self.cache_controls(ui);
         if before != self.preferences {
             self.preferences.apply(ui.ctx());
+            // The header was painted before the selection in this frame.
+            ui.ctx().request_repaint();
             if let Some(path) = &self.preferences_path {
                 if let Err(error) = self.preferences.save(path) {
                     self.error(format!("Não foi possível salvar as preferências: {error}"));
@@ -2227,7 +2219,7 @@ impl App {
                                         }
                                         let label_tip = format!(
                                             "{}\n{}",
-                                            self.pages[i].label,
+                                            tr(&self.pages[i].label),
                                             tr("Clique para ampliar em tela cheia · Duplo clique para abrir no enquadramento")
                                         );
                                         response.help_on_hover(label_tip);
@@ -2308,10 +2300,14 @@ impl App {
                 ui.set_height(bounds.y.max(320.));
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Item {:03} · {}", id + 1, self.pages[id].label))
-                            .strong()
-                            .size(16.)
-                            .color(palette().accent),
+                        RichText::new(format!(
+                            "Item {:03} · {}",
+                            id + 1,
+                            tr(&self.pages[id].label)
+                        ))
+                        .strong()
+                        .size(16.)
+                        .color(palette().accent),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui_kit::anim_button(

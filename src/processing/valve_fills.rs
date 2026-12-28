@@ -7,8 +7,19 @@ struct Surface {
     color: [u8; 3],
 }
 
-fn triangle_surface(surface: &Surface, glyph: usize, points_right: bool) -> bool {
-    let (a, b, c, d) = surface.bounds;
+impl Surface {
+    fn oriented(&self, vertical: bool) -> (usize, usize, usize, usize) {
+        let (a, b, c, d) = self.bounds;
+        if vertical {
+            (b, a, d, c)
+        } else {
+            self.bounds
+        }
+    }
+}
+
+fn triangle_surface(surface: &Surface, glyph: usize, points_right: bool, vertical: bool) -> bool {
+    let (a, b, c, d) = surface.oriented(vertical);
     let (width, height) = (c - a + 1, d - b + 1);
     if width * 3 < glyph
         || height * 3 < glyph
@@ -21,6 +32,7 @@ fn triangle_surface(surface: &Surface, glyph: usize, points_right: bool) -> bool
     }
     let mut rows = vec![(usize::MAX, 0usize); height];
     for &(x, y) in &surface.points {
+        let (x, y) = if vertical { (y, x) } else { (x, y) };
         rows[y - b].0 = rows[y - b].0.min(x);
         rows[y - b].1 = rows[y - b].1.max(x);
     }
@@ -161,6 +173,38 @@ fn hollow_partner(
     })
 }
 
+fn connected(
+    image: &RgbImage,
+    (x0, y0): (u32, u32),
+    vertical: bool,
+    (first, last, axis): (usize, usize, usize),
+    glyph: usize,
+) -> bool {
+    let span = (glyph / 3).clamp(4, 16) as i64;
+    // Both connections must carry a continuous straight stroke on one
+    // shared centreline. Skip the body outline itself and its AA fringe.
+    (-2..=2).any(|offset| {
+        let cross = axis as i64 + offset;
+        (3..3 + span).all(|step| {
+            [first as i64 - step, last as i64 + step]
+                .into_iter()
+                .all(|p| {
+                    let (x, y) = if vertical { (cross, p) } else { (p, cross) };
+                    let (x, y) = (x + i64::from(x0), y + i64::from(y0));
+                    if x < 0
+                        || y < 0
+                        || x >= i64::from(image.width())
+                        || y >= i64::from(image.height())
+                    {
+                        return false;
+                    }
+                    let pixel = image.get_pixel(x as u32, y as u32).0;
+                    px_sat(pixel) <= 20 && luma(pixel) < 165
+                })
+        })
+    })
+}
+
 pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
     let (w, h) = img.dimensions();
     let source = img.clone();
@@ -169,16 +213,23 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
         .regions
         .iter()
         .filter(|r| {
-            r.kind == Kind::Protect || (r.manual && !r.remove) || crate::safety::is_safety(r)
+            matches!(r.kind, Kind::Protect | Kind::Tag | Kind::Unit)
+                || (r.manual && !r.remove)
+                || crate::safety::is_safety(r)
         })
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .collect();
     let mut flood = crate::cv::components::FloodFill::default();
-    for tag in page.regions.iter().filter(|r| {
-        r.kind == Kind::Tag
-            && r.confidence.unwrap_or(0.) >= 0.9
-            && crate::model::is_valve_tag(&r.text.to_ascii_uppercase())
-    }) {
+    for tag in page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Tag && r.confidence.unwrap_or(0.) >= 0.9)
+    {
+        let text = tag.text.to_ascii_uppercase();
+        let Some(shape) = symbol_catalog::Valve::candidate(&text) else {
+            continue;
+        };
+        let legacy_tag = crate::model::is_valve_tag(&text);
         let Some(r) = tag.rect.clipped_local(page.crop) else {
             continue;
         };
@@ -233,31 +284,48 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
             }
         }
         let g = glyph as usize;
-        let pair = surfaces.iter().enumerate().find_map(|(i, left)| {
-            if !triangle_surface(left, g, true) {
-                return None;
-            }
-            let (a, b, c, d) = left.bounds;
-            surfaces
-                .iter()
-                .enumerate()
-                .find(|(j, right)| {
-                    let (l, t, rr, bb) = right.bounds;
-                    *j != i
-                        && triangle_surface(right, g, false)
+        let find_pair = |vertical| {
+            surfaces.iter().enumerate().find_map(|(i, left)| {
+                if !triangle_surface(left, g, true, vertical) {
+                    return None;
+                }
+                let (a, b, c, d) = left.oriented(vertical);
+                surfaces
+                    .iter()
+                    .enumerate()
+                    .find(|(j, right)| {
+                        let (l, t, rr, bb) = right.oriented(vertical);
+                        let transverse = (b + d + t + bb) / 4;
+                        let center_x = if vertical {
+                            transverse
+                        } else {
+                            (a + c + l + rr) / 4
+                        };
+                        *j != i
                         && l > c
                         && (l - c) <= g
                         && ((b + d) / 2).abs_diff((t + bb) / 2) <= g / 3 + 1
                         && (d - b).abs_diff(bb - t) <= g / 3 + 1
-                        && (x0 as usize + (a + c + l + rr) / 4).abs_diff(center as usize) <= g
+                        && (x0 as usize + center_x).abs_diff(center as usize) <= g
                         && color_dist(left.color, right.color) < 12.
-                })
-                .map(|(j, _)| (i, j))
-        });
-        let Some((i, j)) = pair else {
+                        && shape.matches_body(rr - a + 1, d.max(bb) - b.min(t) + 1)
+                        && triangle_surface(right, g, false, vertical)
+                        // Require both pipe stubs on newly recognised orientations
+                        // and ambiguous manual prefixes, not just two chevrons.
+                        && ((!vertical && legacy_tag)
+                            || connected(&source, (x0, y0), vertical, (a, rr, transverse), g))
+                    })
+                    .map(|(j, _)| (i, j, vertical))
+            })
+        };
+        let pair = [false, true].into_iter().find_map(find_pair);
+        let Some((i, j, vertical)) = pair else {
+            if !legacy_tag {
+                continue;
+            }
             for surface in &surfaces {
                 if [true, false].into_iter().any(|right| {
-                    triangle_surface(surface, g, right)
+                    triangle_surface(surface, g, right, false)
                         && hollow_partner(&source, surface, (x0, y0), g, center, right, canvas)
                 }) {
                     let (a, b, c, d) = surface.bounds;
@@ -283,8 +351,31 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
         let c = left.bounds.2.max(right.bounds.2);
         let top = left.bounds.1.min(right.bounds.1);
         let bottom = left.bounds.3.max(right.bounds.3);
-        for surface in &surfaces {
+        for (index, surface) in surfaces.iter().enumerate() {
             let (l, t, rr, bb) = surface.bounds;
+            // Do not clear an unrelated square, caption or badge of the
+            // same gray inside a valve's search window. Only admit a
+            // secondary fill on the hub or a centred control actuator.
+            if index != i && index != j {
+                let body_width = c - a + 1;
+                let body_height = bottom - top + 1;
+                let on_axis = (l + rr).abs_diff(a + c) <= body_width / 3 + 2;
+                let hub = on_axis
+                    && (t + bb).abs_diff(top + bottom) <= body_height / 3 + 2
+                    && l >= a
+                    && rr <= c
+                    && t >= top
+                    && bb <= bottom;
+                let actuator = !vertical
+                    && crate::model::is_control_valve_tag(&text)
+                    && on_axis
+                    && bb < top
+                    && rr - l + 1 >= body_width / 3
+                    && bb - t + 1 >= body_height / 5;
+                if !hub && !actuator {
+                    continue;
+                }
+            }
             if l < a.saturating_sub(g / 2)
                 || rr > c + g / 2
                 || t < top.saturating_sub(g * 2)
@@ -362,6 +453,66 @@ mod tests {
             review_choice: None,
         });
         page
+    }
+
+    #[test]
+    fn connected_catalog_bodies_keep_their_ports_and_neighbouring_ink() {
+        for (tag, vertical) in [
+            ("HV-150", false),
+            ("BV-150", true),
+            ("FV-150", true),
+            ("V3W-150", false),
+        ] {
+            let mut page = half_valve_page_for_audit();
+            page.regions[0].text = tag.into();
+            let mut image = RgbImage::from_pixel(480, 240, Rgb([192; 3]));
+            let map = |x: i32, y: i32| {
+                let (dx, dy) = if vertical { (y, x) } else { (x, y) };
+                ((240 + dx) as u32, (120 + dy) as u32)
+            };
+            for y in -14i32..=14 {
+                for x in y.abs()..=14 {
+                    for side in [-1, 1] {
+                        let (xx, yy) = map(x * side, y);
+                        image.put_pixel(
+                            xx,
+                            yy,
+                            Rgb([if x == 14 || x == y.abs() { 40 } else { 128 }; 3]),
+                        );
+                    }
+                }
+            }
+            let mut noise = image.clone();
+            neutralize(&mut noise, &page);
+            assert_eq!(noise, image, "{tag} requires real pipe anchors");
+            for x in 15..=34 {
+                for side in [-1, 1] {
+                    let (xx, yy) = map(x * side, 0);
+                    image.put_pixel(xx, yy, Rgb([70; 3]));
+                }
+            }
+            // A nearby closed gray cell has the same tone as the valve. Its
+            // position inside the search box does not make it an actuator.
+            for y in 88..=98 {
+                for x in 247..=257 {
+                    let border = x == 247 || x == 257 || y == 88 || y == 98;
+                    image.put_pixel(x, y, Rgb([if border { 40 } else { 128 }; 3]));
+                }
+            }
+            let original = image.clone();
+            neutralize(&mut image, &page);
+            for (x, y, p) in original.enumerate_pixels() {
+                assert_eq!(
+                    image.get_pixel(x, y).0,
+                    if p.0 == [128; 3] && y > 98 {
+                        [192; 3]
+                    } else {
+                        p.0
+                    },
+                    "{tag} ({x},{y})"
+                );
+            }
+        }
     }
 
     #[test]

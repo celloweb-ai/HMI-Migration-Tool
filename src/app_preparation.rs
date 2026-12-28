@@ -100,7 +100,7 @@ impl App {
                 if e.stage == Stage::Ready {
                     tr("Prévia desatualizada")
                 } else {
-                    e.phase.map_or_else(|| e.message.clone(), |p| tr(p.label()))
+                    e.phase.map_or_else(|| tr(&e.message), |p| tr(p.label()))
                 }
             },
         )

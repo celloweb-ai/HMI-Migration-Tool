@@ -2,7 +2,8 @@
 use crate::model::{BoxN, Kind, Page, Region, ReviewChoice, Settings};
 use serde::{Deserialize, Serialize};
 mod spatial;
-use spatial::{expanded, Spatial};
+use spatial::expanded;
+pub(crate) use spatial::Spatial;
 use std::collections::HashMap;
 #[cfg(test)]
 #[path = "review/regression.rs"]

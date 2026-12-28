@@ -1,6 +1,6 @@
 # HMI Migration Tool — User guide
 
-Version 4.1.8 keeps engineering units on the display and records the original readings linked to tags in Tags.xlsx.
+In version 4.1.9, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
 
 ## Start here
 
@@ -11,7 +11,7 @@ Default cleanup is automatic and preserves geometry, static identifiers, outline
 ### Your first package
 
 1. Choose Add files and select only the screens you intend to migrate.
-2. Open Crop display, check each crop and include the synoptic title.
+2. Open Crop, check each screen and include the display title.
 3. Click Confirm crops. Preparation starts automatically; follow OCR progress and the comparisons that become ready.
 4. In Review, inspect Original and Normalized in Two panels. Use Show review when an issue needs inspection or correction.
 5. Choose Validate and continue or Continue with warnings. Check the Export summary, click Export ZIP and choose a destination.
@@ -88,7 +88,7 @@ Compare each selected display with the original. Cleanup removes confirmed numer
 
 In identified level-limit tables, numbers are removed while row identifiers, equality signs, units and grid lines remain. Identified TRIP MULTIPLIER and STANDBY SELECTOR panels have their variable fields cleared while headings, captions and frames remain. Recognized equipment references in these fields remain in the tag inventory.
 
-A/R command cells and other source-proved groups receive gray outlines and light interiors while retaining their actual source letters. Station-control removal preserves neighboring static labels, including the module designation.
+Check that each pump indicator letter is in its original position. Also check the display title and module label after the station controls are removed.
 
 Compound fields require proven numeric geometry or source-ink separation. When safe separation is unavailable, removal is blocked for analysis correction. Tags, static identifiers and Protect regions retain priority.
 
@@ -127,13 +127,13 @@ Edits stay in a draft until confirmed. Discard edit cancels it and Back to list 
 
 The preview, PNG and JPG use only white, black and shades of gray, including older sessions with colored backgrounds. The original remains available for comparison. MOS, ASUO, MSUO, UCP and LCP plates retain dark lettering on light gray. QA checks the final colors and uses the original to verify residues and outlines.
 
-Command letters A, R, U and O retain their original shapes in black inside individual squares with black borders and light gray backgrounds. PSD, ESD and HIPPS plates retain their identifiers in black on light gray.
+When A and R appear above O, the letters sit directly on the background without boxes or dark fills. When U and R appear above O, check that the unused position stays empty. PSD, ESD and HIPPS badges retain black lettering on light gray. Check all four edges of each PSD badge and its connection to the valve.
 
 Cleanup removes **L, LL, H and HH** when their position beside a readout, the tag, the reading, the frame and the priority symbol confirm an active alarm indication. These letters remain in fixed limits, captions and units. When in doubt, compare the full indicator with the original capture.
 
 For SET @, the program keeps the label and unit and removes confirmed live readings. A printed lift pressure next to a complete PSV tag may be an engineering annotation. The same applies to a setting next to BASE LINE linked to a single PCV. Check the context before correcting the analysis.
 
-The program clears recognized states in dedicated fields, including NORMAL, ACTVTD, ALARM, STOP, DISABLE and N_AVAILABLE. Fixed captions and outlines remain. Cleanup also removes exclamation indicators and a recognized CTRL station selector even outside the header.
+The app clears recognized states in dedicated fields, including NORMAL, ACTVTD, ALARM, STOP, DISABLE and N_AVAILABLE. When an equipment ID in a SEQ STATUS field ends with the separate word TRIPPED, only TRIPPED is removed. The field label, equipment ID and outline remain. Cleanup also removes exclamation indicators and recognized CTRL station selectors outside the header.
 
 Preparation does not require choosing modes, alarms or units. Dark fills become light only when shape and context prove the component; proximity to a tag does not authorize erasing another symbol. Outlines, text, pipes, units and Protect regions remain preserved.
 
@@ -163,11 +163,13 @@ Complete preparation first. Recheck source files, crops and recognition if the a
 
 ### ZIP contents
 
-- displays/: one lossless PNG and one quality-100 JPG per successfully exported screen.
+- The displays/ folder contains a lossless PNG for each exported screen. By default, it also includes a JPG at quality 100. To export only the PNG images and workbook, select Omit the lossy JPG copy.
 - Tags.xlsx: tags, original readings, units, coordinates and corresponding image filenames.
 - Images default to 3072 × 1806 px, preserving proportions and adding margins when needed. Select **Omit the lossy JPG copy** in Batch adjustments for PNG and workbook only.
 
-PNG preserves the normalized preview's pixels. JPG remains lossy even at quality 100; prefer PNG for text and line fidelity.
+PNG preserves the pixels of the normalized preview. JPG uses lossy compression even at quality 100. Choose PNG to preserve text and fine lines.
+
+Before saving, the app opens the temporary ZIP and checks the images, the worksheets in Tags.xlsx and the links between workbook entries and images. If this check fails, read the message and address the cause before trying again. Package verification is independent of review warnings.
 
 Check the count and destination in the report. For Partial export, inspect failures: the ZIP does not represent every selected screen. Correct the issues and export under another name. Open destination folder shows where it was saved.
 
@@ -195,7 +197,9 @@ File → New session starts another job after a discard confirmation when requir
 
 ## Preferences and local storage
 
-Preferences contains language, theme and Local storage. Actions waiting for the operator have a pulsing outline while their text stays legible. The OCR indicator and selected occurrence also pulse. Help follows the selected language: hover over a control or use Tab to focus a question mark; clicking also opens its explanation. Escape dismisses help before leaving the editor.
+In Preferences → Language, select Português (Brasil) or English (US). Menus and help switch immediately. The app saves your choice for the next session. Document text, tags and units stay in their original language.
+
+You can also change the theme and local storage settings in Preferences. Actions that need your input have a pulsing outline. The OCR indicator and selected occurrence also pulse. To see an explanation, hover over a control, use Tab to focus its question mark or click the question mark. Escape dismisses help before leaving the editor.
 
 Under Preferences → Local storage, Disable disk cache (RAM only) retains OCR and thumbnail temporaries in memory. These temporaries are lost when the app closes. Clear OCR cache removes recognition stored in RAM and on disk; a later analysis may need to run it again. It does not delete sources, sessions or ZIPs, or undo a saved review.
 

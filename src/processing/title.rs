@@ -198,6 +198,99 @@ fn clear_tab_ends(image: &mut RgbImage, page: &Page, title_top: u32) {
     }
 }
 
+// The bottom of a row of unselected Station tabs can be flush with the
+// title. Match shallow canvas-coloured notches that terminate on the same
+// uninterrupted title surface. Leave the actual margin and heading alone.
+fn align_top(image: &mut RgbImage, page: &Page, heading_y: u32) {
+    let (w, h) = image.dimensions();
+    if w < 800 || heading_y < 5 || heading_y >= h || heading_y > h / 8 {
+        return;
+    }
+    let mut spans = Vec::new();
+    let mut x = 0;
+    while x < w {
+        if image.get_pixel(x, 0).0 != [192; 3] {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        while x < w && image.get_pixel(x, 0).0 == [192; 3] {
+            x += 1
+        }
+        if (w / 40..=w / 8).contains(&(x - start)) {
+            spans.push((start, x));
+        }
+    }
+    if spans.len() < 2 || spans.len() > 24 {
+        return;
+    }
+    let width = spans[0].1 - spans[0].0;
+    if spans
+        .iter()
+        .any(|(a, b)| (b - a).abs_diff(width) > width / 12)
+    {
+        return;
+    }
+    let Some(depth) =
+        (1..=(heading_y - 3).min(20)).find(|&y| image.get_pixel(spans[0].0, y).0 == [221; 3])
+    else {
+        return;
+    };
+    let top = BoxN {
+        x: 0.,
+        y: 0.,
+        w: 1.,
+        h: depth as f32 / h as f32,
+    }
+    .global(page.crop);
+    if page
+        .regions
+        .iter()
+        .any(|r| (r.manual || r.kind == Kind::Protect) && r.rect.iou(top) > 0.)
+    {
+        return;
+    }
+    if !(0..w * 9 / 10).all(|x| (depth..depth + 3).all(|y| image.get_pixel(x, y).0 == [221; 3])) {
+        return;
+    }
+    for &(a, b) in &spans {
+        if !(a..b).all(|x| {
+            (0..depth).all(|y| image.get_pixel(x, y).0 == [192; 3])
+                && (depth..depth + 3).all(|y| image.get_pixel(x, y).0 == [221; 3])
+        }) {
+            return;
+        }
+    }
+    for (a, b) in spans {
+        for i in a..b {
+            for j in 0..depth {
+                image.put_pixel(i, j, image::Rgb([221; 3]));
+            }
+        }
+    }
+}
+
+#[test]
+fn level_station_tab_notches_without_touching_text_or_margin() {
+    let mut img = RgbImage::from_pixel(1200, 600, image::Rgb([221; 3]));
+    let page = Page::new(0, "heading".into(), crate::model::Source::Image("".into()));
+    for i in (80..143).chain(146..209).chain(1188..1200) {
+        for y in 0..6 {
+            img.put_pixel(i, y, image::Rgb([192; 3]));
+        }
+    }
+    img.put_pixel(500, 13, image::Rgb([15; 3]));
+    let mut with_line = img.clone();
+    with_line.put_pixel(189, 3, image::Rgb([50; 3]));
+    let src = with_line.clone();
+    align_top(&mut with_line, &page, 13);
+    assert_eq!(with_line, src);
+    align_top(&mut img, &page, 13);
+    assert!((0..1188).all(|i| (0..6).all(|y| img.get_pixel(i, y).0 == [221; 3])));
+    assert_eq!(img.get_pixel(1190, 2).0, [192; 3]);
+    assert_eq!(img.get_pixel(500, 13).0, [15; 3]);
+}
+
 /// Translate the existing heading pixels, without resampling or substituting a
 /// font. Return its source box and integer horizontal displacement for geometry.
 pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Option<(BoxN, i32)> {
@@ -209,6 +302,7 @@ pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Optio
     let heading = heading_box(image, page, end)?;
     let (x0, y0, x1, y1) = heading.to_pixel_rect(w, h);
     clear_tab_ends(image, page, y0);
+    align_top(image, page, y0);
     let pad = ((y1 - y0) / 10).clamp(1, 6);
     let (x0, y0, x1, y1) = (
         x0.saturating_sub(pad),

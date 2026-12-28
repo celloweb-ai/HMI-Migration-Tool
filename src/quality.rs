@@ -83,17 +83,7 @@ pub fn inspect(
         );
         before.save(directory.join("comparison-original.png"))?;
     }
-    let preserve = Settings {
-        remove_values: false,
-        ..settings.clone()
-    };
-    let mut preserved_page = (*page).clone();
-    for region in &mut preserved_page.regions {
-        if region.kind == Kind::Value {
-            region.choose(ReviewChoice::Keep);
-        }
-    }
-    let unchanged = processing::render_reference_with_fill(&original, &preserved_page, &preserve);
+    let unchanged = processing::render_reference_with_fill(&original, &page, &settings);
     let preserved = unchanged.image;
     preserved.save(directory.join("values-preserved.png"))?;
     let on = normalized.to_rgb8();

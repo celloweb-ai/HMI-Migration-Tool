@@ -157,6 +157,67 @@ pub(super) fn ux_pointer_events(position: Pos2, pressed: bool) -> Vec<egui::Even
     ]
 }
 
+#[test]
+fn language_buttons_translate_the_open_interface_and_persist_both_directions() {
+    let path =
+        crate::preferences::unique_temp_path(&std::env::temp_dir().join("hmi-language.json"));
+    let ctx = egui::Context::default();
+    let (mut a, _out, _work) = app(&ctx);
+    a.preferences.apply(&ctx);
+    a.preferences_path = Some(path.clone());
+    let frame = |app: &mut App, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.top(ctx),
+        )
+        .shapes
+    };
+    let click = |app: &mut App, label: &str| {
+        for _ in 0..3 {
+            frame(app, vec![]);
+        }
+        let shapes = frame(app, vec![]);
+        let centers = ux_text_centers(&shapes, label);
+        assert_eq!(centers.len(), 1, "menu target {label}");
+        let p = centers[0];
+        frame(app, vec![egui::Event::PointerMoved(p)]);
+        frame(app, ux_pointer_events(p, true));
+        frame(app, ux_pointer_events(p, false));
+    };
+    for (menu, button, language, help, step) in [
+        (
+            "Preferências",
+            "English (US)",
+            Language::English,
+            "Help",
+            "Step 1 of 4",
+        ),
+        (
+            "Preferences",
+            "Português (Brasil)",
+            Language::Portuguese,
+            "Ajuda",
+            "Etapa 1 de 4",
+        ),
+    ] {
+        click(&mut a, menu);
+        click(&mut a, button);
+        assert_eq!(a.preferences.language, language);
+        assert_eq!(crate::localization::language(), language);
+        assert_eq!(Preferences::load(&path).unwrap(), a.preferences);
+        let updated = frame(&mut a, vec![]);
+        assert!(!ux_text_centers(&updated, help).is_empty(), "{help}");
+        assert!(!ux_text_centers(&updated, step).is_empty(), "{step}");
+        assert_eq!(a.step, 0);
+        egui::Popup::close_all(&ctx);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 fn canvas_ux_fixture(ctx: &egui::Context) -> App {
     let _ = ctx.run(
         egui::RawInput {
@@ -1097,7 +1158,6 @@ fn ocr_progress_shows_completed_work_without_a_circle_or_spinner() {
 #[test]
 fn workflow_chrome_leaves_room_for_content_and_the_export_action() {
     for language in [Language::Portuguese, Language::English] {
-        crate::localization::set_language(language);
         for theme in [
             crate::preferences::Theme::Light,
             crate::preferences::Theme::Dark,
@@ -1106,6 +1166,7 @@ fn workflow_chrome_leaves_room_for_content_and_the_export_action() {
                 for step in 0..4 {
                     let ctx = egui::Context::default();
                     let (mut app, _, _) = app(&ctx);
+                    app.preferences.language = language;
                     app.preferences.theme = theme;
                     app.preferences.apply(&ctx);
                     app.step = step;
@@ -1135,6 +1196,12 @@ fn workflow_chrome_leaves_room_for_content_and_the_export_action() {
                         "{language:?}/{theme:?}/step{step}/{size:?}: chrome consumed {bounds:?}"
                     );
                     let shapes = output.unwrap().shapes;
+                    let help = if language == Language::English {
+                        "Help"
+                    } else {
+                        "Ajuda"
+                    };
+                    assert_eq!(ux_text_centers(&shapes, help).len(), 1);
                     let markers = ux_text_centers(&shapes, "Workflow content remains visible");
                     assert_eq!(markers.len(), 1);
                     assert!(bounds.contains(markers[0]));
@@ -1147,6 +1214,7 @@ fn workflow_chrome_leaves_room_for_content_and_the_export_action() {
             }
         }
     }
+    crate::localization::set_language(Language::Portuguese);
 }
 
 #[test]

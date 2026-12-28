@@ -178,6 +178,7 @@ pub struct PostProcessReport {
     pub upscaled: bool,
     pub filters_applied: Vec<String>,
     pub protected_pixels_checked: usize,
+    pub restored_protected_pixels: usize,
     pub damaged_protected_pixels: usize,
     pub neutral_fill: Option<crate::neutral_fill::Report>,
     pub(super) protected_final_mask: Option<image::GrayImage>,
@@ -280,6 +281,7 @@ pub(super) fn fit_with_protection(
     let letterbox_bg = apply_post_filters_chain(&mut resized, bg, &local, upscaled);
 
     let mut protected_pixels_checked = 0;
+    let mut restored_protected_pixels = 0;
     let mut damaged_protected_pixels = 0;
     if let Some(mask) = &mask {
         for (index, keep) in mask.pixels().enumerate().filter(|(_, p)| p[0] > 0) {
@@ -287,7 +289,10 @@ pub(super) fn fit_with_protection(
             protected_pixels_checked += 1;
             if let Some(reference) = &reference {
                 let (x, y) = (index as u32 % w, index as u32 / w);
-                resized.put_pixel(x, y, *reference.get_pixel(x, y));
+                if resized.get_pixel(x, y) != reference.get_pixel(x, y) {
+                    restored_protected_pixels += 1;
+                    resized.put_pixel(x, y, *reference.get_pixel(x, y));
+                }
                 damaged_protected_pixels +=
                     usize::from(resized.get_pixel(x, y) != reference.get_pixel(x, y));
             }
@@ -319,6 +324,7 @@ pub(super) fn fit_with_protection(
         upscaled,
         filters_applied: settings.applied_filters_summary(Some(bg), upscaled),
         protected_pixels_checked,
+        restored_protected_pixels,
         damaged_protected_pixels,
         protected_final_mask,
         neutral_fill: None,
