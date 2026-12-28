@@ -6,7 +6,7 @@ use image::{GrayImage, Luma};
 
 type Bounds = (u32, u32, u32, u32);
 
-fn frame(src: &RgbImage, x: u32, y: u32, span: u32) -> Option<Bounds> {
+fn frame(src: &RgbImage, x: u32, y: u32, span: u32, identified: bool) -> Option<Bounds> {
     let (w, h) = src.dimensions();
     if !(42..=136).contains(&span) || x < span || y < span / 2 || x + span >= w || y + span / 2 >= h
     {
@@ -21,7 +21,10 @@ fn frame(src: &RgbImage, x: u32, y: u32, span: u32) -> Option<Bounds> {
         for offset in span / 10..=span * 3 / 8 {
             let j = y.checked_add_signed(sign * offset as i32)?;
             let level = horizontal(j);
-            if offset >= span / 5 && best.0 < 124 && level > 155 {
+            if offset >= span / 5
+                && (best.0 < 107 || (offset >= span / 4 && best.0 < 124))
+                && level > 155
+            {
                 break;
             }
             if level < best.0 {
@@ -46,7 +49,9 @@ fn frame(src: &RgbImage, x: u32, y: u32, span: u32) -> Option<Bounds> {
                 (vertical(i) as i32 - vertical(outer) as i32, i)
             })
             .min()?;
-        (contrast < -32 && vertical(i) < 123).then_some(i)
+        // A compressed outline may be lighter than the letters. A known
+        // interlock still needs two distinct walls and a solid base below.
+        (contrast < -32 && vertical(i) < if identified { 165 } else { 123 }).then_some(i)
     };
     let (l, r) = (wall(-1)?, wall(1)?);
     let width = r - l;
@@ -58,10 +63,11 @@ fn frame(src: &RgbImage, x: u32, y: u32, span: u32) -> Option<Bounds> {
     {
         return None;
     }
-    for j in [t, b] {
-        if (l..=r).filter(|&i| v(i, j) < 134).count() * 5 < width as usize * 4 {
-            return None;
-        }
+    let support = |j| (l..=r).filter(|&i| v(i, j) < 134).count() as u32;
+    let (top, base) = (support(t), support(b));
+    let faded = identified && base * 10 >= width * 9 && top * 5 >= width * 3 && horizontal(t) < 97;
+    if !faded && top.min(base) * 5 < width * 4 {
+        return None;
     }
     Some((l - 1, t - 1, r + 2, b + 2))
 }
@@ -172,7 +178,7 @@ pub(crate) fn apply(src: &RgbImage, dst: &mut RgbImage, mask: &mut GrayImage, pa
         {
             return;
         }
-        if let Some(bounds) = frame(src, x, y, span)
+        if let Some(bounds) = frame(src, x, y, span, identified)
             .filter(|&bounds| restore(src, dst, mask, page, bounds, identified))
         {
             done.push(bounds);
