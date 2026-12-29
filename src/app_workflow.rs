@@ -16,12 +16,13 @@ impl App {
             0 => "Confira a seleção e avance para delimitar as telas.",
             1 => "Confira o enquadramento de cada tela e confirme os recortes para iniciar a análise.",
             2 if self.workspace.pending.is_some() => "Conclua ou descarte a edição para continuar.",
-            2 if self.workspace.draft.is_some() => "Confira a ocorrência destacada e confirme o tratamento previsto.",
+            2 if self.workspace.draft.is_some() => "Confira o elemento destacado e escolha o que fica na imagem.",
             2 if self.workspace.pane == app_review_workspace::Pane::Tags => "Confira os tags reconhecidos e volte à revisão para continuar.",
             2 if self.workspace.pane != app_review_workspace::Pane::Queue => "Confira a prévia dos ajustes e aplique ou descarte antes de continuar.",
             2 if self.validation_waiting() => "Aguarde a validação. O trabalho concluído será reaproveitado.",
             2 if self.preparation_paused() => "A preparação foi pausada. Retome a análise para continuar.",
             2 if self.preparation_problem().is_some() => "Confira a origem e a preparação da tela indicada.",
+            2 if self.removal_blocker().is_some() => "Revise a remoção indicada antes de exportar.",
             2 if self.focus.is_some_and(|id| !self.preparation_ready(id)) => "A análise é automática. A comparação aparecerá assim que esta tela estiver pronta.",
             2 if !self.review_problems(true).is_empty() => "Confira os avisos na fila ou continue para exportar o lote.",
             2 => "Confira a imagem normalizada e continue para exportação.",
@@ -36,6 +37,7 @@ impl App {
             1 => "Confirmar recortes",
             2 if self.checked_workflow_limit() == 3 => "Continuar para exportação",
             2 if self.preparation_problem().is_some() => "Revisar preparação",
+            2 if self.removal_blocker().is_some() => "Revisar bloqueio",
             2 if !self.review_problems(true).is_empty() => "Continuar com avisos",
             2 => "Validar e continuar",
             _ => "Exportar ZIP",
@@ -133,12 +135,22 @@ impl App {
                 self.go(1);
             }
             1 => {
+                // A file can disappear while checking a batch. Keep earlier
+                // approvals intact if even one selected crop cannot be confirmed.
+                let mut previous = Vec::new();
                 let failed = self
                     .pages
-                    .iter()
-                    .find(|p| p.selected && (!p.crop.valid() || p.source.version().is_err()))
-                    .map(|p| p.id);
+                    .iter_mut()
+                    .enumerate()
+                    .filter(|(_, p)| p.selected && !p.crop_confirmed())
+                    .find_map(|(id, page)| {
+                        previous.push((id, page.crop_approval.clone()));
+                        (!page.confirm_crop()).then_some(id)
+                    });
                 if let Some(id) = failed {
+                    for (index, approval) in previous {
+                        self.pages[index].crop_approval = approval;
+                    }
                     self.set_focus(id);
                     self.set_notice(
                         tr("Confira o recorte e o arquivo de origem desta tela"),
@@ -146,11 +158,10 @@ impl App {
                     );
                     return;
                 }
-                for page in self.pages.iter_mut().filter(|p| p.selected) {
-                    page.confirm_crop();
+                if !previous.is_empty() {
+                    self.dirty = true;
+                    self.bump_content();
                 }
-                self.dirty = true;
-                self.bump_content();
                 self.workflow_reached = self.workflow_reached.max(2);
                 self.go(2);
             }
@@ -164,7 +175,10 @@ impl App {
                     self.workflow_reached = self.workflow_reached.max(3);
                     self.go(3);
                 } else {
-                    if let Some(problem) = self.preparation_problem() {
+                    if let Some(problem) = self
+                        .preparation_problem()
+                        .or_else(|| self.removal_blocker())
+                    {
                         if Some(problem.page) != self.focus {
                             self.remember_review_context();
                         }
@@ -257,6 +271,11 @@ impl App {
             }
             Err(error) => self.error(error),
         }
+    }
+    pub(super) fn removal_blocker(&mut self) -> Option<app_review_problems::Problem> {
+        self.review_problems(true)
+            .into_iter()
+            .find(|p| p.origin == app_review_problems::Origin::UnsafeRemoval)
     }
     fn preparation_problem(&mut self) -> Option<app_review_problems::Problem> {
         use app_review_problems::Origin;

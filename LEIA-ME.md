@@ -1,8 +1,8 @@
-# HMI Migration Tool 4.1.9 — Manual rápido
+# HMI Migration Tool 4.1.10 — Manual rápido
 
 Revise o fundo na escala de destino antes de inserir os dados dinâmicos no PI Vision. Confira os contornos e as unidades. Na aba Ocorrências, consulte a função PV ou SP e o identificador da unidade, quando disponíveis.
 
-O aplicativo prepara imagens de fundo de sinóticos industriais para o PI Vision. No Windows 10 ou 11 x64, escolha uma opção da versão 4.1.9. O MSI e o Setup EXE instalam o programa para o usuário atual. Para usar o ZIP portátil, siga as instruções abaixo e mantenha as pastas de modelos e as DLLs junto ao executável. A ajuda completa abre com F1 ou Ajuda → Guia de uso.
+O aplicativo prepara imagens de fundo de sinóticos industriais para o PI Vision. No Windows 10 ou 11 x64, escolha uma opção da versão 4.1.10. O MSI e o Setup EXE instalam o programa para o usuário atual. Para usar o ZIP portátil, siga as instruções abaixo e mantenha as pastas de modelos e as DLLs junto ao executável. A ajuda completa abre com F1 ou Ajuda → Guia de uso.
 
 ## Desbloqueio do pacote no Windows
 
@@ -11,7 +11,7 @@ O pacote é destinado ao uso interno. Use a origem autorizada pela organização
 1. Depois de baixar o ZIP pelo navegador e **antes de extrair**, abra suas Propriedades, marque **Desbloquear** e clique em Aplicar. A opção aparece quando o arquivo possui a marca de download. Em PowerShell, a alternativa é:
 
    ```powershell
-   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.9_Windows_x64_Portatil.zip'
+   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.10_Windows_x64_Portatil.zip'
    ```
 
 2. Extraia todo o ZIP. Se o download do Actions vier em um ZIP externo contendo o `Portatil.zip`, desbloqueie também o ZIP interno antes de extraí-lo.
@@ -24,10 +24,10 @@ A marca da Web (MOTW) é o fluxo NTFS `Zone.Identifier`, aplicado ao arquivo no 
 
 ### Outros canais internos
 
-Com a CLI do GitHub instalada e acesso ao repositório, obtenha o portátil e os arquivos de conferência da versão 4.1.9 pelo terminal.
+Com a CLI do GitHub instalada e acesso ao repositório, obtenha o portátil e os arquivos de conferência da versão 4.1.10 pelo terminal.
 
 ```powershell
-gh release download v4.1.9 --repo celloweb-ai/HMI-Migration-Tool --pattern '*_Portatil.zip' --pattern 'SHA256SUMS.txt' --dir '.\downloads'
+gh release download v4.1.10 --repo celloweb-ai/HMI-Migration-Tool --pattern '*_Portatil.zip' --pattern 'SHA256SUMS.txt' --dir '.\downloads'
 ```
 
 Compare o SHA-256 do ZIP com a linha correspondente em `SHA256SUMS.txt`. Depois, extraia o pacote e execute `Desbloquear.cmd`. Consulte o [manual da CLI do GitHub](https://cli.github.com/manual/gh_release_download).
@@ -38,8 +38,10 @@ Para distribuição gerenciada, a equipe de TI pode disponibilizar o pacote em u
 
 1. Em **Selecionar telas**, adicione as origens e marque as telas do lote. Separe as páginas de TIFF multipágina em arquivos individuais antes da importação.
 2. Em **Delimitar**, confira o recorte e o título. Use **Confirmar recortes** para iniciar a preparação automática.
-3. Em **Revisar**, compare a imagem original com a normalizada. Use **Mostrar revisão** para conferir as pendências da tela. Escolha **Validar e continuar** ou **Continuar com avisos**.
-4. Em **Exportar**, confira o lote e use **Exportar ZIP**. O aplicativo verifica as imagens e a planilha antes de salvar o arquivo. Confira no relatório as telas incluídas e os avisos.
+3. Em **Revisar**, compare os dois painéis. Abra **Mostrar revisão** para conferir a tela atual. Selecione uma pendência, confira o destaque na original e escolha **Manter na imagem** ou **Remover da imagem** quando disponível. Aguarde a nova prévia e valide o lote.
+4. Em **Exportar**, confira o lote e use **Exportar ZIP**. O nome sugerido identifica a seleção e inclui a data e a hora. Ajuste o nome e o destino se necessário. O aplicativo verifica as imagens e a planilha antes de salvar o arquivo.
+
+Se aparecer **Revisar bloqueio**, abra a ocorrência. Em uma leitura como `12,5 bar`, **Manter na imagem** conserva o campo inteiro. Para retirar apenas `12,5`, use **Separar valor e unidade** e confira se `bar` fica fora da área de remoção. Depois de remover, verifique a prévia. **Ctrl+Z** desfaz a última alteração. Se restarem apenas avisos, consulte **Revisar avisos** ou use **Continuar com avisos**.
 
 A limpeza retira leituras numéricas confirmadas e as indicações dinâmicas M, M*, SBY e DTY. As caixas **MOS, ASUO e MSUO** conservam a sigla e a moldura completa, inclusive a borda superior. A limpeza retira o realce de ativação e a contagem regressiva. As placas UCP e LCP também conservam a identificação.
 
@@ -49,7 +51,7 @@ Nas tabelas de limites de nível reconhecidas, a limpeza retira os valores e con
 
 A prévia e as imagens exportadas usam somente branco, preto e tons de cinza. A imagem original é preservada para comparação.
 
-Preenchimentos escuros comprovados em níveis, válvulas, atuadores e campos circulares passam a claros, mantendo contornos, textos e unidades. Confira as placas ESD, PSD e HIPPS. A placa PSD deve ter texto preto sobre cinza claro e moldura completa. Nas bombas com A e R acima de O, as letras ficam diretamente sobre o fundo.
+Preenchimentos escuros comprovados em níveis, válvulas, atuadores e campos circulares passam a claros, mantendo contornos, textos e unidades. Confira as placas ESD, PSD e HIPPS. A placa PSD deve ter texto preto sobre cinza claro e moldura completa. Nas tríades reconhecidas junto às bombas, as letras ficam diretamente sobre o fundo e mantêm a posição original.
 
 Passe o cursor sobre botões, ícones e campos para obter ajuda, inclusive quando desabilitados. F1 abre o guia completo.
 

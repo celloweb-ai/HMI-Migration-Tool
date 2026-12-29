@@ -379,9 +379,16 @@ impl App {
                 if same_review {
                     // Adopt the normalized regions and their stable UIDs together. Raw OCR
                     // alone would lose compound splitting and enqueue this input forever.
-                    *current = (*prepared.page).clone();
-                    self.dirty = true;
-                    self.bump_content();
+                    // A cached re-render of an unchanged saved page only
+                    // refreshes its preview and QA, not the session data.
+                    if recognized
+                        || current.regions != prepared.page.regions
+                        || current.warnings != prepared.page.warnings
+                    {
+                        *current = (*prepared.page).clone();
+                        self.dirty = true;
+                        self.bump_content();
+                    }
                 } else if current.needs_ocr() && prepared.page.analyzed {
                     if let (Some(automatic), Some(version)) =
                         (prepared.ocr_regions, prepared.page.analysis_source_version)
@@ -1167,8 +1174,15 @@ mod tests {
         app.receive(&ctx);
         assert!(app.preparation_pending(0));
         assert!(jobs(&work).is_empty());
-        complete(&mut app, &ctx, resumed.into_iter().next().unwrap());
+        let job = resumed.into_iter().next().unwrap();
+        let result = normalized_result(&job, &[], false);
+        assert!(result.ocr_regions.is_none());
+        app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
         assert!(app.preparation_ready(0));
+        assert!(
+            !app.dirty,
+            "Reusing saved OCR must not prompt for another save"
+        );
         std::fs::remove_file(file).unwrap();
         std::fs::remove_file(source.path()).unwrap();
     }

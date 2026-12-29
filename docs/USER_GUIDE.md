@@ -1,6 +1,6 @@
 # HMI Migration Tool — User guide
 
-In version 4.1.9, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
+In version 4.1.10, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
 
 ## Start here
 
@@ -14,7 +14,7 @@ Default cleanup is automatic and preserves geometry, static identifiers, outline
 2. Open Crop, check each screen and include the display title.
 3. Click Confirm crops. Preparation starts automatically; follow OCR progress and the comparisons that become ready.
 4. In Review, inspect Original and Normalized in Two panels. Use Show review when an issue needs inspection or correction.
-5. Choose Validate and continue or Continue with warnings. Check the Export summary, click Export ZIP and choose a destination.
+5. If Review blocker appears, correct the indicated removal request and wait for the new check. Once validation allows you to proceed, check the Export summary, click Export ZIP and choose a destination.
 
 Source files are preserved. Save a session before closing or starting another job to resume your crops and analysis corrections.
 
@@ -82,7 +82,7 @@ If a screen fails, read its error before retrying. Reanalyze recovers missing, s
 
 ## 3. Review
 
-Entering this step opens Two panels with Original and Normalized side by side and the review sidebar collapsed. This also applies when returning to the step or resuming a session in Review. Use Show review to open the sidebar. When an issue needs attention, this command pulses; opening an item displays its details and highlights its source location.
+Review opens with the sidebar collapsed and Two panels showing Original and Normalized side by side. This also applies when returning to this step or resuming a session. Choose Show review to open the sidebar and Collapse review for more image space.
 
 Compare each selected display with the original. Cleanup removes confirmed numeric readings and the dynamic indicators M, M*, SBY and DTY. **MOS, ASUO and MSUO** boxes retain their labels and full outlines, including the top edge. Cleanup removes active highlights and countdowns. Check these boxes when opening an older session too.
 
@@ -90,19 +90,19 @@ In identified level-limit tables, numbers are removed while row identifiers, equ
 
 Check that each pump indicator letter is in its original position. Also check the display title and module label after the station controls are removed.
 
-Compound fields require proven numeric geometry or source-ink separation. When safe separation is unavailable, removal is blocked for analysis correction. Tags, static identifiers and Protect regions retain priority.
+The app can separate a reading from its unit only when it can locate the digits in the source. Tags, static identifiers and protected areas take priority. If the number and unit share one box, inspect the proposed separation before requesting removal.
 
-### Header, queue and editor
+### Navigating review
 
-The header identifies the current screen, its preparation, current quality and batch progress. Review a ready screen while others continue preparing. Warnings on other screens appear separately. Further analysis can reveal new problems. No automatic warnings does not certify complete OCR coverage or replace visual inspection. Outdated quality is not an approval.
+The header identifies the current screen. You can review a comparison while the other screens are still being prepared. Progress and warnings for other screens refer to the batch. Inspect the image even when the automatic checks report no warnings.
 
-- This screen's issues combines source, preparation, recognition and quality problems. Guidance appears before the items and explains what to check. With no issues, issue navigation disappears: check the normalized image and continue. View detected elements is a secondary inspection; Back to issues returns to the exceptions.
-- The scope is always This screen. Previous and Next, with the item counter, appear only when there is more than one issue. Alt+Up/Down works while the queue has focus. Use the screen arrows to review another display. Batch validation still checks all selected screens.
-- Click the queue to open an existing occurrence. It blinks on the original and is framed automatically. Pixel findings without OCR occurrences also have a destination when evidence is available. A global cause without a location opens the comparison; no arbitrary box is invented.
-- An uncertain optional association can remain blank. It neither blocks export by itself nor authorizes pixel removal.
-- View tags opens a temporary view. Back to review preserves context. Diagnostics, What is preserved? and Station rules are under Help.
+- Issues on this screen shows separate counts for decisions and technical warnings. Multiple reasons to check the same region appear together.
+- Select a decision to locate it on the original image. When there are several decisions, Previous and Next appear only in the available directions. Use Alt+Up or Alt+Down while the list has focus. To change screens, use the arrows beside the screen number.
+- Technical warnings describe issues with no available image decision. Read the guidance. If preparation fails, address the cause and choose Try again.
+- View detected elements opens the list of regions within the crop, including treated items. Back to issues returns to the current screen’s decisions.
+- View tags opens a temporary view. Choose Back to review to return. Diagnostics, What is preserved? and Station rules are under Help.
 
-Use the queue to correct analysis exceptions. Automatic protections and protections from older sessions remain in effect.
+Validation covers all selected screens. Automatic protections and protections from older sessions remain in effect.
 
 The background leaves room for data that the team will add in PI Vision. An empty field does not establish that equipment is off, a tank is empty or an alarm is inactive. Cleanup lightens recognized dynamic fills and retains fixed text, outlines, graduations and units.
 
@@ -110,18 +110,35 @@ The background leaves room for data that the team will add in PI Vision. An empt
 
 Two panels shows original and normalized images side by side. Comparison aligns the layers and provides an in-image divider. Sync zoom is the default; percentages can differ because the original page and output canvas have different dimensions. Use + and −, 100%, Fit and enlarge. Ctrl+wheel zooms at the cursor; Space+drag or the middle button pans. In Comparison, drag the background to pan and the divider to reveal before/after.
 
-Review has no image selection, drawing, region creation or new manual protection tools. Use the issue navigator to locate and correct existing analysis. The blinking highlight is a UI overlay and never enters normalized or exported pixels. OCR completion opens the two panels automatically; Comparison remains available.
+Locate regions in the review list. The blinking highlight on the original image helps you find the item and never appears in the ZIP. The image controls let you zoom and compare without drawing new regions or protections.
 
-### Correct an item
+### Decide what stays in the image
 
-1. Use Show review, open an occurrence from the queue, or navigate with Previous and Next. The original blinks at its location; coordinate entry is unnecessary.
-2. Check the text, recognized type and planned treatment. **Correct classification** expands the options only when the type is wrong. Correct recognition only when needed.
-3. Split value and unit previews the number to remove and the unit to preserve. Without safe proof, no pixels are erased.
-4. Recognize text in this region supports an existing reading with empty text and no numeric confirmation. Its result enters the draft and cannot replace a newer edit.
-5. **Inventory links · optional** lets you check Tag, Unit and reading role. This section starts collapsed. Optional uncertain links may stay blank; changing a link alone does not confirm pixel removal.
-6. Accept analysis confirms static content. Remove applies the planned treatment to a reading or dynamic status. Remove residue neutralizes only the proven chromatic component located by QA. These actions recalculate preview and quality. Use View detected elements to inspect treated items, shown in a different color. Undo reverses a decision.
+1. Choose Show review and select the item. Check the highlighted area on the original and the same area on the normalized image.
+2. In Correct analysis, check the recognized text and the expected result. If the type is wrong, open Correct classification. If you have just changed the type to Value, confirm the classification before separating the reading.
+3. When the recognized content allows it, choose Keep in image to preserve the element or Remove from image to clear the identified reading or dynamic status. If the reading has a unit, check the separation first.
+4. If QA locates a colored component, check what it represents. Use Keep in image for a fixed symbol or Remove from image for the indicated residue. The action applies only to that component.
+5. Wait for the updated preview and QA results. Check the unit, frame and neighboring symbols. The list shows the decision for the treated item. Ctrl+Z undoes the change.
 
-Edits stay in a draft until confirmed. Discard edit cancels it and Back to list returns to the queue. Drafts do not enter sessions, inventories or the ZIP. Leaving an altered draft offers confirmation, discard or continued editing. Deleting an annotation is not offered as a substitute for removing image residue.
+For an unconfirmed reading with empty text, use Recognize text in this region when available. Check the result in the draft before confirming.
+
+Changes stay in a draft until confirmed. Discard edit cancels the draft and Back to list returns to the queue. Drafts are excluded from saved sessions, inventories and the ZIP.
+
+### When Review blocker appears
+
+An active request to erase a reading blocks export if the app cannot verify the digits or separate them from the unit. Choose Review blocker to open the affected item.
+
+- To preserve the entire field, choose Keep in image. For a field containing 12.5 bar, both the number and the unit remain visible.
+- To remove only 12.5, choose Separate reading and unit. Verify that the preview identifies 12.5 as the number and bar as the unit. Only then choose Remove from image, if available.
+- If the app cannot locate the digits, check the text and type against the original. Preserve the entire field if the separation remains uncertain. Never delete the unit from the recognized text to force a removal.
+
+Wait for the new check. If Review blocker still appears, open the indicated item and check the reason. Export depends on validation of the entire batch.
+
+### Check inventory links
+
+Under Inventory links · optional, check the tag, unit and role of each reading. Search by text or by # followed by the identifier. Assign PV or SP only if the documentation distinguishes the process variable from the setpoint. Leave uncertain optional links blank. Apply link updates the inventory and preserves the image decision.
+
+If a reading disappears after recognition runs again, inspect the indicated link. Choose Discard link with missing reading only if the association is obsolete. This discards just that link and preserves the regions and other links. Ctrl+Z undoes the change.
 
 ## Automatic image treatment
 
@@ -143,9 +160,9 @@ Older sessions revalidate analysis under the current pipeline version. Preferenc
 
 ### Batch adjustments and station rules
 
-Under Batch adjustments, Treat degraded image uses a conservative 15% strength. The background gray shade can be customized. Experiment on the focused screen: moving the shade control does not reprocess the batch. Apply to batch (N) shows the scope and confirms one revision and one undo operation. Discard preview restores confirmed background, contrast and adjustments.
+In Batch adjustments, choose the output resolution. To change the background, select Customize background shade and adjust Gray shade. Inspect text and outlines in the current preview. Apply to batch (N) extends the change to the N selected screens. Discard preview restores the confirmed settings.
 
-Restore appearance affects draft filters and background while preserving crops, OCR, corrections and station rules. Confirm it to apply. Active legacy adjustments are identified; inspect appearance when resuming an older session.
+Restore appearance resets the draft’s visual settings while preserving crops, OCR, manual corrections and station rules. Check the appearance when resuming a session with older adjustments.
 
 Under Help → Station rules, enter exact text or a prefix with a trailing asterisk, one rule per line. A wildcard alone, more than 64 rules or more than 4,096 characters are rejected in full. Check candidates in batch uses the processing engine's identification conditions and lets you inspect candidates. Check an identifier misclassified as a label before confirming; tags, protections and preserved manual annotations are excluded by the engine. Rules belong to this project. Restore station rules is separate from Restore appearance.
 
@@ -155,15 +172,15 @@ Prefer a sharp source: enlargement or treatment cannot recover details absent fr
 
 ## 4. Export and check the package
 
-In the Export step, check the batch summary and choose Export ZIP. Screens with QA findings or pending regions are included in the ZIP. The export report lists the warnings. To inspect them first, return to Review and choose Review warnings.
+When preparation finishes, choose Validate and continue. If Review blocker appears, inspect the item in Review. If there are only warnings, choose Review warnings to inspect them or Continue with warnings to open the summary. Continue to export appears when the batch has already been validated.
 
-QA checks dimensions, protected areas, outlines and residual pixels. Exporting keeps the findings and does not approve any additional pixel removal. Check the warnings before deployment.
+QA checks dimensions, protected areas, outlines and residual pixels. A QA warning or pending analysis with the element preserved does not exclude the screen from the ZIP. The report retains the warnings. Exporting grants no new permission to erase pixels. An engineering review is still necessary.
 
-Complete preparation first. Recheck source files, crops and recognition if the application requests validation. Correct any active request to erase an unverified numeric mask. Choose the ZIP name and folder. Cancelling the destination returns to review. Choose a new name if the destination already exists.
+In Export, check the summary and choose Export ZIP. Check the folder and edit the suggested filename if needed. Choose an unused name to keep an earlier package. If the source or crop changed, complete the requested preparation and validation before exporting.
 
 ### ZIP contents
 
-- The displays/ folder contains a lossless PNG for each exported screen. By default, it also includes a JPG at quality 100. To export only the PNG images and workbook, select Omit the lossy JPG copy.
+- The displays/ folder contains a lossless PNG for each exported screen and, by default, a quality-100 JPG copy.
 - Tags.xlsx: tags, original readings, units, coordinates and corresponding image filenames.
 - Images default to 3072 × 1806 px, preserving proportions and adding margins when needed. Select **Omit the lossy JPG copy** in Batch adjustments for PNG and workbook only.
 
@@ -179,7 +196,7 @@ After a review change, an earlier result is marked as historical. Export again t
 
 Tags.xlsx is mandatory in the ZIP. Its Tags sheet provides occurrences eligible under final geometry, including literal tags without normalization, screen, associated original reading and unit, normalized and pixel position/size, and PNG/JPG filenames. Original readings remain in the workbook after removal from the image. Normalized coordinates use 0 to 1 and refer to the final canvas.
 
-A tag can have several occurrences. Reading or unit fields may be empty without a unique confirmed association. Check Inventory association to correct the link.
+A tag can have several occurrences. Reading or unit fields may be blank if there is no unique confirmed association. To review the association, open Inventory links · optional for the corresponding reading.
 
 For spreadsheet editing of regions or integration, use File → Inventory → Export inventory… as UTF-8 CSV, XLSX or JSON. This editable inventory differs from Tags.xlsx.
 
@@ -203,8 +220,6 @@ You can also change the theme and local storage settings in Preferences. Actions
 
 Under Preferences → Local storage, Disable disk cache (RAM only) retains OCR and thumbnail temporaries in memory. These temporaries are lost when the app closes. Clear OCR cache removes recognition stored in RAM and on disk; a later analysis may need to run it again. It does not delete sources, sessions or ZIPs, or undo a saved review.
 
-Review warnings opens the list of findings. Continue with warnings lets you proceed to the export summary with pending items. Continue to export appears after batch validation. Collapse review enlarges the images; Show review restores the panel without losing context.
-
 ### Document privacy
 
 Image processing and text recognition run locally. Sessions and packages are written to the destinations selected by the operator. Storage controls manage temporary results; they are not document sharing settings.
@@ -225,7 +240,7 @@ Compare with the source at 100%. Check box, type, confirmation and associations.
 
 ### Blocked export, empty workbook or old result
 
-Check the error message and the source and destination files. QA warnings allow export. For missing tags, check that analysis finished and identifiers appear in View tags. Correct classification or associations. Check the exported batch and open Tags.xlsx from the new ZIP rather than an earlier result.
+Choose Review blocker for an unverified numeric removal request. If preparation failed, check the source and crop. For errors when saving, check the folder and filename. If tags are missing, open View tags, check the classification and links, then open Tags.xlsx from the most recent ZIP.
 
 ### The app does not start on Windows
 
@@ -245,7 +260,7 @@ Shortcuts follow focus and operation availability. While typing, check focus bef
 - Ctrl+wheel: zoom at the cursor.
 - Space+drag or middle button: pan.
 - Alt+← / Alt+→ or PgUp / PgDn: navigate selected screens in Crop/Review.
-- Alt+↑ / Alt+↓ with the queue focused: navigate issues within the current scope.
+- With the list in focus, Alt+↑ and Alt+↓ move between decisions on the current screen.
 - Enter in the queue: open the occurrence. Tab: move between fields without applying.
 - Esc: cancel a drag or exit the mode; decide about a changed draft before closing it.
 
@@ -253,8 +268,8 @@ Shortcuts follow focus and operation availability. While typing, check focus bef
 
 Use `--inspect inspection --page 1 --ocr-reference reference.json source.pdf` to check a separate list of expected occurrences. A sample or an absent list cannot establish full coverage. The `normalization_verified` field in `quality.json` requires a complete reference, a unique match for each required occurrence, no unexpected removals, and a passing inspection. QA warnings remain visible during export. See the [reference format](COBERTURA_OCR.md).
 
-Choose an output size in the review settings. Older projects retain 3072 × 1806 until you choose a different size. Approve the review again after changing the size or source. Save at the export step before running `HMI_Migration_Tool.exe --session review.pivision --export approved.zip`. The workbook includes the original Tags sheet and an Ocorrências sheet linking each row to its tag and readout identifiers.
+Choose an output size in Batch adjustments. Older projects retain 3072 × 1806 until you choose a different size. Validate the batch again after changing the size or source. Save at the export step before running `HMI_Migration_Tool.exe --session review.pivision --export approved.zip`. The workbook includes the original Tags sheet and an Ocorrências sheet linking each row to its tag and readout identifiers.
 
 On a composite PDF page, choose **Suggest figure crop** to preview the dominant raster area. Check notes and other displays outside the proposed bounds. Undo restores the previous crop. The 1908 × 1032 display area and the 1920 × 1200 monitor are separate presets.
 
-Search associations by text or #UID. Assign PV or SP only when the engineering source establishes the reading role. The companion sheet retains its first four columns and adds the unit UID and the optional role. The CLI returns QA findings in warnings and counts the affected screens in qa_warning_screens. The inspection command still reports failed QA checks. Investigate all reported regions and compare the final files before deployment.
+The companion sheet retains its first four columns and adds the unit UID and the optional reading role. The CLI returns QA findings in warnings and counts the affected screens in qa_warning_screens. The inspection command still reports failed QA checks. Investigate all reported regions and compare the final files before deployment.

@@ -14,13 +14,15 @@ pub(crate) fn station_button_bounds(img: &RgbImage, page: &Page) -> Vec<BoxN> {
 }
 mod station_controls;
 pub(crate) use station_controls::navigation_name;
+mod title_pagination;
 mod title_toolbar;
+pub(crate) mod triangle_text;
 pub use borders::remove_colored_borders;
 pub(crate) use borders::Reference as BorderReference;
 use image::{Rgb, RgbImage};
 pub use palette::apply_experion_monochrome;
 use std::collections::VecDeque;
-pub(crate) use title_toolbar::{clean_title_toolbar, navigation};
+pub(crate) use title_toolbar::{clean_title_toolbar, navigation, navigation_alarm_fragment};
 
 fn collect_protect_boxes(page: &Page) -> Vec<BoxN> {
     page.regions
@@ -811,7 +813,17 @@ pub fn remove_warning_triangles(img: &mut RgbImage, page: &Page) {
                 }
             }
 
+            // Keep the complete glyph above a proven flat rim. The same
+            // boundary is used for recognition and final alarm cleanup.
+            let baseline = if top_span > bot_span {
+                triangle_text::percent_baseline(&src, cx, miny, bw)
+            } else {
+                None
+            };
             for ly in 0..ph {
+                if baseline.is_some_and(|base| py0 + ly < base) {
+                    continue;
+                }
                 for lx in 0..pw {
                     let li = ly * pw + lx;
                     let is_seed = local_mask.get_pixel(lx as u32, ly as u32)[0] == 255;
@@ -1368,9 +1380,18 @@ pub struct OccurrenceCheck {
     pub region_uid: u64,
     pub kind: crate::model::Kind,
     pub result: OccurrenceResult,
+    /// Secondary evidence when fixed dark-ink counts do not identify the glyph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<OccurrenceEvidence>,
     pub source_ink: usize,
     pub retained_ink: usize,
     pub overlapping_labels: Vec<u64>,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct OccurrenceEvidence {
+    pub method: &'static str,
+    pub samples: usize,
+    pub matched: usize,
 }
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct QaGateReport {
@@ -1645,7 +1666,8 @@ fn run_qa_gate_with_mask(
         0
     };
     let residual_toolbar_pixels =
-        title_toolbar::residual_title_toolbar_pixels(img, title_height, protect_boxes);
+        title_toolbar::residual_title_toolbar_pixels(img, title_height, protect_boxes)
+            .max(title_pagination::residue(img, title_height, protect_boxes));
     let experion_chrome_detected =
         detect_experion_chrome_top_from(img, y_off) > 0 || residual_toolbar_pixels > 6;
     let mut reasons = Vec::new();
@@ -2168,11 +2190,32 @@ pub(crate) fn station_control_candidates(
                 && !r.manual
                 && r.review_choice != Some(crate::model::ReviewChoice::Keep)
                 && raster_rows.iter().any(|row| {
-                    row.buttons
-                        .iter()
-                        .any(|&button| station_controls::contains(button, lr, (w as u32, h as u32)))
+                    row.owns_label(&page.regions[row.prefix_index], r, lr, (w as u32, h as u32))
                 });
-            if lr.valid()
+            // LOCAL and REMOTE also appear inside process readouts and as
+            // adjacent row labels. A keyword in the top-right quadrant is
+            // insufficient to join them across the walls of two panels.
+            let mode_name = matches!(
+                r.text.trim().to_ascii_uppercase().as_str(),
+                "REMOTE" | "LOCAL"
+            );
+            let station_mode = !mode_name
+                || (r.kind == Kind::Label
+                    && (geometric_button
+                        || navigation_button
+                        || controller_prefixes.iter().any(|(_, p)| {
+                            lr.x >= p.x + p.w * 0.8
+                                && lr.x - p.x - p.w <= 0.1
+                                && (lr.y + lr.h * 0.5 - p.y - p.h * 0.5).abs() <= p.h * 0.75
+                        })
+                        || composed_controls.iter().any(|(_, p, _, blocked)| {
+                            !*blocked
+                                && lr.x >= p.x + p.w * 0.8
+                                && lr.x - p.x - p.w <= 0.06
+                                && (lr.y + lr.h * 0.5 - p.y - p.h * 0.5).abs() <= p.h * 0.75
+                        })));
+            if station_mode
+                && lr.valid()
                 && ((lr.x >= 0.70 && lr.y <= 0.30)
                     || raster_rows.iter().any(|row| row.prefix_index == idx)
                     || geometric_button
@@ -2218,14 +2261,14 @@ pub(crate) fn apply_station_candidates(
     for &(idx, _) in candidates {
         matched_indices[idx] = true;
     }
-    let protect_boxes: Vec<(usize, usize, usize, usize)> = page
+    let neighbors: Vec<_> = page
         .regions
         .iter()
         .enumerate()
         .filter(|&(idx, _)| !matched_indices[idx])
         .map(|(_, r)| {
             let (x0, y0, x1, y1) = r.rect.local(page.crop).to_pixel_rect(w as u32, h as u32);
-            (x0 as usize, y0 as usize, x1 as usize, y1 as usize)
+            (r, (x0 as usize, y0 as usize, x1 as usize, y1 as usize))
         })
         .collect();
 
@@ -2347,6 +2390,12 @@ pub(crate) fn apply_station_candidates(
                 .iter()
                 .map(|row| row.caption.to_pixel_rect(w as u32, h as u32)),
         );
+        let protect_boxes: Vec<_> = neighbors
+            .iter()
+            .map(|&(r, bounds)| {
+                station_controls::module_guard(img, r, bounds, &proved_prefixes, canvas_bg)
+            })
+            .collect();
 
         let mut wx0 = sx0.saturating_sub(scale.pixels(28.));
         let mut wy0 = sy0.saturating_sub(scale.pixels(10.));

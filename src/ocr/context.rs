@@ -107,89 +107,7 @@ fn symbol(rgb: &RgbImage, b: BoxN, alongside: bool, vessel: bool, dashed_feed: b
         && (cy - gap..=cy + gap).any(|j| (0..gap * 2).all(|i| wire(l - 1 - i, j) && wire(r + i, j)))
 }
 
-/// A relief valve's printed lift pressure is an engineering annotation.
-/// Require the whole SET @ / pressure / unit row and the aligned PSV tag,
-/// rather than protecting the setpoints of nearby process controllers.
-fn fixed_relief_pressure(rows: &mut [Region], size: (u32, u32)) {
-    let reliable = |r: &Region| {
-        !r.manual
-            && r.rect.valid()
-            && r.confidence.unwrap_or_default() >= 0.90
-            && r.review_choice != Some(ReviewChoice::Pending)
-    };
-    for i in 0..rows.len() {
-        let caption = &rows[i];
-        if caption.kind != Kind::Label || caption.text.trim() != "SET @" || !reliable(caption) {
-            continue;
-        }
-        let c = caption.rect;
-        let g = c.h * size.1 as f32 / size.0 as f32;
-        let center = |r: BoxN| r.x + r.w * 0.5;
-        let aligned = |r: &Region| {
-            reliable(r) && ((r.rect.y - c.y) + (r.rect.h - c.h) * 0.5).abs() <= c.h * 0.25
-        };
-        let mut values = rows.iter().enumerate().filter(|(_, r)| {
-            r.kind == Kind::Value
-                && r.numeric_only
-                && aligned(r)
-                && numeric::is_standalone_numeric(&r.text)
-                && (-0.10..0.85).contains(&((r.rect.x - c.x - c.w) / g))
-        });
-        let Some((index, value)) = values.next() else {
-            continue;
-        };
-        if values.next().is_some() {
-            continue;
-        }
-        let mut units = rows.iter().filter(|r| {
-            r.kind == Kind::Unit
-                && aligned(r)
-                && matches!(
-                    r.text.trim().to_ascii_lowercase().as_str(),
-                    "bar" | "barg" | "kpa" | "mpa" | "psig"
-                )
-                && (-0.1..0.85).contains(&((r.rect.x - value.rect.x - value.rect.w) / g))
-        });
-        let Some(unit) = units.next() else { continue };
-        if units.next().is_some() {
-            continue;
-        }
-        let mid = (c.x + unit.rect.x + unit.rect.w) * 0.5;
-        let mut tags = rows.iter().filter(|r| {
-            r.kind == Kind::Tag
-                && reliable(r)
-                && (1.0..2.35).contains(&((r.rect.y - c.y) / c.h))
-                && (center(r.rect) - mid).abs() <= 0.9 * g
-        });
-        let Some(tag) = tags.next() else { continue };
-        if tags.next().is_some()
-            || !tag
-                .text
-                .trim()
-                .strip_prefix("PSV-")
-                .and_then(|s| s.split_once('-'))
-                .is_some_and(|(area, id)| {
-                    area.len() == 4
-                        && area.bytes().all(|b| b.is_ascii_digit())
-                        && id.len() == 2
-                        && id.bytes().all(|b| b.is_ascii_digit())
-                })
-        {
-            continue;
-        }
-        // Maintain the UID and text. Do not present a printed pressure as a PV.
-        let value = &mut rows[index];
-        value.kind = Kind::Label;
-        value.numeric_only = false;
-        value.number_bbox = None;
-        value.remove = false;
-        value.removal_requested = false;
-        value.review_choice = Some(ReviewChoice::Keep);
-    }
-}
-
 pub(super) fn resolve(rows: &mut [Region], rgb: &RgbImage) {
-    fixed_relief_pressure(rows, rgb.dimensions());
     controls::protect_captions(rows, rgb.dimensions());
     for i in 0..rows.len() {
         let v = &rows[i];
@@ -618,35 +536,26 @@ mod tests {
     }
 
     #[test]
-    fn printed_relief_pressure_is_protected_without_erasing_its_identity() {
-        let mut rows = pressure_line();
-        rows[1].review_choice = Some(ReviewChoice::Remove);
-        let before = rows.clone();
-        fixed_relief_pressure(&mut rows, (1000, 1000));
-        assert_eq!(rows[0], before[0]);
-        assert_eq!(rows[2..], before[2..]);
-        let v = &rows[1];
-        assert_eq!(
-            (v.uid, v.rect, &v.text),
-            (before[1].uid, before[1].rect, &before[1].text)
-        );
-        assert_eq!(v.review_choice, Some(ReviewChoice::Keep));
-        assert_eq!(v.kind, Kind::Label);
-        assert!(
-            !v.manual
-                && !v.numeric_only
-                && v.number_bbox.is_none()
-                && !v.remove
-                && !v.removal_requested
-        );
-        let kept = rows.clone();
-        fixed_relief_pressure(&mut rows, (1000, 1000));
-        assert_eq!(rows, kept);
+    fn setpoint_keeps_only_the_caption_unit_and_tag_for_every_valve() {
+        let image = RgbImage::from_pixel(1000, 1000, Rgb([192; 3]));
+        for tag in ["PSV-1111-06", "PCV-1111-06", "PVSV-1111-06"] {
+            let mut rows = pressure_line();
+            rows[3].text = tag.into();
+            rows[1].independently_confirmed = true;
+            rows[1].review_choice = Some(ReviewChoice::Remove);
+            let before = rows.clone();
+            resolve(&mut rows, &image);
+            assert_eq!(rows, before, "{tag}");
+            assert!(rows[1].authorized_for_removal());
+            assert_eq!(rows[1].number_bbox, Some(rows[1].rect));
+            assert!(rows.iter().enumerate().all(|(i, r)| r.remove == (i == 1)));
+        }
     }
 
     #[test]
     fn controller_setpoints_conflicts_and_review_decisions_are_untouched() {
-        for case in 0..11 {
+        let image = RgbImage::from_pixel(1000, 1000, Rgb([192; 3]));
+        for case in 0..12 {
             let mut v = pressure_line();
             match case {
                 0 => v[3].text = "PCV-1111-06".to_owned(),
@@ -659,10 +568,16 @@ mod tests {
                 7 => v.push(v[3].clone()),
                 8 => v.push(v[1].clone()),
                 9 => v[0].text = "RESET @".to_owned(),
+                10 => {
+                    v[1].manual = true;
+                    v[1].remove = false;
+                    v[1].removal_requested = false;
+                    v[1].review_choice = Some(ReviewChoice::Keep);
+                }
                 _ => v[2].rect.y += 0.1,
             }
             let before = v.clone();
-            fixed_relief_pressure(&mut v, (1000, 1000));
+            resolve(&mut v, &image);
             assert_eq!(v, before, "case {case}");
         }
     }

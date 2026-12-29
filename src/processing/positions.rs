@@ -4,6 +4,107 @@ use super::*;
 
 pub(super) mod gauge;
 mod split_zero;
+pub(super) mod unread;
+
+/// An integer valve opening on the canvas may have no background column
+/// between the last digit and %. Require a distinct dark core per glyph.
+/// Never bisect the full reading by its length or guess a missing unit.
+pub(super) fn opening_geometry(img: &RgbImage, rect: BoxN, digits: &str) -> Option<(BoxN, BoxN)> {
+    let (w, h) = img.dimensions();
+    let (l, t, r, b) = rect.to_pixel_rect(w, h);
+    let height = b - t;
+    if !(1..=3).contains(&digits.len())
+        || !digits.bytes().all(|c| c.is_ascii_digit())
+        || !(8..=160).contains(&height)
+        || r - l > height * 5
+    {
+        return None;
+    }
+    let mut cores = Vec::new();
+    for x in l..r {
+        if (t..b).any(|y| luma(img.get_pixel(x, y).0) < 88) {
+            if let Some((_, end)) = cores.last_mut().filter(|(_, end)| *end == x) {
+                *end += 1;
+            } else {
+                cores.push((x, x + 1));
+            }
+        }
+    }
+    if cores.len() != digits.len() + 1 {
+        return None;
+    }
+    let (sign, end) = *cores.last()?;
+    let digit_end = cores[digits.len() - 1].1;
+    if (end - sign) * 2 < height || sign - digit_end > height / 2 {
+        return None;
+    }
+    let stop = digit_stop(img, digit_end, sign, t, b);
+    // The renderer already guards one extra source pixel left of a Unit.
+    let x = (stop + 1) as f32 / w as f32;
+    let number = BoxN {
+        w: stop as f32 / w as f32 - rect.x,
+        ..rect
+    };
+    let unit = BoxN {
+        x,
+        w: rect.x + rect.w - x,
+        ..rect
+    };
+    (number.valid() && unit.valid()).then_some((number, unit))
+}
+
+// The left loop of % is high on the baseline. Where two antialias
+// bands touch, keep its upper fringe and remove the central digit edge.
+fn digit_stop(img: &RgbImage, digit_end: u32, sign: u32, t: u32, b: u32) -> u32 {
+    let mut stop = sign;
+    for x in (digit_end..sign).rev() {
+        let mut n = 0;
+        let mut sum = 0;
+        for y in t..b {
+            if luma(img.get_pixel(x, y).0) < 180 {
+                n += 1;
+                sum += y - t;
+            }
+        }
+        if n == 0 || sum * 5 >= n * (b - t) * 2 {
+            break;
+        }
+        stop = x;
+    }
+    stop
+}
+
+/// The review copy retains the compound OCR entry (e.g. "100%"). Give
+/// cleanup and native QA only its measured digits, with the same UID. A
+/// separate kept Unit protects the suffix even where antialiasing touches.
+pub(super) fn assign_opening_numbers(page: &mut std::borrow::Cow<'_, Page>, settings: &Settings) {
+    if !settings.remove_values || !settings.remove_dynamic_status {
+        return;
+    }
+    for i in 0..page.regions.len() {
+        let r = &page.regions[i];
+        if r.kind != Kind::Status
+            || r.manual
+            || !r.independently_confirmed
+            || r.number_bbox.is_none()
+            || !region_is_removable(r, page, settings)
+            || !r.numeric_unit_is_separated()
+        {
+            continue;
+        }
+        let Some(parsed) = crate::numeric::parse_numeric_reading(&r.text) else {
+            continue;
+        };
+        if parsed.unit_suffix.as_deref() != Some("%") {
+            continue;
+        }
+        let number = &mut page.to_mut().regions[i];
+        number.rect = number.effective_numeric_rect();
+        number.kind = Kind::Value;
+        number.numeric_only = true;
+        number.text = parsed.numeric_text;
+    }
+}
 
 pub(super) fn confirmed_level_number(
     source: &RgbImage,
@@ -456,6 +557,150 @@ mod tests {
     use super::*;
     use ab_glyph::FontRef;
     use imageproc::drawing::draw_text_mut;
+
+    fn opening_page(text: &str, rect: BoxN) -> Page {
+        let mut page = Page::new(
+            0,
+            "Valve".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut reading = crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Status,
+            text: text.into(),
+            rect,
+            manual: false,
+            remove: true,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: true,
+            removal_requested: false,
+            review_choice: None,
+        };
+        page.regions.push(reading.clone());
+        reading.uid = crate::model::new_region_id();
+        reading.kind = Kind::Tag;
+        reading.text = "PV-1020-05".into();
+        reading.remove = false;
+        reading.rect.y -= rect.h * 1.75;
+        page.regions.push(reading);
+        page
+    }
+
+    #[test]
+    fn opening_preserves_the_sign_and_the_original_status_identity() {
+        let mut img = RgbImage::from_pixel(400, 240, Rgb([192; 3]));
+        let font =
+            FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf"))
+                .unwrap();
+        draw_text_mut(&mut img, Rgb([20; 3]), 150, 125, 36., &font, "0");
+        draw_text_mut(&mut img, Rgb([20; 3]), 172, 125, 36., &font, "%");
+        let search = BoxN {
+            x: 147. / 400.,
+            y: 120. / 240.,
+            w: 65. / 400.,
+            h: 46. / 240.,
+        };
+        let rect = crate::cv::readout::Readout::new(&img, search, [192; 3], None)
+            .bounds(img.dimensions())
+            .unwrap();
+        let page = opening_page("0%", rect);
+        let original = DynamicImage::ImageRgb8(img.clone());
+        let reviewed = operational_page(&original, &page);
+        assert_eq!(reviewed.regions.len(), 3);
+        assert_eq!(reviewed.regions[0].uid, page.regions[0].uid);
+        assert_eq!(reviewed.regions[0].kind, Kind::Status);
+        assert_eq!(reviewed.regions[0].text, "0%");
+        assert_eq!(reviewed.regions[0].rect, rect);
+        assert!(reviewed.regions[0].numeric_unit_is_separated());
+        assert_eq!(reviewed.regions[2].kind, Kind::Unit);
+        assert_eq!(reviewed.regions[2].text, "%");
+        assert!(!reviewed.regions[2].remove);
+        assert_eq!(
+            operational_page(&original, &reviewed).regions,
+            reviewed.regions
+        );
+        let settings = Settings {
+            trim_system_chrome: false,
+            ..Settings::default()
+        };
+        let after = clean(&original, &reviewed, &settings);
+        let x = 172;
+        let mut digits = 0;
+        let mut percent = 0;
+        for (i, j, p) in img.enumerate_pixels().filter(|(_, _, p)| p[0] < 120) {
+            if i < x {
+                digits += 1;
+                assert!(
+                    after.get_pixel(i, j)[0] >= 180,
+                    "{i},{j}: {:?} {:?}",
+                    after.get_pixel(i, j),
+                    reviewed.regions
+                );
+            } else {
+                percent += 1;
+                assert_eq!(after.get_pixel(i, j), p);
+            }
+        }
+        assert!(digits > 50 && percent > 50);
+        for (remove_values, remove_dynamic_status) in [(false, true), (true, false)] {
+            let opts = Settings {
+                remove_values,
+                remove_dynamic_status,
+                ..settings.clone()
+            };
+            let mut plan = std::borrow::Cow::Borrowed(&reviewed);
+            assign_opening_numbers(&mut plan, &opts);
+            assert_eq!(plan.regions, reviewed.regions);
+        }
+    }
+
+    #[test]
+    fn opening_requires_distinct_cores_and_keeps_the_upper_loop_fringe() {
+        let mut img = RgbImage::from_pixel(128, 128, Rgb([192; 3]));
+        let rect = BoxN {
+            x: 32. / 128.,
+            y: 64. / 128.,
+            w: 60. / 128.,
+            h: 32. / 128.,
+        };
+        // Both pale bands have the same tone. Only the right one belongs
+        // to the upper loop of the percent sign.
+        for x in 34..52 {
+            for y in 65..95 {
+                if !(38..48).contains(&x) || !(69..91).contains(&y) {
+                    img.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        for x in 52..56 {
+            for y in 72..88 {
+                img.put_pixel(x, y, Rgb([126; 3]));
+            }
+        }
+        for x in 56..59 {
+            for y in 69..79 {
+                img.put_pixel(x, y, Rgb([126; 3]));
+            }
+        }
+        assert!(opening_geometry(&img, rect, "0").is_none());
+        for x in 59..89 {
+            for y in 65..95 {
+                if (152..=156).contains(&(x + y)) {
+                    img.put_pixel(x, y, Rgb([0; 3]));
+                }
+            }
+        }
+        let (number, unit) = opening_geometry(&img, rect, "0").unwrap();
+        assert_eq!(number.to_pixel_rect(128, 128).2, 56);
+        assert_eq!(unit.to_pixel_rect(128, 128).0, 57);
+        assert!(opening_geometry(&img, rect, "10").is_none());
+        for x in 52..60 {
+            img.put_pixel(x, 94, Rgb([0; 3]));
+        }
+        assert!(opening_geometry(&img, rect, "0").is_none());
+    }
 
     #[test]
     fn bad_subpixels_need_both_polarities_and_separation_from_signal() {

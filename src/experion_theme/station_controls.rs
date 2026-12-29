@@ -3,6 +3,76 @@ use super::*;
 
 type Bounds = (usize, usize, usize, usize);
 
+/// An automatic MODULE box may extend past the blank gap and into the
+/// initial C of a proved CTRL selector. Clip this local guard only when a
+/// dark stroke crosses its right edge and the entire gap is canvas.
+pub(super) fn module_guard(
+    img: &RgbImage,
+    r: &crate::model::Region,
+    bounds: Bounds,
+    prefixes: &[(u32, u32, u32, u32)],
+    canvas: [u8; 3],
+) -> Bounds {
+    let (left, top, right, bottom) = bounds;
+    let height = bottom.saturating_sub(top);
+    if prefixes.is_empty()
+        || r.kind != Kind::Label
+        || r.manual
+        || r.remove
+        || r.removal_requested
+        || r.review_choice.is_some()
+        || !r.confidence.is_some_and(|c| c >= 0.9)
+        || height < 10
+        || right + 1 >= img.width() as usize
+    {
+        return bounds;
+    }
+    let mut words = r.text.split_whitespace();
+    if !words
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("MODULE"))
+        || !words.next().is_some_and(|s| {
+            s.len() <= 5
+                && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                && s.bytes().any(|b| b.is_ascii_digit())
+        })
+        || words.next().is_some()
+    {
+        return bounds;
+    }
+
+    let pixel = |x: usize, y: usize| img.get_pixel(x as u32, y as u32).0;
+    let gap = (height / 6).max(2);
+    for &(x, y, end, base) in prefixes {
+        let (x, y, end, base) = (x as usize, y as usize, end as usize, base as usize);
+        if x < left + height * 2
+            || x + gap >= right
+            || right - x > height * 3 / 4
+            || end < x + height * 2
+            || (top + bottom).abs_diff(y + base) > height / 2
+        {
+            continue;
+        }
+        let clear_gap = (top.min(y)..bottom.max(base)).all(|row| {
+            (x - gap..=x + gap).all(|col| {
+                pixel(col, row)
+                    .into_iter()
+                    .zip(canvas)
+                    .all(|(a, b)| a.abs_diff(b) <= 8)
+            })
+        });
+        let caption_ink =
+            (top..bottom).any(|row| (x - height..x - gap).any(|col| luma(pixel(col, row)) < 145));
+        let crossing = (top.max(y)..bottom.min(base))
+            .filter(|&row| (right - 1..=right + 1).all(|col| luma(pixel(col, row)) < 125))
+            .count();
+        if clear_gap && caption_ink && crossing >= gap {
+            return (left, top, x - 1, bottom);
+        }
+    }
+    bounds
+}
+
 pub(super) struct SelectorRow {
     pub prefix_index: usize,
     pub caption: BoxN,
@@ -14,6 +84,41 @@ pub(super) fn contains(outer: BoxN, inner: BoxN, size: (u32, u32)) -> bool {
     let (a, b, c, d) = outer.to_pixel_rect(size.0, size.1);
     let (x0, y0, x1, y1) = inner.to_pixel_rect(size.0, size.1);
     x0 + 1 >= a && y0 + 1 >= b && x1 <= c.saturating_add(1) && y1 <= d.saturating_add(1)
+}
+
+impl SelectorRow {
+    /// A recognized button can include the last dot of the preceding
+    /// caption. Admit only that left overhang, inside the proved row.
+    pub(super) fn owns_label(
+        &self,
+        prefix: &crate::model::Region,
+        label: &crate::model::Region,
+        rect: BoxN,
+        size: (u32, u32),
+    ) -> bool {
+        if self.buttons.iter().any(|&b| contains(b, rect, size)) {
+            return true;
+        }
+        if !prefix
+            .text
+            .split_whitespace()
+            .collect::<String>()
+            .eq_ignore_ascii_case("CTRL:")
+            || protected(label)
+            || label.review_choice.is_some()
+            || label.confidence.unwrap_or_default() < 0.85
+            || !navigation_name(&label.text)
+            || crate::numeric::is_known_unit(&label.text)
+            || crate::numeric::is_operational_state(&label.text)
+            || !self.buttons[0].contains_center(rect)
+            || !contains(self.bounds, rect, size)
+        {
+            return false;
+        }
+        let (left, top, right, bottom) = self.buttons[0].to_pixel_rect(size.0, size.1);
+        let (a, b, c, d) = rect.to_pixel_rect(size.0, size.1);
+        a < left && left - a <= (d - b) / 3 && b >= top && d <= bottom && c <= right
+    }
 }
 
 /// The caller has already proved the two station frames. An automatic OCR
@@ -691,6 +796,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn module_overhang_requires_a_proved_prefix_clear_gap_and_crossing_ink() {
+        let bg = [192; 3];
+        let mut img = RgbImage::from_pixel(260, 80, Rgb(bg));
+        let bounds = (20, 20, 130, 40);
+        let module = label("MODULE 5P", [20, 20, 110, 20], img.dimensions());
+        let prefix = [(120, 19, 200, 42)];
+        for y in 23..37 {
+            img.put_pixel(110, y, Rgb([90; 3]));
+            for x in 127..133 {
+                img.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        let guard = |img: &RgbImage, r: &Region, p: &[_]| module_guard(img, r, bounds, p, bg);
+        assert_eq!(guard(&img, &module, &prefix), (20, 20, 119, 40));
+        assert_eq!(guard(&img, &module, &[]), bounds);
+        let mut keep = module.clone();
+        keep.review_choice = Some(ReviewChoice::Keep);
+        assert_eq!(guard(&img, &keep, &prefix), bounds);
+        keep = module.clone();
+        keep.manual = true;
+        assert_eq!(guard(&img, &keep, &prefix), bounds);
+        keep = module.clone();
+        keep.kind = Kind::Tag;
+        assert_eq!(guard(&img, &keep, &prefix), bounds);
+        img.put_pixel(120, 26, Rgb([155; 3]));
+        assert_eq!(guard(&img, &module, &prefix), bounds);
+        img.put_pixel(120, 26, Rgb(bg));
+        for y in 23..37 {
+            img.put_pixel(131, y, Rgb(bg));
+        }
+        assert_eq!(guard(&img, &module, &prefix), bounds);
+    }
+
     fn fixture(factor: u32) -> (RgbImage, Page) {
         let size = (1000 * factor, 500 * factor);
         let mut image = RgbImage::from_pixel(size.0, size.1, Rgb([192; 3]));
@@ -748,6 +887,43 @@ mod tests {
         page.regions[2].kind = Kind::Tag;
         page.regions[3].kind = Kind::Unit;
         (image, page)
+    }
+
+    #[test]
+    fn first_button_ocr_can_overlap_the_colon_of_a_proved_selector() {
+        let (source, mut page) = fixture(1);
+        let size = source.dimensions();
+        page.regions[0] = label("CTRL :", [768, 64, 54, 18], size);
+        page.regions[0].confidence = Some(0.94);
+        page.regions.push(label("SITE", [814, 64, 64, 18], size));
+        page.regions.push(label("LAB", [910, 64, 50, 18], size));
+        let proved = rows(&source, &page);
+        assert_eq!(proved.len(), 1);
+        let row = &proved[0];
+        let owns = |r: &Region| row.owns_label(&page.regions[0], r, r.rect, size);
+        assert!(owns(&page.regions[4]));
+        let mut cleaned = source.clone();
+        clean_experion_top_right_controls(&mut cleaned, &page, &[]);
+        for (x, y, original) in source.enumerate_pixels() {
+            if (768..970).contains(&x) && (60..86).contains(&y) {
+                assert_eq!(cleaned.get_pixel(x, y).0, [192; 3]);
+            } else {
+                assert_eq!(cleaned.get_pixel(x, y), original);
+            }
+        }
+        for variant in 0..7 {
+            let mut other = page.regions[4].clone();
+            match variant {
+                0 => other.kind = Kind::Tag,
+                1 => other.kind = Kind::Unit,
+                2 => other.manual = true,
+                3 => other.review_choice = Some(ReviewChoice::Keep),
+                4 => other.rect.x -= 0.02,
+                5 => other.text = "STOP".into(),
+                _ => other.confidence = Some(0.75),
+            }
+            assert!(!owns(&other));
+        }
     }
 
     #[test]

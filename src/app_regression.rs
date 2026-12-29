@@ -561,6 +561,36 @@ fn a_failed_replacement_import_keeps_the_project_and_its_save_state() {
     std::fs::remove_file(src.path()).unwrap();
 }
 #[test]
+fn reopening_current_session_after_save_reads_the_new_revision() {
+    use app_session::ReplaceDecision;
+    let ctx = egui::Context::default();
+    let (mut app, _out, _work) = app(&ctx);
+    let src = source("reopen-after-save");
+    let path = session("reopen-after-save");
+    app.pages = vec![Page::new(0, "A".into(), src.clone())];
+    app.session_path = Some(path.clone());
+    crate::session::write_session_file(&path, &app.pages, &app.settings).unwrap();
+    app.pages[0].label = "A edited".into();
+    app.dirty = true;
+
+    assert!(app
+        .open_session(path.clone(), ReplaceDecision::Save)
+        .unwrap());
+    assert_eq!(app.pages[0].label, "A edited");
+    assert_eq!(app.session_path.as_ref(), Some(&path));
+    assert!(!app.dirty);
+
+    // A second save must never restore the original, stale revision.
+    app.save();
+    assert_eq!(
+        crate::session::load_validated_session(&path).unwrap().pages[0].label,
+        "A edited"
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
 fn session_replacement_honors_cancel_save_and_discard() {
     use app_session::ReplaceDecision;
     let ctx = egui::Context::default();
@@ -720,7 +750,7 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
         filters_applied: vec![],
         bytes: 123,
     });
-    for result in [Err("Rejected inventory".into()), Ok(vec![page.clone()])] {
+    for result in [Err("Rejected inventory".into()), Ok(vec![])] {
         app.dispatch(Task::ImportInventory(
             app.selected(),
             "inventory.csv".into(),
@@ -737,7 +767,10 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
     changed.regions[0].text = "12.5".into();
     out.send((
         app.project_generation,
-        Message::InventoryImported(Ok(vec![changed])),
+        Message::InventoryImported(Ok(vec![crate::inventory::Edit {
+            before: page.clone(),
+            regions: changed.regions,
+        }])),
     ))
     .unwrap();
     app.receive(&ctx);
@@ -746,6 +779,99 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
     assert_eq!(app.pages[0].regions[0].text, "12.5");
     app.undo();
     assert_eq!(app.pages[0].regions, page.regions);
+    std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
+fn inventory_import_keeps_another_pages_completed_preparation_and_checks_all_edits() {
+    let ctx = egui::Context::default();
+    let (mut app, out, _work) = app(&ctx);
+    let src = source("concurrent-inventory");
+    let mut page = Page::new(0, "A".into(), src.clone());
+    page.analyzed = true;
+    page.selected = true;
+    page.regions.push(
+        serde_json::from_value(serde_json::json!({
+            "text":"PT-100","kind":"Tag","manual":false,"remove":false,
+            "rect":{"x":0.25,"y":0.25,"w":0.25,"h":0.25}
+        }))
+        .unwrap(),
+    );
+    let mut pending = Page::new(1, "B".into(), src.clone());
+    pending.selected = true;
+    app.pages = vec![page.clone(), pending];
+    let cancel = AtomicBool::new(false);
+    let mut rows = crate::inventory::collect(
+        std::slice::from_ref(&page),
+        &app.settings,
+        &cancel,
+        |_, _, _| {},
+    )
+    .unwrap();
+    rows[0].text = "PT-200".into();
+    let edits = crate::inventory::import_edits(&rows, app.selected(), &cancel).unwrap();
+    assert_eq!(edits.len(), 1);
+    app.pages[1].apply_ocr_result(page.regions.clone(), 0., src.version().unwrap());
+    let finished = app.pages[1].regions.clone();
+    out.send((
+        app.project_generation,
+        Message::InventoryImported(Ok(edits)),
+    ))
+    .unwrap();
+    app.receive(&ctx);
+    assert_eq!(app.pages[0].regions[0].text, "PT-200");
+    assert!(app.pages[1].analyzed);
+    assert_eq!(app.pages[1].regions, finished);
+    app.undo();
+    assert_eq!(app.pages[0].regions, page.regions);
+    assert_eq!(app.pages[1].regions, finished);
+
+    // A conflict on the last edited page must not partially update the first.
+    let mut rows =
+        crate::inventory::collect(&app.pages, &app.settings, &cancel, |_, _, _| {}).unwrap();
+    for row in &mut rows {
+        row.text = "PT-300".into();
+    }
+    let edits = crate::inventory::import_edits(&rows, app.selected(), &cancel).unwrap();
+    assert_eq!(edits.len(), 2);
+    app.pages[1].regions[0].text = "PT-400".into();
+    out.send((
+        app.project_generation,
+        Message::InventoryImported(Ok(edits)),
+    ))
+    .unwrap();
+    app.receive(&ctx);
+    assert_eq!(app.pages[0].regions, page.regions);
+    assert_eq!(app.pages[1].regions[0].text, "PT-400");
+    assert!(app.history.is_empty());
+    std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
+fn failed_crop_confirmation_preserves_the_entire_batch() {
+    let ctx = egui::Context::default();
+    let (mut app, _out, _work) = app(&ctx);
+    let src = source("crop-transaction");
+    let missing = Source::Image(src.path().with_extension("missing"));
+    app.pages = vec![
+        Page::new(0, "A".into(), src.clone()),
+        Page::new(1, "B".into(), src.clone()),
+        Page::new(2, "C".into(), missing),
+    ];
+    for p in &mut app.pages {
+        p.selected = true;
+    }
+    assert!(app.pages[0].confirm_crop());
+    app.step = 1;
+    app.workflow_reached = 1;
+    app.mark_saved();
+    app.advance_workflow();
+    assert_eq!(app.step, 1);
+    assert_eq!(app.focus, Some(2));
+    assert!(app.pages[0].crop_confirmed());
+    assert!(app.pages[1].crop_approval.is_none());
+    assert!(app.pages[2].crop_approval.is_none());
+    assert!(!app.dirty);
     std::fs::remove_file(src.path()).unwrap();
 }
 
@@ -1090,7 +1216,7 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
     for _ in 0..3 {
         shapes = frame(&ctx, &mut app, vec![]);
     }
-    let position = ux_text_centers(&shapes, "Remover")[0];
+    let position = ux_text_centers(&shapes, "Remover da imagem")[0];
     frame(&ctx, &mut app, ux_pointer_events(position, true));
     frame(&ctx, &mut app, ux_pointer_events(position, false));
     assert_eq!(

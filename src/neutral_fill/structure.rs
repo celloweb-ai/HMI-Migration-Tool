@@ -80,6 +80,9 @@ fn valve(source: &RgbImage, current: &RgbImage, [x, y, w, h]: [u32; 4]) -> bool 
         |i: u32, j: u32| (j.saturating_sub(radius)..=(j + radius).min(h - 1)).any(|yy| dark(i, yy));
     if cy < w / 4
         || !(1..=3).all(|k| ((cx - radius)..=cx + radius).any(|i| dark(i, cy - k * w / 12)))
+        // A completely dark rectangle trivially passes every positive
+        // stroke probe, but has no separation between the diagonals.
+        || (0..h).all(|j| (0..w).all(|i| dark(i, j)))
     {
         return false;
     }
@@ -241,9 +244,104 @@ fn finished_surface(source: &RgbImage, current: &RgbImage, [x, y, w, h]: [u32; 4
     n * 2 >= w * h
 }
 
+/// The eight-connected proposal can join all three blades to the hub
+/// diagonally. Only accept four separately outlined surfaces when the
+/// earlier cleanup finished every blade and the hub in their entirety.
+fn finished_fan(source: &RgbImage, current: &RgbImage, [x, y, w, h]: [u32; 4]) -> bool {
+    if !(101..=160).contains(&w)
+        || w.abs_diff(h) > w / 12
+        || x == 0
+        || y == 0
+        || x + w >= source.width()
+        || y + h >= source.height()
+    {
+        return false;
+    }
+    // Include the immediate rim. Even a single changed contour, open
+    // edge, extra colour or unprocessed pixel invalidates this proof.
+    for j in y - 1..=y + h {
+        for i in x - 1..=x + w {
+            let p = source.get_pixel(i, j).0;
+            let c = current.get_pixel(i, j).0;
+            if p == [128; 3] {
+                if i < x
+                    || j < y
+                    || i >= x + w
+                    || j >= y + h
+                    || !matches!(c, [192, 192, 192] | [210, 210, 210])
+                    || ![(i - 1, j), (i + 1, j), (i, j - 1), (i, j + 1)]
+                        .into_iter()
+                        .all(|(a, b)| {
+                            matches!(source.get_pixel(a, b).0, [0, 0, 0] | [128, 128, 128])
+                        })
+                {
+                    return false;
+                }
+            } else if p != c || !matches!(p, [0, 0, 0] | [210, 210, 210]) {
+                return false;
+            }
+        }
+    }
+    let (sw, sh) = (w as usize, h as usize);
+    let mut flood = crate::cv::components::FloodFill::default();
+    let mut seen = vec![false; sw * sh];
+    let fill = |i: usize, j: usize| source.get_pixel(x + i as u32, y + j as u32).0 == [128; 3];
+    let mut found = [false; 4];
+    for j in 0..sh {
+        for i in 0..sw {
+            if seen[j * sw + i] || !fill(i, j) {
+                continue;
+            }
+            let cc = flood.take((sw, sh), (i, j), &mut seen, 1, |a, b, dx, dy| {
+                dx.abs() + dy.abs() == 1 && fill(a, b)
+            });
+            let (a, b, c, d) = cc.bounds;
+            let (cw, ch) = (c - a + 1, d - b + 1);
+            let (cx, cy) = ((a + c + 1) * 50 / sw, (b + d + 1) * 50 / sh);
+            let area = cc.points.len() * 100 / (sw * sh);
+            let role = match (cx, cy, area) {
+                (42..=58, 38..=55, 1..=4) if cw * 4 <= sw && ch * 4 <= sh => 0,
+                (15..=32, 12..=30, 9..=17) => 1,
+                (68..=85, 12..=30, 9..=17) => 2,
+                (40..=63, 69..=86, 9..=17) => 3,
+                _ => return false,
+            };
+            if found[role]
+                || (role != 0 && !(55..=90).contains(&(cc.points.len() * 100 / (cw * ch))))
+            {
+                return false;
+            }
+            found[role] = true;
+            let mut touches_hub = false;
+            for (a, b) in cc.points {
+                let (u, v) = (x + a as u32, y + b as u32);
+                let tone = if role == 0 { 192 } else { 210 };
+                if current.get_pixel(u, v).0 != [tone; 3] {
+                    return false;
+                }
+                touches_hub |= [
+                    (u - 1, v - 1),
+                    (u + 1, v - 1),
+                    (u - 1, v + 1),
+                    (u + 1, v + 1),
+                ]
+                .into_iter()
+                .any(|(a, b)| current.get_pixel(a, b).0 == [192; 3]);
+            }
+            if role != 0 && !touches_hub {
+                return false;
+            }
+        }
+    }
+    found.into_iter().all(|part| part)
+}
+
 pub(super) fn composite(source: &RgbImage, current: &RgbImage, bounds: [u32; 4]) -> bool {
     let [x, y, w, h] = bounds;
-    if valve(source, current, bounds) || finished_surface(source, current, bounds) {
+    if valve(source, current, bounds)
+        || finished_surface(source, current, bounds)
+        || finished_fan(source, current, bounds)
+    {
         return true;
     }
     if w > 300 || h > 64 || w < 2 * h {
@@ -340,6 +438,87 @@ mod tests {
 mod retained_tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn three_blades_need_a_distinct_hub_and_complete_unchanged_outlines() {
+        let mut src = RgbImage::from_pixel(140, 140, Rgb([210; 3]));
+        let mut dst = src.clone();
+        let bounds = [10, 10, 120, 120];
+        // Three clipped lobes touch the hub only by diagonal corners.
+        for j in 0..120u32 {
+            for i in 0..120u32 {
+                let u = i.min(119 - i);
+                let upper = u < 50 && j < 46 && u + j >= 20 && u <= j + 30 && j <= u + 32;
+                let lower = j >= 66 && (38..88).contains(&i) && i + j >= 136;
+                let hub = (50..70).contains(&i) && (46..66).contains(&j);
+                if !(upper || lower || hub) {
+                    continue;
+                }
+                let (x, y) = (i + 10, j + 10);
+                for (a, b) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                    if src.get_pixel(a, b).0 != [128; 3] {
+                        src.put_pixel(a, b, Rgb([0; 3]));
+                        dst.put_pixel(a, b, Rgb([0; 3]));
+                    }
+                }
+                src.put_pixel(x, y, Rgb([128; 3]));
+                dst.put_pixel(x, y, Rgb([if hub { 192 } else { 210 }; 3]));
+            }
+        }
+        assert!(finished_fan(&src, &dst, bounds));
+        let mask = GrayImage::new(140, 140);
+        let report = super::super::controller::visit_page(&src, &dst, &mask, false, |_| {
+            panic!("Fan reached the model")
+        })
+        .unwrap();
+        assert_eq!(report.static_symbols, vec![bounds]);
+        for (x, y, tone) in [(35, 35, 128), (35, 35, 192), (70, 65, 210), (9, 35, 210)] {
+            let mut damaged = dst.clone();
+            damaged.put_pixel(x, y, Rgb([tone; 3]));
+            assert!(!finished_fan(&src, &damaged, bounds));
+            assert!(
+                super::super::controller::visit_page(&src, &damaged, &mask, false, |_| Ok(()))
+                    .is_err()
+            );
+        }
+        let mut open = src.clone();
+        open.put_pixel(9, 35, Rgb([210; 3]));
+        dst.put_pixel(9, 35, Rgb([210; 3]));
+        assert!(!finished_fan(&open, &dst, bounds));
+    }
+
+    #[test]
+    fn solid_circles_and_rectangles_remain_oversized_fills() {
+        for circle in [false, true] {
+            let mut src = RgbImage::from_pixel(150, 150, Rgb([210; 3]));
+            let mut dst = src.clone();
+            for y in 0..150u32 {
+                for x in 0..150u32 {
+                    let (dx, dy) = (x.abs_diff(75), y.abs_diff(75));
+                    let dist = if circle {
+                        dx * dx + dy * dy
+                    } else {
+                        dx.max(dy).pow(2)
+                    };
+                    if dist <= 60 * 60 {
+                        src.put_pixel(x, y, Rgb([128; 3]));
+                        dst.put_pixel(x, y, Rgb([if dist <= 10 * 10 { 192 } else { 210 }; 3]));
+                    } else if dist <= 63 * 63 {
+                        src.put_pixel(x, y, Rgb([0; 3]));
+                        dst.put_pixel(x, y, Rgb([0; 3]));
+                    }
+                }
+            }
+            let mask = GrayImage::new(150, 150);
+            for current in [&src, &dst] {
+                assert!(!finished_fan(&src, current, [15, 15, 121, 121]));
+                assert!(
+                    super::super::controller::visit_page(&src, current, &mask, false, |_| Ok(()))
+                        .is_err()
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_pixel_of_a_previous_surface_must_be_accounted_for() {

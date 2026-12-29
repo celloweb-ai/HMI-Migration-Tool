@@ -2,6 +2,7 @@
 //! Neutralize their fill and invert white lettering; preserve all raster geometry.
 use super::*;
 mod command_grid;
+mod vertical_commands;
 
 #[cfg(test)]
 fn neutralize(img: &mut RgbImage, page: &Page) {
@@ -175,13 +176,22 @@ struct ModeBlock {
     pitch_y: u32,
     count: u32,
     cols: u32,
+    mirror_x: bool,
 }
 
 impl ModeBlock {
+    fn column_x(self, col: u32) -> u32 {
+        if self.mirror_x {
+            self.x - col * self.pitch_x
+        } else {
+            self.x + col * self.pitch_x
+        }
+    }
+
     fn cells(self) -> impl Iterator<Item = (u32, u32)> {
         (0..self.count).map(move |i| {
             (
-                self.x + (i % self.cols) * self.pitch_x,
+                self.column_x(i % self.cols),
                 self.y + (i / self.cols) * self.pitch_y,
             )
         })
@@ -212,8 +222,31 @@ fn filled_cell_pixels(rect: BoxN, w: u32, h: u32) -> (u32, u32, u32, u32) {
     (a, b, (a + sw).min(w), (b + sh).min(h))
 }
 
+fn fan_tag(text: &str) -> bool {
+    text.strip_prefix("ZAL-")
+        .or_else(|| text.strip_prefix("HEH-"))
+        .or_else(|| text.strip_prefix("FM-"))
+        .is_some_and(|code| {
+            code.starts_with(|c: char| c.is_ascii_digit())
+                && code.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
+fn reading_before_command(img: &RgbImage, page: &Page, block: ModeBlock) -> bool {
+    page.regions.iter().any(|other| {
+        (other.kind == Kind::Value || crate::numeric::parse_numeric_reading(&other.text).is_some())
+            && other.rect.clipped_local(page.crop).is_some_and(|value| {
+                let (vx, vy, vc, vd) = value.to_pixel_rect(img.width(), img.height());
+                vy < block.y + block.height
+                    && vd > block.y
+                    && vx < block.x
+                    && block.x.saturating_sub(vc) <= block.height * 3
+            })
+    })
+}
+
 /// A white A on a compact gray square needs a heater caption and HTR tag or
-/// a nearby pump/blower tag. A current unit, a naked letter, or a neighboring
+/// a nearby pump, blower or fan tag. A current unit, a naked letter, or a neighboring
 /// numeric readout cannot supply this proof. The source glyph is retained.
 fn single_a_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
     let (w, h) = img.dimensions();
@@ -248,16 +281,18 @@ fn single_a_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
                     .clipped_local(page.crop)
                     .is_some_and(|rect| rect.iou(cell) > 0.)
         });
-        let reading = page.regions.iter().any(|other| {
-            other.uid != r.uid
-                && (other.kind == Kind::Value
-                    || crate::numeric::parse_numeric_reading(&other.text).is_some())
-                && other.rect.clipped_local(page.crop).is_some_and(|value| {
-                    let (vx, vy, vc, vd) = value.to_pixel_rect(w, h);
-                    vy < d && vd > b && vx < a && a.saturating_sub(vc) <= sh * 3
-                })
-        });
-        if guarded || reading {
+        let block = ModeBlock {
+            x: a,
+            y: b,
+            width: sw,
+            height: sh,
+            pitch_x: 0,
+            pitch_y: 0,
+            count: 1,
+            cols: 1,
+            mirror_x: false,
+        };
+        if guarded || reading_before_command(img, page, block) {
             continue;
         }
         // A plate paired vertically with L/U is handled as a complete group.
@@ -276,7 +311,8 @@ fn single_a_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
         let anchored = page.regions.iter().any(|tag| {
             let pump = ["PBE-", "PBA-", "CBE-"]
                 .iter()
-                .any(|prefix| tag.text.starts_with(prefix));
+                .any(|prefix| tag.text.starts_with(prefix))
+                || ((fan_tag(&tag.text) || tag.text.starts_with("CM-")) && block.isolated_a(img));
             let heater = tag
                 .text
                 .split('-')
@@ -321,19 +357,34 @@ fn single_a_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
             })
             .count();
         if anchored && ink >= 3 && ink * 2 < (sw * sh) as usize {
-            blocks.push((
-                ModeBlock {
-                    x: a,
-                    y: b,
-                    width: sw,
-                    height: sh,
-                    pitch_x: 0,
-                    pitch_y: 0,
-                    count: 1,
-                    cols: 1,
-                },
-                r.uid,
-            ));
+            // OCR can capture only the lower A of a duty pump. Recover
+            // an unclaimed L above it only after proving both original
+            // letters and their aligned duty/standby field.
+            let pair = block
+                .isolated_a(img)
+                .then(|| {
+                    let upper = connected_gray_partner(img, a, b, sw, sh)?;
+                    if page.regions.iter().any(|other| {
+                        other.uid != r.uid
+                            && other
+                                .rect
+                                .clipped_local(page.crop)
+                                .is_some_and(|q| q.iou(upper) > 0.)
+                    }) {
+                        return None;
+                    }
+                    let (_, top, _, _) = filled_cell_pixels(upper, w, h);
+                    let pair = ModeBlock {
+                        y: top,
+                        pitch_y: b - top,
+                        count: 2,
+                        ..block
+                    };
+                    pair.standby_letters(img, page).then_some(pair)
+                })
+                .flatten();
+            let group = pair.or_else(|| block.adjacent_ar_over_o(img, page));
+            blocks.push((group.unwrap_or(block), r.uid));
         }
     }
     blocks
@@ -342,44 +393,55 @@ fn single_a_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, u64)> {
 /// Preserve the raster of an isolated filled command even when OCR misses
 /// its letter. A closed square, real white strokes and an equipment tag are
 /// required; this supplies no text and never reclassifies a measurement unit.
-fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
+fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<(ModeBlock, Option<u64>)> {
     let (w, h) = img.dimensions();
     let mut result = Vec::new();
-    for tag in page.regions.iter().filter(|r| {
-        r.kind == Kind::Tag
-            && r.confidence.unwrap_or(0.) >= 0.95
-            && ["PBE-", "PBA-", "CBE-"]
-                .iter()
-                .any(|p| r.text.starts_with(p))
-    }) {
+    for (tag, left) in page
+        .regions
+        .iter()
+        .filter(|r| {
+            r.kind == Kind::Tag
+                && r.confidence.unwrap_or(0.) >= 0.95
+                && (fan_tag(&r.text)
+                    || ["PBE-", "PBA-", "CBE-"]
+                        .iter()
+                        .any(|p| r.text.starts_with(p)))
+        })
+        .flat_map(|tag| {
+            std::iter::once((tag, false)).chain(tag.text.starts_with("CBE-").then_some((tag, true)))
+        })
+    {
+        let fan = fan_tag(&tag.text);
         let Some(tag) = tag.rect.clipped_local(page.crop) else {
             continue;
         };
         let (a, b, c, d) = tag.to_pixel_rect(w, h);
         let glyph = (d - b).clamp(5, 128);
-        let (l, t, r, bot) = (
-            (a + c) / 2,
-            d,
-            (c + glyph * 2).min(w),
-            (d + glyph * 6).min(h),
-        );
+        let (l, r) = if left {
+            (a.saturating_sub(glyph * 2), (a + c) / 2)
+        } else {
+            ((a + c) / 2, (c + glyph * 2).min(w))
+        };
+        let (t, bot) = (d, (d + glyph * 6).min(h));
         let (sw, sh) = ((r - l) as usize, (bot - t) as usize);
         if sw == 0 || sh == 0 {
             continue;
         }
-        let gray = |x: usize, y: usize| {
+        let surface = |x: usize, y: usize| {
             let p = img.get_pixel(l + x as u32, t + y as u32).0;
-            px_sat(p) <= 18 && (75..=145).contains(&luma(p))
+            px_sat(p) <= 18 && (75..=145).contains(&luma(p)) || (fan && p == [255, 0, 0])
         };
         let mut seen = vec![false; sw * sh];
         let mut flood = crate::cv::components::FloodFill::default();
         let mut cells = Vec::new();
         for y in 0..sh {
             for x in 0..sw {
-                if seen[y * sw + x] || !gray(x, y) {
+                if seen[y * sw + x] || !surface(x, y) {
                     continue;
                 }
-                let cc = flood.take((sw, sh), (x, y), &mut seen, 1, |xx, yy, _, _| gray(xx, yy));
+                let cc = flood.take((sw, sh), (x, y), &mut seen, 1, |xx, yy, _, _| {
+                    surface(xx, yy)
+                });
                 let (a, b, c, d) = cc.bounds;
                 let (cw, ch) = ((c - a + 1) as u32, (d - b + 1) as u32);
                 if a == 0
@@ -409,8 +471,32 @@ fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                 w: cw as f32 / w as f32,
                 h: ch as f32 / h as f32,
             };
+            let block = ModeBlock {
+                x: a,
+                y: b,
+                width: cw,
+                height: ch,
+                pitch_x: 0,
+                pitch_y: 0,
+                count: 1,
+                cols: 1,
+                mirror_x: false,
+            };
+            let mut shadow = None;
+            if fan || left {
+                let active = fan && block.isolated_u(img);
+                if !(active || block.isolated_a(img)) || reading_before_command(img, page, block) {
+                    continue;
+                }
+                shadow = page
+                    .regions
+                    .iter()
+                    .find(|r| block.command_ocr(r, page, img, active, left))
+                    .map(|r| r.uid);
+            }
             if page.regions.iter().any(|r| {
-                matches!(r.text.trim(), "L" | "U" | "R" | "O")
+                Some(r.uid) != shadow
+                    && matches!(r.text.trim(), "L" | "U" | "R" | "O")
                     && r.rect.clipped_local(page.crop).is_some_and(|q| {
                         (q.x + q.w * 0.5 - rect.x - rect.w * 0.5).abs() * w as f32 <= cw as f32
                             && (q.y + q.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32
@@ -420,11 +506,12 @@ fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                 continue;
             }
             if page.regions.iter().any(|r| {
-                (r.manual
-                    || r.kind == Kind::Protect
-                    || r.kind == Kind::Unit
-                    || crate::safety::is_safety(r)
-                    || matches!(r.kind, Kind::Tag | Kind::Value | Kind::Label | Kind::Status))
+                Some(r.uid) != shadow
+                    && (r.manual
+                        || r.kind == Kind::Protect
+                        || r.kind == Kind::Unit
+                        || crate::safety::is_safety(r)
+                        || matches!(r.kind, Kind::Tag | Kind::Value | Kind::Label | Kind::Status))
                     && r.rect
                         .clipped_local(page.crop)
                         .is_some_and(|r| r.iou(rect) > 0.)
@@ -434,7 +521,7 @@ fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
             let closed = [true, false].into_iter().all(|top| {
                 (a..a + cw)
                     .filter(|&x| {
-                        gray(
+                        surface(
                             (x - l) as usize,
                             (if top { b } else { b + ch - 1 } - t) as usize,
                         )
@@ -445,7 +532,7 @@ fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
             }) && [true, false].into_iter().all(|left| {
                 (b..b + ch)
                     .filter(|&y| {
-                        gray(
+                        surface(
                             (if left { a } else { a + cw - 1 } - l) as usize,
                             (y - t) as usize,
                         )
@@ -462,16 +549,7 @@ fn isolated_mode_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                 })
                 .count();
             if closed && ink >= 5 && ink * 2 < (cw * ch) as usize {
-                result.push(ModeBlock {
-                    x: a,
-                    y: b,
-                    width: cw,
-                    height: ch,
-                    pitch_x: 0,
-                    pitch_y: 0,
-                    count: 1,
-                    cols: 1,
-                });
+                result.push((block, shadow));
             }
         }
     }
@@ -565,8 +643,7 @@ fn ar_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                 })
         });
         let guarded = page.regions.iter().any(|t| {
-            (t.kind == Kind::Protect
-                || t.kind == Kind::Unit
+            (matches!(t.kind, Kind::Protect | Kind::Unit | Kind::Alarm)
                 || crate::safety::is_safety(t)
                 || (t.manual && !t.remove))
                 && t.rect
@@ -626,6 +703,7 @@ fn ar_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                 pitch_y: 0,
                 count: 2,
                 cols: 2,
+                mirror_x: false,
             };
             if let Some(trio) = pair.ar_over_o(img) {
                 let lower = BoxN {
@@ -635,8 +713,7 @@ fn ar_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                     h: sh as f32 / h as f32,
                 };
                 if !page.regions.iter().any(|t| {
-                    (t.kind == Kind::Protect
-                        || t.kind == Kind::Unit
+                    (matches!(t.kind, Kind::Protect | Kind::Unit | Kind::Alarm)
                         || crate::safety::is_safety(t)
                         || (t.manual && !t.remove))
                         && t.rect
@@ -735,14 +812,20 @@ fn vertical_pair_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
             let p = img.get_pixel(left + x as u32, top + y as u32).0;
             p[0] >= 150 && p[0] > p[1].saturating_add(70) && p[0] > p[2].saturating_add(70)
         };
+        let blower = tag.text.starts_with("CBE-");
+        let inactive = |x: usize, y: usize| {
+            blower && img.get_pixel(left + x as u32, top + y as u32).0 == [128; 3]
+        };
         let mut seen = vec![false; sw * sh];
         for y in 0..sh {
             for x in 0..sw {
-                if seen[y * sw + x] || !red(x, y) {
+                let active = red(x, y);
+                if seen[y * sw + x] || !(active || inactive(x, y)) {
                     continue;
                 }
+                let surface = |i, j| if active { red(i, j) } else { inactive(i, j) };
                 let cc = flood.take((sw, sh), (x, y), &mut seen, 1, |xx, yy, dx, dy| {
-                    dx.abs() + dy.abs() == 1 && red(xx, yy)
+                    dx.abs() + dy.abs() == 1 && surface(xx, yy)
                 });
                 let (a, b, c, d) = cc.bounds;
                 let (width, height) = ((c - a + 1) as u32, (d - b + 1) as u32);
@@ -757,10 +840,10 @@ fn vertical_pair_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                     || width * 10 > height * 13
                     || cc.points.len() * 100 < (width * height) as usize * 55
                     || ![b, d].into_iter().all(|yy| {
-                        (a..=c).filter(|&xx| red(xx, yy)).count() * 5 >= width as usize * 4
+                        (a..=c).filter(|&xx| surface(xx, yy)).count() * 5 >= width as usize * 4
                     })
                     || ![a, c].into_iter().all(|xx| {
-                        (b..=d).filter(|&yy| red(xx, yy)).count() * 5 >= height as usize * 4
+                        (b..=d).filter(|&yy| surface(xx, yy)).count() * 5 >= height as usize * 4
                     })
                 {
                     continue;
@@ -792,7 +875,25 @@ fn vertical_pair_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                     w: width as f32 / w as f32,
                     h: (y + height - fb) as f32 / h as f32,
                 };
+                let mut pair = ModeBlock {
+                    x: fa,
+                    y: fb,
+                    width,
+                    height,
+                    pitch_x: 0,
+                    pitch_y: y - fb,
+                    count: 2,
+                    cols: 1,
+                    mirror_x: false,
+                };
+                let standby = fa == x && pair.standby_letters(img, page);
+                if !active && !standby {
+                    continue;
+                }
                 if page.regions.iter().any(|r| {
+                    if active && standby && pair.weak_voltage_shadow(r, page, w, h) {
+                        return false;
+                    }
                     (r.kind == Kind::Protect
                         || r.kind == Kind::Unit
                         || r.manual
@@ -827,23 +928,54 @@ fn vertical_pair_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                         .iter()
                         .any(|q: &ModeBlock| q.x.abs_diff(fa) < 3 && q.y.abs_diff(fb) < 3)
                 {
-                    blocks.push(ModeBlock {
-                        x: fa,
-                        y: if tag.text.starts_with("CBE-") { y } else { fb },
-                        width,
-                        height,
-                        pitch_x: 0,
-                        pitch_y: y - fb,
-                        // Existing blower companion plates stay exact. Only
-                        // its proved red command needs a replacement surface.
-                        count: if tag.text.starts_with("CBE-") { 1 } else { 2 },
-                        cols: 1,
-                    });
+                    // Without evidence of a standby group the blower's
+                    // upper plate remains static, as before.
+                    if blower && !standby {
+                        pair.y = y;
+                        pair.count = 1;
+                    }
+                    blocks.push(pair);
                 }
             }
         }
     }
     blocks
+}
+
+/// Use the same proof for the inventory and the renderer. A V is a volt
+/// unless a two-cell standby group actually contains the strokes of a U.
+pub(crate) fn correct_standby_units(img: &RgbImage, regions: &mut [crate::model::Region]) {
+    let candidate = |r: &crate::model::Region| {
+        r.kind == Kind::Unit
+            && r.text.trim() == "V"
+            && r.review_choice.is_none()
+            && !r.removal_requested
+            && !r.manual
+            && !r.independently_confirmed
+            && r.confidence.is_some_and(|c| c < 0.5)
+    };
+    if !regions.iter().any(candidate) {
+        return;
+    }
+    let mut page = Page::new(
+        0,
+        "mode context".into(),
+        crate::model::Source::Image("unused.png".into()),
+    );
+    page.regions = regions.to_vec();
+    let pairs = vertical_pair_blocks(img, &page);
+    for r in regions.iter_mut().filter(|r| candidate(r)) {
+        if pairs.iter().any(|&pair| {
+            pair.weak_voltage_shadow(r, &page, img.width(), img.height())
+                && img.get_pixel(pair.x, pair.y + pair.pitch_y).0 == [255, 0, 0]
+                && pair.standby_letters(img, &page)
+        }) {
+            r.kind = Kind::Label;
+            r.text = "U".into();
+            r.numeric_only = false;
+            r.number_bbox = None;
+        }
+    }
 }
 
 fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
@@ -909,6 +1041,15 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
         }
         'grid: for &(sx, sy, sw, sh) in &seeds {
             if let Some(trio) = ModeBlock::trio(img, sx, sy, sw, sh) {
+                // source_grid proves either three subpixel glyphs or none.
+                // Only the new subpixel path needs the extra veto. In a
+                // neutral trio OCR can initially classify the L as an alarm.
+                let subpixel = (sy + 1..sy + sh - 1).any(|y| {
+                    (sx + 1..sx + sw - 1).any(|x| {
+                        let p = img.get_pixel(x, y);
+                        p[1] != p[2]
+                    })
+                });
                 if trio.cells().all(|(x, y)| {
                     let cell = BoxN {
                         x: x as f32 / w as f32,
@@ -917,6 +1058,13 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                         h: sh as f32 / h as f32,
                     };
                     !protected.iter().any(|r| r.iou(cell) > 0.)
+                        && (!subpixel
+                            || !page.regions.iter().any(|r| {
+                                (r.manual || r.kind == Kind::Alarm)
+                                    && r.rect
+                                        .clipped_local(page.crop)
+                                        .is_some_and(|q| q.iou(cell) > 0.)
+                            }))
                 }) {
                     blocks.push(trio);
                     break 'grid;
@@ -951,6 +1099,7 @@ fn ruto_blocks(img: &RgbImage, page: &Page) -> Vec<ModeBlock> {
                             pitch_y,
                             count: 4,
                             cols: 2,
+                            mirror_x: false,
                         }
                         .complete_red_row(img);
                         let sh = block.height;
@@ -1125,11 +1274,7 @@ impl CommandCells {
                 .into_iter()
                 .map(|(block, uid)| (block, Some(uid))),
         );
-        blocks.extend(
-            isolated_mode_blocks(source, page)
-                .into_iter()
-                .map(|block| (block, None)),
-        );
+        blocks.extend(isolated_mode_blocks(source, page));
         let mut cells = Vec::new();
         let mut command_units = std::collections::HashSet::new();
         let mut seen = std::collections::HashSet::new();
@@ -1153,11 +1298,8 @@ impl CommandCells {
             if cells.len() + fresh.len() > MAX_CELLS || pixels + area > MAX_PIXELS {
                 continue;
             }
-            // A/R above an unboxed O shares the original canvas. The other
-            // three-command layout starts on a red U and retains its cells.
-            let plain = block.count == 3
-                && block.cols == 2
-                && source.get_pixel(block.x + 1, block.y + 1).0 == [128; 3];
+            // In a proven triangle all three letters share the O's canvas.
+            let plain = block.count == 3 && block.cols == 2;
             let canvas = if plain {
                 [192; 3]
             } else {
@@ -1166,7 +1308,18 @@ impl CommandCells {
             let Some(frame) = symbol_catalog::Command::fit(sw, sh) else {
                 continue;
             };
-            let grid = block.source_grid(source);
+            let grid = !plain && block.source_grid(source);
+            let standby = block.standby_letters(source, page);
+            if standby {
+                command_units.extend(
+                    page.regions
+                        .iter()
+                        .filter(|r| {
+                            block.weak_voltage_shadow(r, page, source.width(), source.height())
+                        })
+                        .map(|r| r.uid),
+                );
+            }
             let edge = frame.side;
             let width = if grid {
                 frame.stroke.max(edge / 16)
@@ -1200,6 +1353,15 @@ impl CommandCells {
                 for yy in top_source..top_source + sh {
                     for xx in left_source..left_source + sw {
                         let p = source.get_pixel(xx, yy).0;
+                        // Raster rounding can make the gray companion one
+                        // column narrower than the red U. Keep its margin.
+                        if plain
+                            && !saturated
+                            && p == canvas
+                            && (xx == left_source || xx + 1 == left_source + sw)
+                        {
+                            continue;
+                        }
                         let coverage = if saturated {
                             (f32::from(p[1].saturating_sub(base[1]))
                                 / f32::from(255 - base[1]).max(1.)
@@ -1221,7 +1383,12 @@ impl CommandCells {
                         );
                     }
                 }
-                if grid {
+                // Keep low glyphs clear of the bottom rim.
+                let low_letter = block.count == 1
+                    && (frame.top + edge - width - 1..sh)
+                        .any(|y| (0..sw).any(|x| normalized.get_pixel(x, y).0 != canvas))
+                    && (block.isolated_a(source) || block.isolated_u(source));
+                if grid || standby || low_letter {
                     command_grid::center(&mut normalized, &frame, width);
                 }
                 if !plain {

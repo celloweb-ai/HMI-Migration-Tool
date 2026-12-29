@@ -7,9 +7,14 @@ use crate::review::Spatial;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+mod evidence;
+mod percent;
+mod readout;
 #[cfg(test)]
 mod tests;
 pub(super) mod timer;
+mod trailing_zero;
+mod unit_ink;
 
 fn coverage(a: BoxN, b: BoxN) -> f32 {
     let dx = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
@@ -277,8 +282,12 @@ fn state_fields(img: &RgbImage, page: &mut Cow<'_, Page>) -> Vec<u64> {
             continue;
         }
         let word = r.text.trim().to_ascii_uppercase();
+        let sequence = readout::compressor_order(&word);
+        let condition = framed_status::condition(&word);
         if crate::numeric::discrete_state_key(&word).is_none()
             && !matches!(word.as_str(), "ALL" | "NONE" | "BAD")
+            && !condition
+            && !sequence
         {
             continue;
         }
@@ -297,8 +306,20 @@ fn state_fields(img: &RgbImage, page: &mut Cow<'_, Page>) -> Vec<u64> {
         {
             continue;
         }
-        let mut anchor = false;
+        // The narrow second I can disappear in OCR. Only accept the shortened
+        // reading when confirmed independently and aligned as a field value.
+        // The tag below is validated in the same way as for HEALTHY.
+        if word == "INACTVE" && (!r.independently_confirmed || rect.x <= field.x + field.w * 0.25) {
+            continue;
+        }
+        let release = matches!(word.as_str(), "N_RELSD" | "N RELSD")
+            && readout::row_caption(field, &index, page, "RELEASE");
+        let mut anchor = word == "NORMAL"
+            && r.independently_confirmed
+            && rect.x > field.x + field.w * 0.25
+            && readout::alarm_note(field, &index, page);
         let mut veto = false;
+        let mut heading = readout::SequenceHeading::default();
         // Include the caption above and a small overhang on each side.
         // An exhausted spatial query never authorizes an automatic change.
         let x = (field.x - 0.1 * field.w).max(0.);
@@ -342,6 +363,16 @@ fn state_fields(img: &RgbImage, page: &mut Cow<'_, Page>) -> Vec<u64> {
                 continue;
             }
             let caption = other.text.trim().to_ascii_uppercase().replace(' ', "_");
+            if sequence {
+                if other.kind == Kind::Label && !other.remove {
+                    heading.observe(&caption, b, field);
+                }
+                continue;
+            }
+            let equipment = other.kind == Kind::Label
+                && !other.remove
+                && rect.x > field.x + field.w * 0.25
+                && readout::equipment_caption(&word, &caption, field, &index, page);
             let widget = matches!(
                 caption.as_str(),
                 "MUL_GRP_SEL"
@@ -351,15 +382,60 @@ fn state_fields(img: &RgbImage, page: &mut Cow<'_, Page>) -> Vec<u64> {
                     | "RUNNING_STATUS"
                     | "SEQ_STATUS"
             );
+            if matches!(word.as_str(), "N_RELSD" | "N RELSD") {
+                anchor |= release
+                    && other.kind == Kind::Tag
+                    && other.text.trim().starts_with("XI-")
+                    && other.confidence.unwrap_or_default() >= 0.9
+                    && rect.x > field.x + field.w * 0.25;
+                continue;
+            }
+            // N_PERM can lose the underscore during recognition. Require
+            // the HS tag and the matching caption on the same field row.
+            if matches!(word.as_str(), "N PERM" | "N_PERM") {
+                anchor |= other.kind == Kind::Tag
+                    && !other.manual
+                    && other.confidence.unwrap_or_default() >= 0.95
+                    && crate::ocr::normalize_tag(&other.text).is_some_and(|s| s.starts_with("HS-"))
+                    && rect.x > field.x + field.w * 0.25
+                    && (field.x + field.w - rect.x - rect.w).abs() < field.w * 0.12
+                    && readout::row_caption(field, &index, page, "PERMISSIVE");
+                continue;
+            }
+            // The control-system name also occurs as a fixed legend.
+            if word == "ICSS" {
+                anchor |= other.kind == Kind::Tag
+                    && crate::ocr::normalize_tag(&other.text).is_some_and(|s| s.starts_with("HS-"))
+                    && rect.x > field.x + 0.5 * field.w
+                    && readout::control_mode(field, b, &index, page);
+                continue;
+            }
+            if let Some(prefix) = framed_status::limit_switch(&word) {
+                anchor |= other.kind == Kind::Tag
+                    && rect.x > field.x + field.w * 0.25
+                    && crate::ocr::normalize_tag(&other.text)
+                        .is_some_and(|s| s.starts_with(prefix));
+                continue;
+            }
+            // The speed controller's feedback is an isolated right-aligned
+            // word. A MAN/AUTO button or legend must not qualify by name.
+            let speed_mode = framed_status::controller_mode(&word)
+                && other.kind == Kind::Tag
+                && other.confidence.unwrap_or_default() >= 0.90
+                && rect.x >= field.x + 0.50 * field.w
+                && (field.x + field.w - rect.x - rect.w).abs() <= 0.12 * field.w
+                && crate::ocr::normalize_tag(&other.text).is_some_and(|s| s.starts_with("SCA-"));
             let tag = other.kind == Kind::Tag
                 && (crate::ocr::is_digital_state_tag(&other.text)
                     || (r.independently_confirmed
                         && crate::ocr::normalize_tag(&other.text).is_some()));
-            anchor |= widget || tag;
+            anchor |= speed_mode || tag || equipment || (!condition && widget);
         }
-        if anchor
+        if (anchor || sequence && heading.complete())
             && !veto
-            && (r.independently_confirmed || r.confidence.unwrap_or_default() >= 0.98)
+            && (r.independently_confirmed
+                || r.confidence.unwrap_or_default() >= 0.98
+                || (release && r.confidence.unwrap_or_default() >= 0.95))
         {
             matches.push((idx, r.uid))
         }
@@ -392,6 +468,7 @@ pub(super) fn resolve(img: &RgbImage, page: &mut Cow<'_, Page>, settings: &Setti
             .map(|(i, r)| (i, r.rect)),
     );
     let mut changes = HashMap::new();
+    let mut conflicts = std::collections::HashSet::new();
     for value in page.regions.iter().filter(|r| {
         matches!(r.kind, Kind::Value | Kind::Status)
             && !r.manual
@@ -418,8 +495,19 @@ pub(super) fn resolve(img: &RgbImage, page: &mut Cow<'_, Page>, settings: &Setti
             } else {
                 continue;
             };
-            changes.insert(idx, replacement);
+            // An automatic label may be shared by multiple OCR proposals.
+            // Agreeing plans are harmless. A different boundary or a
+            // competing deletion must leave the original label intact.
+            if changes
+                .insert(idx, replacement)
+                .is_some_and(|previous| previous != replacement)
+            {
+                conflicts.insert(idx);
+            }
         }
+    }
+    for idx in conflicts {
+        changes.remove(&idx);
     }
     if changes.is_empty() {
         return states;
@@ -442,10 +530,70 @@ pub(super) fn resolve(img: &RgbImage, page: &mut Cow<'_, Page>, settings: &Setti
     states
 }
 
+#[cfg(test)]
+#[test]
+fn ambiguous_duplicate_suffix_keeps_original_label_in_either_order() {
+    let mut img = RgbImage::from_pixel(800, 300, image::Rgb([192; 3]));
+    for y in 105..115 {
+        for x in 105..118 {
+            img.put_pixel(x, y, image::Rgb([0; 3]));
+        }
+    }
+    let region = |kind: Kind, text: &str, width: u32| Region {
+        uid: crate::model::new_region_id(),
+        kind,
+        text: text.into(),
+        rect: BoxN {
+            x: 100. / 800.,
+            y: 100. / 300.,
+            w: width as f32 / 800.,
+            h: 20. / 300.,
+        },
+        manual: false,
+        remove: kind == Kind::Value,
+        numeric_only: kind == Kind::Value,
+        number_bbox: None,
+        confidence: Some(0.999),
+        independently_confirmed: true,
+        removal_requested: kind == Kind::Value,
+        review_choice: None,
+    };
+    let label = region(Kind::Label, "12 bar", 90);
+    let mut page = Page::new(
+        0,
+        "duplicates".into(),
+        crate::model::Source::Image("unused".into()),
+    );
+    let settings = Settings::default().operational();
+    for (widths, conflict) in [([35, 40, 40], true), ([40, 40, 35], true), ([35; 3], false)] {
+        page.regions = widths
+            .into_iter()
+            .map(|w| region(Kind::Value, "12", w))
+            .collect();
+        for value in &page.regions {
+            assert!(suffix_box(&img, page.crop, value, &label).is_some());
+        }
+        page.regions.push(label.clone());
+        let mut render = Cow::Borrowed(&page);
+        resolve(&img, &mut render, &settings);
+        let result = render.regions.iter().find(|r| r.uid == label.uid).unwrap();
+        if conflict {
+            assert_eq!(result.rect, label.rect);
+        } else {
+            assert!(result.rect.x > label.rect.x);
+        }
+        assert_eq!(page.regions.last().unwrap().rect, label.rect);
+    }
+}
+
 #[derive(Default)]
 struct Ink {
     source: usize,
     retained: usize,
+    light_before: usize,
+    erased_core: usize,
+    erased_suffix: usize,
+    added_suffix: usize,
     dark_after: usize,
     light_after: usize,
     similar: usize,
@@ -479,9 +627,17 @@ fn sample(before: &RgbImage, after: &RgbImage, b: BoxN) -> Ink {
             let a = luma(before.get_pixel(x, y).0);
             let b = after.get_pixel(x, y)[0];
             stats.pixels += 1;
+            stats.light_before += usize::from(a >= 170);
             stats.light_after += usize::from(b >= 170);
             stats.dark_after += usize::from(b < 145);
+            // A short false border can hollow a letter and deposit dark ink
+            // in its opening. The total amount of ink can remain unchanged.
+            if x >= r - dx - (r - l - dx * 2) / 3 {
+                stats.erased_suffix += usize::from(a < 128 && b >= 170);
+                stats.added_suffix += usize::from(a >= 170 && b < 128);
+            }
             if a < 128 {
+                stats.erased_core += usize::from(b >= 170);
                 stats.source += 1;
                 stats.retained += usize::from(b < 145);
                 stats.similar += usize::from(a.abs_diff(b) <= 16);
@@ -489,6 +645,19 @@ fn sample(before: &RgbImage, after: &RgbImage, b: BoxN) -> Ink {
         }
     }
     stats
+}
+
+// Losing a slash or a stem can leave the majority of a unit intact.
+// Use only strong dark-to-light transitions on a light surface. This
+// deliberately excludes the inverse command cells and soft fringes.
+fn missing_unit_strokes(text: &str, ink: &Ink) -> bool {
+    (text.trim() == "%" || (text.trim().len() > 1 && crate::numeric::is_known_unit(text)))
+        && ink.light_before * 5 >= ink.pixels * 2
+        && ((ink.erased_core >= 8 && ink.erased_core * 20 >= ink.source)
+            || (text.trim().len() > 1
+                && ink.erased_suffix >= 4
+                && ink.added_suffix >= 4
+                && ink.erased_suffix * 40 >= ink.source))
 }
 
 fn classify(kind: Kind, ink: &Ink, protected: bool) -> OccurrenceResult {
@@ -567,7 +736,11 @@ pub(super) fn verify(
         }
         let rect = if let Some(area) = suffix {
             *area
-        } else if region.kind == Kind::Value {
+        } else if region.kind == Kind::Value
+            || (region.kind == Kind::Status
+                && region.text.trim_end().ends_with('%')
+                && region.numeric_unit_is_separated())
+        {
             region.effective_numeric_rect()
         } else {
             region.rect
@@ -610,17 +783,80 @@ pub(super) fn verify(
         let kind = if field { Kind::Status } else { region.kind };
         // A terminal status has already passed the overlap checks in
         // sequence_status. Its co-located tag is the duplicate OCR reading.
-        let result = classify(kind, &ink, protected && suffix.is_none());
-        let new_issue = !qa.findings.iter().any(|f| f.region_uid == Some(region.uid));
+        let mut first = classify(kind, &ink, protected && suffix.is_none());
+        let mut unit_proof = None;
+        if kind == Kind::Unit
+            && first == OccurrenceResult::Preserved
+            && missing_unit_strokes(&region.text, &ink)
+        {
+            unit_proof = percent::after_zero(
+                original,
+                &frame.image,
+                page,
+                &frame.geometry,
+                region,
+                b,
+                ink.erased_core,
+            );
+            if unit_proof.is_none() {
+                first = OccurrenceResult::LostUnit;
+            }
+        }
+        if kind == Kind::Unit
+            && !protected
+            && first != OccurrenceResult::LostUnit
+            && unit_ink::lost_prefix(original, &frame.image, page, &frame.geometry, region, b)
+        {
+            first = OccurrenceResult::LostUnit;
+            unit_proof = None;
+        }
+        let (mut result, mut evidence) = if first == OccurrenceResult::Inconclusive {
+            evidence::verify(
+                original,
+                &frame.image,
+                b,
+                kind,
+                region,
+                frame.geometry.cleared_navigation,
+            )
+            .map_or((first, None), |(result, proof)| (result, Some(proof)))
+        } else {
+            (first, unit_proof)
+        };
+        if kind == Kind::Value
+            && !protected
+            && suffix.is_none()
+            && matches!(
+                result,
+                OccurrenceResult::Cleared | OccurrenceResult::Inconclusive
+            )
+        {
+            if let Some(proof) =
+                trailing_zero::residual(original, &frame.image, page, &frame.geometry, region)
+            {
+                (result, evidence) = (OccurrenceResult::Residual, Some(proof));
+            }
+        }
+        let duplicate = qa.findings.iter().any(|f| {
+            f.region_uid == Some(region.uid)
+                && result == OccurrenceResult::Residual
+                && f.reason
+                    == if kind == Kind::Value {
+                        "leituras numéricas com tinta residual"
+                    } else {
+                        "status com tinta residual"
+                    }
+        });
         qa.occurrences.push(OccurrenceCheck {
             region_uid: region.uid,
             kind,
             result,
+            evidence,
             source_ink: ink.source,
             retained_ink: ink.retained,
             overlapping_labels: labels,
         });
-        if !new_issue {
+        if duplicate {
             continue;
         }
         let reason = match result {
@@ -631,6 +867,9 @@ pub(super) fn verify(
             OccurrenceResult::Residual => {
                 qa.remaining_dynamic_regions += 1;
                 "O estado permaneceu na imagem final"
+            }
+            OccurrenceResult::LostUnit if ink.retained > 0 => {
+                "A unidade perdeu traços na imagem final"
             }
             OccurrenceResult::LostUnit => "A unidade desapareceu da imagem final",
             _ => continue,

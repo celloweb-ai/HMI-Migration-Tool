@@ -53,20 +53,160 @@ pub(super) struct Draft {
     pub split: Option<Split>,
     pub(super) serial: u64,
 }
+
+/// One action for the current draft. Linking and classifying cannot promise
+/// pixel removal, even when the editable field happens to be a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Treatment {
+    Invalid,
+    Link,
+    Unchanged,
+    Classify,
+    Pending,
+    Remove,
+    Keep,
+}
+
 impl Draft {
     pub fn dirty(&self) -> bool {
         self.base != self.value || self.association_changed || self.split.is_some()
+    }
+    fn association_only(&self) -> bool {
+        self.association_changed && self.base == self.value && self.split.is_none()
+    }
+    fn unchanged_manual(&self) -> bool {
+        !self.dirty()
+            && self.base.manual
+            && self.base.review_choice != Some(ReviewChoice::Pending)
+            && !(crate::safety::proven_active_alarm(&self.value)
+                && !crate::safety::active_alarm(&self.base))
+    }
+    // The recognition engine knows additional proved states, including valve
+    // percentages. They may be inspected without treating a new spelling as
+    // established evidence or rewriting the decision in the session.
+    fn recognized_status(&self) -> bool {
+        !self.dirty()
+            && !self.base.manual
+            && self.base.kind == Kind::Status
+            && self.base.independently_confirmed
+            && self.base.remove
+            && self.base.rect.valid()
+            && !self.base.text.trim().is_empty()
+            && !matches!(
+                self.base.review_choice,
+                Some(ReviewChoice::Pending | ReviewChoice::Keep)
+            )
+            && !crate::safety::is_safety(&self.base)
+            && !self.valid_data()
+    }
+    pub(super) fn pending_compound(&self) -> bool {
+        self.value.kind == Kind::Value
+            && self.split.is_none()
+            && crate::numeric::parse_numeric_reading(&self.value.text)
+                .is_some_and(|r| r.has_unit_suffix)
+    }
+    pub(super) fn treatment(&self) -> Treatment {
+        if self.recognized_status() {
+            Treatment::Unchanged
+        } else if !self.valid_data() {
+            Treatment::Invalid
+        } else if self.association_only() {
+            Treatment::Link
+        } else if self.unchanged_manual() {
+            Treatment::Unchanged
+        } else if self.pending_compound() {
+            if self.base.kind == Kind::Value {
+                Treatment::Pending
+            } else {
+                Treatment::Classify
+            }
+        } else if self.requests_removal() {
+            Treatment::Remove
+        } else {
+            Treatment::Keep
+        }
+    }
+    pub(super) fn action_label(&self) -> &'static str {
+        match self.treatment() {
+            Treatment::Invalid => "Revisar texto",
+            Treatment::Link => "Aplicar vínculo",
+            Treatment::Unchanged => "Fechar revisão",
+            Treatment::Pending => "Salvar como pendente",
+            Treatment::Classify => "Confirmar classificação",
+            Treatment::Remove => "Remover da imagem",
+            Treatment::Keep => "Manter na imagem",
+        }
+    }
+    // Keeping an uncertain original must be possible without inventing OCR proof.
+    pub(super) fn can_keep_element(&self) -> bool {
+        self.base.rect.valid()
+            && match self.treatment() {
+                Treatment::Remove | Treatment::Pending => true,
+                Treatment::Invalid => !self.dirty(),
+                Treatment::Unchanged => self.base.remove || self.base.removal_requested,
+                _ => false,
+            }
+    }
+    pub(super) fn can_restore_removal(&self) -> bool {
+        self.treatment() == Treatment::Unchanged
+            && !self.base.remove
+            && self.valid_data()
+            && self.requests_removal()
+    }
+    pub(super) fn outcome(&self) -> &'static str {
+        match self.treatment() {
+            Treatment::Invalid if self.value.kind == Kind::Value => {
+                "Confira o número ou corrija a classificação."
+            }
+            Treatment::Invalid => "Confira o texto e a classificação desta ocorrência.",
+            Treatment::Link => "Sem alteração na imagem. Confira o vínculo do inventário.",
+            Treatment::Unchanged if self.recognized_status() => {
+                if self.value.text.trim().ends_with('%') {
+                    "O valor é removido e o sinal de porcentagem permanece."
+                } else {
+                    "O estado dinâmico já tem remoção confirmada."
+                }
+            }
+            Treatment::Unchanged => "A decisão já está aplicada.",
+            Treatment::Classify => "Confirme a classificação Valor antes de separar a leitura.",
+            Treatment::Pending => {
+                "O número e a unidade ocupam a mesma região. Separe para preservar a unidade."
+            }
+            Treatment::Remove => match self.value.kind {
+                Kind::Value => "Remover apenas o valor. A unidade e os contornos ficam na imagem.",
+                Kind::ActiveAlarm => "Remover o alarme ativo e manter os limites fixos.",
+                _ => "Remover o estado dinâmico e manter o texto fixo.",
+            },
+            Treatment::Keep => match self.value.kind {
+                Kind::Unit => "Manter a unidade junto ao campo.",
+                Kind::Protect => "Manter a área protegida.",
+                Kind::Tag | Kind::Interlock => "Manter o identificador e o contorno.",
+                _ => "Manter o texto e os limites fixos.",
+            },
+        }
+    }
+    pub(super) fn action_help(&self) -> &'static str {
+        match self.treatment() {
+            Treatment::Link => "Atualiza apenas o vínculo no inventário. A decisão sobre a leitura permanece a mesma.",
+            Treatment::Pending | Treatment::Classify => "Salva a leitura como pendente. Separe o valor da unidade para confirmar a remoção.",
+            Treatment::Remove | Treatment::Keep => "O original é preservado. Confira a imagem normalizada após a atualização.",
+            _ => self.outcome(),
+        }
     }
     /// The button and the saved transaction must describe the same operation.
     /// An explicit action may restore removal of a proved active alarm that was
     /// kept earlier. Static alarm limits never acquire that proof by editing.
     pub(super) fn requests_removal(&self) -> bool {
+        if self.association_only() || self.pending_compound() {
+            return false;
+        }
         (crate::safety::proven_active_alarm(&self.base)
             && crate::safety::proven_active_alarm(&self.value)
             && self.value.text == self.base.text
             && self.value.rect == self.base.rect)
             || (!crate::safety::preserved_alarm_limit(&self.value)
                 && !crate::safety::preserved_badge(&self.value)
+                && !crate::safety::override_badge(&self.value.text)
                 && crate::safety::semantic_kind(&self.value.text) != Some(Kind::Interlock)
                 && (matches!(self.value.kind, Kind::Value | Kind::Status)
                     || (self.value.kind == Kind::Alarm
@@ -319,6 +459,9 @@ impl App {
         true
     }
     pub(super) fn apply_region_draft(&mut self) -> bool {
+        self.commit_review_choice(None)
+    }
+    pub(super) fn commit_review_choice(&mut self, explicit: Option<ReviewChoice>) -> bool {
         let Some(mut d) = self.workspace.draft.clone() else {
             return true;
         };
@@ -328,7 +471,15 @@ impl App {
             // boundary, so a non-UI caller cannot carry proof onto a new glyph.
             d.value.independently_confirmed = false;
         }
-        if !d.valid_data() {
+        let keep = explicit == Some(ReviewChoice::Keep);
+        if match explicit {
+            Some(ReviewChoice::Keep) => !d.can_keep_element(),
+            Some(ReviewChoice::Remove) => {
+                !d.can_restore_removal() && d.treatment() != Treatment::Remove
+            }
+            Some(ReviewChoice::Pending) => true,
+            None => d.treatment() == Treatment::Invalid,
+        } {
             self.set_notice(
                 tr("Confira o texto, o tipo e os limites antes de aplicar."),
                 NoticeKind::Warning,
@@ -350,16 +501,11 @@ impl App {
             self.set_notice(tr("A ocorrência ou a origem mudou. O rascunho foi preservado; confira a análise atual."),NoticeKind::Warning);
             return false;
         }
-        if !d.dirty()
-            && d.base.manual
-            && d.base.review_choice != Some(ReviewChoice::Pending)
-            && !(crate::safety::proven_active_alarm(&d.value)
-                && !crate::safety::active_alarm(&d.base))
-        {
-            self.workspace.draft = None;
+        if explicit.is_none() && d.treatment() == Treatment::Unchanged {
+            self.close_review_editor();
             return true;
         }
-        let association_only = d.association_changed && d.base == d.value && d.split.is_none();
+        let association_only = d.association_only();
         let mut value = d.value.clone();
         if !association_only {
             value.manual = true;
@@ -372,10 +518,12 @@ impl App {
                 split.number_box,
                 split.unit_box,
             ));
-        } else if value.kind == Kind::Value && !association_only {
+        } else if value.kind == Kind::Value && !association_only && !keep {
             value.refresh_numeric_confirmation();
         }
-        if !association_only {
+        if keep {
+            value.choose(ReviewChoice::Keep);
+        } else if !association_only {
             if value.kind == Kind::Value {
                 value.removal_requested = true;
                 if value.numeric_only && value.numeric_unit_is_separated() {
@@ -424,7 +572,7 @@ impl App {
             page.readout_links
                 .retain(|l| l.value_uid != Some(value.uid));
         }
-        if value.kind == Kind::Value {
+        if value.kind == Kind::Value && (!keep || d.dirty()) {
             page.readout_links.retain(|l| {
                 l.value_uid != Some(value.uid) && !(l.value_uid.is_none() && l.value == d.base.rect)
             });
@@ -465,10 +613,28 @@ impl App {
         self.workspace.last_treatment = Some((d.page, value.uid));
         self.workspace.focus_queue = true;
         self.review_committed(Some(d.page));
-        self.set_notice(
-            tr("Correção aplicada. Atualizando imagem e verificação de qualidade."),
-            NoticeKind::Success,
-        );
+        let (notice, kind) = if association_only {
+            (
+                "Vínculo atualizado. A decisão sobre a leitura foi mantida.",
+                NoticeKind::Success,
+            )
+        } else if value.review_choice == Some(ReviewChoice::Pending) {
+            (
+                "Leitura pendente. Separe o valor da unidade para confirmar a remoção.",
+                NoticeKind::Warning,
+            )
+        } else if value.remove {
+            (
+                "Remoção solicitada na imagem normalizada. Confira o resultado. Ctrl+Z desfaz.",
+                NoticeKind::Info,
+            )
+        } else {
+            (
+                "Preservação confirmada na imagem normalizada. Ctrl+Z desfaz.",
+                NoticeKind::Success,
+            )
+        };
+        self.set_notice(tr(notice), kind);
         true
     }
     pub(super) fn close_review_editor(&mut self) {

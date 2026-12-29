@@ -40,6 +40,12 @@ pub struct ImageGeometry {
     /// Source heading box and horizontal source-normalized displacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_relocation: Option<(BoxN, f32)>,
+    /// Exact source area actually erased after Station pagination and guard checks.
+    #[serde(skip)]
+    pub cleared_navigation: Option<BoxN>,
+    /// Native title ink comparison before resampling or trimming.
+    #[serde(skip)]
+    pub damaged_title: bool,
 }
 
 impl ImageGeometry {
@@ -66,6 +72,8 @@ impl ImageGeometry {
             output_size,
             fitted: fit_rect(rotated_size, output_size),
             title_relocation: None,
+            cleared_navigation: None,
+            damaged_title: false,
         }
     }
 
@@ -237,6 +245,9 @@ impl ImageGeometry {
             && u64::from(self.crop.1) + u64::from(self.crop.3) <= u64::from(h)
             && self.rotation.is_finite()
             && self.rotation.abs() <= 5.
+            && self
+                .cleared_navigation
+                .is_none_or(|nav| nav.valid() && nav.clipped_local(self.source_crop()).is_some())
             && self.title_relocation.is_none_or(|(title, dx)| {
                 let crop = self.source_crop();
                 title.valid()

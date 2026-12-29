@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "app_export_name.rs"]
+mod export_name;
+
 impl App {
     pub(super) fn export_page(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
@@ -281,7 +284,7 @@ impl App {
             #[cfg(not(test))]
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter(tr("Pacote ZIP"), &["zip"])
-                .set_file_name("PI_Vision_Displays.zip")
+                .set_file_name(export_name::suggest(&self.pages))
                 .save_file()
             {
                 self.begin_export_to(path);

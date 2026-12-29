@@ -1227,31 +1227,36 @@ impl App {
                 }
                 Message::InventoryImported(result) => {
                     self.busy = false;
+                    if self.cancel.load(Ordering::Relaxed) {
+                        self.set_notice(tr("Inventário cancelado"), NoticeKind::Info);
+                        continue;
+                    }
                     match result {
-                        Ok(pages) => {
-                            let changed = pages.iter().any(|p| {
-                                self.pages.get(p.id).is_some_and(|old| {
-                                    old.source == p.source && old.regions != p.regions
-                                })
-                            });
-                            if !changed {
+                        Ok(edits) => {
+                            if edits.is_empty() {
                                 self.set_notice(
                                     tr("Inventário sem alterações na revisão."),
                                     NoticeKind::Info,
                                 );
                                 continue;
                             }
-                            self.snapshot();
-                            for page in pages {
-                                if let Some(current) = self.pages.get_mut(page.id) {
-                                    if current.source == page.source {
-                                        *current = page;
-                                    }
-                                }
+                            // Check the entire transaction before taking an undo
+                            // snapshot or replacing any of the reviewed regions.
+                            if edits.iter().any(|edit| {
+                                self.pages
+                                    .get(edit.before.id)
+                                    .is_none_or(|page| !edit.still_current(page))
+                            }) {
+                                self.error(tr("A revisão mudou durante a importação. Nenhuma correção foi aplicada. Confira as telas e importe novamente."));
+                                continue;
                             }
-                            self.bump_content();
-                            self.invalidate();
-                            self.dirty = true;
+                            self.snapshot();
+                            for edit in edits {
+                                let current = &mut self.pages[edit.before.id];
+                                current.regions = edit.regions;
+                                current.touch_review();
+                            }
+                            self.review_committed(None);
                             self.set_notice(
                                 tr("Inventário importado. Confira as regiões na comparação."),
                                 NoticeKind::Success,
@@ -1577,8 +1582,13 @@ impl App {
                 }
                 if self.step==2 {
                     let problems=self.review_problems(true);
-                    if !problems.is_empty(){ui.horizontal_wrapped(|ui|{
-                        ui.label(RichText::new(tr(format!("{} avisos no lote",problems.len()))).strong());
+                    let blockers=problems.iter().filter(|p|p.origin==app_review_problems::Origin::UnsafeRemoval).count();
+                    if blockers > 0 {
+                        let text = if blockers==1 {tr("1 remoção bloqueia a exportação")} else {tr(format!("{} remoções bloqueiam a exportação",blockers))};
+                        ui.label(RichText::new(text).strong().color(palette().warning));
+                    } else if !problems.is_empty(){ui.horizontal_wrapped(|ui|{
+                        let text=if problems.len()==1 {tr("1 aviso no lote")} else {tr(format!("{} avisos no lote",problems.len()))};
+                        ui.label(RichText::new(text).strong());
                         if ui.soft_small_button(tr("Revisar avisos")).clicked(){self.remember_review_context();self.focus_problem(&problems[0]);}
                     });}
                 }

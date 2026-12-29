@@ -220,6 +220,7 @@ impl App {
                                     ui.label(tr("Preenchimentos dinâmicos cinza-escuros reconhecidos ficam cinza-claros. Linhas, símbolos, números de etapas e legendas estáticas não são apagados por sua cor."));
                                     ui.label(tr("As proteções automáticas e as proteções de sessões antigas continuam válidas. A pendência selecionada pisca somente na original; a normalizada exibe os pixels de saída."));
                                     ui.label(tr("O inventário e Tags.xlsx mantêm os textos originais e os vínculos inequívocos. Uma associação opcional vazia não autoriza limpeza nem impede exportação."));
+                                    ui.label(tr("Aplicar vínculo altera apenas o inventário. Se uma leitura desaparecer após novo reconhecimento, selecione a pendência e use Descartar vínculo sem leitura. Ctrl+Z desfaz."));
                                 }
                                 ReviewHelp::Rules => {
                                     ui.heading(tr("Regras da estação"));

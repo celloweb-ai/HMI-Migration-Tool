@@ -1543,6 +1543,17 @@ pub fn restore(
             // A connected source pipe can reach a different red annunciator
             // within capture padding. Restoration owns only this identifier's
             // compartment, not the neighboring active-color indication.
+            if !inside
+                && !region.manual
+                && preserved_alarm_limit(region)
+                && crate::processing::px_sat(p) > 24
+                && crate::processing::px_sat(image.get_pixel(snapshot.x + x, snapshot.y + y).0) < 12
+            {
+                // The source signal can connect HH or LL to the rim of an
+                // adjacent instrument. Never reinstate a removed color
+                // outside the actual alarm text or its own badge.
+                continue;
+            }
             if neutralize && crate::processing::px_sat(p) > 24 && !badge.contains(x, y) {
                 continue;
             }
@@ -1889,6 +1900,56 @@ mod tests {
             assert!(!removable(&p.regions[0], &Settings::default()));
         }
     }
+    #[test]
+    fn a_limit_keeps_its_letters_without_reinstating_the_neighboring_alarm_rim() {
+        let mut page = Page::new(
+            0,
+            "alarm".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        page.regions.push(Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Alarm,
+            text: "HH".into(),
+            rect: BoxN {
+                x: 0.5,
+                y: 0.4,
+                w: 0.2,
+                h: 0.2,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: Some(crate::model::ReviewChoice::Keep),
+        });
+        let mut source = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        for y in 33..66 {
+            source.put_pixel(94, y, Rgb([238, 49, 36]));
+        }
+        for x in 90..130 {
+            if x != 94 {
+                source.put_pixel(x, 41, Rgb([95; 3]));
+            }
+        }
+        for x in [102, 114, 121, 133] {
+            for y in 41..59 {
+                source.put_pixel(x, y, Rgb([35; 3]));
+            }
+        }
+        let shots = capture(&source, &page);
+        assert_eq!(shots.len(), 1);
+        let mut cleaned = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
+        cleaned.put_pixel(94, 41, Rgb([95; 3]));
+        restore(&mut cleaned, &shots, &Settings::default());
+        assert_eq!(cleaned.get_pixel(102, 50).0, [35; 3]);
+        assert_eq!(cleaned.get_pixel(94, 41).0, [95; 3]);
+        assert_eq!(cleaned.get_pixel(94, 48).0, [192; 3]);
+    }
+
     #[test]
     fn exact_alarm_limits_survive_legacy_removal_and_disabled_label_protection() {
         let mut r = Region {

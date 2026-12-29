@@ -237,11 +237,23 @@ pub struct ExportReport {
     pub filters_applied: Vec<String>,
     pub bytes: u64,
 }
+/// The UI may still carry an old format and quality. Use the same effective
+/// policy when building the package and when identifying the latest report.
+fn package_settings(settings: &Settings) -> Settings {
+    let mut effective = settings.operational();
+    effective.output_format = if effective.png_only {
+        crate::model::OutputFormat::Png
+    } else {
+        crate::model::OutputFormat::Both
+    };
+    effective.quality = 100;
+    effective
+}
+
 /// Encoding format does not change the validated image or its removal decisions.
 pub fn review_configuration(pages: &[Page], settings: &Settings) -> String {
     let mut visual = settings.clone();
-    visual.output_format = crate::model::OutputFormat::Both;
-    visual.quality = 100;
+    visual.png_only = false;
     configuration(pages, &visual)
 }
 
@@ -256,7 +268,7 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
     for page in &mut normalized {
         page.apply_operational_policy();
     }
-    let settings = settings.operational();
+    let settings = package_settings(settings);
     let sources: Vec<_> = normalized
         .iter()
         .map(|p| {
@@ -403,6 +415,27 @@ pub fn display_stem(page: &Page, fallback_index: usize) -> String {
     }
 }
 
+/// Preserve the PDF page and title on collisions across documents. A real
+/// title can itself end in a numeric suffix, so reserve generated names too.
+fn unique_display_stem(stem: String, used: &mut HashMap<String, usize>) -> String {
+    let key = stem.to_ascii_lowercase();
+    if let std::collections::hash_map::Entry::Vacant(slot) = used.entry(key.clone()) {
+        slot.insert(1);
+        return stem;
+    }
+    loop {
+        let serial = used.get_mut(&key).unwrap();
+        *serial += 1;
+        let candidate = format!("{stem}_{serial:02}");
+        if let std::collections::hash_map::Entry::Vacant(slot) =
+            used.entry(candidate.to_ascii_lowercase())
+        {
+            slot.insert(1);
+            return candidate;
+        }
+    }
+}
+
 fn partial_zip_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".partial");
@@ -467,17 +500,11 @@ fn export_impl(
     mut progress: impl FnMut(usize, usize, String),
     approved: Option<&str>,
 ) -> Result<ExportReport> {
-    let mut settings = settings.operational();
+    let settings = package_settings(&settings);
     let mut pages = pages;
     for page in &mut pages {
         page.apply_operational_policy();
     }
-    settings.output_format = if settings.png_only {
-        crate::model::OutputFormat::Png
-    } else {
-        crate::model::OutputFormat::Both
-    };
-    settings.quality = 100;
     let approved_pages = approved.map(|_| pages.clone());
     let check_approval = || -> Result<()> {
         if let (Some(expected), Some(snapshot)) = (approved, approved_pages.as_ref()) {
@@ -518,7 +545,7 @@ fn export_impl(
     let mut warnings = vec![];
     let mut exported = 0;
     let mut qa_warning_screens = 0;
-    let mut used_stems = HashSet::new();
+    let mut used_stems = HashMap::new();
     let mut filters_seen = std::collections::BTreeSet::new();
     let total = pages.len();
 
@@ -632,12 +659,7 @@ fn export_impl(
             let label_fallback = chunk[offset].1.label.clone();
             match res {
                 Ok(rp) => {
-                    let mut unique_stem = rp.stem;
-                    let mut dup = 2usize;
-                    while !used_stems.insert(unique_stem.to_lowercase()) {
-                        unique_stem = format!("page_{:04}_{dup}", chunk[offset].0 + 1);
-                        dup += 1;
-                    }
+                    let unique_stem = unique_display_stem(rp.stem, &mut used_stems);
                     if !settings.png_only {
                         zip.start_file(format!("displays/{unique_stem}.jpg"), options)?;
                         zip.write_all(&rp.jpeg)?;
@@ -697,16 +719,8 @@ fn export_impl(
         settings.png_only,
         &cancel,
     )?;
-    drop(file);
-    if cancel.load(Ordering::Relaxed) {
-        bail!("Exportação cancelada");
-    }
-    check_approval()?;
-    // Atomic publication without overwriting a destination created concurrently.
-    publish(&partial, path)
-        .context("Não foi possível publicar o ZIP sem sobrescrever o destino")?;
+    let bytes = publish_verified(file, &partial, path, &cancel, check_approval)?;
     drop(guard);
-    let bytes = path.metadata()?.len();
     progress(total, total, "Pacote pronto".into());
     Ok(ExportReport {
         path: path.to_path_buf(),
@@ -723,6 +737,27 @@ fn export_impl(
         filters_applied: filters_summary,
         bytes,
     })
+}
+
+fn publish_verified(
+    file: fs::File,
+    partial: &Path,
+    path: &Path,
+    cancel: &AtomicBool,
+    check_approval: impl FnOnce() -> Result<()>,
+) -> Result<u64> {
+    // Finish every fallible read on the verified file, before making it public.
+    let bytes = file.metadata()?.len();
+    drop(file);
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Exportação cancelada");
+    }
+    check_approval()?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Exportação cancelada");
+    }
+    publish(partial, path).context("Não foi possível publicar o ZIP sem sobrescrever o destino")?;
+    Ok(bytes)
 }
 
 #[cfg(windows)]
@@ -758,6 +793,28 @@ mod tests {
     use super::*;
     use crate::model::PIPELINE_VERSION;
     use crate::model::{BoxN, Region, Source};
+    #[test]
+    fn report_uses_actual_png_only_policy_and_review_ignores_encoding() {
+        let both = Settings::default();
+        let ui = Settings {
+            png_only: true,
+            quality: 75,
+            output_format: crate::model::OutputFormat::Both,
+            ..both.clone()
+        };
+        let written = Settings {
+            output_format: crate::model::OutputFormat::Png,
+            quality: 100,
+            ..ui.clone()
+        };
+        assert_eq!(configuration(&[], &ui), configuration(&[], &written));
+        assert_ne!(configuration(&[], &ui), configuration(&[], &both));
+        assert_eq!(
+            review_configuration(&[], &ui),
+            review_configuration(&[], &both)
+        );
+    }
+
     #[test]
     fn model_and_policy_changes_invalidate_review_without_repeating_valid_ocr() {
         let path =
@@ -1219,6 +1276,49 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_pdf_titles_keep_the_physical_page_and_reserve_suffixes() {
+        let mut used = HashMap::new();
+        let mut name = |stem: &str| unique_display_stem(stem.into(), &mut used);
+        assert_eq!(name("page_0280_RO"), "page_0280_RO");
+        assert_eq!(name("page_0280_RO_02"), "page_0280_RO_02");
+        assert_eq!(name("page_0280_RO"), "page_0280_RO_03");
+        assert_eq!(name("page_0280_ro"), "page_0280_ro_04");
+        assert_eq!(name("page_0280_RO_03"), "page_0280_RO_03_02");
+    }
+
+    #[test]
+    fn verified_publication_honors_late_cancel_and_reports_the_verified_file_size() {
+        let path = std::env::temp_dir().join(format!(
+            "hmi-publication-{}-{}.zip",
+            std::process::id(),
+            crate::model::new_region_id()
+        ));
+        let partial = partial_zip_path(&path);
+        let cancel = AtomicBool::new(false);
+        let publish_file = |late_cancel: bool| {
+            let file = fs::File::open(&partial).unwrap();
+            publish_verified(file, &partial, &path, &cancel, || {
+                if late_cancel {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+        };
+        fs::write(&partial, b"verified").unwrap();
+        assert!(publish_file(true).is_err());
+        assert!(!path.exists());
+        cancel.store(false, Ordering::Relaxed);
+        fs::write(&path, b"previous").unwrap();
+        assert!(publish_file(false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        fs::remove_file(&path).unwrap();
+        let bytes = publish_file(false).unwrap();
+        assert_eq!(bytes, 8);
+        assert_eq!(fs::read(&path).unwrap(), b"verified");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

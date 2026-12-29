@@ -391,6 +391,39 @@ pub(crate) fn measuring_point(tag: &str) -> bool {
         && is_measurement_tag(&format!("{class}-{system}-{index}"))
 }
 
+// A reverse-video overlay may hide the priority icon while leaving a
+// printed limit beside the unit. Test the numeric raster itself. A bevel,
+// a pair of field rules or dark digits on a light plate are insufficient.
+fn inverse_number(src: &RgbImage, value: &Region) -> bool {
+    let (x, y, r, b) = value
+        .number_bbox
+        .unwrap_or(value.rect)
+        .to_pixel_rect(src.width(), src.height());
+    let (w, h) = (r - x, b - y);
+    if !(24..=112).contains(&h) || !(h..=6 * h).contains(&w) {
+        return false;
+    }
+    let rail = |j| (x + w / 10..r - w / 10).all(|i| src.get_pixel(i, j).0 == [0; 3]);
+    if !(y..y + h / 3 - 1).any(|j| rail(j) && rail(j + 1))
+        || !(b - h / 3..b - 1).any(|j| rail(j) && rail(j + 1))
+    {
+        return false;
+    }
+    let mut black = 0;
+    let mut light = 0;
+    for j in y..b {
+        for i in x..r {
+            let p = src.get_pixel(i, j).0;
+            if p == [0; 3] {
+                black += 1;
+            } else if (y + h / 3..b - h / 3).contains(&j) && p[0] >= 128 && p == [p[0]; 3] {
+                light += 1;
+            }
+        }
+    }
+    black * 2 >= w * h && light >= h / 2
+}
+
 // G18 §7.2.2–3: the secondary alarm object can be assigned to
 // something other than the rim. Require an existing alarm OCR token,
 // a measurement tag, a single unit inside the corresponding recessed
@@ -448,18 +481,32 @@ fn typed_field(src: &RgbImage, rows: &[Region], i: usize) -> Option<BoxN> {
         return None;
     }
     let (ux, _, ur, _, um) = nearby(u);
-    if !rows.iter().any(|v| {
+    let mut supported = false;
+    for v in rows
+        .iter()
+        .filter(|v| !v.manual && v.independently_confirmed)
+    {
         let (l, _, end, _, m) = nearby(v);
-        !v.manual
-            && v.independently_confirmed
-            && m.abs_diff(um) < g / 2
-            && ((v.authorized_for_removal() && end <= ux + g / 3 && end + g > ux)
-                || (v.kind == Kind::Status
-                    && v.remove
-                    && matches!(v.text.as_str(), "M" | "M*")
-                    && l > ur
-                    && end < x))
-    }) {
+        if m.abs_diff(um) >= g / 2 {
+            continue;
+        }
+        if v.authorized_for_removal() && end <= ux + g / 3 && end + g > ux {
+            // Only the primary path, with its own full priority symbol,
+            // can declare a live alarm beside a reversed numeric field.
+            if v.kind == Kind::Value && inverse_number(src, v) {
+                return None;
+            }
+            supported = true;
+        } else if v.kind == Kind::Status
+            && v.remove
+            && matches!(v.text.as_str(), "M" | "M*")
+            && l > ur
+            && end < x
+        {
+            supported = true;
+        }
+    }
+    if !supported {
         return None;
     }
     // A plain engineering table lacks the recessed field to the left.
@@ -846,6 +893,44 @@ mod tests {
             (603, 198, 640 + 28 * (word.len() as u32 - 1), 242),
         ));
         (image, rows)
+    }
+
+    #[test]
+    fn reversed_numeric_overlay_keeps_printed_limits_unless_priority_is_proved() {
+        let overlay = |image: &mut RgbImage| {
+            for j in 187..225 {
+                for i in 286..445 {
+                    let digit = (195..217).contains(&j) && i % 25 < 5;
+                    image.put_pixel(i, j, Rgb([if digit { 192 } else { 0 }; 3]));
+                }
+            }
+        };
+        for word in ["L", "LL", "H", "HH"] {
+            let (mut image, mut rows) = recessed(word, 192);
+            assert!(typed_field(&image, &rows, 3).is_some());
+            overlay(&mut image);
+            assert!(inverse_number(&image, &rows[1]));
+            let original = rows.clone();
+            apply(&image, &mut rows);
+            assert_eq!(
+                rows, original,
+                "Preserve the printed {word}, unit and numeric field"
+            );
+            for choice in [ReviewChoice::Keep, ReviewChoice::Remove] {
+                let mut manual = original.clone();
+                manual[3].choose(choice);
+                let expected = manual.clone();
+                apply(&image, &mut manual);
+                assert_eq!(manual, expected);
+            }
+            // A complete active priority symbol is independent evidence.
+            let (mut active, mut recognized) = sample(word);
+            recognized[1] = original[1].clone();
+            recognized.extend_from_slice(&original[2..]);
+            overlay(&mut active);
+            apply(&active, &mut recognized);
+            assert!(crate::safety::active_alarm(&recognized[3]), "{word}");
+        }
     }
 
     #[test]

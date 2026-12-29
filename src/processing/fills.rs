@@ -235,6 +235,7 @@ fn surface(
     color: [u8; 3],
     minimum: u32,
     canvas: [u8; 3],
+    units: &[BoxN],
 ) -> Option<Surface> {
     let (a, b, c, d) = cc.bounds;
     let (bw, bh) = (c - a, d - b);
@@ -377,6 +378,64 @@ fn surface(
     if !(rectangular || ellipse || explicit_rim) {
         return None;
     }
+    // A descender touching the lower rail is connected to the outside of
+    // the fill, unlike the rest of the lettering. Require the same unit,
+    // white companion ink and an intact, darker frame on all four sides.
+    if explicit_rim
+        && dense_rectangle
+        && !white_ink.is_empty()
+        && !units.is_empty()
+        && cc.total + hole_area < (bw * bh) as usize
+    {
+        let rail = |x, y| {
+            let p = source.get_pixel(x, y).0;
+            px_sat(p) <= 18 && luma(p).saturating_add(16) <= luma(color)
+        };
+        if (a..c).all(|x| rail(x, b - 1) && rail(x, d))
+            && (b..d).all(|y| rail(a - 1, y) && rail(c, y))
+        {
+            let mut stroke = Vec::new();
+            let (mut l, mut t, mut r, mut end) = (c, d, a, b);
+            for y in b..d {
+                for x in a..c {
+                    if outside[(y - b + 1) as usize * mw + (x - a + 1) as usize] {
+                        stroke.push((x, y));
+                        l = l.min(x);
+                        t = t.min(y);
+                        r = r.max(x + 1);
+                        end = end.max(y + 1);
+                    }
+                }
+            }
+            if end == d
+                && t > b
+                && l > a
+                && r < c
+                && (d - t) * 2 >= bh
+                && r - l <= d - t
+                && stroke.len() * 10 <= ((r - l) * (d - t)) as usize * 7
+                && stroke
+                    .iter()
+                    .any(|&(x, y)| luma(source.get_pixel(x, y).0) >= 230)
+                && stroke.iter().all(|&(x, y)| {
+                    let p = source.get_pixel(x, y).0;
+                    px_sat(p) <= 18 && luma(p) > luma(color)
+                })
+                && units.iter().any(|u| {
+                    let (x0, y0, x1, y1) = u.to_pixel_rect(source.width(), source.height());
+                    x0 <= l
+                        && y0 <= t
+                        && x1 >= r
+                        && y1 >= end
+                        && white_ink
+                            .iter()
+                            .any(|&(x, y)| (x0..x1).contains(&x) && (y0..y1).contains(&y))
+                })
+            {
+                white_ink.extend(stroke);
+            }
+        }
+    }
     Some(Surface {
         points: cc.points,
         counters,
@@ -450,7 +509,7 @@ pub(super) fn neutralize(image: &mut RgbImage, page: &Page) -> usize {
                 }
                 continue;
             }
-            let Some(surface) = surface(&source, cc, color, minimum, canvas) else {
+            let Some(surface) = surface(&source, cc, color, minimum, canvas, &units) else {
                 continue;
             };
             // A bare thick stem can be a perfect rectangle. Without a separate
@@ -658,6 +717,56 @@ mod tests {
                 assert_eq!(image.get_pixel(x, y), p);
             }
         }
+    }
+
+    #[test]
+    fn white_unit_descender_touching_a_dark_rail_follows_its_companion_ink() {
+        let mut source = RgbImage::from_pixel(256, 128, Rgb([192; 3]));
+        for y in 39..=80 {
+            for x in 39..=140 {
+                let tone = if matches!(x, 39 | 140) || matches!(y, 39 | 80) {
+                    95
+                } else if ((68..72).contains(&x) && (48..80).contains(&y))
+                    || ((68..77).contains(&x) && matches!(y, 48..=51 | 76..=79))
+                    || ((64..68).contains(&x) && (62..66).contains(&y))
+                    || ((85..88).contains(&x) && (48..71).contains(&y))
+                {
+                    255
+                } else if x == 72 && (56..63).contains(&y) {
+                    216
+                } else {
+                    128
+                };
+                source.put_pixel(x, y, Rgb([tone; 3]));
+            }
+        }
+        let mut page = page();
+        let unit = BoxN {
+            x: 62. / 256.,
+            y: 44. / 128.,
+            w: 40. / 256.,
+            h: 38. / 128.,
+        };
+        page.regions.push(region(Kind::Unit, "{%", unit));
+        let mut image = source.clone();
+        neutralize(&mut image, &page);
+        for (x, y, p) in source.enumerate_pixels() {
+            let expected = match p[0] {
+                128 => 192,
+                255 => 0,
+                216 => 59,
+                other => other,
+            };
+            assert_eq!(image.get_pixel(x, y).0, [expected; 3], "{x},{y}");
+        }
+        let mut protected = source.clone();
+        page.regions.push(region(Kind::Protect, "keep", unit));
+        neutralize(&mut protected, &page);
+        assert_eq!(protected.get_pixel(69, 79).0, [255; 3]);
+        let mut unconfirmed = source.clone();
+        page.regions.clear();
+        neutralize(&mut unconfirmed, &page);
+        assert_eq!(unconfirmed.get_pixel(69, 79).0, [255; 3]);
     }
 
     #[test]

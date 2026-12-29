@@ -3,6 +3,67 @@
 use super::*;
 mod sealed_units;
 
+// An inverted field may hide part of the instrument's top bevel. The
+// two ends and the adjacent empty face determine its extent and colour.
+fn restore_bevel(src: &RgbImage, patch: &mut RgbImage, x: u32, y: u32) {
+    let (w, h) = patch.dimensions();
+    if w < 2 * h || h < 16 || x < 2 || x + w + 2 > src.width() || y + h >= src.height() {
+        return;
+    }
+    let rail = [150; 3];
+    let face = [221; 3];
+    let sides = |j, colour| {
+        [x - 2, x - 1, x + w, x + w + 1]
+            .into_iter()
+            .all(|i| src.get_pixel(i, y + j).0 == colour)
+    };
+    let n = (0..h).take_while(|&j| sides(j, rail)).count() as u32;
+    if !(1..=h / 8).contains(&n) || !sides(n, face) || !sides(n + 1, face) {
+        return;
+    }
+    // Only bridge a fully blank strip over the original black rectangle.
+    if (0..n).any(|j| {
+        (0..w).any(|i| {
+            let old = src.get_pixel(x + i, y + j).0;
+            let new = patch.get_pixel(i, j).0;
+            !(old == rail && new == rail || old == [0; 3] && new == face)
+        })
+    }) {
+        return;
+    }
+    for j in 0..n {
+        for i in 0..w {
+            patch.put_pixel(i, j, image::Rgb(rail));
+        }
+    }
+}
+
+#[test]
+fn inverse_bevel_is_restored_only_between_matching_shoulders() {
+    let mut src = RgbImage::from_pixel(144, 64, image::Rgb([221; 3]));
+    for y in 8..11 {
+        for x in 0..144 {
+            src.put_pixel(
+                x,
+                y,
+                image::Rgb(if (12..124).contains(&x) {
+                    [0; 3]
+                } else {
+                    [150; 3]
+                }),
+            );
+        }
+    }
+    let mut out = RgbImage::from_pixel(112, 48, image::Rgb([221; 3]));
+    restore_bevel(&src, &mut out, 12, 8);
+    assert!(out.rows().take(3).flatten().all(|p| p.0 == [150; 3]));
+    assert!(out.rows().skip(3).flatten().all(|p| p.0 == [221; 3]));
+    src.put_pixel(124, 8, image::Rgb([0; 3]));
+    out.fill(221);
+    restore_bevel(&src, &mut out, 12, 8);
+    assert!(out.pixels().all(|p| p.0 == [221; 3]));
+}
+
 #[derive(Default)]
 pub(crate) struct Plan {
     pub(crate) limited: bool,
@@ -52,7 +113,9 @@ pub(crate) fn sealed_bounds(src: &RgbImage, rect: BoxN) -> Option<Bounds> {
         || t == 0
         || d >= h
         || d - t < glyph * 2 / 3
-        || d - t > glyph * 3 / 2
+        // The two projected edges can enclose an odd glyph height. A
+        // half-pixel at the outer rail still requires the complete seal.
+        || d - t > (glyph * 3).div_ceil(2)
         || (u - l) * (d - t) > 65536
         || span(t + 1) != Some((l, u))
         || span(d - 2) != Some((l, u))
@@ -845,7 +908,7 @@ impl Plan {
                             }
                         }
                     }
-                    let normalized = RgbImage::from_fn(bw as u32, bh as u32, |x, y| {
+                    let mut normalized = RgbImage::from_fn(bw as u32, bh as u32, |x, y| {
                         let p = patch.get_pixel(x, y).0;
                         if colored.iter().any(|&(a, b, c, d)| {
                             x as usize >= a
@@ -870,6 +933,7 @@ impl Plan {
                             )
                         }
                     });
+                    restore_bevel(source, &mut normalized, gx, gy);
                     result.fields.push((gx, gy, normalized));
                     trace!("INVERSE accepted {} {:?}", reading.text, (gx, gy, bw, bh));
                     pixels += bw * bh;

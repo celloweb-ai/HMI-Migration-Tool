@@ -16,7 +16,14 @@ impl Plan {
             .filter_map(|r| {
                 let text = r.text.trim().to_ascii_uppercase();
                 (r.confidence.unwrap_or(0.) >= 0.85
-                    && matches!(text.as_str(), "TRIP MULTIPLIER" | "STANDBY SELECTOR"))
+                    && matches!(
+                        text.as_str(),
+                        "TRIP MULTIPLIER"
+                            | "STANDBY SELECTOR"
+                            | "SELECTOR"
+                            | "TANK FILLING SELECTOR"
+                            | "FW TANK FILLING SELECTOR"
+                    ))
                 .then(|| r.rect.clipped_local(page.crop).map(|rect| (text, rect)))
                 .flatten()
             })
@@ -57,9 +64,26 @@ impl Plan {
                 {
                     return false;
                 }
-                if name == "STANDBY SELECTOR" {
+                if name == "SELECTOR" {
+                    let tank = page.regions.iter().any(|r| {
+                        r.kind == Kind::Label
+                            && !r.manual
+                            && r.confidence.unwrap_or_default() >= 0.9
+                            && r.text.trim().to_ascii_uppercase().ends_with("TANK FILLING")
+                            && r.rect.clipped_local(page.crop).is_some_and(|line| {
+                                line.y < heading.y
+                                    && heading.y - line.y < 2. * heading.h
+                                    && (line.x + 0.5 * line.w - heading.x - 0.5 * heading.w).abs()
+                                        <= 0.25 * heading.w
+                            })
+                    });
+                    if !tank {
+                        return false;
+                    }
+                }
+                if name.ends_with("SELECTOR") {
                     field.y - heading.y <= heading.h * 7.
-                        && field.w <= heading.w * 1.7
+                        && field.w <= heading.w * 1.9
                         && page.regions.iter().any(|r| {
                             r.kind == Kind::Tag
                                 && r.text.trim().to_ascii_uppercase().starts_with("HS-")

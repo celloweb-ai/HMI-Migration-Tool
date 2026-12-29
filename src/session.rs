@@ -49,7 +49,8 @@ fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
                                 | "pixels magenta residuais"
                         )
                 })
-                && page.readout_links.len() <= page.regions.len()
+                // Re-recognition can leave pending links even if no glyph survived.
+                && page.readout_links.len() <= 50000
                 && page.readout_links.iter().all(|link| {
                     link.value.valid()
                         && link.tag.is_none_or(|r| r.valid())

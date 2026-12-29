@@ -30,7 +30,7 @@ impl App {
                 has_regions && !self.busy,
                 egui::Button::new(tr("Importar inventário…")),
             )
-            .help_on_hover(tr("Carrega correções de texto e associação de um inventário exportado por este app. As unidades continuam protegidas e a política de limpeza automática é mantida."))
+            .help_on_hover(tr("Importa correções de texto, tipo e posição. As colunas unit e value são informativas. Edite os vínculos na revisão de cada leitura."))
             .clicked()
         {
             if let Some(path) = rfd::FileDialog::new()

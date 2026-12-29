@@ -51,7 +51,8 @@ pub(super) fn leading_blank_rows(
 }
 
 pub(super) fn heading_box(image: &RgbImage, page: &Page, end: u32) -> Option<BoxN> {
-    let h = image.height();
+    let (w, h) = image.dimensions();
+    let mut navigation = None;
     let semantic = page
         .regions
         .iter()
@@ -60,7 +61,33 @@ pub(super) fn heading_box(image: &RgbImage, page: &Page, end: u32) -> Option<Box
                 && r.confidence.unwrap_or(1.) >= 0.6
                 && r.text.chars().filter(|c| c.is_alphabetic()).count() >= 5
         })
-        .filter_map(|r| r.rect.clipped_local(page.crop))
+        .filter_map(|r| {
+            let rect = r.rect.clipped_local(page.crop)?;
+            if rect.x >= 2. / 3.
+                && r.kind == Kind::Label
+                && !r.manual
+                && r.review_choice.is_none()
+                && !r.independently_confirmed
+                && r.confidence.unwrap_or(1.) < 0.7
+                && rect.y * (h as f32) < end as f32
+                && w > 0
+                && h > 0
+            {
+                // The first pass sees the original controls. When centering
+                // runs again a cleared, uniform rectangle cannot be a title.
+                let (l, t, right, b) = rect.to_pixel_rect(w, h);
+                let fill = image.get_pixel(l, t);
+                if (t..b).all(|y| (l..right).all(|x| image.get_pixel(x, y) == fill))
+                    || navigation
+                        .get_or_insert_with(|| crate::experion_theme::navigation(image, end))
+                        .as_ref()
+                        .is_some_and(|row| row.arrow_label(image, r, rect))
+                {
+                    return None;
+                }
+            }
+            Some(rect)
+        })
         .filter(|r| {
             (r.y + r.h * 0.5) * (h as f32) < end as f32
                 && (r.w >= 0.04
@@ -198,76 +225,166 @@ fn clear_tab_ends(image: &mut RgbImage, page: &Page, title_top: u32) {
     }
 }
 
-// The bottom of a row of unselected Station tabs can be flush with the
-// title. Match shallow canvas-coloured notches that terminate on the same
-// uninterrupted title surface. Leave the actual margin and heading alone.
 fn align_top(image: &mut RgbImage, page: &Page, heading_y: u32) {
-    let (w, h) = image.dimensions();
-    if w < 800 || heading_y < 5 || heading_y >= h || heading_y > h / 8 {
+    let h = image.height();
+    if heading_y < 5 || heading_y > h / 8 {
         return;
     }
-    let mut spans = Vec::new();
-    let mut x = 0;
-    while x < w {
-        if image.get_pixel(x, 0).0 != [192; 3] {
-            x += 1;
-            continue;
-        }
-        let start = x;
-        while x < w && image.get_pixel(x, 0).0 == [192; 3] {
-            x += 1
-        }
-        if (w / 40..=w / 8).contains(&(x - start)) {
-            spans.push((start, x));
-        }
-    }
-    if spans.len() < 2 || spans.len() > 24 {
-        return;
-    }
-    let width = spans[0].1 - spans[0].0;
-    if spans
-        .iter()
-        .any(|(a, b)| (b - a).abs_diff(width) > width / 12)
-    {
-        return;
-    }
-    let Some(depth) =
-        (1..=(heading_y - 3).min(20)).find(|&y| image.get_pixel(spans[0].0, y).0 == [221; 3])
-    else {
-        return;
-    };
     let top = BoxN {
         x: 0.,
         y: 0.,
         w: 1.,
-        h: depth as f32 / h as f32,
+        h: (heading_y - 3).min(20) as f32 / h as f32,
     }
     .global(page.crop);
-    if page
-        .regions
-        .iter()
-        .any(|r| (r.manual || r.kind == Kind::Protect) && r.rect.iou(top) > 0.)
-    {
+    if page.regions.iter().any(|r| {
+        (r.manual || r.kind == Kind::Protect || r.review_choice.is_some()) && r.rect.iou(top) > 0.
+    }) {
         return;
     }
-    if !(0..w * 9 / 10).all(|x| (depth..depth + 3).all(|y| image.get_pixel(x, y).0 == [221; 3])) {
-        return;
+    align_tab_edge(image, heading_y);
+}
+
+/// Input starts at the visible banner after the Station crop. A short
+/// top strip suffices as long as it includes the start of the heading.
+/// Only shallow, flat tab ends above a clean backing may change.
+pub(super) fn align_tab_edge(image: &mut RgbImage, heading_y: u32) -> bool {
+    let (w, h) = image.dimensions();
+    if w < 800 || heading_y < 5 || heading_y >= h {
+        return false;
+    }
+    let mut spans = Vec::new();
+    let mut sides = Vec::new();
+    let mut x = 0;
+    while x < w {
+        let color = image.get_pixel(x, 0).0;
+        let side = matches!(color, [255, 198, 39] | [0, 191, 191] | [238, 49, 36]);
+        if !side && color != [192; 3] {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        while x < w && image.get_pixel(x, 0).0 == color {
+            x += 1
+        }
+        if side {
+            if x - start > w / 200 || sides.len() >= 64 {
+                return false;
+            }
+            sides.push((start, x, color));
+        } else if (w / 40..=w / 8).contains(&(x - start)) {
+            spans.push((start, x));
+        }
+    }
+    if spans.len() > 24 {
+        return false;
+    }
+    let (width, probe) = match spans.iter().map(|(a, b)| b - a).min() {
+        Some(width) => (width, spans[0].0),
+        None if sides.len() == 2 => (sides[1].0 - sides[0].1, sides[0].0),
+        None => return false,
+    };
+    if !(w / 40..=w / 8).contains(&width)
+        || spans
+            .iter()
+            .any(|(a, b)| b - a > width * 3 / 2 && (b - a).abs_diff(2 * width) > width / 8)
+    {
+        return false;
+    }
+    let Some(depth) =
+        (1..=(heading_y - 3).min(20)).find(|&y| image.get_pixel(probe, y).0 == [221; 3])
+    else {
+        return false;
+    };
+    // A narrow outer rail can precede the banner. Prove it remains flat
+    // through the backing, leaving its pixels untouched. In this layout a
+    // selected tab may account for one missing notch in the repeating row.
+    let left = (0..w / 100)
+        .take_while(|&x| {
+            let p = image.get_pixel(x, 0).0;
+            (p == [208; 3] || p == [192; 3]) && (1..depth + 3).all(|y| image.get_pixel(x, y).0 == p)
+        })
+        .count() as u32;
+    if left > 0
+        && spans.windows(2).any(|pair| {
+            let gap = pair[1].0 - pair[0].1;
+            gap > width / 8 && gap.abs_diff(width) > width / 6
+        })
+    {
+        return false;
+    }
+    let right = w
+        - (0..w / 40)
+            .take_while(|&i| (0..depth + 3).all(|y| image.get_pixel(w - 1 - i, y).0 == [192; 3]))
+            .count() as u32;
+    // Without repetition, require an intact outer gutter, the typical
+    // aspect of an unselected tab, and a completely flat surrounding strip.
+    if spans.len() == 1
+        && sides.is_empty()
+        && (w - right < w / 400
+            || !(w / 25..=w / 12).contains(&width)
+            || depth > w / 300
+            || 2 * depth > heading_y
+            || probe > w / 2)
+    {
+        return false;
+    }
+    if !(left..right).all(|x| {
+        let top = image.get_pixel(x, 0).0;
+        (top == [221; 3]
+            || top == [192; 3]
+            || matches!(top, [255, 198, 39] | [0, 191, 191] | [238, 49, 36]))
+            && (1..depth).all(|y| image.get_pixel(x, y).0 == top)
+            && (depth..depth + 3).all(|y| image.get_pixel(x, y).0 == [221; 3])
+    }) {
+        return false;
+    }
+    // A selected tab can be light inside. Each coloured side must face a
+    // matching side one tab away across a flat cell. Adjacent sides may
+    // share the same vertical strip.
+    for &(a, b, color) in &sides {
+        let paired = sides.iter().any(|&(l, r, other)| {
+            let (start, end) = if b < l {
+                (b, l)
+            } else if r < a {
+                (r, a)
+            } else {
+                return false;
+            };
+            let fill = image.get_pixel(start, 0).0;
+            color == other
+                && (end - start).abs_diff(width) <= width / 12
+                && (fill == [221; 3] || fill == [192; 3])
+                && (start..end).all(|x| (0..depth).all(|y| image.get_pixel(x, y).0 == fill))
+        });
+        if !paired
+            || !(a..b).all(|x| {
+                (0..depth).all(|y| image.get_pixel(x, y).0 == color)
+                    && (depth..depth + 3).all(|y| image.get_pixel(x, y).0 == [221; 3])
+            })
+        {
+            return false;
+        }
     }
     for &(a, b) in &spans {
         if !(a..b).all(|x| {
             (0..depth).all(|y| image.get_pixel(x, y).0 == [192; 3])
                 && (depth..depth + 3).all(|y| image.get_pixel(x, y).0 == [221; 3])
         }) {
-            return;
+            return false;
         }
     }
-    for (a, b) in spans {
+    for (a, b) in spans
+        .into_iter()
+        .chain(sides.into_iter().map(|(a, b, _)| (a, b)))
+    {
         for i in a..b {
             for j in 0..depth {
                 image.put_pixel(i, j, image::Rgb([221; 3]));
             }
         }
     }
+    true
 }
 
 #[test]
@@ -304,12 +421,43 @@ pub(super) fn center_title(image: &mut RgbImage, page: &Page, end: u32) -> Optio
     clear_tab_ends(image, page, y0);
     align_top(image, page, y0);
     let pad = ((y1 - y0) / 10).clamp(1, 6);
-    let (x0, y0, x1, y1) = (
+    let (x0, y0, x1, mut y1) = (
         x0.saturating_sub(pad),
         y0.saturating_sub(pad),
         (x1 + pad).min(w),
         (y1 + pad).min(end),
     );
+    // The row-density threshold used to locate a title can stop above a
+    // descender or the bottom of parentheses. Follow sparse, connected
+    // strokes before collecting the pixels for the single translation.
+    // Subpixel antialiasing can leave only coloured pixels at the tip.
+    // Every separate dark run must connect back to the preceding row.
+    let dark = |x, y| tone.luma(image.get_pixel(x, y).0) <= 120;
+    let limit = end.min(y1 + (y1 - y0) / 2);
+    while y1 < limit {
+        let mut count = 0;
+        let mut connected = true;
+        let mut in_run = false;
+        for x in x0..x1 {
+            if dark(x, y1) {
+                count += 1;
+                if !in_run {
+                    connected = false;
+                    in_run = true;
+                }
+                connected |= (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|i| dark(i, y1 - 1));
+            } else if in_run {
+                if !connected {
+                    break;
+                }
+                in_run = false;
+            }
+        }
+        if !connected || count == 0 || count > (w / 250).max(3) {
+            break;
+        }
+        y1 += 1;
+    }
     let mut samples = Vec::new();
     for y in y0..y1 {
         for x in (0..w).step_by((w / 200).max(1) as usize) {
@@ -415,11 +563,29 @@ pub(super) fn fallback_title(image: &RgbImage, canvas_top: u32) -> Option<BoxN> 
         .into_iter()
         .filter(|&(top, bottom, x0, x1)| bottom - top >= minimum_height && x1 - x0 >= width / 25)
         .max_by_key(|&(top, bottom, _, _)| bottom - top)
-        .map(|(top, bottom, x0, x1)| BoxN {
-            x: x0 as f32 / width as f32,
-            y: top as f32 / height as f32,
-            w: (x1 - x0) as f32 / width as f32,
-            h: (bottom - top) as f32 / height as f32,
+        .map(|(top, bottom, mut x0, x1)| {
+            // The search margin can intersect a long heading. Walk back
+            // through its glyphs only until a word-sized blank or a side rail.
+            if x0 - left <= (bottom - top) / 3 {
+                for x in (width / 20..x0).rev() {
+                    if x0 - x > (bottom - top) / 2 {
+                        break;
+                    }
+                    let ink = (top..bottom).any(|y| {
+                        let p = image.get_pixel(x, y).0;
+                        tone.luma(p) <= 120 && px_sat(p) <= 45
+                    });
+                    if ink {
+                        x0 = x;
+                    }
+                }
+            }
+            BoxN {
+                x: x0 as f32 / width as f32,
+                y: top as f32 / height as f32,
+                w: (x1 - x0) as f32 / width as f32,
+                h: (bottom - top) as f32 / height as f32,
+            }
         })
 }
 
@@ -428,6 +594,262 @@ mod tests {
     use super::*;
     use ab_glyph::FontRef;
     use imageproc::drawing::draw_text_mut;
+
+    #[test]
+    fn taller_arrow_label_does_not_move_instead_of_the_heading() {
+        let mut image = RgbImage::from_pixel(2000, 1000, Rgb([192; 3]));
+        for y in 10..46 {
+            for x in 0..2000 {
+                image.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        for i in (0..13).filter(|&i| i != 10) {
+            for y in 20..35 {
+                for x in 1430 + 40 * i..1442 + 40 * i {
+                    image.put_pixel(x, y, Rgb([150, 166, 172]));
+                }
+            }
+        }
+        image.put_pixel(1835, 28, Rgb([0; 3]));
+        let mut page = Page::new(
+            0,
+            "controls".into(),
+            crate::model::Source::Image("fixture.png".into()),
+        );
+        page.regions.push(
+            serde_json::from_value(serde_json::json!({
+                "text":"R R G R T=","kind":"Label","confidence":0.61,
+                "rect":{"x":0.704,"y":0.015,"w":0.13,"h":0.025}
+            }))
+            .unwrap(),
+        );
+        assert!(heading_box(&image, &page, 46).is_none());
+        for y in 22..34 {
+            for x in 620..750 {
+                image.put_pixel(x, y, Rgb([31; 3]));
+            }
+        }
+        page.regions.push(
+            serde_json::from_value(serde_json::json!({
+                "text":"PUMP CONTROL","kind":"Label","confidence":0.99,
+                "rect":{"x":0.30,"y":0.02,"w":0.09,"h":0.016}
+            }))
+            .unwrap(),
+        );
+        let heading = heading_box(&image, &page, 46);
+        assert!(heading.unwrap().x < 0.4);
+        assert!(
+            crate::experion_theme::clean_title_toolbar(&mut image, &page, 46, heading).is_some()
+        );
+        let (source, dx) = center_title(&mut image, &page, 46).unwrap();
+        assert!(source.x < 0.4);
+        assert_eq!(dx, 315);
+        assert_eq!(image.get_pixel(1000, 28).0, [31; 3]);
+        assert_eq!(image.get_pixel(1835, 28).0, [221; 3]);
+    }
+
+    #[test]
+    fn sparse_descender_moves_with_the_title_but_a_separate_mark_stays() {
+        let mut image = RgbImage::from_pixel(1000, 400, Rgb([221; 3]));
+        for y in 20..44 {
+            for x in 275..505 {
+                image.put_pixel(x, y, Rgb([35; 3]));
+            }
+        }
+        for y in 44..52 {
+            for x in 311..314 {
+                image.put_pixel(x, y, Rgb(if y < 50 { [35; 3] } else { [86, 0, 0] }));
+            }
+        }
+        image.put_pixel(311, 54, Rgb([35; 3]));
+        let page = Page::new(
+            0,
+            "title".into(),
+            crate::model::Source::Image("fixture.png".into()),
+        );
+        let (_, dx) = center_title(&mut image, &page, 60).unwrap();
+        assert_eq!(dx, 110);
+        assert_eq!(image.get_pixel(311, 54).0, [35; 3]);
+        for y in 44..52 {
+            assert_eq!(image.get_pixel(311, y).0, [221; 3]);
+            assert_eq!(
+                image.get_pixel(421, y).0,
+                if y < 50 { [35; 3] } else { [86, 0, 0] }
+            );
+        }
+    }
+
+    #[test]
+    fn heading_crossing_the_search_margin_keeps_prefix_but_not_an_isolated_marker() {
+        let mut image = RgbImage::from_pixel(1000, 400, Rgb([221; 3]));
+        for y in 20..44 {
+            for x in (52..57).chain(78..91).chain(94..99).chain(103..380) {
+                image.put_pixel(x, y, Rgb([35; 3]));
+            }
+        }
+        let title = fallback_title(&image, 60).unwrap();
+        assert!((title.x * 1000. - 78.).abs() < 0.01);
+        let page = Page::new(
+            0,
+            "title".into(),
+            crate::model::Source::Image("fixture.png".into()),
+        );
+        let (_, dx) = center_title(&mut image, &page, 60).unwrap();
+        assert_eq!(dx, 271);
+        assert_eq!(image.get_pixel(52, 30).0, [35; 3]);
+        assert_eq!(image.get_pixel(78, 30).0, [221; 3]);
+        assert_eq!(image.get_pixel(349, 30).0, [35; 3]);
+    }
+
+    #[test]
+    fn title_edge_matches_adjacent_coloured_tabs_but_rejects_unpaired_or_crossed_sides() {
+        let mut clean = RgbImage::from_pixel(1600, 32, Rgb([221; 3]));
+        for y in 0..32 {
+            clean.put_pixel(0, y, Rgb([208; 3]));
+        }
+        for colour in [[255, 198, 39], [0, 191, 191], [238, 49, 36]] {
+            let mut strip = clean.clone();
+            for y in 0..3 {
+                for x in 90..170 {
+                    strip.put_pixel(x, y, Rgb([192; 3]));
+                }
+                for x in 3..5 {
+                    strip.put_pixel(x, y, Rgb(colour));
+                    strip.put_pixel(x + 82, y, Rgb(colour));
+                }
+            }
+            for x in [3, 51, 85, 124] {
+                let mut crossed = strip.clone();
+                crossed.put_pixel(x, 1, Rgb([95; 3]));
+                let before = crossed.clone();
+                assert!(!align_tab_edge(&mut crossed, 11));
+                assert_eq!(crossed, before);
+            }
+            let mut unpaired = strip.clone();
+            for y in 0..3 {
+                for x in 85..87 {
+                    unpaired.put_pixel(x, y, Rgb([221; 3]));
+                }
+            }
+            let before = unpaired.clone();
+            assert!(!align_tab_edge(&mut unpaired, 11));
+            assert_eq!(unpaired, before);
+            assert!(align_tab_edge(&mut strip, 11));
+            assert_eq!(strip, clean);
+        }
+    }
+
+    #[test]
+    fn solitary_tab_requires_a_continuous_outer_gutter() {
+        let mut strip = RgbImage::from_pixel(1600, 32, Rgb([221; 3]));
+        for y in 0..4 {
+            for x in 80..160 {
+                strip.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        let original = strip.clone();
+        assert!(!align_tab_edge(&mut strip, 11));
+        assert_eq!(strip, original);
+        let mut expected = RgbImage::from_pixel(1600, 32, Rgb([221; 3]));
+        for y in 0..32 {
+            for x in 1590..1600 {
+                strip.put_pixel(x, y, Rgb([192; 3]));
+                expected.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        assert!(align_tab_edge(&mut strip, 11));
+        assert_eq!(strip, expected);
+    }
+
+    #[test]
+    fn title_edge_keeps_rail_margin_heading_and_selected_tab_gap() {
+        for (rail, depth) in [(1, 3), (3, 5), (4, 7)] {
+            // Use only the top strip. It has neither the full canvas height
+            // nor the original document's aspect ratio.
+            let mut expected = RgbImage::from_pixel(1600, 44, Rgb([221; 3]));
+            for y in 0..44 {
+                for x in 0..rail {
+                    expected.put_pixel(x, y, Rgb([208; 3]));
+                }
+                for x in 1590..1600 {
+                    expected.put_pixel(x, y, Rgb([192; 3]));
+                }
+            }
+            for x in 560..860 {
+                expected.put_pixel(x, 15, Rgb([0; 3]));
+            }
+            let mut strip = expected.clone();
+            for start in [8, 93, 178, 348, 433] {
+                for x in start..start + 80 {
+                    for y in 0..depth {
+                        strip.put_pixel(x, y, Rgb([192; 3]));
+                    }
+                }
+            }
+            for (x, y) in [(0, 2), (25, 1), (45, depth), (590, depth + 2)] {
+                let mut guarded = strip.clone();
+                guarded.put_pixel(x, y, Rgb([95; 3]));
+                let before = guarded.clone();
+                assert!(!align_tab_edge(&mut guarded, 15));
+                assert_eq!(guarded, before);
+            }
+            let mut close = strip.clone();
+            assert!(!align_tab_edge(&mut close, depth + 2));
+            assert_eq!(close, strip);
+            assert!(align_tab_edge(&mut strip, 15));
+            assert_eq!(strip, expected);
+            assert!(!align_tab_edge(&mut strip, 15));
+        }
+    }
+
+    #[test]
+    fn title_edge_rejects_an_explicit_protection_and_irregular_spacing() {
+        let mut page = Page::new(0, "heading".into(), crate::model::Source::Image("".into()));
+        let mut source = RgbImage::from_pixel(1200, 320, Rgb([221; 3]));
+        for y in 0..24 {
+            source.put_pixel(0, y, Rgb([208; 3]));
+        }
+        for x in (8..71).chain(74..137) {
+            for y in 0..6 {
+                source.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        let mut irregular = source.clone();
+        for x in 170..233 {
+            for y in 0..6 {
+                irregular.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        let before = irregular.clone();
+        assert!(!align_tab_edge(&mut irregular, 15));
+        assert_eq!(irregular, before);
+        page.regions.push(crate::model::Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Protect,
+            text: String::new(),
+            rect: BoxN {
+                x: 0.05,
+                y: 0.,
+                w: 0.05,
+                h: 0.1,
+            },
+            manual: false,
+            remove: false,
+            removal_requested: false,
+            number_bbox: None,
+            numeric_only: false,
+            independently_confirmed: false,
+            confidence: None,
+            review_choice: None,
+        });
+        let mut guarded = source.clone();
+        align_top(&mut guarded, &page, 15);
+        assert_eq!(guarded, source);
+        page.regions.clear();
+        align_top(&mut guarded, &page, 15);
+        assert_ne!(guarded, source);
+    }
+
     #[test]
     fn clipped_tab_ends_require_matching_headers_and_a_clean_gap_above_the_title() {
         let mut page = Page::new(
@@ -602,4 +1024,87 @@ mod tests {
         }
         assert_eq!(image.get_pixel(200, 100), original.get_pixel(200, 100));
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Requires native Station samples with off-centre headings and navigation"]
+fn station_title_preserves_source_ink_and_clears_pagination() -> anyhow::Result<()> {
+    let cases = std::env::var_os("HMI_TITLE_SAMPLES").unwrap();
+    assert!(!cases.is_empty());
+    let mut errors = Vec::new();
+    for path in std::env::split_paths(&cases) {
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.join("quality.json"))?)?;
+        let mut page = Page::new(
+            0,
+            "station".into(),
+            crate::model::Source::Image(path.join("original-crop.png")),
+        );
+        page.regions = serde_json::from_value(data["regions"].clone())?;
+        page.crop = serde_json::from_value(data["source_crop"].clone())?;
+        let size: (u32, u32) = serde_json::from_value(data["geometry"]["source_size"].clone())?;
+        let mut img = image::open(path.join("original-crop.png"))?.into_rgb8();
+        let (trim, end) = station_bounds_with_title(&img, &page);
+        let (a, b, _, _) = geometry::crop_pixels(size, page.crop);
+        let g = ImageGeometry::new(
+            size,
+            (a + trim.0, b + trim.1, trim.2, trim.3),
+            0.,
+            Settings::default().size(),
+        );
+        page.crop = g.source_crop();
+        img = imageops::crop_imm(&img, trim.0, trim.1, trim.2, trim.3).to_image();
+        let heading = heading_box(&img, &page, end);
+        let nav = crate::experion_theme::clean_title_toolbar(&mut img, &page, end, heading);
+        let ink = |img: &RgbImage| {
+            let mut data = Vec::new();
+            for y in 0..end {
+                for x in 0..img.width() {
+                    let p = img.get_pixel(x, y).0;
+                    if luma(p) < 110 && px_sat(p) < 25 {
+                        data.push((x as i32, y, p));
+                    }
+                }
+            }
+            data
+        };
+        // The Station crop can extend into an adjacent panel. Only the
+        // heading is translated. Verify the panel below it separately.
+        let (_, _, _, title_bottom) = nav
+            .and_then(|n| n.clipped_local(page.crop))
+            .unwrap()
+            .to_pixel_rect(img.width(), img.height());
+        let (mut before, panel): (Vec<_>, Vec<_>) =
+            ink(&img).into_iter().partition(|p| p.1 < title_bottom);
+        let dx = center_title(&mut img, &page, end)
+            .map(|(_, dx)| dx)
+            .unwrap_or(0);
+        let (after, current_panel): (Vec<_>, Vec<_>) =
+            ink(&img).into_iter().partition(|p| p.1 < title_bottom);
+        assert_eq!(panel, current_panel, "adjacent panel changed in {path:?}");
+        for (x, _, _) in &mut before {
+            *x += dx;
+        }
+        let mid = after.iter().map(|p| p.0).min().unwrap_or(0)
+            + after.iter().map(|p| p.0).max().unwrap_or(0);
+        eprintln!(
+            "{:?} toolbar={} dx={dx} delta={} ink={}/{} equal={}",
+            path.file_name(),
+            nav.is_some(),
+            mid - img.width() as i32,
+            before.len(),
+            after.len(),
+            before == after
+        );
+        if !(nav.is_some()
+            && before.len() > 100
+            && before == after
+            && mid.abs_diff(img.width() as i32) <= 5)
+        {
+            errors.push(path);
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+    Ok(())
 }

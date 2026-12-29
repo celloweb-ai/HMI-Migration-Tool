@@ -2,6 +2,15 @@
 
 Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a distribuição.
 
+## 4.1.10 — revisão dos elementos e proteção das unidades
+
+- A revisão destaca o elemento na imagem original e reúne as decisões da tela atual. **Manter na imagem** e **Remover da imagem** indicam o efeito de cada escolha.
+- **Revisar bloqueio** leva à ocorrência que exige atenção. Nos campos com valor e unidade, o operador pode conferir a separação antes de remover o número.
+- O pipeline 36 aprimora a limpeza de estados, valores junto de unidades e comandos da estação. Também trata as tríades espelhadas e a borda superior dos títulos.
+- O nome sugerido para o ZIP de exportação identifica a origem, a página ou quantidade de telas e o horário. O operador pode editar o nome antes de salvar.
+
+Consulte as [notas da versão](docs/RELEASE_4.1.10.md) e os [critérios de verificação](docs/QA_4.1.10.md).
+
 ## 4.1.9 — símbolos, revisão e verificação do ZIP
 
 - Português e inglês ficam visíveis em Preferências. A escolha atualiza a interface e o guia de uso na mesma sessão.

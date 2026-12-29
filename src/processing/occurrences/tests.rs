@@ -43,6 +43,237 @@ fn paint(img: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, gray: u8) 
 }
 
 #[test]
+fn flat_field_check_requires_source_contrast_and_rejects_retained_ink() {
+    for (bg, fg) in [(0, 220), (128, 0), (192, 56)] {
+        let (_, mut source) = canvas();
+        let field = region(Kind::Value, "0.00", 100, 100, 54);
+        paint(&mut source, 100, 100, 54, 20, bg);
+        paint(&mut source, 100, 102, 54, 2, fg);
+        let output = source.clone();
+        for x in [108, 120, 132] {
+            paint(&mut source, x, 107, 5, 9, fg);
+        }
+        let check = |a, b| evidence::verify(a, b, field.rect, field.kind, &field, None);
+        let (result, proof) = check(&source, &output).unwrap();
+        assert_eq!(result, OccurrenceResult::Cleared);
+        assert_eq!(proof.method, "flat_field_excluding_edge");
+        assert!(check(&source, &source).is_none());
+        assert!(check(&output, &output).is_none());
+        let mut missed = output.clone();
+        paint(&mut missed, 132, 107, 4, 7, fg);
+        assert!(check(&source, &missed).is_none());
+        let mut line = output.clone();
+        paint(&mut line, 100, 110, 54, 2, fg);
+        assert!(check(&source, &line).is_none());
+        let mut ghost = output.clone();
+        paint(&mut ghost, 132, 107, 4, 7, bg.abs_diff(24));
+        assert!(check(&source, &ghost).is_none());
+        let mut new_edge = output.clone();
+        paint(&mut new_edge, 100, 104, 54, 1, fg);
+        assert!(check(&source, &new_edge).is_none());
+    }
+}
+
+#[test]
+fn toolbar_icon_requires_the_actual_navigation_erase() {
+    let (_, mut source) = canvas();
+    let mut unit = region(Kind::Unit, "A", 540, 10, 18);
+    unit.independently_confirmed = false;
+    paint(&mut source, 540, 10, 18, 20, 221);
+    let output = source.clone();
+    for j in 15..25 {
+        for i in 546..553 {
+            source.put_pixel(i, j, Rgb([160, 174, 182]));
+        }
+    }
+    let check = |nav, u: &Region| evidence::verify(&source, &output, u.rect, u.kind, u, nav);
+    assert!(check(None, &unit).is_none());
+    let other = region(Kind::Label, "nav", 500, 10, 24);
+    assert!(check(Some(other.rect), &unit).is_none());
+    let (result, proof) = check(Some(unit.rect), &unit).unwrap();
+    assert_eq!(result, OccurrenceResult::Cleared);
+    assert_eq!(proof.method, "station_navigation");
+    unit.manual = true;
+    assert!(check(Some(unit.rect), &unit).is_none());
+}
+
+#[test]
+fn displaced_unit_suffix_cannot_pass_by_balancing_ink_counts() {
+    let (_, mut src) = canvas();
+    let unit = region(Kind::Unit, "Barg", 100, 100, 44);
+    paint(&mut src, 109, 104, 9, 12, 65);
+    paint(&mut src, 131, 104, 2, 12, 65);
+    let mut dst = src.clone();
+    paint(&mut dst, 132, 106, 1, 4, 221);
+    let erased = sample(&src, &dst, unit.rect);
+    assert!(!missing_unit_strokes("Barg", &erased));
+    paint(&mut dst, 134, 106, 1, 4, 65);
+    let moved = sample(&src, &dst, unit.rect);
+    assert_eq!(moved.source, moved.dark_after);
+    assert!(missing_unit_strokes("Barg", &moved));
+    assert!(!missing_unit_strokes("%", &moved));
+    assert!(!missing_unit_strokes("RUN", &moved));
+    paint(&mut dst, 134, 106, 1, 4, 152);
+    assert!(!missing_unit_strokes(
+        "Barg",
+        &sample(&src, &dst, unit.rect)
+    ));
+}
+
+#[test]
+fn partial_unit_loss_is_not_hidden_by_retained_majority_or_soft_fringe() {
+    let (_, mut src) = canvas();
+    let unit = region(Kind::Unit, "m3/h", 100, 100, 44);
+    paint(&mut src, 109, 104, 13, 12, 65);
+    let mut dst = src.clone();
+    paint(&mut dst, 109, 106, 1, 8, 221);
+    let ink = sample(&src, &dst, unit.rect);
+    assert!(ink.retained * 10 > ink.source * 9);
+    assert!(missing_unit_strokes("m3/h", &ink));
+    assert!(missing_unit_strokes("barg", &ink));
+    assert!(missing_unit_strokes("DegC", &ink));
+    assert!(missing_unit_strokes("%", &ink));
+    assert!(!missing_unit_strokes("A", &ink));
+    paint(&mut dst, 109, 106, 1, 8, 147);
+    assert!(!missing_unit_strokes("%", &sample(&src, &dst, unit.rect)));
+    paint(&mut src, 100, 100, 44, 20, 128);
+    paint(&mut src, 109, 104, 13, 12, 65);
+    assert!(!missing_unit_strokes("%", &sample(&src, &dst, unit.rect)));
+}
+
+#[test]
+fn percent_after_zero_requires_both_rings_and_the_entire_slash() {
+    let (mut page, mut src) = canvas();
+    page.regions.push(region(Kind::Value, "10", 88, 100, 16));
+    let unit = region(Kind::Unit, "%", 104, 100, 24);
+    page.regions.push(unit.clone());
+    // The OCR split crosses the zero. Its right stroke is inside the
+    // unit box, but the actual percent starts after a blank column.
+    paint(&mut src, 90, 102, 2, 16, 0);
+    paint(&mut src, 99, 102, 10, 16, 0);
+    paint(&mut src, 101, 104, 6, 12, 192);
+    for (x, y) in [(110, 102), (120, 111)] {
+        paint(&mut src, x, y, 7, 7, 0);
+        paint(&mut src, x + 2, y + 2, 3, 3, 192);
+    }
+    for j in 0..16 {
+        paint(&mut src, 122 - j / 2, 102 + j, 2, 1, 0);
+    }
+    let mut clean = src.clone();
+    paint(&mut clean, 90, 102, 19, 16, 192);
+    assert!(missing_unit_strokes("%", &sample(&src, &clean, unit.rect)));
+    for case in 0..6 {
+        let mut image = clean.clone();
+        let mut source = src.clone();
+        let mut reviewed = page.clone();
+        match case {
+            1 => paint(&mut image, 110, 103, 2, 5, 192),
+            2 => paint(&mut image, 125, 112, 2, 5, 192),
+            3 => paint(&mut image, 118, 110, 2, 1, 192),
+            4 => reviewed.regions[0].independently_confirmed = false,
+            5 => paint(&mut source, 101, 104, 6, 12, 0),
+            _ => (),
+        }
+        let mut frame = FinalFrame {
+            geometry: ImageGeometry::new((800, 300), (0, 0, 800, 300), 0., (800, 300)),
+            report: Default::default(),
+            qa: crate::experion_theme::run_qa_gate(&image, (800, 300), 0),
+            safety_records: Vec::new(),
+            image,
+        };
+        verify(
+            &reviewed,
+            &Settings::default().operational(),
+            &source,
+            &mut frame,
+            &HashMap::new(),
+        );
+        let check = frame
+            .qa
+            .occurrences
+            .iter()
+            .find(|o| o.region_uid == unit.uid)
+            .unwrap();
+        if case == 0 {
+            assert_eq!(check.result, OccurrenceResult::Preserved);
+            assert_eq!(
+                check.evidence.as_ref().unwrap().method,
+                "percent_after_zero"
+            );
+        } else {
+            assert_eq!(check.result, OccurrenceResult::LostUnit, "case {case}");
+        }
+    }
+}
+
+#[test]
+fn unit_polarity_requires_matching_foreground_and_background() {
+    let (_, mut source) = canvas();
+    let unit = region(Kind::Unit, "%", 100, 100, 24);
+    paint(&mut source, 100, 100, 24, 20, 120);
+    let mut output = source.clone();
+    paint(&mut output, 100, 100, 24, 20, 221);
+    let blank = output.clone();
+    for x in [105, 114] {
+        paint(&mut source, x, 105, 5, 8, 227);
+        paint(&mut output, x, 105, 5, 8, 0);
+    }
+    let check = |a, b| evidence::verify(a, b, unit.rect, unit.kind, &unit, None);
+    assert_eq!(
+        check(&source, &source).unwrap().1.method,
+        "identical_luminance"
+    );
+    assert_eq!(
+        check(&source, &output).unwrap().1.method,
+        "inverted_strokes"
+    );
+    assert!(check(&source, &blank).is_none());
+    assert!(check(&blank, &blank).is_none());
+    let mut solid = blank.clone();
+    paint(&mut solid, 100, 100, 24, 20, 0);
+    assert!(check(&source, &solid).is_none());
+    let mut partial = output.clone();
+    paint(&mut partial, 105, 105, 2, 8, 221);
+    assert!(check(&source, &partial).is_none());
+}
+
+#[test]
+fn narrow_percent_rim_needs_an_adjacent_glyph_matching_the_source() {
+    let (_, blank) = canvas();
+    let unit = region(Kind::Unit, "%", 100, 100, 3);
+    let mut output = blank.clone();
+    paint(&mut output, 92, 106, 2, 2, 0);
+    paint(&mut output, 97, 111, 2, 2, 0);
+    for i in 0..7 {
+        output.put_pixel(98 - i, 106 + i, Rgb([0; 3]));
+    }
+    let mut source = output.clone();
+    for x in 100..103 {
+        for y in 100..120 {
+            source.put_pixel(x, y, Rgb([0, 191, 191]));
+        }
+    }
+    let check = |a, b| evidence::verify(a, b, unit.rect, unit.kind, &unit, None);
+    let (result, proof) = check(&source, &output).unwrap();
+    assert_eq!(result, OccurrenceResult::Preserved);
+    assert_eq!(proof.method, "adjacent_percent");
+    assert!(check(&source, &blank).is_none());
+    assert!(check(&blank, &output).is_none());
+    let mut line = blank.clone();
+    paint(&mut line, 93, 106, 2, 7, 0);
+    assert!(check(&source, &line).is_none());
+    let mut square = source.clone();
+    paint(&mut square, 92, 106, 7, 7, 0);
+    assert!(check(&square, &square).is_none());
+    let mut hollow = square.clone();
+    paint(&mut hollow, 93, 107, 5, 5, 192);
+    assert!(check(&hollow, &hollow).is_none());
+    let mut partial = output.clone();
+    paint(&mut partial, 92, 106, 1, 2, 192);
+    assert!(check(&source, &partial).is_none());
+}
+
+#[test]
 fn prefix_yields_only_with_a_confirmed_number_gap_and_distinct_suffix() {
     let (mut page, mut img) = canvas();
     paint(&mut img, 105, 105, 13, 10, 0);
@@ -187,6 +418,279 @@ fn bright_states_require_local_evidence_and_never_modify_session_or_captions() {
 }
 
 #[test]
+fn release_and_alarm_fields_require_local_context_and_keep_captions() {
+    let (mut page, mut img) = canvas();
+    let settings = Settings::default().operational();
+    paint(&mut img, 300, 165, 150, 30, 221);
+    paint(&mut img, 386, 172, 47, 12, 25);
+    paint(&mut img, 300, 164, 150, 1, 35);
+    for word in ["N RELSD", "N_RELSD", "NORMAL"] {
+        let mut value = region(Kind::Label, word, 380, 170, 63);
+        page.regions = if word == "NORMAL" {
+            vec![
+                region(Kind::Label, "And Alarmw ill be", 225, 103, 235),
+                region(Kind::Label, "generated.", 225, 130, 88),
+            ]
+        } else {
+            value.confidence = Some(0.958);
+            value.independently_confirmed = false;
+            vec![
+                region(Kind::Tag, "XI-8888-76F", 340, 135, 103),
+                region(Kind::Label, "RELEASE", 165, 170, 77),
+            ]
+        };
+        page.regions.push(value.clone());
+        let mut render = Cow::Borrowed(&page);
+        assert_eq!(
+            resolve(&img, &mut render, &settings),
+            vec![value.uid],
+            "{word}"
+        );
+        assert_eq!(&render.regions[..2], &page.regions[..2]);
+        page.regions[1].text = "legend".into();
+        assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+    }
+}
+
+#[test]
+fn negative_permissive_needs_a_hand_switch_and_the_matching_row_caption() {
+    let (mut page, mut img) = canvas();
+    let settings = Settings::default().operational();
+    paint(&mut img, 300, 165, 150, 30, 221);
+    paint(&mut img, 365, 172, 74, 12, 25);
+    paint(&mut img, 379, 193, 12, 2, 25);
+    for text in ["N_PERM", "N PERM"] {
+        let mut word = region(Kind::Label, text, 360, 170, 84);
+        word.independently_confirmed = false;
+        for variant in 0..7 {
+            page.regions = vec![
+                region(Kind::Tag, "HS-1111-96", 336, 135, 105),
+                region(Kind::Label, "PERMISSIVE", 127, 170, 100),
+                word.clone(),
+            ];
+            match variant {
+                1 => page.regions[0].text = "XI-1111-96".into(),
+                2 => page.regions[1].text = "PERMISSIVE NOTES".into(),
+                3 => page.regions[2].manual = true,
+                4 => page.regions[2].review_choice = Some(crate::model::ReviewChoice::Keep),
+                5 => page.regions.push(region(Kind::Protect, "", 357, 170, 30)),
+                6 => page.regions[2].confidence = Some(0.93),
+                _ => (),
+            }
+            let mut render = Cow::Borrowed(&page);
+            let changed = resolve(&img, &mut render, &settings);
+            if variant == 0 {
+                assert_eq!(changed, [word.uid]);
+                assert_eq!(&render.regions[..2], &page.regions[..2]);
+                assert!(render.regions[2].remove);
+            } else {
+                assert!(changed.is_empty(), "{text} variant {variant}");
+                assert_eq!(render.regions, page.regions);
+            }
+        }
+    }
+}
+
+#[test]
+fn instrument_health_and_equipment_states_need_a_matching_readout() {
+    let (mut page, mut img) = canvas();
+    let settings = Settings::default().operational();
+    paint(&mut img, 100, 95, 150, 30, 221);
+    paint(&mut img, 186, 102, 47, 12, 25);
+    paint(&mut img, 100, 94, 150, 1, 35);
+    for (kind, caption, word) in [
+        (Kind::Tag, "PAL-1000-09", "HEALTHY"),
+        (Kind::Tag, "PDAH-1000-19", "HEALTHY"),
+        (Kind::Tag, "XA-1000-01", "HEALTY"),
+        (Kind::Tag, "SCA-1000-02", "AUTO"),
+        (Kind::Tag, "SCA-1000-0;", "MAN"),
+        (Kind::Tag, "XI-1000-02", "INACTVE"),
+        (Kind::Tag, "TSHH-1000-03", "INACTVE"),
+        (Kind::Tag, "HS-1000-88", "ICSS"),
+        (Kind::Tag, "XAM-1000-01", "HEALTHY"),
+        (Kind::Tag, "ZSF-1000-02", "HEALTHY"),
+        (Kind::Tag, "ZIC-1000-02", "N CLOSE"),
+        (Kind::Tag, "ZIC-1000-02", "N_CLOSE"),
+        (Kind::Tag, "ZIO-1000-02", "N_OPEN"),
+        (Kind::Label, "ENABLE AIRDRF", "ENABLE"),
+        (Kind::Label, "ENABLE_AIRCMA", "ENABLE"),
+        (Kind::Label, "AIRDRH_COMM_LOSS", "NORMAL"),
+        (Kind::Label, "COMP07 COMM LOSS", "NORMAL"),
+    ] {
+        let key = region(kind, caption, 125, 65, 118);
+        let mut value = region(Kind::Label, word, 180, 100, 63);
+        value.independently_confirmed =
+            !caption.starts_with("PDAH") && !matches!(word, "ICSS" | "N CLOSE" | "MAN" | "AUTO");
+        page.regions = vec![key.clone(), value.clone()];
+        if framed_status::controller_mode(word) {
+            page.regions[0].text = "PI-1000-02".into();
+            assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+            page.regions[0] = key.clone();
+            let other = if word == "MAN" { "AUTO" } else { "MAN" };
+            page.regions.push(region(Kind::Label, other, 106, 100, 52));
+            assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+            page.regions.pop();
+        }
+        if word == "INACTVE" {
+            page.regions[1].independently_confirmed = false;
+            assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+            page.regions[1] = value.clone();
+        }
+        if word == "ENABLE" {
+            let companion = format!("{}_COMM_LOSS", &caption[7..]);
+            page.regions
+                .push(region(Kind::Label, &companion, 100, 136, 142));
+        }
+        if word == "ICSS" {
+            assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+            page.regions
+                .push(region(Kind::Label, "CONTROL MODE", 102, 35, 144));
+            page.regions[0].text = "XI-1000-88".into();
+            assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+            page.regions[0] = key.clone();
+        }
+        if framed_status::limit_switch(word).is_some() {
+            page.regions[0].text = if word == "N_OPEN" {
+                "ZIC-1000-02"
+            } else {
+                "ZIO-1000-02"
+            }
+            .into();
+            assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+            page.regions[0] = key.clone();
+        }
+        let mut render = Cow::Borrowed(&page);
+        assert_eq!(
+            resolve(&img, &mut render, &settings),
+            vec![value.uid],
+            "{caption}"
+        );
+        assert_eq!(render.regions[0], key);
+        assert_eq!(page.regions[1], value);
+        assert!(!resolve(
+            &img,
+            &mut Cow::Borrowed(&page),
+            &Settings {
+                remove_dynamic_status: false,
+                ..settings.clone()
+            }
+        )
+        .contains(&value.uid));
+        let cleaned = clean(
+            &image::DynamicImage::ImageRgb8(img.clone()),
+            &page,
+            &Settings {
+                deskew: false,
+                trim_system_chrome: false,
+                ..Settings::default()
+            },
+        );
+        for x in 100..250 {
+            assert_eq!(img.get_pixel(x, 94), cleaned.get_pixel(x, 94));
+            for y in 95..125 {
+                assert_eq!(cleaned.get_pixel(x, y)[0], 221, "{caption} at {x},{y}");
+            }
+        }
+        page.regions.push(region(Kind::Unit, "bar", 110, 98, 34));
+        assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+        page.regions[0] = region(Kind::Label, "START COMMAND", 125, 65, 118);
+        page.regions.pop();
+        assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+    }
+}
+
+#[test]
+fn normal_and_enable_captions_legends_and_commands_survive() {
+    let (mut page, mut img) = canvas();
+    let settings = Settings::default().operational();
+    paint(&mut img, 100, 95, 150, 30, 221);
+    paint(&mut img, 182, 105, 49, 11, 30);
+    for word in ["NORMAL", "ENABLE"] {
+        let fixed = region(Kind::Label, word, 180, 100, 63);
+        for heading in [
+            "LEGEND",
+            "NORMAL",
+            "ENABLE",
+            "ENABLE BUTTON",
+            "NORMAL OPERATION",
+        ] {
+            page.regions = vec![region(Kind::Label, heading, 125, 65, 118), fixed.clone()];
+            let mut plan = Cow::Borrowed(&page);
+            assert!(
+                resolve(&img, &mut plan, &settings).is_empty(),
+                "{word} under {heading}"
+            );
+            assert_eq!(plan.regions, page.regions);
+        }
+        let anchor = if word == "ENABLE" {
+            "ENABLE DRYER"
+        } else {
+            "DRYER_COMM_LOSS"
+        };
+        page.regions = vec![
+            region(Kind::Label, anchor, 125, 65, 118),
+            fixed.clone(),
+            region(Kind::Label, "DRYER_COMM_LOSS", 105, 135, 138),
+            region(Kind::Label, "OPERATING RANGE", 107, 100, 68),
+        ];
+        // The text shares a bright area with a separate fixed label.
+        assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+        page.regions.pop();
+        let mut duplicate = fixed.clone();
+        duplicate.uid = crate::model::new_region_id();
+        duplicate.choose(crate::model::ReviewChoice::Keep);
+        page.regions.push(duplicate);
+        assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+        page.regions.pop();
+        if word == "ENABLE" {
+            page.regions[2].text = "OTHER_COMM_LOSS".into();
+            assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+        }
+    }
+}
+
+#[test]
+fn compressor_order_requires_the_heading_and_every_letter_once() {
+    let (mut page, mut img) = canvas();
+    let settings = Settings::default().operational();
+    paint(&mut img, 120, 110, 100, 30, 221);
+    for x in [145, 160, 175, 190] {
+        paint(&mut img, x, 118, 8, 13, 20);
+    }
+    let mut order = region(Kind::Label, "ABDC", 138, 115, 66);
+    order.independently_confirmed = false;
+    page.regions = vec![
+        region(Kind::Label, "COMPRESSOR", 110, 60, 120),
+        region(Kind::Label, "SEQUENCE", 124, 82, 92),
+        order.clone(),
+    ];
+    let mut render = Cow::Borrowed(&page);
+    assert_eq!(resolve(&img, &mut render, &settings), vec![order.uid]);
+    assert_eq!(render.regions[..2], page.regions[..2]);
+    assert_eq!(page.regions[2], order);
+    for variant in 0..6 {
+        let mut other = page.clone();
+        match variant {
+            0 => other.regions[2].text = "ABDA".into(),
+            1 => other.regions[0].text = "VALVE".into(),
+            2 => other.regions[1].text = "STATUS".into(),
+            3 => other.regions[2].manual = true,
+            4 => other.regions[2].choose(crate::model::ReviewChoice::Keep),
+            _ => other.regions.push(region(Kind::Protect, "", 125, 115, 18)),
+        }
+        assert!(resolve(&img, &mut Cow::Borrowed(&other), &settings).is_empty());
+    }
+    page.regions = vec![
+        region(Kind::Label, "COMPRESSOR SEQUENCE", 100, 82, 140),
+        order,
+    ];
+    page.regions[1].text = "DCBA".into();
+    assert_eq!(resolve(&img, &mut Cow::Borrowed(&page), &settings).len(), 1);
+    paint(&mut img, 120, 110, 100, 30, 192);
+    assert!(resolve(&img, &mut Cow::Borrowed(&page), &settings).is_empty());
+}
+
+#[test]
 fn sequence_banner_only_loses_the_final_state_across_duplicate_tag_reads() {
     let (mut page, mut img) = canvas();
     paint(&mut img, 40, 90, 680, 40, 221);
@@ -316,6 +820,36 @@ fn automatic_mode_shadow_requires_a_blank_gap_and_a_unique_tile() {
         }
         retire_mode_shadows(&img, &mut blocked);
         assert!(blocked.regions.iter().any(|r| r.uid == old.uid));
+    }
+}
+
+#[test]
+#[ignore = "local Marine release panel and alarm note review session"]
+fn replay_section_and_alarm_fields() {
+    let root = std::path::PathBuf::from(std::env::var_os("HMI_RELEASE_PANEL_FIXTURE").unwrap());
+    let session =
+        crate::session::load_validated_session(&root.join("review-session.pivision")).unwrap();
+    let img = image::open(root.join("original-crop.png"))
+        .unwrap()
+        .to_rgb8();
+    let page = &session.pages[0];
+    let mut render = Cow::Borrowed(page);
+    let ids = resolve(&img, &mut render, &session.settings);
+    let mut detected = render
+        .regions
+        .iter()
+        .filter(|r| ids.contains(&r.uid))
+        .map(|r| r.text.replace(' ', "_"))
+        .collect::<Vec<_>>();
+    detected.sort();
+    assert_eq!(
+        detected,
+        ["NORMAL", "NORMAL", "N_RELSD", "N_RELSD", "N_RELSD", "N_RELSD", "N_RELSD", "N_RELSD"]
+    );
+    for r in &page.regions {
+        if r.text == "RELEASE" || r.text.starts_with("SECTION ") || r.text.contains("generated") {
+            assert!(render.regions.contains(r));
+        }
     }
 }
 

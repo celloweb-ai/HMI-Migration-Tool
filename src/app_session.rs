@@ -334,10 +334,12 @@ impl App {
         path: PathBuf,
         decision: ReplaceDecision,
     ) -> anyhow::Result<bool> {
-        let session = load_validated_session(&path)?;
         if !self.resolve_replacement(decision) {
             return Ok(false);
         }
+        // Save can replace the very file being opened, including via an alias.
+        // Read it only after the operator's decision has taken effect.
+        let session = load_validated_session(&path)?;
         self.snapshot();
         let workflow = session.workflow;
         self.pages = session.pages;

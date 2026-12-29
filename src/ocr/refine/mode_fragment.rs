@@ -2,6 +2,37 @@
 //! detection. Resolve it before applying the alarm preservation policy.
 use super::*;
 
+// A loose L box may include the first column of a magenta selection rim.
+// Trim only that overhang. Keep the neutral face and all original lettering.
+pub(super) fn trim_selection_edge(source: &RgbImage, rows: &mut [Region]) {
+    let (w, h) = source.dimensions();
+    for r in rows
+        .iter_mut()
+        .filter(|r| !r.manual && r.kind == Kind::Label && r.text.trim() == "L")
+    {
+        let (l, t, right, b) = r.rect.to_pixel_rect(w, h);
+        if !(12..=120).contains(&(b - t)) || !(8..=120).contains(&(right - l)) || right + 2 >= w {
+            continue;
+        }
+        let magenta = |x: u32, y: u32| {
+            let [red, g, blue] = source.get_pixel(x, y).0;
+            red.min(blue) > g.saturating_add(100) && red.min(blue) > 170
+        };
+        let edge = |x| (t..b).filter(|&y| magenta(x, y)).count() * 10 >= (b - t) as usize * 9;
+        if !edge(right) || !edge(right + 1) {
+            continue;
+        }
+        let mut stop = right;
+        while stop > l && edge(stop - 1) {
+            stop -= 1;
+        }
+        if stop < right && (right - stop) * 10 <= right - l && (t..b).all(|y| !magenta(stop - 1, y))
+        {
+            r.rect.w = stop as f32 / w as f32 - r.rect.x;
+        }
+    }
+}
+
 fn mode_glyph(rgb: &RgbImage, rect: BoxN) -> bool {
     let (x, y, r, b) = rect.to_pixel_rect(rgb.width(), rgb.height());
     let (w, h) = (r - x, b - y);
@@ -64,6 +95,50 @@ pub(super) fn retire(rgb: &RgbImage, rows: &mut Vec<Region>) {
 mod tests {
     use super::*;
     use image::Rgb;
+    #[test]
+    fn trim_only_the_magenta_fringe_of_automatic_l() {
+        let mut image = RgbImage::from_pixel(64, 64, Rgb([128; 3]));
+        for y in 0..64 {
+            for x in 39..44 {
+                image.put_pixel(x, y, Rgb([255, 0, 255]));
+            }
+        }
+        let label = Region {
+            uid: 1,
+            kind: Kind::Label,
+            text: "L".into(),
+            manual: false,
+            rect: BoxN {
+                x: 8. / 64.,
+                y: 12. / 64.,
+                w: 32. / 64.,
+                h: 40. / 64.,
+            },
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            remove: false,
+            number_bbox: None,
+            numeric_only: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let mut rows = [
+            label.clone(),
+            Region {
+                manual: true,
+                ..label.clone()
+            },
+            Region {
+                kind: Kind::Unit,
+                ..label
+            },
+        ];
+        trim_selection_edge(&image, &mut rows);
+        assert_eq!(rows[0].rect.w, 31. / 64.);
+        assert_eq!(rows[1].rect.w, 32. / 64.);
+        assert_eq!(rows[2].rect.w, 32. / 64.);
+    }
+
     #[test]
     fn verified_mode_only_supersedes_an_automatic_partial_alarm() {
         let mut image = RgbImage::from_pixel(50, 50, Rgb([128; 3]));

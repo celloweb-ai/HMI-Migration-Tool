@@ -3,6 +3,9 @@
 use super::*;
 
 mod diagonal;
+mod integer_signal;
+pub(crate) use diagonal::crossed_nan;
+mod repeated_digit;
 mod valve_wedge;
 
 fn digit_columns(readout: &crate::cv::readout::Readout, threshold: u8) -> usize {
@@ -162,6 +165,49 @@ pub(super) fn refine(image: &RgbImage, page: &mut Page) {
             ..rect
         });
     }
+    repeated_digit::refine(image, page);
+    // Reprojecting a unit to a trimmed page can round its left
+    // edge down onto the final all-black column of a sealed plate. Recover
+    // only this fractional overlap. Never take a column containing ink.
+    let (w, h) = image.dimensions();
+    let mut borders = Vec::new();
+    for r in &page.regions {
+        if r.kind != Kind::Value
+            || r.manual
+            || !r.independently_confirmed
+            || !r.authorized_for_removal()
+        {
+            continue;
+        }
+        let rect = r.effective_numeric_rect();
+        if rect.valid() {
+            if let Some((_, t, u, d)) = crate::ocr::inverse_fields::sealed_bounds(image, rect) {
+                borders.push((t, u, d));
+            }
+        }
+    }
+    for r in &mut page.regions {
+        if r.kind != Kind::Unit
+            || r.manual
+            || r.remove
+            || !r.independently_confirmed
+            || !(r.text.trim() == "%" || crate::numeric::is_known_unit(&r.text))
+        {
+            continue;
+        }
+        let local = r.rect;
+        let x = local.x * w as f32;
+        let (_, y, _, b) = local.to_pixel_rect(w, h);
+        if let Some(&(_, u, _)) = borders.iter().find(|&&(t, u, d)| {
+            (0.0..0.5).contains(&(u as f32 - x)) && (y + b).abs_diff(t + d) < (d - t) / 3
+        }) {
+            let left = (u as f32 + 0.01) / w as f32;
+            if left > r.rect.x && left < r.rect.x + r.rect.w {
+                r.rect.w -= left - r.rect.x;
+                r.rect.x = left;
+            }
+        }
+    }
 }
 
 /// A compact percentage can overlap the edge of a neighboring valve. Prove
@@ -175,6 +221,9 @@ pub(super) fn canvas_contours(
     let digits = region.text.trim();
     if digits.eq_ignore_ascii_case("NaN") {
         return diagonal::split(image, page, region).map_or_else(Vec::new, |s| s.contour);
+    }
+    if let Some(split) = integer_signal::split(image, page, region) {
+        return split.wire;
     }
     if region.manual
         || !region.independently_confirmed
@@ -594,6 +643,9 @@ pub(super) fn side_glyphs(
 ) -> Vec<(u32, u32)> {
     if region.text.trim().eq_ignore_ascii_case("NaN") {
         return diagonal::split(image, page, region).map_or_else(Vec::new, |s| s.glyphs);
+    }
+    if let Some(split) = integer_signal::split(image, page, region) {
+        return split.ink;
     }
     let Some(rect) = region.effective_numeric_rect().clipped_local(page.crop) else {
         return Vec::new();

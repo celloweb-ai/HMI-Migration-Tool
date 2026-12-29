@@ -131,7 +131,7 @@ def copy_user_documents(directory):
         "- Ajuste o caminho da imagem em uma cópia de `session.example.pivision`.\n"
         "- `preferences.example.json` mostra idioma, tema e a opção de cache em memória.\n"
         "- `tag_map.example.csv` mostra as colunas. Os identificadores de exemplo são fictícios.\n\n"
-        + section("templates/README.md", "Exporte o inventário atual", "Sessões salvas por esta branch"),
+        + section("templates/README.md", "## Normalização e inventário", "## Compatibilidade das sessões"),
         encoding="utf-8")
 
 

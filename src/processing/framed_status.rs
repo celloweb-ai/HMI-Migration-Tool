@@ -2,6 +2,31 @@
 use super::*;
 mod dashed_timer;
 
+/// These spellings are values only in an independently located readout.
+/// Keep them out of the global vocabulary for captions and alarm legends.
+pub(super) fn condition(text: &str) -> bool {
+    [
+        "HEALTHY", "HEALTY", "INACTVE", "ICSS", "N RELSD", "N_RELSD", "N PERM", "N_PERM",
+    ]
+    .iter()
+    .any(|word| text.trim().eq_ignore_ascii_case(word))
+        || limit_switch(text).is_some()
+}
+
+pub(super) fn controller_mode(text: &str) -> bool {
+    matches!(text.trim(), "MAN" | "AUTO")
+}
+
+/// A negative position indication belongs to its corresponding limit switch.
+/// OCR may turn the printed underscore into a space.
+pub(super) fn limit_switch(text: &str) -> Option<&'static str> {
+    match text.trim() {
+        "N_CLOSE" | "N CLOSE" => Some("ZIC-"),
+        "N_OPEN" | "N OPEN" => Some("ZIO-"),
+        _ => None,
+    }
+}
+
 pub(super) struct Reference {
     bounds: (u32, u32, u32, u32),
     background: [u8; 3],
@@ -27,7 +52,9 @@ pub(super) fn reserve_text(
             let rect = if r.text == "BAD" {
                 frame.bounds
             } else {
-                crate::numeric::discrete_state_key(&r.text)?;
+                if !condition(&r.text) {
+                    crate::numeric::discrete_state_key(&r.text)?;
+                }
                 r.rect.clipped_local(page.crop)?.to_pixel_rect(w, h)
             };
             Some((frame, rect))
@@ -234,6 +261,7 @@ impl Reference {
             }
         }
         let bounds_and_surface = if crate::numeric::discrete_state_key(text).is_some()
+            || condition(text)
             || matches!(text.trim().to_ascii_uppercase().as_str(), "NONE" | "ALL")
         {
             crate::ocr::discrete_fields::bright_frame(source, rect).map(|frame| {

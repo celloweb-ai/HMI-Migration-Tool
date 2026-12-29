@@ -24,16 +24,11 @@ fn source_unit_field(rgb: &RgbImage, black: Bounds, proposal: BoxN) -> Option<Bo
     }
     let end = (u + 6 * g).min(rgb.width().saturating_sub(6));
     for right in r.saturating_sub(g / 6).max(u + g)..end {
-        let canvas = rgb.get_pixel(right + 5, (t + d) / 2).0;
+        let canvas = rgb.get_pixel(u, t - 1).0;
         if canvas != [canvas[0]; 3]
             || !(180..=235).contains(&canvas[0])
             || canvas == plane
-            || !(t + g / 6..d - g / 6).all(|j| {
-                let wall = rgb.get_pixel(right, j).0;
-                wall == [wall[0]; 3]
-                    && (80..=180).contains(&wall[0])
-                    && rgb.get_pixel(right + 5, j).0 == canvas
-            })
+            || !outer_wall(rgb, right, t + g / 6, d - g / 6, canvas)
             || !(u..right).all(|i| {
                 rgb.get_pixel(i, t - 1).0 == canvas && rgb.get_pixel(i, d + g / 8).0 == canvas
             })
@@ -50,6 +45,36 @@ fn source_unit_field(rgb: &RgbImage, black: Bounds, proposal: BoxN) -> Option<Bo
         return Some((u, top, right, bottom));
     }
     None
+}
+
+// A thin signal may leave a light readout to the right. It must meet an
+// uninterrupted bevel, continue horizontally and never enter the readout.
+// This only establishes the unit surface. No pixel of the signal is edited.
+fn outer_wall(rgb: &RgbImage, x: u32, t: u32, d: u32, canvas: [u8; 3]) -> bool {
+    let mut crossing = None;
+    let mut thickness = 0;
+    for j in t..d {
+        let wall = rgb.get_pixel(x, j).0;
+        if wall != [wall[0]; 3] || !(80..=180).contains(&wall[0]) {
+            return false;
+        }
+        let p = rgb.get_pixel(x + 5, j).0;
+        if p == canvas {
+            continue;
+        }
+        thickness += 1;
+        if thickness * 6 > d - t
+            || p != [p[0]; 3]
+            || p[0] >= wall[0]
+            || crossing.is_some_and(|previous| previous != (j - 1, p))
+            || x + 8 >= rgb.width()
+            || !(x + 4..=x + 8).all(|i| rgb.get_pixel(i, j).0 == p)
+        {
+            return false;
+        }
+        crossing = Some((j, p));
+    }
+    true
 }
 
 fn source_unit_glyph(rgb: &RgbImage, (l, t, r, b): Bounds) -> Option<Bounds> {
@@ -72,7 +97,11 @@ fn source_unit_glyph(rgb: &RgbImage, (l, t, r, b): Bounds) -> Option<Bounds> {
             bottom = bottom.max(j + 1);
         }
     }
-    (ink >= (b - t) / 2 && x > l && y > t && end < r && bottom < b).then_some((x, y, end, bottom))
+    // An upright stem (e.g. b in barg) can start exactly on the seam.
+    // The neighboring column must be the independently sealed black wall.
+    let left_closed = x > l || (l > 0 && (y..bottom).all(|j| rgb.get_pixel(l - 1, j).0 == [0; 3]));
+    (ink >= (b - t) / 2 && left_closed && y > t && end < r && bottom < b)
+        .then_some((x, y, end, bottom))
 }
 
 // Locate the spare black space to the left of a right-aligned number. The
@@ -242,8 +271,12 @@ fn confirm_sealed_units(
                 return true;
             }
             if a.kind == Kind::Value
-                && a.independently_confirmed
-                && a.authorized_for_removal()
+                && ((a.independently_confirmed && a.authorized_for_removal())
+                    || (!a.independently_confirmed
+                        && a.review_choice.is_none()
+                        && !a.remove
+                        && !a.removal_requested
+                        && a.numeric_only))
                 && a.confidence.is_some_and(|s| s >= 0.95)
                 && numeric::is_standalone_numeric(&a.text)
                 && a.effective_numeric_rect().iou(numeric_box) >= 0.3
@@ -281,7 +314,9 @@ fn confirm_sealed_units(
         // Compare the two stored boxes directly. Intersecting identical
         // normalized rectangles can change the width by one float ULP.
         if number.is_some_and(|j| {
-            rows[j].rect == numeric_box && rows[j].number_bbox == Some(numeric_box)
+            rows[j].independently_confirmed
+                && rows[j].rect == numeric_box
+                && rows[j].number_bbox == Some(numeric_box)
         }) && unit.rect == tight
             && unit.independently_confirmed
             && shadows.is_empty()
@@ -384,6 +419,13 @@ fn confirm_sealed_units(
         unit.independently_confirmed = true;
         unit.confidence = Some(unit.confidence.unwrap_or(score).min(score));
         if let Some(j) = number {
+            // The isolated inverse digits, unit, and joint reread above
+            // must all agree before promoting an unreviewed OCR candidate.
+            if !rows[j].independently_confirmed {
+                rows[j].independently_confirmed = true;
+                rows[j].confidence = Some(score);
+                rows[j].remove = true;
+            }
             rows[j].rect = numeric_box;
             rows[j].number_bbox = Some(numeric_box);
         } else {
@@ -428,6 +470,105 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a local native readout and the installed OCR models"]
+    fn sealed_unit_native_replay() {
+        let dir = std::path::PathBuf::from(std::env::var_os("HMI_INVERSE_CASE").unwrap());
+        let source = image::open(dir.join("stage-captured-audit.png"))
+            .unwrap()
+            .into_rgb8();
+        let input: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("quality.json")).unwrap()).unwrap();
+        let g = &input["geometry"]["crop"];
+        let size = &input["source_dimensions"];
+        let crop = BoxN {
+            x: g[0].as_f64().unwrap() as f32 / size[0].as_f64().unwrap() as f32,
+            y: g[1].as_f64().unwrap() as f32 / size[1].as_f64().unwrap() as f32,
+            w: g[2].as_f64().unwrap() as f32 / size[0].as_f64().unwrap() as f32,
+            h: g[3].as_f64().unwrap() as f32 / size[1].as_f64().unwrap() as f32,
+        };
+        let rows: Vec<Region> = serde_json::from_value(input["regions"].clone()).unwrap();
+        let mut rows = rows
+            .into_iter()
+            .filter_map(|mut r| {
+                r.rect = r.rect.clipped_local(crop)?;
+                r.number_bbox = r.number_bbox.and_then(|b| b.clipped_local(crop));
+                Some(r)
+            })
+            .collect::<Vec<_>>();
+        let expected = std::env::var("HMI_INVERSE_TOKEN").unwrap();
+        let before = rows
+            .iter()
+            .find(|r| r.text == expected && r.kind == Kind::Value)
+            .unwrap();
+        let uid = before.uid;
+        let area = before.rect;
+        for unit in rows
+            .iter()
+            .filter(|r| r.kind == Kind::Unit && (r.rect.y - area.y).abs() < area.h)
+        {
+            if let Some(black) = black_at_unit(&source, unit.rect) {
+                let side = source_unit_field(&source, black, unit.rect);
+                eprintln!(
+                    "bounds {black:?} number {:?} unit {side:?} glyph {:?}",
+                    number_ink(&source, black),
+                    side.and_then(|s| source_unit_glyph(&source, s))
+                );
+            }
+        }
+        let models = crate::ocr::models_dir().unwrap();
+        let cancel = AtomicBool::new(false);
+        confirm_sealed_units(&source, &mut rows, |img, area, probe| {
+            let raw = paddle::lines_cancellable(&models, img, &[area], &cancel)?;
+            let result = if probe == Probe::Joint {
+                raw.first()
+                    .filter(|_| raw.len() == 1)
+                    .map(|r| (r.text.clone(), r.confidence))
+            } else {
+                field_checks::reread(&models, img, area, &cancel)?
+            };
+            eprintln!(
+                "first {:?}, confirmed {result:?}",
+                raw.iter()
+                    .map(|r| (&r.text, r.confidence))
+                    .collect::<Vec<_>>()
+            );
+            Ok(result)
+        })
+        .unwrap();
+        let after = rows.iter().find(|r| r.uid == uid).unwrap();
+        assert!(after.independently_confirmed && after.remove);
+    }
+
+    #[test]
+    fn sealed_unit_accepts_one_outgoing_signal_but_never_a_missing_wall() {
+        let (mut img, rows) = sealed_unit_sample();
+        let rect = rows[1].rect;
+        let black = black_at_unit(&img, rect).unwrap();
+        let clean = source_unit_field(&img, black, rect).unwrap();
+        for y in 173..176 {
+            for x in 663..691 {
+                img.put_pixel(x, y, image::Rgb([95; 3]));
+            }
+        }
+        assert_eq!(source_unit_field(&img, black, rect), Some(clean));
+        for y in 175..205 {
+            img.put_pixel(480, y, image::Rgb([169; 3]));
+        }
+        assert_eq!(source_unit_glyph(&img, clean).unwrap().0, 480);
+        img.put_pixel(479, 179, image::Rgb([200; 3]));
+        assert!(source_unit_glyph(&img, clean).is_none());
+        for x in [665, 660] {
+            let prev = *img.get_pixel(x, 198);
+            img.put_pixel(x, 198, image::Rgb([192; 3]));
+            if x == 665 {
+                img.put_pixel(x, 198, image::Rgb([95; 3]));
+            }
+            assert!(source_unit_field(&img, black, rect).is_none());
+            img.put_pixel(x, 198, prev);
+        }
+    }
+
     fn sealed_unit_sample() -> (RgbImage, Vec<Region>) {
         let mut image = RgbImage::from_pixel(800, 400, image::Rgb([192; 3]));
         for j in 160..220 {

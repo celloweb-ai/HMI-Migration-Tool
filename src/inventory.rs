@@ -458,6 +458,43 @@ pub fn read_file(path: &Path) -> Result<Vec<Row>> {
     )
 }
 
+/// A background preparation can finish while the inventory is being read.
+/// Return just the edited regions, with the snapshot used to validate them.
+pub struct Edit {
+    pub before: Page,
+    pub regions: Vec<crate::model::Region>,
+}
+
+impl Edit {
+    pub fn still_current(&self, page: &Page) -> bool {
+        let old = &self.before;
+        old.id == page.id
+            && old.source == page.source
+            && old.crop == page.crop
+            && old.angle == page.angle
+            && old.selected == page.selected
+            && old.analysis_source_version == page.analysis_source_version
+            && old.regions == page.regions
+            && old.readout_links == page.readout_links
+            && !page.needs_ocr()
+    }
+}
+
+pub fn import_edits(rows: &[Row], mut pages: Vec<Page>, cancel: &AtomicBool) -> Result<Vec<Edit>> {
+    let touched: HashSet<_> = rows.iter().map(|row| row.page_id).collect();
+    pages.retain(|p| touched.contains(&p.id));
+    let updated = apply(rows, &pages, cancel)?;
+    Ok(pages
+        .into_iter()
+        .zip(updated)
+        .filter(|(before, after)| before.regions != after.regions)
+        .map(|(before, after)| Edit {
+            before,
+            regions: after.regions,
+        })
+        .collect())
+}
+
 pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Page>> {
     cancelled(cancel)?;
     let mut updated = pages.to_vec();

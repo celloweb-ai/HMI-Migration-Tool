@@ -1,6 +1,7 @@
 //! SET @ keeps its caption and engineering unit. Only the independently read
 //! numeric span participates in the normal numeric-removal contract.
 use super::*;
+use crate::numeric::setpoint_pair as pair_text;
 
 pub(super) fn expand(det: &Detection, rgb: &RgbImage) -> Option<Vec<Candidate>> {
     let (tail, parsed) = numeric::setpoint_reading(&det.text)?;
@@ -58,6 +59,154 @@ pub(super) fn confirmation_rect(det: &Detection, rgb: &RgbImage) -> Option<BoxN>
     union_boxes(&spans)
 }
 
+fn pair_layout(rgb: &RgbImage, rows: &[Region], index: usize) -> Option<[BoxN; 4]> {
+    let row = &rows[index];
+    if row.manual
+        || row.remove
+        || row.removal_requested
+        || row.review_choice.is_some()
+        || row.kind != Kind::Label
+        || row.confidence? < 0.95
+        || !row.rect.valid()
+    {
+        return None;
+    }
+    let (_, a, b) = pair_text(&row.text)?;
+    let (w, h) = rgb.dimensions();
+    let (x, y, end, bottom) = row.rect.to_pixel_rect(w, h);
+    let g = bottom - y;
+    if !(18..=110).contains(&g)
+        || end - x > 16 * g
+        || rows
+            .iter()
+            .enumerate()
+            .any(|(i, p)| i != index && p.rect.iou(row.rect) > 0.)
+    {
+        return None;
+    }
+    let units = rows.iter().filter(|p| {
+        if p.kind != Kind::Unit
+            || p.manual
+            || p.remove
+            || p.removal_requested
+            || p.review_choice == Some(crate::model::ReviewChoice::Pending)
+            || p.confidence.unwrap_or_default() < 0.95
+            || !numeric::is_known_unit(&p.text)
+        {
+            return false;
+        }
+        let (l, t, r, d) = p.rect.to_pixel_rect(w, h);
+        (t >= bottom && t - bottom < g / 2 && (l + r).abs_diff(x + end) <= g)
+            || (l >= end && l - end < g && (t + d).abs_diff(y + bottom) <= g / 2)
+    });
+    if units.count() != 1 {
+        return None;
+    }
+    // Resampling may join glyphs at their outer fringe. The dark core of
+    // every character must remain separate, including the decimal points.
+    let ink = |i, j| processing::luma(rgb.get_pixel(i, j).0) < 90;
+    let mut spans = Vec::new();
+    let mut start = None;
+    for i in x..=end {
+        if i < end && (y..bottom).any(|j| ink(i, j)) {
+            start.get_or_insert(i);
+        } else if let Some(l) = start.take() {
+            spans.push((l, i));
+        }
+    }
+    if spans.len() != 5 + a.len() + b.len() {
+        return None;
+    }
+    let slash = 4 + a.len();
+    let (left, right) = spans[slash];
+    let top = (left..right)
+        .rev()
+        .find(|&i| (y..y + g / 3).any(|j| ink(i, j)))?;
+    let base = (left..right).find(|&i| (bottom - g / 3..bottom).any(|j| ink(i, j)))?;
+    if top <= base + g / 8
+        || right - left > g / 2
+        || left - spans[slash - 1].1 < 2
+        || spans[slash + 1].0 - right < 2
+        || spans[4].0 - spans[3].1 < g / 5
+        || !(left..right).all(|i| (y..bottom).filter(|&j| ink(i, j)).count() * 2 < g as usize)
+    {
+        return None;
+    }
+    let cut = (spans[3].1 + spans[4].0) / 2;
+    let rect = |l: u32, r: u32| BoxN {
+        // Subpixel inset keeps outward pixel rounding from crossing the slash.
+        x: (l as f32 + 0.25) / w as f32,
+        w: ((r - l) as f32 - 0.5) / w as f32,
+        ..row.rect
+    };
+    Some([
+        rect(x, cut),
+        rect(cut + 1, left),
+        rect(left, right),
+        rect(right, end),
+    ])
+}
+
+pub(super) fn confirm_pairs(
+    rgb: &RgbImage,
+    rows: &mut Vec<Region>,
+    models: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    for i in 0..rows.len() {
+        let Some(rects) = pair_layout(rgb, rows, i) else {
+            continue;
+        };
+        let row = &rows[i];
+        let Some((label, a, b)) = pair_text(&row.text) else {
+            continue;
+        };
+        let target = format!("{a}/{b}");
+        let Some(tail) = union_boxes(&rects[1..]) else {
+            continue;
+        };
+        let centered = BoxN {
+            y: tail.y + tail.h * 0.06,
+            h: tail.h * 0.88,
+            ..tail
+        };
+        let checks =
+            paddle::lines_cancellable(models, rgb, &[tail, centered, rects[1], rects[3]], cancel)?;
+        let agreed = |area: BoxN, expected: &str| {
+            checks.iter().any(|d| {
+                d.confidence >= 0.95
+                    && d.rect.iou(area) > 0.55
+                    && area.contains_center(d.rect)
+                    && d.text.split_whitespace().collect::<String>() == expected
+            })
+        };
+        if !agreed(tail, &target) && !(agreed(rects[1], a) && agreed(rects[3], b)) {
+            continue;
+        }
+        let mut parts = Vec::new();
+        for (k, text) in [label, a, "/", b].into_iter().enumerate() {
+            let mut part = row.clone();
+            if k != 0 {
+                part.uid = crate::model::new_region_id();
+            }
+            part.rect = rects[k];
+            part.text = text.into();
+            if k == 1 || k == 3 {
+                part.kind = Kind::Value;
+                part.number_bbox = Some(part.rect);
+                part.numeric_only = true;
+                part.independently_confirmed = true;
+                part.remove = true;
+                part.removal_requested = true;
+            }
+            parts.push(part);
+        }
+        rows[i] = parts.remove(0);
+        rows.extend(parts);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +254,52 @@ mod tests {
                 engine: Engine::Paddle,
             },
         )
+    }
+
+    #[test]
+    fn paired_setpoints_require_a_real_slash_and_protected_unit() {
+        let mut rgb = RgbImage::from_pixel(512, 128, image::Rgb([192; 3]));
+        let row: Region = serde_json::from_value(serde_json::json!({
+            "kind":"Label","text":"SET @ -0.02/0.12","confidence":0.99,"remove":false,
+            "rect":{"x":0.0,"y":0.125,"w":0.5625,"h":0.25}
+        }))
+        .unwrap();
+        let mut unit: Region = serde_json::from_value(serde_json::json!({
+            "kind":"Unit","text":"barg","confidence":0.99,"remove":false,
+            "rect":{"x":0.21875,"y":0.40625,"w":0.125,"h":0.25}
+        }))
+        .unwrap();
+        for (k, c) in "SET@-0.02/0.12".chars().enumerate() {
+            let x = 4 + 20 * k as u32;
+            for y in 20..44 {
+                let a = if c == '/' { x + (43 - y) / 3 } else { x };
+                let width = if c == '/' { 2 } else { 10 };
+                for i in a..a + width {
+                    rgb.put_pixel(i, y, image::Rgb([0; 3]));
+                }
+            }
+        }
+        assert_eq!(pair_text(&row.text), Some(("SET @", "-0.02", "0.12")));
+        for invalid in [
+            "RESET @ 0.3/0.5",
+            "SET @ 0.5/m3",
+            "SET @ 0.5/0.4/0.3",
+            "SET @ 0.3/PV-01",
+        ] {
+            assert!(pair_text(invalid).is_none());
+        }
+        let rows = vec![row.clone(), unit.clone()];
+        let parts = pair_layout(&rgb, &rows, 0).unwrap();
+        assert_eq!(parts[1].to_pixel_rect(512, 128).2, 184);
+        assert_eq!(parts[2].to_pixel_rect(512, 128), (184, 16, 193, 48));
+        assert_eq!(parts[3].to_pixel_rect(512, 128).0, 193);
+        assert!(pair_layout(&rgb, &rows[..1], 0).is_none());
+        unit.manual = true;
+        assert!(pair_layout(&rgb, &[row, unit], 0).is_none());
+        for y in 20..44 {
+            rgb.put_pixel(185, y, image::Rgb([0; 3]));
+        }
+        assert!(pair_layout(&rgb, &rows, 0).is_none());
     }
 
     #[test]

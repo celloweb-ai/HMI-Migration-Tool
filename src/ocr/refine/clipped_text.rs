@@ -52,11 +52,52 @@ fn cut_letter(rgb: &RgbImage, b: BoxN) -> Option<Bounds> {
     (area.3 - area.1 >= g / 2 && area.1 > y && area.3 < bottom).then_some(area)
 }
 
+/// A cropped mode prefix must have a further letter in the same right-aligned
+/// readout. Never supply the missing letter from a tag or from this geometry.
+fn clipped_mode(rgb: &RgbImage, rows: &[Region], i: usize) -> Option<(Role, Bounds)> {
+    let old = rows[i].rect;
+    let field = discrete_fields::bright_frame(rgb, old)?;
+    let (w, h) = rgb.dimensions();
+    let (left, top, right, bottom) = field.to_pixel_rect(w, h);
+    let (x, y, end, stop) = old.to_pixel_rect(w, h);
+    let g = stop - y;
+    if !(3 * (bottom - top)..=10 * (bottom - top)).contains(&(right - left))
+        || x < left + (right - left) / 2
+        || y < top
+        || stop > bottom
+        || rows
+            .iter()
+            .enumerate()
+            .any(|(j, r)| j != i && r.rect.iou(field) > 0.)
+        || !rows.iter().any(|r| {
+            r.kind == Kind::Tag
+                && reliable(r)
+                && normalize_tag(&r.text).is_some()
+                && (0.0..=field.h).contains(&(field.y - r.rect.y - r.rect.h))
+                && (r.rect.x + 0.5 * r.rect.w - field.x - 0.5 * field.w).abs() <= 0.35 * field.w
+        })
+    {
+        return None;
+    }
+    let (a, t, r, b) = line(rgb, (left + 1, top + 1, right - 1, bottom - 1), g / 4)?;
+    if a.abs_diff(x) > g / 4
+        || t <= y
+        || b >= stop
+        || b - t < g / 2
+        || !(g / 3..=g).contains(&r.checked_sub(end)?)
+        || right - r > g / 3
+    {
+        return None;
+    }
+    Some((Role::Mode(right - 1), (a, t, r, b)))
+}
+
 #[derive(Clone, Copy)]
 enum Role {
     Terminal,
     Heading,
     Pagination,
+    Mode(u32),
 }
 
 fn agrees(role: Role, old: &str, fresh: &str) -> bool {
@@ -77,6 +118,7 @@ fn agrees(role: Role, old: &str, fresh: &str) -> bool {
                     || fresh.strip_prefix(old).is_some_and(|s| s.starts_with(' ')))
         }
         Role::Pagination => fresh.len() == 1 && fresh.as_bytes()[0].is_ascii_digit(),
+        Role::Mode(_) => matches!(old, "AUT" | "AUTC") && fresh == "AUTO",
     }
 }
 
@@ -143,6 +185,11 @@ pub(super) fn verify(
                 continue;
             }
             (Role::Heading, area)
+        } else if matches!(old, "AUT" | "AUTC") && reliable(row) {
+            let Some(area) = clipped_mode(rgb, rows, i) else {
+                continue;
+            };
+            area
         } else if reliable(row)
             && old.is_ascii()
             && old.ends_with(" I")
@@ -161,10 +208,15 @@ pub(super) fn verify(
         {
             continue;
         }
+        // Clip only the trailing padding, never the ink, at a field border.
+        let width = match role {
+            Role::Mode(limit) => (r + pad).min(limit) - (a - pad),
+            _ => r - a + 2 * pad,
+        };
         let rect = BoxN {
             x: (a - pad) as f32 / w as f32,
             y: (t - pad) as f32 / h as f32,
-            w: (r - a + pad * 2) as f32 / w as f32,
+            w: width as f32 / w as f32,
             h: (b - t + pad * 2) as f32 / h as f32,
         };
         if !rect.contains_center(row.rect)
@@ -178,8 +230,7 @@ pub(super) fn verify(
         check_cancel(cancel)?;
         attempts += 1;
         let source =
-            image::imageops::crop_imm(rgb, a - pad, t - pad, r - a + 2 * pad, b - t + 2 * pad)
-                .to_image();
+            image::imageops::crop_imm(rgb, a - pad, t - pad, width, b - t + 2 * pad).to_image();
         let Some((fresh, score)) = field_checks::reread_crop(models, &source, cancel)? else {
             continue;
         };
@@ -204,6 +255,70 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_mode_requires_extra_ink_a_tag_and_an_exact_reread() {
+        let mut img = RgbImage::from_pixel(500, 250, image::Rgb([192; 3]));
+        let bounds = |x: u32, y: u32, w: u32, h: u32| BoxN {
+            x: x as f32 / 500.,
+            y: y as f32 / 250.,
+            w: w as f32 / 500.,
+            h: h as f32 / 250.,
+        };
+        let mode = Region {
+            uid: crate::model::new_region_id(),
+            text: "AUT".into(),
+            kind: Kind::Label,
+            rect: bounds(230, 109, 48, 24),
+            confidence: Some(0.999),
+            remove: false,
+            removal_requested: false,
+            manual: false,
+            review_choice: None,
+            independently_confirmed: false,
+            numeric_only: false,
+            number_bbox: None,
+        };
+        let tag = Region {
+            uid: crate::model::new_region_id(),
+            text: "SCA-1234-01".into(),
+            kind: Kind::Tag,
+            rect: bounds(166, 75, 125, 20),
+            ..mode.clone()
+        };
+        let mut rows = vec![mode, tag];
+        for x in 100..300 {
+            for y in 105..137 {
+                img.put_pixel(x, y, image::Rgb([221; 3]));
+            }
+        }
+        for start in [232, 248, 264, 280] {
+            if start == 280 {
+                assert!(clipped_mode(&img, &rows, 0).is_none());
+            }
+            for x in start..start + 14 {
+                for y in 112..130 {
+                    img.put_pixel(x, y, image::Rgb([0; 3]));
+                }
+            }
+        }
+        let (role, area) = clipped_mode(&img, &rows, 0).unwrap();
+        assert_eq!(area, (232, 112, 294, 130));
+        assert!(agrees(role, "AUT", "AUTO"));
+        assert!(agrees(role, "AUTC", "AUTO"));
+        assert!(!agrees(role, "AUTC", "AUTC"));
+        assert!(!agrees(role, "AUT", "AUT0"));
+        assert!(!agrees(role, "AUT", "AUT"));
+        assert!(clipped_mode(&img, &rows[..1], 0).is_none());
+        rows.push(Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Unit,
+            text: "V".into(),
+            rect: bounds(278, 110, 17, 20),
+            ..rows[0].clone()
+        });
+        assert!(clipped_mode(&img, &rows, 0).is_none());
+    }
 
     #[test]
     fn extension_follows_a_cut_letter_but_stops_before_a_pipe() {

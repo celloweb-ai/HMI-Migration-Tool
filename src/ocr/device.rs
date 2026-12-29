@@ -1,8 +1,16 @@
 //! Keep the optimized CPU runtime independent of the optional DirectML build.
 use super::*;
+const DIRECTML_FILES: [&str; 2] = ["directml/onnxruntime.dll", "directml/DirectML.dll"];
+
+fn complete_directml_runtime(models: &Path) -> bool {
+    DIRECTML_FILES
+        .iter()
+        .all(|name| models.join(name).is_file())
+}
+
 pub(super) fn accelerator(models: &Path) -> Option<i32> {
     if std::env::var_os("HMI_MIGRATION_FORCE_CPU").is_some_and(|v| v == "1")
-        || !models.join("directml/onnxruntime.dll").is_file()
+        || !complete_directml_runtime(models)
     {
         return None;
     }
@@ -54,7 +62,39 @@ pub(super) fn fingerprint_files(models: &Path) -> Vec<&'static str> {
     // The CPU runtime is also a possible fallback on accelerated machines.
     files.push("onnxruntime.dll");
     if accelerator(models).is_some() {
-        files.extend(["directml/onnxruntime.dll", "directml/DirectML.dll"]);
+        files.extend(DIRECTML_FILES);
     }
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_directml_runtime_does_not_break_the_cpu_fingerprint() {
+        let root = std::env::temp_dir().join(format!(
+            "ocr-device-{}-{}",
+            std::process::id(),
+            crate::model::new_region_id()
+        ));
+        let gpu = root.join("directml");
+        std::fs::create_dir_all(&gpu).unwrap();
+        for name in fingerprint_files(&root) {
+            std::fs::write(root.join(name), b"cpu").unwrap();
+        }
+        let cpu_files = fingerprint_files(&root);
+        std::fs::write(root.join(DIRECTML_FILES[0]), b"provider").unwrap();
+        assert!(!complete_directml_runtime(&root));
+        assert_eq!(runtime_dir(&root), root);
+        assert_eq!(fingerprint_files(&root), cpu_files);
+        crate::ocr::engine_cache::ModelKey::read(&root, &cpu_files).unwrap();
+        std::fs::write(root.join(DIRECTML_FILES[1]), b"directml").unwrap();
+        assert!(complete_directml_runtime(&root));
+        for name in cpu_files.into_iter().chain(DIRECTML_FILES) {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::remove_dir(gpu).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 }

@@ -103,6 +103,171 @@ fn underlying_rule(source: &RgbImage, mask: &[bool], x: usize, y: usize) -> Opti
     None
 }
 
+// RGB subpixel antialiasing can turn a percent slash or a letter stem
+// into a tiny coloured frame. A Unit alone never protects its alarm rim.
+fn reserve_unit_strokes(src: &RgbImage, page: &Page, mask: &mut [bool]) {
+    let (w, h) = src.dimensions();
+    for unit in page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Unit && !r.remove)
+    {
+        let text = unit.text.trim();
+        let percent = text == "%";
+        let hour = unit.independently_confirmed
+            && unit.confidence.unwrap_or_default() >= 0.9
+            && text.ends_with("/h")
+            && crate::numeric::is_known_unit(text);
+        let lettering = text.len() >= 2
+            && unit.confidence.unwrap_or_default() >= 0.85
+            && crate::numeric::is_known_unit(text);
+        if !percent && !hour && !lettering {
+            continue;
+        }
+        let Some(area) = unit.rect.clipped_local(page.crop) else {
+            continue;
+        };
+        let (l, t, r, b) = area.to_pixel_rect(w, h);
+        let (width, height) = (r - l, b - t);
+        if !(8..=160).contains(&height)
+            || 2 * width < height
+            || width > height * if percent { 2 } else { 6 }
+            || !(t..b).any(|j| (l..r).any(|i| mask[j as usize * w as usize + i as usize]))
+        {
+            continue;
+        }
+        let (mut x, mut y, mut end, mut base) = (r, b, l, t);
+        for j in t..b {
+            for i in l..r {
+                let p = src.get_pixel(i, j).0;
+                if luma(p) < 88 {
+                    x = x.min(i);
+                    y = y.min(j);
+                    end = end.max(i + 1);
+                    base = base.max(j + 1);
+                }
+            }
+        }
+        if end <= x || base <= y || (end - x) * 2 < width || (base - y) * 2 < height {
+            continue;
+        }
+        let (mut red, mut blue) = (0, 0);
+        for j in y..base {
+            for i in x..end {
+                let p = src.get_pixel(i, j).0;
+                if luma(p) < 128 {
+                    red += u32::from(p[0].saturating_sub(p[2]) > 32);
+                    blue += u32::from(p[2].saturating_sub(p[0]) > 32);
+                }
+            }
+        }
+        if red.min(blue) < base - y {
+            continue;
+        }
+        if !percent && !hour {
+            reserve_inner_fringe(src, mask, x, y, end, base);
+            continue;
+        }
+        let left = if percent {
+            super::triangle_text::percent_shape(
+                src,
+                x as usize,
+                y as usize,
+                (end - x) as usize,
+                (base - y) as usize,
+            )
+            .map(|()| x)
+        } else {
+            hour_stem(src, x, y, end, base)
+        };
+        let Some(left) = left else {
+            continue;
+        };
+        for j in y..base {
+            let row = j as usize * w as usize;
+            mask[row + left as usize..row + end as usize].fill(false);
+        }
+    }
+}
+
+// Subpixel text can form a short, apparently closed highlight inside one
+// letter. A true rim reaches the outside of the ink box. Only cancel an
+// isolated, glyph-sized mask with both polarities of dark antialiasing.
+fn reserve_inner_fringe(src: &RgbImage, mask: &mut [bool], x: u32, y: u32, end: u32, base: u32) {
+    let stride = src.width() as usize;
+    let (mut left, mut right) = (end, x);
+    let (mut red, mut blue) = (0, 0);
+    for j in y..base {
+        for i in x..end {
+            if !mask[j as usize * stride + i as usize] {
+                continue;
+            }
+            let p = src.get_pixel(i, j).0;
+            if i == x || j == y || i + 1 == end || j + 1 == base {
+                return;
+            }
+            left = left.min(i);
+            right = right.max(i + 1);
+            if luma(p) < 128 {
+                red += u32::from(p[0].saturating_sub(p[2]) > 32);
+                blue += u32::from(p[2].saturating_sub(p[0]) > 32);
+            }
+        }
+    }
+    let height = base - y;
+    if left >= right || right - left > height || red.min(blue) * 4 < height {
+        return;
+    }
+    // Learn the subpixel palette from the untouched strokes in this unit.
+    // Never rescue a new hue belonging to the overlaid alarm.
+    let mut palette = std::collections::HashSet::new();
+    for j in y..base {
+        for i in x..end {
+            if !mask[j as usize * stride + i as usize] {
+                palette.insert(src.get_pixel(i, j).0);
+            }
+        }
+    }
+    if (y..base).any(|j| {
+        (left..right).any(|i| {
+            mask[j as usize * stride + i as usize] && !palette.contains(&src.get_pixel(i, j).0)
+        })
+    }) {
+        return;
+    }
+    for j in y..base {
+        let row = j as usize * stride;
+        mask[row + left as usize..row + right as usize].fill(false);
+    }
+}
+
+// A terminal h needs a continuous left ascender, a clear upper right,
+// a shoulder and two separate legs. Start just beyond the previous
+// character to include the coloured fringe of the ascender.
+fn hour_stem(src: &RgbImage, x: u32, y: u32, end: u32, base: u32) -> Option<u32> {
+    let height = base - y;
+    let core = |i| (y..base).any(|j| luma(src.get_pixel(i, j).0) < 88);
+    let post = (x..end).rev().find(|&i| !core(i))? + 1;
+    let left = (x..post).rev().find(|&i| core(i))? + 1;
+    let width = end - post;
+    if height < 12
+        || width * 3 < height
+        || width >= height
+        || post - left > height / 2
+        || left - x < height
+    {
+        return None;
+    }
+    let dark = |i, j| luma(src.get_pixel(i, j).0) < 126;
+    let mid = post + width / 2;
+    let right = end - width / 4;
+    let stem = (post..post + width / 3).any(|i| (y..base).all(|j| dark(i, j)));
+    let open_top = (y..y + height / 6).all(|j| (mid..end).all(|i| !dark(i, j)));
+    let shoulder = (y + height / 6..y + height / 2).any(|j| (post..right).all(|i| dark(i, j)));
+    let legs = (base - height / 3..base).all(|j| !dark(mid, j) && (right..end).any(|i| dark(i, j)));
+    (stem && open_top && shoulder && legs).then_some(left)
+}
+
 /// Remove colored SCADA alarm/status highlight borders (cyan/blue, yellow/amber, red, green,
 /// magenta) around indicator pills, valves, vessel level bars, and top navigation tabs, while
 /// preserving neutral gray borders, crossing pipes/signal lines, solid badges (`PSD`, `R U T O`),
@@ -425,6 +590,71 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         }
     }
 
+    // Experion may draw an amber alarm frame underneath a magenta selection
+    // frame. Only its lower edge and two short corner stubs remain visible.
+    // Require a closed frame, a pump tag above it and direct contact. A
+    // parallel signal or a stroke extending past either side is not its rim.
+    for &(x0, y0, x1, y1, _, _) in &confirmed_frames {
+        let width = x1 - x0 + 1;
+        let height = y1 - y0 + 1;
+        if width < 24 || height < 16 || width < height || width > height * 2 {
+            continue;
+        }
+        let magenta = |x: usize, y: usize| {
+            let [r, g, b] = src.get_pixel(x as u32, y as u32).0;
+            r.min(b) > g.saturating_add(90) && border_mask[y * w + x]
+        };
+        if !(x0..=x1).all(|x| magenta(x, y0) && magenta(x, y1))
+            || ![x0, x1]
+                .into_iter()
+                .all(|x| (y0..=y1).filter(|&y| magenta(x, y)).count() * 4 >= height * 3)
+        {
+            continue;
+        }
+        let amber = |x: usize, y: usize| {
+            let [r, g, b] = src.get_pixel(x as u32, y as u32).0;
+            r > 160 && g > 130 && b < 95
+        };
+        // Warning triangles have already been removed at this stage.
+        let pump = page.regions.iter().any(|r| {
+            r.kind == Kind::Tag
+                && ["PBE-", "CBE-"]
+                    .iter()
+                    .any(|s| r.text.trim().starts_with(s))
+                && r.rect.clipped_local(page.crop).is_some_and(|rect| {
+                    let (l, _, right, bottom) = rect.to_pixel_rect(w as u32, h as u32);
+                    let center = (l + right) as usize / 2;
+                    (x0..=x1).contains(&center) && (bottom as usize).abs_diff(y0) <= height / 3
+                })
+        });
+        if !pump {
+            continue;
+        }
+        for c in comps
+            .iter()
+            .chain(&fragments)
+            .filter(|c| c.alive && c.hue == 1)
+        {
+            if c.miny != y1 + 1
+                || c.maxy - y1 > height / 16
+                || c.minx <= x0
+                || c.maxx >= x1
+                || (c.maxx - c.minx + 1) * 4 < width * 3
+                || (c.minx - x0).abs_diff(x1 - c.maxx) > width / 16
+                || c.pts.len() < width
+                || explicitly_kept(c)
+                || c.pts
+                    .iter()
+                    .any(|&(x, y)| !amber(x, y) || is_protected_pixel(x, y, w, h, &protect_boxes))
+            {
+                continue;
+            }
+            for &(x, y) in &c.pts {
+                border_mask[y * w + x] = true;
+            }
+        }
+    }
+
     // A neutral signal crossing the rim can split a short colored segment
     // from an otherwise proven frame. Its matching hue, containment and rim
     // alignment are additional proof; a free colored line cannot qualify.
@@ -492,6 +722,8 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
             }
         }
     }
+
+    reserve_unit_strokes(&src, page, &mut border_mask);
 
     // Coarse dominant background luma so parallel dark lines never bleed into erased borders.
     let mut bg_lums = Vec::new();
@@ -737,6 +969,229 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an archived inspection with native stages and a retained unit UID"]
+    fn archived_unit_after_alarm_cleanup() -> anyhow::Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var_os("HMI_BORDER_ARCHIVE").unwrap());
+        let uid = std::env::var("HMI_BORDER_UNIT")?.parse::<u64>()?;
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("quality.json"))?)?;
+        let g: crate::processing::ImageGeometry =
+            serde_json::from_value(report["geometry"].clone())?;
+        let (x, y, w, h) = g.crop;
+        let (sw, sh) = g.source_size;
+        let file = dir.join("stage-capturing-audit.png");
+        let mut img = image::open(&file)?.into_rgb8();
+        assert_eq!(img.dimensions(), (w, h));
+        let mut page = Page::new(0, "archive".into(), crate::model::Source::Image(file));
+        page.crop = BoxN {
+            x: x as f32 / sw as f32,
+            y: y as f32 / sh as f32,
+            w: w as f32 / sw as f32,
+            h: h as f32 / sh as f32,
+        };
+        page.regions = serde_json::from_value(report["regions"].clone())?;
+        let unit = page.regions.iter().find(|u| u.uid == uid).unwrap();
+        assert!(unit.kind == Kind::Unit && !unit.remove);
+        let (l, t, r, b) = unit
+            .rect
+            .clipped_local(page.crop)
+            .unwrap()
+            .to_pixel_rect(w, h);
+        let source = image::imageops::crop_imm(&img, l, t, r - l, b - t).to_image();
+        remove_colored_borders(&mut img, &page, &Settings::default());
+        let changed = source
+            .enumerate_pixels()
+            .filter(|(i, j, p)| *p != img.get_pixel(l + i, t + j))
+            .count();
+        assert_eq!(changed, 0, "{} ({l}, {t}, {r}, {b})", unit.text);
+        Ok(())
+    }
+
+    #[test]
+    fn subpixel_unit_keeps_an_internal_two_colour_stroke_only() {
+        let mut img = RgbImage::from_pixel(100, 60, Rgb([221; 3]));
+        let mut page = Page::new(
+            0,
+            "lettering".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut unit = kept_region(
+            Kind::Unit,
+            BoxN {
+                x: 0.1,
+                y: 0.2,
+                w: 0.8,
+                h: 0.6,
+            },
+        );
+        unit.confidence = Some(0.89);
+        unit.independently_confirmed = false;
+        page.regions.push(unit);
+        for x in [15, 34, 51, 68, 78] {
+            for y in 15..45 {
+                img.put_pixel(x, y, Rgb([86, 0, 45]));
+                img.put_pixel(x + 1, y, Rgb([45, 45, 122]));
+            }
+        }
+        let mut mask = vec![false; 100 * 60];
+        for y in 20..40 {
+            mask[y * 100 + 68..y * 100 + 70].fill(true);
+        }
+        mask[12 * 100..13 * 100].fill(true);
+        let mut protected = mask.clone();
+        reserve_unit_strokes(&img, &page, &mut protected);
+        assert!(protected[12 * 100..13 * 100].iter().all(|v| *v));
+        assert!(!protected[13 * 100..].iter().any(|v| *v));
+
+        let mut crossing = mask.clone();
+        crossing[20 * 100..20 * 100 + 69].fill(true);
+        let original = crossing.clone();
+        reserve_unit_strokes(&img, &page, &mut crossing);
+        assert_eq!(crossing, original);
+        for fill in [[45, 45, 122], [255, 0, 0]] {
+            for y in 20..40 {
+                img.put_pixel(68, y, Rgb(fill));
+            }
+            let mut alarm = mask.clone();
+            reserve_unit_strokes(&img, &page, &mut alarm);
+            assert_eq!(alarm, mask);
+        }
+    }
+
+    #[test]
+    fn subpixel_percent_keeps_both_loops_and_slash_without_keeping_a_border() {
+        let mut src = RgbImage::from_pixel(160, 120, Rgb([221; 3]));
+        let mut page = Page::new(
+            0,
+            "subpixels".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut unit = kept_region(
+            Kind::Unit,
+            BoxN {
+                x: 40. / 160.,
+                y: 30. / 120.,
+                w: 40. / 160.,
+                h: 50. / 120.,
+            },
+        );
+        unit.text = "%".into();
+        unit.manual = false;
+        page.regions.push(unit);
+        for j in 0..30 {
+            for i in 0..30 {
+                let ring = |x, y| {
+                    (x..x + 12).contains(&i)
+                        && (y..y + 13).contains(&j)
+                        && !((x + 3..x + 9).contains(&i) && (y + 3..y + 10).contains(&j))
+                };
+                if ring(0, 0) || ring(18, 17) || (24..27).contains(&(i + j * 3 / 5)) {
+                    src.put_pixel(
+                        45 + i,
+                        40 + j,
+                        Rgb(if i % 2 == 0 {
+                            [122, 45, 0]
+                        } else {
+                            [0, 45, 122]
+                        }),
+                    );
+                }
+            }
+        }
+        let reserve = |src: &RgbImage| {
+            let mut mask = vec![true; 160 * 120];
+            reserve_unit_strokes(src, &page, &mut mask);
+            mask
+        };
+        let mask = reserve(&src);
+        assert_eq!(mask.iter().filter(|&&v| !v).count(), 30 * 30);
+        for (x, y) in [(45, 47), (60, 55), (74, 62)] {
+            assert!(!mask[y * 160 + x]);
+        }
+        assert!(mask[39 * 160 + 60] && mask[55 * 160 + 75]);
+        // A single-hue mark or a missing slash is not a subpixel unit.
+        let mut single = src.clone();
+        for p in single.pixels_mut() {
+            if p.0 != [221; 3] {
+                *p = Rgb([0, 45, 122]);
+            }
+        }
+        assert!(reserve(&single).into_iter().all(|v| v));
+        for i in 45..75 {
+            src.put_pixel(i, 55, Rgb([221; 3]));
+        }
+        assert!(reserve(&src).into_iter().all(|v| v));
+    }
+
+    #[test]
+    fn subpixel_hour_keeps_the_stem_and_shoulder_but_not_an_alarm_frame() {
+        let mut src = RgbImage::from_pixel(160, 120, Rgb([221; 3]));
+        let mut page = Page::new(
+            0,
+            "unit".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut unit = kept_region(
+            Kind::Unit,
+            BoxN {
+                x: 20. / 160.,
+                y: 30. / 120.,
+                w: 88. / 160.,
+                h: 50. / 120.,
+            },
+        );
+        unit.text = "m3/h".into();
+        page.regions.push(unit);
+        for j in 0..30 {
+            for i in 0..76 {
+                let slash = (45..49).contains(&(i + j / 3));
+                let letter = (59..62).contains(&i)
+                    || ((59..73).contains(&i) && (8..11).contains(&j))
+                    || (i >= 73 && j >= 11);
+                if i < 4 || slash || letter {
+                    src.put_pixel(
+                        25 + i,
+                        40 + j,
+                        Rgb(if i % 2 == 0 {
+                            [122, 45, 0]
+                        } else {
+                            [0, 45, 122]
+                        }),
+                    );
+                }
+            }
+        }
+        for i in 10..135 {
+            src.put_pixel(i, 32, Rgb([255, 198, 39]));
+        }
+        let reserve = |image: &RgbImage, page: &Page| {
+            let mut mask = vec![true; 160 * 120];
+            reserve_unit_strokes(image, page, &mut mask);
+            mask
+        };
+        let mask = reserve(&src, &page);
+        for (i, j) in [(84, 41), (86, 64), (94, 49), (100, 65)] {
+            assert!(!mask[j * 160 + i]);
+        }
+        assert!(mask[32 * 160 + 85] && mask[60 * 160 + 50] && mask[53 * 160 + 104]);
+        let mut no_shoulder = src.clone();
+        for j in 48..51 {
+            no_shoulder.put_pixel(93, j, Rgb([221; 3]));
+        }
+        assert!(reserve(&no_shoulder, &page).into_iter().all(|v| v));
+        let mut no_leg = src.clone();
+        for i in 98..101 {
+            no_leg.put_pixel(i, 64, Rgb([221; 3]));
+        }
+        assert!(reserve(&no_leg, &page).into_iter().all(|v| v));
+        page.regions[0].independently_confirmed = false;
+        assert!(reserve(&src, &page).into_iter().all(|v| v));
+        page.regions[0].independently_confirmed = true;
+        page.regions[0].text = "m3/hr".into();
+        assert!(reserve(&src, &page).into_iter().all(|v| v));
+    }
+
+    #[test]
     fn source_reference_removes_a_frame_even_if_text_cleanup_breaks_its_outline() {
         let source = two_readout_frames();
         let page = Page::new(
@@ -762,6 +1217,59 @@ mod tests {
             assert_eq!(damaged.get_pixel(x, 147), source.get_pixel(x, 147));
         }
         assert_eq!(damaged.get_pixel(160, 120), source.get_pixel(160, 120));
+    }
+
+    #[test]
+    fn amber_underlay_needs_a_proved_pump_frame_and_stops_at_its_edges() {
+        let mut source = RgbImage::from_pixel(1280, 720, Rgb([192; 3]));
+        let mut page = Page::new(
+            0,
+            "pump".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut tag = kept_region(
+            Kind::Tag,
+            BoxN {
+                x: 300. / 1280.,
+                y: 175. / 720.,
+                w: 80. / 1280.,
+                h: 18. / 720.,
+            },
+        );
+        tag.text = "PBE-1234B".into();
+        tag.manual = false;
+        for y in 200..260 {
+            for x in 300..380 {
+                if !(303..377).contains(&x) || !(203..257).contains(&y) {
+                    source.put_pixel(x, y, Rgb([255, 0, 255]));
+                }
+            }
+        }
+        for x in 305..375 {
+            for y in [260, 261, 270, 271] {
+                source.put_pixel(x, y, Rgb([255, 198, 39]));
+            }
+        }
+        let clean = |page: &Page| {
+            let mut out = source.clone();
+            remove_colored_borders(&mut out, page, &Settings::default());
+            out
+        };
+        assert_eq!(clean(&page).get_pixel(340, 261), source.get_pixel(340, 261));
+        page.regions.push(tag);
+        let out = clean(&page);
+        assert_eq!(out.get_pixel(340, 261).0, [192; 3]);
+        assert_eq!(out.get_pixel(340, 270), source.get_pixel(340, 270));
+        page.regions.push(kept_region(
+            Kind::Protect,
+            BoxN {
+                x: 322. / 1280.,
+                y: 259. / 720.,
+                w: 10. / 1280.,
+                h: 5. / 720.,
+            },
+        ));
+        assert_eq!(clean(&page).get_pixel(327, 261), source.get_pixel(327, 261));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! the same baseline. Keep the former in the static pixel audit.
 use super::*;
 use crate::cv::components::FloodFill;
+pub(crate) mod crossed_nan;
 
 pub(super) struct Split {
     pub contour: Vec<(u32, u32)>,
@@ -39,7 +40,7 @@ pub(super) fn split(image: &RgbImage, page: &Page, r: &crate::model::Region) -> 
     {
         return None;
     }
-    prove(image, area)
+    prove(image, area).or_else(|| crossed_nan::split(image, page, rect))
 }
 
 fn prove(image: &RgbImage, (l, t, r, b): (u32, u32, u32, u32)) -> Option<Split> {

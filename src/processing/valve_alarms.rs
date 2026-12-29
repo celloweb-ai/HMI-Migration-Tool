@@ -2,6 +2,10 @@
 //! Require a recognized source context, solid fill, central mark and closed rim.
 use super::*;
 
+mod clipped_cyan;
+mod inset;
+pub(super) use inset::{compressed_inset, erase_compressed_inset};
+
 #[derive(Clone)]
 pub(super) struct Icon {
     pub bounds: BoxN,
@@ -24,8 +28,24 @@ impl Icon {
     }
 }
 
+#[cfg(test)]
 pub(super) fn detect(img: &RgbImage, page: &Page) -> Vec<Icon> {
     detect_regions(img, &page.regions, page.crop)
+}
+
+// An icon proved on the native source was erased before the numeric pass.
+// Searching its now blank slot again can select the saturated left wall.
+pub(super) fn already_cleared(icons: &[Icon], number: BoxN, (w, h): (u32, u32)) -> bool {
+    let (x, t, _, d) = number.to_pixel_rect(w, h);
+    icons.iter().any(|icon| {
+        let (l, y, r, b) = icon.bounds.to_pixel_rect(w, h);
+        let side = (r - l).max(b - y);
+        r <= x
+            && x - r <= 3 * side
+            && x - r >= side / 2
+            && (y + b).abs_diff(t + d) <= side / 2
+            && (d - t) * 2 >= side
+    })
 }
 
 pub(super) fn detect_regions(
@@ -33,6 +53,17 @@ pub(super) fn detect_regions(
     regions: &[crate::model::Region],
     crop: BoxN,
 ) -> Vec<Icon> {
+    detect_for_cleanup(img, regions, crop).0
+}
+
+/// Paired HH/LL warning slots must retain their original colour connectivity
+/// until the frame classifier has inspected the source. The split separates
+/// those rectangular slots from ordinary independent alarm icons.
+pub(super) fn detect_for_cleanup(
+    img: &RgbImage,
+    regions: &[crate::model::Region],
+    crop: BoxN,
+) -> (Vec<Icon>, usize) {
     let (w, h) = img.dimensions();
     let tone = crate::cv::Tone::new(img);
     let protected: Vec<_> = regions
@@ -95,6 +126,17 @@ pub(super) fn detect_regions(
                         > glyph as f32 * 6.
                 {
                     continue;
+                }
+                if !reading.manual
+                    && reading.independently_confirmed
+                    && reading.confidence.unwrap_or_default() >= 0.95
+                    && reading.authorized_for_removal()
+                {
+                    if let Some(icon) = clipped_cyan::detect(img, rect, regions, crop) {
+                        if seen.insert(icon.bounds.to_pixel_rect(w, h)) {
+                            found.push(icon);
+                        }
+                    }
                 }
                 if let Some(field) = crate::ocr::discrete_fields::bright_frame(img, rect) {
                     searches.push(field.to_pixel_rect(w, h));
@@ -306,7 +348,38 @@ pub(super) fn detect_regions(
             found.push(icon);
         }
     }
-    found
+    let split = found.len();
+    for icon in inset::paired_limit(img, regions, crop) {
+        if !found.iter().any(|i| i.bounds.iou(icon.bounds) > 0.) {
+            found.push(icon);
+        }
+    }
+    (found, split)
+}
+
+pub(super) fn erase_paired(
+    img: &mut RgbImage,
+    icons: &[Icon],
+    reference: &mut crate::experion_theme::BorderReference,
+) {
+    if icons.is_empty() {
+        return;
+    }
+    // The paired detector owns an exact solid rectangular patch, with no
+    // rounding through normalized coordinates. Never paste old rim colours
+    // back into that patch during the subsequent border pass.
+    reference.exclude(|x, y| {
+        icons.iter().any(|icon| {
+            let Some(&(l, t)) = icon.pixels.first() else {
+                return false;
+            };
+            let &(r, b) = icon.pixels.last().unwrap();
+            l <= x && x <= r && t <= y && y <= b
+        })
+    });
+    for icon in icons {
+        icon.erase(img);
+    }
 }
 
 #[cfg(test)]

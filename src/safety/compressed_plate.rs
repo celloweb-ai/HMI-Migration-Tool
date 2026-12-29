@@ -72,6 +72,52 @@ fn frame(src: &RgbImage, x: u32, y: u32, span: u32, identified: bool) -> Option<
     Some((l - 1, t - 1, r + 2, b + 2))
 }
 
+fn has_stem(src: &RgbImage, (l, t, r, b): Bounds) -> bool {
+    let x = (l + r) / 2;
+    let pad = ((b - t) / 8).max(3);
+    b + pad * 3 < src.height()
+        && (b + 2..b + pad * 3)
+            .filter(|&j| {
+                (x - pad..=x + pad).any(|i| luma(src.get_pixel(i, j).0) < 127)
+                    && [l + pad * 2, r - pad * 2]
+                        .iter()
+                        .all(|&i| luma(src.get_pixel(i, j).0) > 144)
+            })
+            .count()
+            >= pad as usize
+}
+
+// A valve may carry up to three interlocks. Only the last compartment
+// touches the stem. Follow shared rails without repainting the other faces.
+fn connected_to_valve(src: &RgbImage, mut bounds: Bounds) -> bool {
+    if has_stem(src, bounds) {
+        return true;
+    }
+    for _ in 0..2 {
+        let (l, t, r, b) = bounds;
+        // frame() includes one pixel beyond each rail and an exclusive end.
+        let height = b - t - 3;
+        let x = (l + r) / 2;
+        let y = b - 2 + height / 2;
+        let Some(next) = frame(src, x, y, r - l - 3, false) else {
+            return false;
+        };
+        let (left, top, right, bottom) = next;
+        if (top + 1).abs_diff(b - 2) > 2
+            || left.abs_diff(l) > height / 8
+            || right.abs_diff(r) > height / 8
+            || (bottom - top).abs_diff(b - t) > height / 5
+        {
+            return false;
+        }
+        if has_stem(src, next) {
+            return true;
+        }
+        bounds = next;
+    }
+    false
+}
+
 fn restore(
     src: &RgbImage,
     dst: &mut RgbImage,
@@ -110,24 +156,8 @@ fn restore(
         return false;
     }
     let active = red * 2 > n;
-    if !identified {
-        // Without a reading require an active face containing three separate
-        // groups of ink and a narrow, centred stem leaving the base.
-        let x = (l + r) / 2;
-        if !active
-            || b + pad * 3 >= src.height()
-            || (b + 2..b + pad * 3)
-                .filter(|&j| {
-                    (x - pad..=x + pad).any(|i| luma(src.get_pixel(i, j).0) < 127)
-                        && [l + pad * 2, r - pad * 2]
-                            .iter()
-                            .all(|&i| luma(src.get_pixel(i, j).0) > 144)
-                })
-                .count()
-                < pad as usize
-        {
-            return false;
-        }
+    if !identified && (!active || !connected_to_valve(src, bounds)) {
+        return false;
     }
     let inverse = active || (high > 197 && low > 108 && tones[n / 2] > 146);
     let mut counts = [0u32; 3];
@@ -222,6 +252,98 @@ pub(crate) fn apply(src: &RgbImage, dst: &mut RgbImage, mask: &mut GrayImage, pa
                 candidate((x + start) / 2, y as u32, x - start, false);
             }
             start = x + 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stack(active: u32) -> RgbImage {
+        let mut src = RgbImage::from_pixel(220, 160, Rgb([192; 3]));
+        for y in 30..123 {
+            for x in 78..143 {
+                let row = (y - 30) % 30;
+                let glyph = (7..26).contains(&row) && (x - 78) % 21 < 7;
+                let p = if x == 79 || x == 141 || row == 1 {
+                    [36; 3]
+                } else if !(81..140).contains(&x) || row < 3 {
+                    [62; 3]
+                } else if (y - 30) / 30 == active {
+                    if glyph {
+                        [242, 144, 140]
+                    } else {
+                        [207, 32, 30]
+                    }
+                } else if glyph {
+                    [178; 3]
+                } else {
+                    [98; 3]
+                };
+                src.put_pixel(x, y, Rgb(p));
+            }
+        }
+        for y in 123..144 {
+            src.put_pixel(110, y, Rgb([25; 3]));
+        }
+        src
+    }
+
+    fn normalize(src: &RgbImage) -> (RgbImage, GrayImage) {
+        let page = Page::new(
+            0,
+            "stack".into(),
+            crate::model::Source::Image("synthetic.png".into()),
+        );
+        let mut dst = src.clone();
+        let mut mask = GrayImage::new(src.width(), src.height());
+        apply(src, &mut dst, &mut mask, &page);
+        (dst, mask)
+    }
+
+    #[test]
+    fn unrecognized_active_face_can_share_a_valve_with_two_other_plates() {
+        for active in [0, 1] {
+            let src = stack(active);
+            let (dst, mask) = normalize(&src);
+            let y = 45 + 30 * active;
+            assert_eq!(dst.get_pixel(83, y).0, [0; 3]);
+            assert_eq!(dst.get_pixel(91, y).0, [221; 3]);
+            assert_eq!(mask.get_pixel(91, y).0, [255]);
+            for (x, j, before) in src.enumerate_pixels() {
+                if !(78..143).contains(&x) || !(y - 15..y + 18).contains(&j) {
+                    assert_eq!(dst.get_pixel(x, j), before);
+                    assert_eq!(mask.get_pixel(x, j).0, [0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stack_requires_closed_aligned_plates_and_a_stem() {
+        let mut displaced = stack(0);
+        for y in 93..144 {
+            for x in (78..151).rev() {
+                displaced.put_pixel(x, y, *displaced.get_pixel(x - 8, y));
+            }
+        }
+        assert_eq!(normalize(&displaced).0, displaced);
+
+        for (left, top, right, bottom) in [
+            (78, 63, 81, 90),     // Missing wall
+            (78, 90, 143, 93),    // Missing divider
+            (110, 123, 111, 144), // Missing stem
+        ] {
+            let mut src = stack(0);
+            for y in top..bottom {
+                for x in left..right {
+                    src.put_pixel(x, y, Rgb([192; 3]));
+                }
+            }
+            let (dst, mask) = normalize(&src);
+            assert_eq!(dst, src);
+            assert!(mask.as_raw().iter().all(|&m| m == 0));
         }
     }
 }

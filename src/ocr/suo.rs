@@ -3,6 +3,7 @@
 //! Do not infer this role from a number, colour or instrument name alone.
 use super::*;
 use crate::model::ReviewChoice;
+mod limits;
 mod nearby;
 
 fn bounds((w, h): (u32, u32), x: u32, y: u32, r: u32, d: u32) -> BoxN {
@@ -179,7 +180,6 @@ pub(super) fn apply(
     cancel: &AtomicBool,
 ) -> Result<()> {
     let (w, h) = rgb.dimensions();
-    preserve_baseline_notes(rows, (w, h));
     let mut budget = 24;
     for index in 0..rows.len() {
         let Some(pair) = layout(rgb, rows, index) else {
@@ -278,92 +278,14 @@ pub(super) fn apply(
             removal_requested: true,
         });
     }
-    nearby::verify(rgb, rows, models, cancel)
-}
-
-/// Bare setup notes next to mechanical valves in a fire pump baseline
-/// drawing are not controller readbacks. Require the full annotation,
-/// its baseline caption and a single aligned PCV. Interactive SP fields
-/// lack this combination. Manual review is merged after this pass.
-fn preserve_baseline_notes(rows: &mut [Region], (w, h): (u32, u32)) {
-    for i in 0..rows.len() {
-        let r = &rows[i];
-        if !trusted(r) || r.kind != Kind::Label || r.text.trim() != "SET @" || r.remove {
-            continue;
-        }
-        let (x, y, c, b) = r.rect.to_pixel_rect(w, h);
-        let g = b - y;
-        if !(18..=88).contains(&g) {
-            continue;
-        }
-        let aligned = |r: &Region| {
-            let (_, a, _, d) = r.rect.to_pixel_rect(w, h);
-            trusted(r) && (a + d).abs_diff(y + b) <= g
-        };
-        let Some(j) = unique((0..rows.len()).filter(|&j| {
-            let v = &rows[j];
-            let (a, _, _, _) = v.rect.to_pixel_rect(w, h);
-            aligned(v)
-                && v.authorized_for_removal()
-                && v.independently_confirmed
-                && a + 2 >= c
-                && a <= c + g
-        })) else {
-            continue;
-        };
-        let (_, _, end, _) = rows[j].rect.to_pixel_rect(w, h);
-        let Some(unit) = unique((0..rows.len()).filter(|&j| {
-            let u = &rows[j];
-            let (a, _, _, _) = u.rect.to_pixel_rect(w, h);
-            aligned(u)
-                && u.kind == Kind::Unit
-                && pressure_unit(&u.text)
-                && a + 2 >= end
-                && a <= end + g
-        })) else {
-            continue;
-        };
-        let (_, _, right, _) = rows[unit].rect.to_pixel_rect(w, h);
-        let tagged = unique((0..rows.len()).filter(|&j| {
-            let t = &rows[j];
-            let (l, top, d, _) = t.rect.to_pixel_rect(w, h);
-            trusted(t)
-                && t.kind == Kind::Tag
-                && t.text.starts_with("PCV-")
-                && normalize_tag(&t.text).is_some()
-                && (b.saturating_sub(3)..y + g * 3).contains(&top)
-                && (l + d).abs_diff(x + right) < g * 2
-        }));
-        if tagged.is_some()
-            && rows.iter().any(|r| {
-                let (l, t, d, _) = r.rect.to_pixel_rect(w, h);
-                trusted(r)
-                    && r.kind == Kind::Label
-                    && r.text
-                        .split_whitespace()
-                        .collect::<String>()
-                        .eq_ignore_ascii_case("BASELINE")
-                    && t + g > y.saturating_sub(g * 2)
-                    && t + g <= y
-                    && l < right + g
-                    && d + g > x
-            })
-        {
-            let v = &mut rows[j];
-            v.kind = Kind::Label;
-            v.number_bbox = None;
-            v.numeric_only = false;
-            v.remove = false;
-            v.removal_requested = false;
-            v.review_choice = Some(ReviewChoice::Keep);
-        }
-    }
+    nearby::verify(rgb, rows, models, cancel)?;
+    limits::verify(rgb, rows, models, cancel)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn row(text: &str, kind: Kind, x: u32, y: u32, w: u32) -> Region {
+    pub(super) fn row(text: &str, kind: Kind, x: u32, y: u32, w: u32) -> Region {
         let value = kind == Kind::Value;
         let rect = bounds((1000, 800), x, y, x + w, y + 40);
         Region {
@@ -423,7 +345,7 @@ mod tests {
         assert!(!valid(&src, &rows));
     }
     #[test]
-    fn keep_only_a_complete_valve_baseline_note() {
+    fn baseline_note_preserves_the_setpoint_removal_and_manual_choices() {
         let src = vec![
             row("SET @", Kind::Label, 140, 200, 130),
             row("9.1", Kind::Value, 280, 200, 75),
@@ -431,20 +353,28 @@ mod tests {
             row("PCV-1100-13", Kind::Tag, 175, 263, 235),
             row("BASE LINE", Kind::Label, 140, 119, 215),
         ];
-        let mut ok = src.clone();
-        preserve_baseline_notes(&mut ok, (1000, 800));
-        assert_eq!(ok[1].kind, Kind::Label);
-        assert!(!ok[1].remove);
-        for test in 0..4 {
-            let mut v = src.clone();
-            match test {
-                0 => v[4].text = "BYPASS".into(),
-                1 => v[3].text = "PIC-1100-13".into(),
-                2 => v[1].manual = true,
-                _ => v.push(src[1].clone()),
-            }
-            preserve_baseline_notes(&mut v, (1000, 800));
-            assert!(v[1].remove);
+        let image = RgbImage::from_pixel(1000, 800, image::Rgb([192; 3]));
+        for choice in [
+            ReviewChoice::Remove,
+            ReviewChoice::Keep,
+            ReviewChoice::Pending,
+        ] {
+            let mut rows = src.clone();
+            rows[1].manual = choice == ReviewChoice::Keep;
+            rows[1].review_choice = Some(choice);
+            rows[1].remove = choice == ReviewChoice::Remove;
+            rows[1].removal_requested = rows[1].remove;
+            let expected = rows.clone();
+            apply(
+                &image,
+                &mut rows,
+                Path::new("unused"),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(rows, expected);
+            assert_eq!(rows[1].remove, choice == ReviewChoice::Remove);
+            assert!(!rows[0].remove && !rows[2].remove && !rows[3].remove && !rows[4].remove);
         }
     }
     #[test]

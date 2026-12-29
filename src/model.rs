@@ -6,7 +6,7 @@ pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
 
-pub const PIPELINE_VERSION: u32 = 34;
+pub const PIPELINE_VERSION: u32 = 36;
 
 #[cfg(test)]
 mod operational_policy_tests {
@@ -1295,6 +1295,25 @@ impl Page {
         migrate_recovered_decisions(&mut manual, &mut detected);
         let mut unresolved_manual = Vec::new();
         let mut keep_manual = Vec::new();
+        // A single match for each mask is still ambiguous when two masks
+        // refer to the same OCR glyph. Claim both ways before changing UIDs.
+        let generic: Vec<_> = manual
+            .iter()
+            .filter(|r| r.kind == Kind::Value && !r.numeric_only)
+            .map(|r| r.rect)
+            .collect();
+        let disputed: std::collections::HashSet<_> = detected
+            .iter()
+            .filter(|r| {
+                generic.len() > 1
+                    && generic
+                        .iter()
+                        .filter(|&&area| matches_manual_value(r, area))
+                        .nth(1)
+                        .is_some()
+            })
+            .map(|r| r.uid)
+            .collect();
         for mut m in manual {
             if m.kind == Kind::ActiveAlarm
                 && !crate::safety::proven_active_alarm(&m)
@@ -1309,9 +1328,12 @@ impl Page {
                     .filter(|(_, r)| matches_manual_value(r, m.rect))
                     .map(|(i, _)| i)
                     .collect();
-                let resolved_any = matches.len() == 1;
-                if let [index] = matches.as_slice() {
-                    let r = &mut detected[*index];
+                let unique = matches
+                    .first()
+                    .copied()
+                    .filter(|&i| matches.len() == 1 && !disputed.contains(&detected[i].uid));
+                if let Some(index) = unique {
+                    let r = &mut detected[index];
                     let resolved_pending = m.review_choice == Some(ReviewChoice::Pending)
                         && r.review_choice != Some(ReviewChoice::Pending)
                         && r.independently_confirmed
@@ -1327,8 +1349,7 @@ impl Page {
                         r.removal_requested = true;
                         r.review_choice = Some(ReviewChoice::Remove);
                     }
-                }
-                if !resolved_any {
+                } else {
                     let mut pending = m;
                     pending.choose(ReviewChoice::Pending);
                     unresolved_manual.push(pending);
@@ -1338,14 +1359,16 @@ impl Page {
             }
         }
         detected.retain(|r| {
-            !keep_manual.iter().any(|m| {
-                m.rect
-                    .contains(r.rect.x + r.rect.w / 2., r.rect.y + r.rect.h / 2.)
-                    && (m.kind != Kind::Value || !m.text.is_empty())
-            })
+            !disputed.contains(&r.uid)
+                && !keep_manual.iter().any(|m| {
+                    m.rect
+                        .contains(r.rect.x + r.rect.w / 2., r.rect.y + r.rect.h / 2.)
+                        && (m.kind != Kind::Value || !m.text.is_empty())
+                })
         });
         detected.extend(keep_manual);
         detected.extend(unresolved_manual);
+        crate::review::preserve_linked_ids(&self.regions, &self.readout_links, &mut detected);
         self.regions = detected;
         self.pipeline_version = PIPELINE_VERSION;
         self.apply_operational_policy();
@@ -2167,6 +2190,84 @@ mod tests {
                 })
             );
             assert_eq!(crate::review::issue(&page, 0).is_some(), !proved);
+        }
+    }
+
+    #[test]
+    fn colliding_generic_masks_do_not_overwrite_one_another_on_repeated_ocr() {
+        let mut first = audit_reading();
+        first.text.clear();
+        first.numeric_only = false;
+        first.number_bbox = None;
+        first.choose(ReviewChoice::Remove);
+        first.choose(ReviewChoice::Pending);
+        let mut second = first.clone();
+        second.uid = new_region_id();
+        let mut detected = audit_reading();
+        detected.manual = false;
+        detected.remove = true;
+        detected.confidence = Some(0.99);
+        let mut neighbor = detected.clone();
+        neighbor.uid = new_region_id();
+        neighbor.rect.x += 0.3;
+        neighbor.number_bbox = Some(neighbor.rect);
+        for reverse in [false, true] {
+            let mut page = Page::new(0, "overlap".into(), Source::Image("unused".into()));
+            page.regions = vec![first.clone(), second.clone()];
+            if reverse {
+                page.regions.reverse();
+            }
+            for _ in 0..2 {
+                page.replace_ocr_regions(vec![detected.clone(), neighbor.clone()]);
+                for old in [&first, &second] {
+                    let restored = page.regions.iter().find(|r| r.uid == old.uid).unwrap();
+                    assert_eq!(restored.review_choice, Some(ReviewChoice::Pending));
+                    assert!(!restored.remove && restored.manual);
+                }
+                assert!(page
+                    .regions
+                    .iter()
+                    .all(|r| !r.remove || r.uid == neighbor.uid));
+                let separate = page.regions.iter().find(|r| r.uid == neighbor.uid).unwrap();
+                assert!(separate.authorized_for_removal() && !separate.manual);
+                assert_eq!(page.regions.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn kept_compound_without_visible_split_stays_kept_across_render_and_restore() {
+        let original = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            400,
+            250,
+            image::Rgb([192; 3]),
+        ));
+        for choice in [
+            ReviewChoice::Keep,
+            ReviewChoice::Pending,
+            ReviewChoice::Remove,
+        ] {
+            let mut old = audit_reading();
+            old.text = "28 bar".into();
+            old.number_bbox = None;
+            old.choose(ReviewChoice::Remove);
+            old.choose(choice);
+            let mut page = Page::new(0, "compound".into(), Source::Image("unused".into()));
+            page.regions = vec![old.clone()];
+            for _ in 0..2 {
+                page.normalize_loaded_session();
+                page = crate::processing::operational_page(&original, &page);
+                assert_eq!(page.regions.len(), 1);
+                let row = &page.regions[0];
+                assert!(!row.remove && !row.authorized_for_removal());
+                if choice == ReviewChoice::Keep {
+                    assert_eq!(row, &old);
+                    assert!(crate::review::issue(&page, 0).is_none());
+                } else {
+                    assert_eq!(row.review_choice, Some(ReviewChoice::Pending));
+                    assert!(row.removal_requested && crate::review::issue(&page, 0).is_some());
+                }
+            }
         }
     }
 

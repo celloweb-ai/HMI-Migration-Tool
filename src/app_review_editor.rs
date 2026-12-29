@@ -1,6 +1,6 @@
 //! The editor changes a transient draft; Apply is its only data transaction.
 use super::*;
-use app_review_workspace::Action;
+use app_review_workspace::{Action, Treatment};
 
 fn association_matches(text: &str, uid: u64, filter: &str) -> bool {
     let query = filter.trim();
@@ -38,7 +38,6 @@ impl App {
         if self.workspace.draft.is_none() {
             return;
         }
-        self.review_problem_navigation(ui);
         if self
             .workspace
             .draft
@@ -47,39 +46,40 @@ impl App {
         {
             return;
         }
-        let height = (ui.available_height() - 48.).max(64.);
-        egui::ScrollArea::vertical().id_salt("review-editor-body").max_height(height).auto_shrink([false,false]).show(ui,|ui|{
-            if let Some(index)=self.pages[draft.page].regions.iter().position(|p|p.uid==draft.base.uid) {
-                if let Some(reason)=crate::review::issue(&self.pages[draft.page],index){ui.label(RichText::new(tr(reason)).strong());}
-            }
-            ui.label(tr("Texto reconhecido"));
-            let text_response=ui.soft_input_enabled(true,egui::TextEdit::singleline(&mut draft.value.text).id(egui::Id::new(("region-draft-text",draft.value.uid))).desired_width(f32::INFINITY))
-                .help_on_hover(tr("Corrija o texto da ocorrência. Use Remover ou Aceitar análise para confirmar. Tab muda de campo sem salvar."));
+        // Keep the primary action reachable even with long labels, both
+        // languages and the optional inventory controls expanded.
+        let height = (ui.available_height() - 108.).max(20.);
+        egui::ScrollArea::vertical()
+            .id_salt(("review-editor-body", draft.page, draft.value.uid))
+            .max_height(height)
+            .auto_shrink([false,true])
+            .show(ui,|ui|{
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Texto reconhecido"));
+                ui.label(RichText::new(tr(draft.value.kind.name())).strong().color(palette().accent));
+            });
+            let text_response=ui.soft_input_enabled(true,egui::TextEdit::singleline(&mut draft.value.text).id(egui::Id::new(("region-draft-text", draft.page, draft.value.uid))).desired_width(f32::INFINITY))
+                .help_on_hover(tr("Corrija o texto da ocorrência e confira a ação indicada no botão. Tab muda de campo sem salvar."));
             if self.workspace.editor_focus{text_response.request_focus();self.workspace.editor_focus=false;}
-
-            ui.label(RichText::new(tr(draft.value.kind.name())).small().color(palette().muted));
-            let treatment=match draft.value.kind {
-                Kind::Value if crate::numeric::parse_numeric_reading(&draft.value.text).is_some_and(|r|r.has_unit_suffix)=>"O número e a unidade ocupam a mesma região. Separe para preservar a unidade.",
-                Kind::Value=>"Após confirmar os limites numéricos, a leitura será retirada. O valor original permanece no inventário.",
-                Kind::Unit=>"Unidade sempre preservada.",
-                Kind::ActiveAlarm=>"A limpeza retira a indicação de alarme ativo ao lado do visor e preserva os limites fixos.",
-                Kind::Status|Kind::Alarm=>"MOS, ASUO e MSUO mantêm a sigla e a caixa. A limpeza retira estados dinâmicos confirmados e preserva legendas e limites fixos.",
-                Kind::Protect=>"Os pixels desta área serão preservados. A proteção tem prioridade sobre a limpeza.",
-                _=>"Texto, identificador e contornos estáticos são preservados.",
-            };
+            if text_response.changed() {
+                draft.split = None;
+                draft.value.numeric_only = false;
+                draft.value.number_bbox = None;
+                draft.value.independently_confirmed = false;
+            }
             egui::Frame::new().fill(palette().subtle).corner_radius(8.).inner_margin(10.).show(ui,|ui|{
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(tr("Tratamento previsto")).strong());
-                ui.label(tr(treatment));
+                ui.label(RichText::new(tr("Na imagem normalizada")).strong());
+                if let Some(split) = &draft.split {
+                    ui.label(tr(format!("Prévia: retirar {} · preservar {}",split.number,split.unit)));
+                } else {
+                    ui.label(tr(draft.outcome()));
+                }
             });
             if draft.value.kind==Kind::Value {
-                let compound=crate::numeric::parse_numeric_reading(&draft.value.text).is_some_and(|r|r.has_unit_suffix);
-                let classified=draft.base.kind==Kind::Value;
-                if compound&&classified && ui.soft_button(tr("Separar valor e unidade"))
+                if draft.pending_compound() && draft.base.kind == Kind::Value && ui.soft_button(tr("Separar valor e unidade"))
                     .help_on_hover(tr("Mostra os limites comprovados do número e da unidade. Confirme em Remover para retirar apenas o número e preservar a unidade."))
                     .clicked(){self.workspace.draft=Some(draft.clone());self.split_draft();draft=self.workspace.draft.clone().unwrap();}
-                if compound&&!classified {ui.label(tr("Confirme a classificação Valor antes de separar a leitura."));}
-                if let Some(split)=&draft.split {ui.label(tr(format!("Prévia: retirar {} · preservar {}",split.number,split.unit)));}
                 let ocr_available=draft.value.text.trim().is_empty()&&!draft.value.numeric_only&&draft.version.is_some();
                 if ocr_available && ui.soft_add_enabled(!self.busy&&self.workspace.ocr.is_none(),egui::Button::new(tr("Reconhecer texto nesta região")))
                     .help_on_hover(tr("Reconhece uma leitura Valor com campo vazio e sem confirmação numérica. O resultado vai ao rascunho; confira e aplique para incorporá-lo."))
@@ -121,8 +121,7 @@ impl App {
                 }
                 });
             }
-            ui.separator();
-            ui.label(RichText::new(tr("A ocorrência pisca na imagem original. A imagem normalizada mantém apenas o resultado da conversão.")).small().color(palette().muted));
+            ui.label(RichText::new(tr("A imagem original permanece intacta. Ctrl+Z desfaz a última alteração.")).small().color(palette().muted));
         });
         let value_changed = before != draft.value;
         if value_changed {
@@ -143,13 +142,61 @@ impl App {
             }
         }
         ui.separator();
-        ui.horizontal_wrapped(|ui|{
-            let valid=self.workspace.draft.as_ref().is_some_and(|d|d.valid_data());
-            let remove=self.workspace.draft.as_ref().is_some_and(|d|d.requests_removal());
-            let apply = ui.soft_add_enabled(valid&&self.workspace.ocr.is_none(),egui::Button::new(RichText::new(tr(if remove {"Remover"}else{"Aceitar análise"})).strong().color(ui_kit::contrast_text(palette().accent))).fill(palette().accent)).help_on_hover(tr("Confirma a análise, aplica o tratamento e recalcula a qualidade. Unidades, identificadores e limites fixos permanecem. Use Ctrl+Z para desfazer."));
+        let Some(draft) = self.workspace.draft.as_ref() else {
+            return;
+        };
+        let dirty = draft.dirty();
+        let available = self.workspace.ocr.is_none();
+        let alternate_keep = draft.can_keep_element();
+        let restore_removal = draft.can_restore_removal();
+        let treatment = draft.treatment();
+        let keep_only = alternate_keep
+            && (matches!(treatment, Treatment::Invalid | Treatment::Unchanged)
+                || (treatment == Treatment::Pending && !dirty));
+        let enabled = (treatment != Treatment::Invalid || keep_only) && available;
+        let label = if keep_only {
+            "Manter na imagem"
+        } else if restore_removal {
+            "Remover da imagem"
+        } else {
+            draft.action_label()
+        };
+        let keep_help = "Preserva o elemento original na imagem normalizada e refaz a verificação.";
+        let help = if keep_only {
+            keep_help
+        } else if restore_removal {
+            "Solicita a remoção do elemento e refaz a verificação."
+        } else {
+            draft.action_help()
+        };
+        let button = egui::Button::new(
+            RichText::new(tr(label))
+                .strong()
+                .color(ui_kit::contrast_text(palette().accent)),
+        )
+        .min_size(egui::vec2(ui.available_width(), 30.))
+        .fill(palette().accent);
+        let apply = ui.soft_add_enabled(enabled, button).help_on_hover(tr(help));
+        if enabled {
             ui_kit::prompt_action(ui, &apply);
-            if apply.clicked(){self.apply_region_draft();}
-            if ui.soft_button(tr("Descartar edição")).clicked(){self.close_review_editor();self.discard_review_drafts();}
-        });
+        }
+        let keep = alternate_keep
+            && !keep_only
+            && ui
+                .soft_add_enabled(
+                    available,
+                    egui::Button::new(tr("Manter na imagem"))
+                        .min_size(egui::vec2(ui.available_width(), 30.)),
+                )
+                .help_on_hover(tr(keep_help))
+                .clicked();
+        if keep || (apply.clicked() && keep_only) {
+            self.commit_review_choice(Some(ReviewChoice::Keep));
+        } else if apply.clicked() {
+            self.commit_review_choice(restore_removal.then_some(ReviewChoice::Remove));
+        } else if dirty && ui.link(tr("Descartar edição")).clicked() {
+            self.close_review_editor();
+            self.discard_review_drafts();
+        }
     }
 }

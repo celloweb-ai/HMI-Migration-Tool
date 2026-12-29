@@ -180,7 +180,75 @@ fn numeric_identifier_head(text: &str) -> Option<&str> {
     .then(|| &text[..4])
 }
 
-fn numeric_identifier_prefix(part: &Region, regions: &[Region]) -> bool {
+/// A padded detector crop may extend above and below the identifier.
+/// Require another member of the same series on that row and prove the
+/// extra pixels contain no ink. Both halves must share a printed baseline.
+fn padded_identifier_prefix(
+    part: &Region,
+    label: &Region,
+    regions: &[Region],
+    rgb: &RgbImage,
+) -> bool {
+    let (a, b) = (part.rect, label.rect);
+    let automatic = |r: &Region| {
+        !r.manual
+            && !r.removal_requested
+            && r.review_choice.is_none()
+            && r.confidence.is_some_and(|c| c >= 0.98)
+    };
+    if !automatic(part)
+        || !automatic(label)
+        || label.remove
+        || part.number_bbox != Some(a)
+        || !(b.h * 1.2..=b.h * 1.5).contains(&a.h)
+        || !(b.w * 0.45..=b.w * 0.6).contains(&a.w)
+        || (a.x - b.x).abs() > b.w * 0.04
+        || (a.y + a.h * 0.5 - b.y - b.h * 0.5).abs() > b.h * 0.05
+        || !regions.iter().any(|peer| {
+            let c = peer.rect;
+            peer.kind == Kind::Label
+                && automatic(peer)
+                && !peer.remove
+                && peer.text.trim() != label.text.trim()
+                && numeric_identifier_head(&peer.text) == Some(part.text.trim())
+                && (b.w * 0.9..=b.w * 1.1).contains(&c.w)
+                && (b.h * 0.85..=b.h * 1.15).contains(&c.h)
+                && (b.w * 1.1..=b.w * 3.).contains(&(c.x - b.x).abs())
+                && (c.y + c.h * 0.5 - b.y - b.h * 0.5).abs() <= b.h * 0.2
+        })
+    {
+        return false;
+    }
+    let (x0, y0, x1, y1) = a.to_pixel_rect(rgb.width(), rgb.height());
+    let (lx, top, right, bottom) = b.to_pixel_rect(rgb.width(), rgb.height());
+    if bottom - top < 8 || x1 <= lx || x1 >= right || y0 >= top || y1 <= bottom {
+        return false;
+    }
+    let mut shared_rows = 0;
+    for y in y0..y1 {
+        let mut ink = [0u32; 2];
+        for x in x0.min(lx)..right {
+            let pixel = rgb.get_pixel(x, y).0;
+            let level = processing::luma(pixel);
+            if processing::px_sat(pixel) > 12 {
+                return false;
+            }
+            if x < lx || !(top..bottom).contains(&y) {
+                if x < x1 && !(180..=230).contains(&level) {
+                    return false;
+                }
+            } else if level < 170 {
+                ink[usize::from(x >= x1)] += 1;
+            }
+        }
+        if ink[0] >= 2 && ink[1] >= 2 {
+            shared_rows += 1;
+        }
+    }
+    shared_rows * 2 >= bottom - top
+}
+
+fn numeric_identifier_prefix(part: &Region, regions: &[Region], rgb: Option<&RgbImage>) -> bool {
     let prefix = part.text.trim();
     if part.kind != Kind::Value
         || part.manual
@@ -214,9 +282,9 @@ fn numeric_identifier_prefix(part: &Region, regions: &[Region]) -> bool {
             && a.x >= b.x - b.w * 0.06
             && a.x <= b.x + b.w * 0.06
             && a.x + a.w <= b.x + b.w * 0.65
-            && a.y >= b.y - b.h * 0.15
-            && a.y + a.h <= b.y + b.h * 1.2
             && a.h >= b.h * 0.6
+            && ((a.y >= b.y - b.h * 0.15 && a.y + a.h <= b.y + b.h * 1.2)
+                || rgb.is_some_and(|img| padded_identifier_prefix(part, label, regions, img)))
     })
 }
 
@@ -280,10 +348,10 @@ fn redundant_bad_fragment(part: &Region, regions: &[Region]) -> bool {
 /// A detector can read the last zero as ')' and attach it to a known unit, or
 /// include a neighboring border as '1' before a timer. The narrower semantic
 /// detection remains the protection/removal reference for the same pixels.
-pub(super) fn prune_shadow_labels(regions: &mut Vec<Region>) {
+fn prune_shadow_labels_with_source(regions: &mut Vec<Region>, rgb: Option<&RgbImage>) {
     let semantic = regions.clone();
     regions.retain(|part| !redundant_bad_fragment(part, &semantic));
-    regions.retain(|part| !numeric_identifier_prefix(part, &semantic));
+    regions.retain(|part| !numeric_identifier_prefix(part, &semantic, rgb));
     let semantic = regions.clone();
     // Independent OCR can confirm both a complete reading and a clipped
     // suffix (10.0 / 0.0). Only the complete occurrence owns those pixels.
@@ -841,6 +909,122 @@ fn mos_counter(rgb: &RgbImage, number: &Region, regions: &[Region]) -> bool {
     ink >= glyph && ink * 5 < cw * ch
 }
 
+/// A single CTC timestep localizes the recognition peak, not the glyph's
+/// full width. Require the exact padded line crop and one isolated source
+/// glyph. Its ink must cross the frame and be centered in the detector box.
+fn isolated_digit_witness(primary: &Candidate, other: &Candidate, rgb: &RgbImage) -> bool {
+    let a = &primary.region;
+    let b = &other.region;
+    if primary.engine != Engine::Paddle
+        || other.engine != Engine::LineRecognition
+        || primary.parent_rect.is_some()
+        || other.parent_rect.is_some()
+        || a.text.len() != 1
+        || !a.text.as_bytes()[0].is_ascii_digit()
+        || a.text != b.text
+        || ![a, b]
+            .iter()
+            .all(|r| r.rect.valid() && r.confidence.is_some_and(|c| (0.95..=1.).contains(&c)))
+    {
+        return false;
+    }
+    let (w, h) = rgb.dimensions();
+    let (x, y, r, d) = a.rect.to_pixel_rect(w, h);
+    let (l, t, end, base) = b.rect.to_pixel_rect(w, h);
+    let glyph = d - y;
+    // paddle::confirmations pads both vertical edges by 15%. One CTC
+    // frame at the 48-pixel recognition height spans roughly 1/6 of it.
+    let pad = (glyph as f32 * 0.15).round() as u32;
+    let frame = b.rect.w * w as f32 / (b.rect.h * h as f32);
+    if !(12..=256).contains(&glyph)
+        || !(glyph / 3..=glyph * 5 / 2).contains(&(r - x))
+        || !(0.14..=0.19).contains(&frame)
+        || l < x
+        || end > r
+        || t.abs_diff(y.saturating_sub(pad)) > 2
+        || base.abs_diff(d + pad) > 2
+    {
+        return false;
+    }
+    let light = |xx, yy| processing::luma(rgb.get_pixel(xx, yy).0);
+    let bg = light(x, (y + d) / 2);
+    if bg < 100 || light(r - 1, (y + d) / 2).abs_diff(bg) > 12 {
+        return false;
+    }
+    let mut left = r;
+    let mut right = x;
+    let mut top = d;
+    let mut bottom = y;
+    let mut overlap = 0;
+    for xx in x..r {
+        let mut ink = 0;
+        for yy in y..d {
+            if light(xx, yy) < bg - 42 {
+                ink += 1;
+                top = top.min(yy);
+                bottom = bottom.max(yy + 1);
+            }
+        }
+        if ink >= 2 {
+            if xx > right && right != x {
+                return false;
+            }
+            left = left.min(xx);
+            right = xx + 1;
+            overlap += u32::from((l..end).contains(&xx));
+        }
+    }
+    left > x
+        && right < r
+        && top > y
+        && bottom < d
+        && overlap * 2 >= end - l
+        && (left + right).abs_diff(x + r) <= glyph / 3
+        && (glyph / 6..=glyph * 4 / 5).contains(&right.saturating_sub(left))
+        && bottom.saturating_sub(top) >= glyph * 2 / 5
+}
+
+// Both crops must actually cover the same number. A matching token somewhere
+// in the parent (which can include the unit) is only a search hint.
+fn numeric_witness_matches(primary: &Region, other: &Region, width: u32, height: u32) -> bool {
+    // The same minimum as the line recognition request in paddle::confirmations.
+    // The final context and removal confidence requirements still apply.
+    if ![primary, other]
+        .iter()
+        .all(|r| r.confidence.is_some_and(|c| (0.6..=1.).contains(&c)))
+    {
+        return false;
+    }
+
+    let a = primary.rect;
+    let b = other.rect;
+    let common = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    if !a.valid()
+        || !b.valid()
+        || a.h.min(b.h) < a.h.max(b.h) * 0.5
+        || (a.y + a.h * 0.5 - b.y - b.h * 0.5).abs() > a.h.max(b.h) * 0.4
+        || common < a.w.min(b.w) * 0.5
+    {
+        return false;
+    }
+    if a.w.min(b.w) >= a.w.max(b.w) * 0.3 {
+        return true;
+    }
+
+    // Narrow leading detector boxes get 0.6 glyphs of horizontal padding
+    // on each side. Only a strong reread of that same digit may use it.
+    let glyph = a.h * height as f32;
+    let pad = glyph * 0.61;
+    primary.text.len() == 1
+        && primary.text.as_bytes()[0].is_ascii_digit()
+        && primary.text == other.text
+        && other.confidence.unwrap_or_default() >= 0.9
+        && a.w * (width as f32) < glyph * 0.35
+        && b.w > a.w * 1.5
+        && (a.x - b.x) * width as f32 <= pad
+        && (b.x + b.w - a.x - a.w) * width as f32 <= pad
+}
+
 pub(super) fn fuse_detections_with_verifier(
     mut detections: Vec<Detection>,
     rgb: &RgbImage,
@@ -984,6 +1168,18 @@ pub(super) fn fuse_detections_with_verifier(
                             if numeric::numbers_agree(p_i, p_j)
                                 && patch_token_agrees(p_i, &other.region.text, false)
                             {
+                                if independent_evidence
+                                    && primary.engine != Engine::PdfNative
+                                    && !numeric_witness_matches(
+                                        &primary.region,
+                                        &other.region,
+                                        rgb.width(),
+                                        rgb.height(),
+                                    )
+                                    && !isolated_digit_witness(primary, other, rgb)
+                                {
+                                    continue;
+                                }
                                 used[j] = true;
                                 from_unit_split |= other.from_unit_split;
                                 if independent_evidence {
@@ -1549,7 +1745,7 @@ pub(super) fn fuse_detections_with_verifier(
         .map(|r| r.uid)
         .collect();
     regions.retain(|r| !shadows.contains(&r.uid));
-    prune_shadow_labels(&mut regions);
+    prune_shadow_labels_with_source(&mut regions, Some(rgb));
     super::fire_zones::apply(&mut regions, rgb);
     for r in &mut regions {
         if !r.manual
@@ -1581,6 +1777,10 @@ pub(super) fn fuse_detections_with_verifier(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prune_shadow_labels(regions: &mut Vec<Region>) {
+        prune_shadow_labels_with_source(regions, None);
+    }
 
     #[test]
     fn clipped_source_alert_cannot_move_decimal_digits_into_the_unit() {
@@ -2053,6 +2253,124 @@ mod tests {
             prune_shadow_labels(&mut rs);
             assert!(rs.contains(&prefix));
             assert!(rs.contains(&guard));
+        }
+    }
+
+    #[test]
+    fn padded_identifier_prefix_requires_a_sibling_and_empty_detector_margins() {
+        let mut source = RgbImage::from_pixel(512, 256, image::Rgb([192; 3]));
+        let rect = |x: f32, y: f32, w: f32, h: f32| BoxN {
+            x: x / 512.,
+            y: y / 256.,
+            w: w / 512.,
+            h: h / 256.,
+        };
+        let label = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Label,
+            text: "8253-027".into(),
+            rect: rect(256., 96., 128., 32.),
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.99),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        let sibling = Region {
+            uid: crate::model::new_region_id(),
+            text: "8253-028".into(),
+            rect: rect(64., 95., 128., 32.),
+            ..label.clone()
+        };
+        let crop = rect(254., 89., 70., 46.);
+        let part = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Value,
+            text: "8253".into(),
+            rect: crop,
+            remove: true,
+            numeric_only: true,
+            number_bbox: Some(crop),
+            independently_confirmed: true,
+            ..label.clone()
+        };
+        let all = vec![part.clone(), label.clone(), sibling.clone()];
+        let matches = |rgb: &RgbImage| numeric_identifier_prefix(&part, &all, Some(rgb));
+        assert!(!matches(&source));
+        for x in [68, 84, 100, 116, 260, 276, 292, 308] {
+            for y in 101..123 {
+                source.put_pixel(x, y, image::Rgb([135; 3]));
+            }
+        }
+        assert!(!matches(&source), "the suffix must be visible");
+        for x in [148, 164, 180, 340, 356, 372] {
+            for y in 101..123 {
+                source.put_pixel(x, y, image::Rgb([135; 3]));
+            }
+        }
+        assert!(matches(&source));
+        assert!(!numeric_identifier_prefix(&part, &all, None));
+        assert!(!numeric_identifier_prefix(&part, &all[..2], Some(&source)));
+        let mut rows = all.clone();
+        prune_shadow_labels_with_source(&mut rows, Some(&source));
+        assert_eq!(rows, all[1..]);
+        for changed in [
+            Region {
+                text: "8254-028".into(),
+                ..sibling.clone()
+            },
+            Region {
+                text: label.text.clone(),
+                ..sibling.clone()
+            },
+            Region {
+                rect: rect(64., 65., 128., 32.),
+                ..sibling.clone()
+            },
+            Region {
+                confidence: Some(0.75),
+                ..sibling.clone()
+            },
+        ] {
+            let rows = vec![part.clone(), label.clone(), changed];
+            assert!(!numeric_identifier_prefix(&part, &rows, Some(&source)));
+        }
+        for changed in [
+            Region {
+                removal_requested: true,
+                ..part.clone()
+            },
+            Region {
+                review_choice: Some(crate::model::ReviewChoice::Remove),
+                ..part.clone()
+            },
+            Region {
+                number_bbox: Some(label.rect),
+                ..part.clone()
+            },
+        ] {
+            assert!(!numeric_identifier_prefix(&changed, &all, Some(&source)));
+        }
+        let mut guarded = all.clone();
+        guarded.push(Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Unit,
+            text: "bar".into(),
+            rect: rect(325., 96., 35., 32.),
+            ..label
+        });
+        assert!(!numeric_identifier_prefix(&part, &guarded, Some(&source)));
+        for (x, y, px) in [
+            (254, 107, [90; 3]),
+            (302, 130, [110; 3]),
+            (281, 93, [140, 230, 220]),
+        ] {
+            let mut image = source.clone();
+            image.put_pixel(x, y, image::Rgb(px));
+            assert!(!matches(&image));
         }
     }
 
@@ -3778,6 +4096,137 @@ mod tests {
         assert!(!read(&rgb, "SYSTEM", true));
         assert!(!read(&plain, "MOS ACTIVE COUNT :", true));
         assert!(!read(&rgb, "MOS ACTIVE COUNT :", false));
+    }
+
+    #[test]
+    fn narrow_ctc_digit_needs_an_isolated_glyph_and_the_same_padded_crop() {
+        let mut rgb = RgbImage::from_pixel(1000, 500, image::Rgb([128; 3]));
+        let detector = Detection {
+            text: "7".into(),
+            rect: BoxN {
+                x: 0.300,
+                y: 0.4,
+                w: 0.036,
+                h: 0.08,
+            },
+            char_boxes: vec![],
+            confidence: 0.999,
+            engine: Engine::Paddle,
+        };
+        let witness = Detection {
+            rect: BoxN {
+                x: 0.322,
+                y: 0.388,
+                w: 0.0086,
+                h: 0.104,
+            },
+            engine: Engine::LineRecognition,
+            ..detector.clone()
+        };
+        let confirms = |image: &RgbImage, reading: Detection| {
+            let first = expand_detection(&detector, image).remove(0);
+            let second = expand_detection(&reading, image).remove(0);
+            assert!(!numeric_witness_matches(
+                &first.region,
+                &second.region,
+                1000,
+                500
+            ));
+            isolated_digit_witness(&first, &second, image)
+        };
+        assert!(!confirms(&rgb, witness.clone()));
+        for x in 306..330 {
+            for y in 204..209 {
+                rgb.put_pixel(x, y, image::Rgb([25; 3]));
+            }
+        }
+        for y in 209..236 {
+            let left = 325 - (y - 209) / 2;
+            for x in left..left + 4 {
+                rgb.put_pixel(x, y, image::Rgb([25; 3]));
+            }
+        }
+        assert!(confirms(&rgb, witness.clone()));
+        let mut other = witness.clone();
+        other.confidence = 0.85;
+        assert!(!confirms(&rgb, other));
+        other = witness.clone();
+        other.text = "1".into();
+        assert!(!confirms(&rgb, other));
+        other = witness.clone();
+        other.rect.y += 0.02;
+        assert!(!confirms(&rgb, other));
+        for y in 209..232 {
+            rgb.put_pixel(303, y, image::Rgb([0; 3]));
+        }
+        assert!(!confirms(&rgb, witness));
+    }
+
+    #[test]
+    fn numeric_confirmation_requires_two_reliable_reads_of_the_same_ink() {
+        let rgb = RgbImage::from_pixel(1000, 500, image::Rgb([221; 3]));
+        let rect = BoxN {
+            x: 0.3,
+            y: 0.4,
+            w: 0.08,
+            h: 0.04,
+        };
+        let detection = |text: &str, rect, confidence, engine| Detection {
+            text: text.into(),
+            rect,
+            char_boxes: vec![],
+            confidence,
+            engine,
+        };
+        let run = |primary, secondary, bounds, text: &str| {
+            fuse_detections_with_verifier(
+                vec![
+                    detection("14.5", rect, primary, Engine::Paddle),
+                    detection(text, bounds, secondary, Engine::LineRecognition),
+                    detection("bar", BoxN { x: 0.39, ..rect }, 0.99, Engine::Paddle),
+                ],
+                &rgb,
+                &[],
+            )
+        };
+        for (primary, secondary, bounds) in [
+            (0.99, 0.01, rect),
+            (0.01, 0.99, rect),
+            (
+                0.99,
+                0.99,
+                BoxN {
+                    x: 0.338,
+                    w: 0.004,
+                    ..rect
+                },
+            ),
+            (
+                0.99,
+                0.99,
+                BoxN {
+                    y: 0.419,
+                    h: 0.002,
+                    ..rect
+                },
+            ),
+            (0.99, 0.99, BoxN { y: 0.421, ..rect }),
+            (0.99, 0.99, BoxN { x: 0.348, ..rect }),
+        ] {
+            let rows = run(primary, secondary, bounds, "14.5");
+            let number = rows.iter().find(|r| r.kind == Kind::Value).unwrap();
+            assert!(!number.independently_confirmed && !number.remove);
+            assert_eq!(number.rect, rect);
+        }
+        for (primary, secondary, text) in [(0.6, 0.99, "14.50"), (0.99, 0.6, "14.5")] {
+            let rows = run(primary, secondary, rect, text);
+            let number = rows.iter().find(|r| r.kind == Kind::Value).unwrap();
+            assert!(number.independently_confirmed && number.remove);
+            assert!(rows.iter().any(|r| r.kind == Kind::Unit && !r.remove));
+            let mut unknown = number.clone();
+            unknown.confidence = None;
+            assert!(!numeric_witness_matches(number, &unknown, 1000, 500));
+        }
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub enum Message {
     Finished,
     Exported(Result<ExportReport, String>),
     InventoryExported(Result<PathBuf, String>),
-    InventoryImported(Result<Vec<Page>, String>),
+    InventoryImported(Result<Vec<crate::inventory::Edit>, String>),
     Error(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +141,15 @@ pub(crate) fn regional_issues(page: &Page, settings: &Settings) -> Vec<ReviewIss
                 message: message.into(),
             })
         })
+        .chain(
+            crate::review::unresolved_links(page)
+                .into_iter()
+                .map(|region| ReviewIssue {
+                    page_id: page.id,
+                    region,
+                    message: "Confira o vínculo manual após o novo reconhecimento".into(),
+                }),
+        )
         .collect()
 }
 
@@ -193,6 +202,33 @@ pub(crate) fn quality_issues(
     issues
 }
 
+/// The sidebar and batch validation must report the same issues. An unrelated
+/// pending link or a pending value elsewhere cannot explain a QA finding.
+pub(crate) fn distinct_quality_issues(
+    page: &Page,
+    qa: &crate::experion_theme::QaGateReport,
+    regional: &[ReviewIssue],
+) -> Vec<ReviewIssue> {
+    let pending = regional
+        .iter()
+        .filter(|issue| {
+            issue.page_id == page.id
+                && matches!(
+                    issue.message.as_str(),
+                    "A análise da ocorrência aguarda confirmação"
+                        | "A leitura solicitada não tem tinta numérica confirmada"
+                )
+        })
+        .filter_map(|issue| issue.region)
+        .collect::<std::collections::HashSet<_>>();
+    let mut issues = quality_issues(page, qa);
+    issues.retain(|issue| {
+        !(issue.message.split(':').next() == Some("leituras numéricas sem confirmação")
+            && issue.region.is_some_and(|index| pending.contains(&index)))
+    });
+    issues
+}
+
 pub(crate) fn validate_review(
     pages: Vec<Page>,
     settings: &Settings,
@@ -230,16 +266,7 @@ pub(crate) fn validate_review(
             invalid.join(", ")
         );
         let regional = regional_issues(page, settings);
-        issues.extend(
-            quality_issues(page, &prepared.qa)
-                .into_iter()
-                .filter(|issue| {
-                    regional.is_empty()
-                        || !issue
-                            .message
-                            .starts_with("leituras numéricas sem confirmação")
-                }),
-        );
+        issues.extend(distinct_quality_issues(page, &prepared.qa, &regional));
         issues.extend(regional);
     }
     ocr::check_cancel(cancel)?;
@@ -812,7 +839,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                 Task::ImportInventory(pages, path) => {
                     let result = (|| -> anyhow::Result<_> {
                         let rows = crate::inventory::read_file(&path)?;
-                        crate::inventory::apply(&rows, &pages, &cancel)
+                        crate::inventory::import_edits(&rows, pages, &cancel)
                     })();
                     send(Message::InventoryImported(
                         result.map_err(|e| format!("{e:#}")),
@@ -945,6 +972,42 @@ fn advisory_qa_missing_preparation_is_a_technical_error() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_numeric_qa_requires_the_same_location_and_cause_to_be_a_duplicate() {
+        let mut p = page(1);
+        p.regions = serde_json::from_value(serde_json::json!([{
+            "uid": 7, "kind":"Value", "text":"5",
+            "rect":{"x":0.3,"y":0.4,"w":0.1,"h":0.1}
+        }]))
+        .unwrap();
+        let mut qa = crate::experion_theme::run_qa_gate(
+            &image::RgbImage::from_pixel(1, 1, image::Rgb([192; 3])),
+            (1, 1),
+            0,
+        );
+        let cause = "leituras numéricas sem confirmação";
+        qa.passed = false;
+        qa.reasons = vec![format!("{cause}: 1")];
+        let mut issue = ReviewIssue {
+            page_id: 1,
+            region: Some(0),
+            message: "A análise da ocorrência aguarda confirmação".into(),
+        };
+        let count = |qa: &crate::experion_theme::QaGateReport, issue: &ReviewIssue| {
+            distinct_quality_issues(&p, qa, std::slice::from_ref(issue)).len()
+        };
+        assert_eq!(count(&qa, &issue), 1, "unlocated warning");
+        qa.findings.push(crate::experion_theme::QualityFinding {
+            reason: cause.into(),
+            region_uid: Some(p.regions[0].uid),
+        });
+        assert_eq!(count(&qa, &issue), 0);
+        issue.region = Some(1);
+        assert_eq!(count(&qa, &issue), 1);
+        issue.region = Some(0);
+        issue.message = "Confira o vínculo manual após o novo reconhecimento".into();
+        assert_eq!(count(&qa, &issue), 1);
+    }
     #[test]
     fn a12_visible_thumbnails_precede_preparation_with_a_bounded_fairness_quota() {
         let mut scheduler = Scheduler::default();

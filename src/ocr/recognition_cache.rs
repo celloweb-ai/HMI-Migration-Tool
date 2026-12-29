@@ -6,7 +6,7 @@ use crate::{
 };
 use image::RgbImage;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::{
     fs,
     io::Read,
@@ -16,7 +16,7 @@ use std::{
 
 // Version of the cached detector + fusion result only. Bump when any
 // operation preceding cache.store changes. Refinement always runs on hits.
-const BASE_RECOGNITION_VERSION: u32 = 32;
+const BASE_RECOGNITION_VERSION: u32 = 36;
 const ENTRY_LIMIT: u64 = 2 * 1024 * 1024;
 const DISK_LIMIT: u64 = 64 * 1024 * 1024;
 const FILE_LIMIT: usize = 1000;
@@ -157,14 +157,19 @@ impl Entry {
             Arc::new(bytes)
         };
         let cached: CachedRecognition = serde_json::from_slice(&bytes).ok()?;
+        let mut ids = HashSet::new();
         if cached
             .angle
             .is_some_and(|angle| !angle.is_finite() || angle.abs() > 5.)
+            || cached.regions.is_empty()
             || cached.regions.len() > 10000
             || cached.regions.iter().any(|region| {
                 region.manual
+                    || !ids.insert(region.uid)
                     || !region.rect.valid()
-                    || region.number_bbox.is_some_and(|rect| !rect.valid())
+                    || region
+                        .number_bbox
+                        .is_some_and(|rect| !rect.valid() || rect.iou(region.rect) == 0.)
                     || region
                         .confidence
                         .is_some_and(|value| !value.is_finite() || !(0. ..=1.).contains(&value))
@@ -294,6 +299,19 @@ mod tests {
         let entry = Entry::at(&root, &rgb, &[], &models).unwrap();
         entry.store(std::slice::from_ref(&region), Some(0.));
         let (regions, _) = entry.load().unwrap();
+        let mut detached = region.clone();
+        detached.number_bbox = Some(BoxN { x: 0.65, ..rect });
+        for invalid in [vec![], vec![region.clone(), region.clone()], vec![detached]] {
+            let bytes = serde_json::to_vec(&CachedRecognition {
+                regions: invalid,
+                angle: None,
+            })
+            .unwrap();
+            memory_put(entry.0.clone(), Arc::new(bytes), entry.1);
+            assert!(entry.load().is_none());
+        }
+        entry.store(std::slice::from_ref(&region), Some(0.));
+        assert!(entry.load().is_some());
         let mut page = Page::new(0, "test".into(), Source::Image(root.join("input.png")));
         let mut manual = region;
         manual.manual = true;

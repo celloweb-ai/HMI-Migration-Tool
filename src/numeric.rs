@@ -19,6 +19,27 @@ pub(crate) fn setpoint_reading(raw: &str) -> Option<(&str, ParsedNumeric)> {
     (!parsed.is_nan).then_some((rest, parsed))
 }
 
+/// Two decimal settings separated by a printed slash can arrive as one
+/// label with the engineering unit on the next line. OCR and QA must agree
+/// on the syntax, even when the visual split cannot be confirmed.
+pub(crate) fn setpoint_pair(text: &str) -> Option<(&str, &str, &str)> {
+    let text = text.trim();
+    let (label, numbers) = text.split_once('@')?;
+    if !label.trim().eq_ignore_ascii_case("SET") {
+        return None;
+    }
+    let (a, b) = numbers.trim().split_once('/')?;
+    let (a, b) = (a.trim(), b.trim());
+    let decimal = |s: &str| {
+        s.contains('.')
+            && s.len() <= 12
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-' | b'+'))
+            && is_standalone_numeric(s)
+    };
+    (decimal(a) && decimal(b)).then_some((&text[..=label.len()], a, b))
+}
+
 pub(crate) fn is_level_table_heading(text: &str) -> bool {
     let key: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     matches!(
@@ -262,6 +283,7 @@ const KNOWN_UNITS: &[&str] = &[
     "µm pk",
     "um",
     "µm",
+    "mils",
     "mm",
     "cm",
     "km",
@@ -270,6 +292,7 @@ const KNOWN_UNITS: &[&str] = &[
     "hr",
     "hrs",
     "ph",
+    "ms/cm",
     "ppm",
     "ppb",
     "ntu",
@@ -973,6 +996,9 @@ mod tests {
             ("-12,5 mmWC", -12.5, "mmWC"),
             ("142.00mmH2O", 142., "mmH2O"),
             ("139.00mmH20", 139., "mmH20"),
+            ("0.05mils", 0.05, "mils"),
+            ("5.00 mils", 5., "mils"),
+            ("-0.10mS/cm", -0.10, "mS/cm"),
             (".00 MMSCF", 0., "MMSCF"),
             (",25 Barg", 0.25, "Barg"),
         ] {
@@ -987,6 +1013,9 @@ mod tests {
             ". MMSCF",
             "139.00mmH20Pump",
             "142-mmH20-01",
+            "0.05milsPump",
+            "5-mils-03",
+            "-0.10mS/cmEC",
         ] {
             assert!(parse_numeric_reading(invalid).is_none(), "{invalid}");
         }

@@ -53,6 +53,10 @@ class PortableProofTest(unittest.TestCase):
                 "GUIA_DE_USO.md", "USER_GUIDE.md", "INSTALADORES_WINDOWS.md", "QA_PIPELINE_33.md",
                 "COBERTURA_OCR.md", "INTEGRACAO_MODELO_V12.md", "REVISAO_E_EXPORTACAO.md"})
             manuals = "\n".join(f.read_text(encoding="utf-8") for f in root.rglob("*.md"))
+            examples = (root / "templates" / "README.md").read_text(encoding="utf-8")
+            self.assertIn("sem referências específicas de cada página", examples)
+            self.assertIn("region_revision", examples)
+            self.assertNotIn("## Compatibilidade das sessões", examples)
             for marker in ("QA_PIPELINE_32.md", ".github/workflows", "gh run download",
                            "pipeline 29", "revisão UX", "## Gerar a partir do checkout"):
                 self.assertNotIn(marker, manuals)

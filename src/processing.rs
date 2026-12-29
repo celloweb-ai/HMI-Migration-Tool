@@ -164,18 +164,20 @@ mod placeholders;
 mod positions;
 mod profiles;
 mod pump_states;
-pub(crate) use pump_states::{mode_letter_ids, normalize_mode_labels};
+pub(crate) use pump_states::{correct_standby_units, mode_letter_ids, normalize_mode_labels};
 mod engineering_legend;
 mod field_markers;
 mod finishing;
 mod inverse_audit;
 pub(crate) mod last_good;
 mod numeric_geometry;
+pub(crate) use numeric_geometry::crossed_nan;
 mod occurrences;
 mod pump_head;
 mod pumps;
 #[cfg(test)]
 mod regression;
+mod repeated_limits;
 mod review_cleanup;
 mod selector_fields;
 mod selectors;
@@ -185,6 +187,7 @@ mod source_marks;
 mod status_boxes;
 mod symbol_catalog;
 mod title;
+mod title_integrity;
 mod twin_limits;
 mod unresolved;
 mod validation;
@@ -1062,6 +1065,11 @@ fn render_cleaned(cleaned: Cleaned, page: &Page, settings: &Settings) -> FinalFr
         report.protected_final_mask.as_ref(),
     );
     validation::apply(&mut qa, &cleaned.cleanup_validation);
+    if cleaned.geometry.damaged_title {
+        qa.passed = false;
+        qa.reasons
+            .push("O título perdeu traços ou ficou desalinhado na faixa superior".into());
+    }
     qa.inferred_state_fields = cleaned.inferred_state_fields;
     if let Some(fill) = &cleaned.neutral_fill {
         if let Some(error) = &fill.error {
@@ -1138,8 +1146,8 @@ pub(crate) fn reading_geometry(
 }
 
 /// Resolve a compound field using existing numeric geometry or source-ink
-/// separation. Protect engineering units. An independently confirmed
-/// valve position is a single dynamic status, audited by refresh_positions.
+/// separation. A confirmed valve position keeps its original Status, text
+/// and bounds for the inventory. Its percentage has a separate Unit guard.
 pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
     let mut page = source.clone();
     page.apply_operational_policy();
@@ -1159,7 +1167,7 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
         let Some(unit) = parsed.unit_suffix else {
             continue;
         };
-        if region.kind == Kind::Status
+        let valve_opening = region.kind == Kind::Status
             && !region.manual
             && region.independently_confirmed
             && region.remove
@@ -1173,37 +1181,53 @@ pub(crate) fn operational_page(original: &DynamicImage, source: &Page) -> Page {
                     && (crate::model::is_valve_tag(&t.text) || t.text.starts_with("PDCV-"))
                     && (a.h * 1.5..=a.h.max(b.h) * 7.).contains(&(b.y - a.y))
                     && (a.x + a.w * 0.5 - b.x - b.w * 0.5).abs() < a.w * 0.5
-            })
-        {
-            continue;
-        }
+            });
         let confirmed = (region.kind == Kind::Value
             && (region.numeric_only || region.removal_requested))
             || (region.kind == Kind::Status
                 && unit == "%"
                 && region.independently_confirmed
                 && (region.remove || region.removal_requested));
-        if !confirmed {
+        if !confirmed
+            || (region.manual && region.review_choice == Some(crate::model::ReviewChoice::Keep))
+        {
             continue;
         }
         let geometry = reading_geometry(None, region, &parsed.numeric_text, &unit).or_else(|| {
             let image = rgb.get_or_insert_with(|| crate::ingest::opaque(original, [255; 3]));
+            if valve_opening {
+                return positions::opening_geometry(image, region.rect, &parsed.numeric_text);
+            }
             reading_geometry(Some(image), region, &parsed.numeric_text, &unit)
         });
         if let Some((number_box, unit_box)) = geometry {
-            let manual = region.manual;
-            let mut engineering =
-                region.split_reading(parsed.numeric_text, unit, number_box, unit_box);
-            region.manual = manual;
+            let known_unit = existing_units.iter().any(|(text, rect)| {
+                text.trim().eq_ignore_ascii_case(unit.trim())
+                    && (unit_box.contains_center(*rect) || unit_box.iou(*rect) >= 0.35)
+            });
+            let mut engineering = if valve_opening {
+                if known_unit {
+                    region.number_bbox.get_or_insert(number_box);
+                    continue;
+                }
+                region.number_bbox = Some(number_box);
+                // Only the render plan adopts the numeric prefix. The OCR
+                // occurrence remains available to review and reference QA.
+                region
+                    .clone()
+                    .split_reading(parsed.numeric_text, unit, number_box, unit_box)
+            } else {
+                let manual = region.manual;
+                let engineering =
+                    region.split_reading(parsed.numeric_text, unit, number_box, unit_box);
+                region.manual = manual;
+                region.remove = true;
+                region.removal_requested = true;
+                region.apply_operational_policy();
+                engineering
+            };
             engineering.manual = false;
-            region.remove = true;
-            region.removal_requested = true;
-            region.apply_operational_policy();
-            if !existing_units.iter().any(|(text, rect)| {
-                text.trim().eq_ignore_ascii_case(engineering.text.trim())
-                    && (engineering.rect.contains_center(*rect)
-                        || engineering.rect.iou(*rect) >= 0.35)
-            }) {
+            if !known_unit {
                 existing_units.push((engineering.text.clone(), engineering.rect));
                 units.push(engineering);
             }
@@ -1339,17 +1363,22 @@ pub(crate) fn prepare_canvas(
             adjusted.to_mut().crop = geometry.source_crop();
         }
         let heading = title::heading_box(&img, &adjusted, title_height);
-        crate::experion_theme::clean_title_toolbar(&mut img, &adjusted, title_height, heading);
+        let reference = title_integrity::capture(&img, &adjusted, title_height);
+        geometry.cleared_navigation =
+            crate::experion_theme::clean_title_toolbar(&mut img, &adjusted, title_height, heading);
         if let Some((source, dx)) = title::center_title(&mut img, &adjusted, title_height) {
             geometry.title_relocation = Some((
                 source.global(geometry.source_crop()),
                 dx as f32 / original.width() as f32,
             ));
         }
+        geometry.damaged_title = reference.is_some_and(|proof| proof.damaged(&img));
         let cut = title::leading_blank_rows(&img, &adjusted, title_height, heading);
         if cut > 0 {
             img = imageops::crop_imm(&img, 0, cut, img.width(), img.height() - cut).to_image();
             let relocation = geometry.title_relocation;
+            let navigation = geometry.cleared_navigation;
+            let damaged_title = geometry.damaged_title;
             geometry = ImageGeometry::new(
                 geometry.source_size,
                 (
@@ -1362,6 +1391,8 @@ pub(crate) fn prepare_canvas(
                 geometry.output_size,
             );
             geometry.title_relocation = relocation;
+            geometry.cleared_navigation = navigation;
+            geometry.damaged_title = damaged_title;
             title_height = title_height.saturating_sub(cut);
         }
     }
@@ -1485,6 +1516,7 @@ fn clean_with_geometry_impl(
         cells.assign_render_roles(adjusted_page.to_mut());
     }
     inferred_state_fields.extend(occurrences::resolve(&img, &mut adjusted_page, settings));
+    positions::assign_opening_numbers(&mut adjusted_page, settings);
     let page = adjusted_page.as_ref();
 
     let static_plans = fill_source
@@ -1521,7 +1553,10 @@ fn clean_with_geometry_impl(
             .iter()
             .map(|region| {
                 (region.kind == Kind::Status
-                    && region.independently_confirmed
+                    && (region.independently_confirmed
+                        || ((framed_status::condition(&region.text)
+                            || framed_status::controller_mode(&region.text))
+                            && inferred_state_fields.contains(&region.uid)))
                     && region_is_removable(region, page, settings))
                 .then(|| {
                     region.rect.clipped_local(page.crop).and_then(|rect| {
@@ -1531,10 +1566,10 @@ fn clean_with_geometry_impl(
                 .flatten()
             })
             .collect();
-    let valve_alarms = if settings.remove_dynamic_status {
-        valve_alarms::detect(&img, page)
+    let (valve_alarms, paired_start) = if settings.remove_dynamic_status {
+        valve_alarms::detect_for_cleanup(&img, &page.regions, page.crop)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     cleanup_audit.track_alarm_icons(&valve_alarms);
     if settings.trim_system_chrome {
@@ -1544,7 +1579,7 @@ fn clean_with_geometry_impl(
     // Inspect complete alarm icons before number/pill cleanup can erase their
     // colored seeds and leave the black outline without a detectable center.
     if settings.remove_dynamic_status {
-        for alarm in &valve_alarms {
+        for alarm in &valve_alarms[..paired_start] {
             alarm.erase(&mut img);
         }
         crate::experion_theme::remove_warning_triangles(&mut img, page);
@@ -1640,6 +1675,11 @@ fn clean_with_geometry_impl(
     let border_page = crate::safety::border_page(page, &safety_snapshots, img.dimensions());
     let mut border_reference =
         crate::experion_theme::BorderReference::capture(&img, &border_page, settings);
+    valve_alarms::erase_paired(
+        &mut img,
+        &valve_alarms[paired_start..],
+        &mut border_reference,
+    );
     framed_status::reserve_text(
         &mut border_reference,
         &source_status_frames,
@@ -1844,6 +1884,7 @@ fn clean_with_geometry_impl(
             && settings.remove_dynamic_status
             && region.kind == Kind::Value
             && region.authorized_for_removal()
+            && !valve_alarms::already_cleared(&valve_alarms, target, img.dimensions())
         {
             remove_in_pill_alarm_icons(
                 &mut img,
@@ -1865,6 +1906,22 @@ fn clean_with_geometry_impl(
     }
     if settings.remove_values && settings.remove_dynamic_status {
         positions::gauge::erase_unread(&mut img, page, position_canvas, &source_static_points);
+        if let Some(source) = fill_source.as_ref() {
+            repeated_limits::erase(
+                source,
+                &mut img,
+                page,
+                position_canvas,
+                &source_static_points,
+            );
+            positions::unread::erase(
+                source,
+                &mut img,
+                page,
+                position_canvas,
+                &source_static_points,
+            );
+        }
     }
     emit_trace(&mut trace, "numeric-masks", &img);
     if settings.remove_colored_borders {
@@ -3450,6 +3507,9 @@ fn remove_in_pill_alarm_icons(
         return;
     }
 
+    if valve_alarms::erase_compressed_inset(img, [ix0, inner_y0, ix1, inner_y1], &all_prot) {
+        return;
+    }
     let iw = ix1 - ix0;
     let ih = inner_y1 - inner_y0;
     let mut mask = vec![false; iw * ih];

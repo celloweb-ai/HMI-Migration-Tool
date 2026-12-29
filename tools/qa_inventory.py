@@ -13,7 +13,7 @@ import tempfile
 
 # Bind current candidate tools to the application's analysis generation.
 # Historical evidence remains immutable and must use its original tool snapshot.
-CURRENT_PIPELINE = 34
+CURRENT_PIPELINE = 36
 
 
 def csv_row(values):

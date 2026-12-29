@@ -9,11 +9,29 @@ pub(crate) fn residual_title_toolbar_pixels(img: &RgbImage, end: u32, protect: &
     if end == 0 || end >= h || end > h / 3 {
         return 0;
     }
+    // At the export gate the image has already been desaturated. Look for
+    // the complete control pattern on the first actual title surface. Never
+    // report neutral letters, lines or an isolated page number by brightness.
+    let neutral_row = if w >= 800 && end <= h / 4 {
+        (0..end)
+            .find(|&y| pale_row(img, y))
+            .and_then(|y| navigation_row(img, end, Some(y)))
+    } else {
+        None
+    };
     (0..end)
         .flat_map(|y| ((w * 68 / 100)..w).map(move |x| (x, y)))
         .filter(|&(x, y)| {
-            !is_protected_pixel(x as usize, y as usize, w as usize, h as usize, protect)
-                && toolbar_pixel(img.get_pixel(x, y).0)
+            !is_protected_pixel(x as usize, y as usize, w as usize, h as usize, protect) && {
+                let p = img.get_pixel(x, y).0;
+                toolbar_pixel(p)
+                    || neutral_row.as_ref().is_some_and(|row| {
+                        (row.left..row.right).contains(&x)
+                            && (row.top..row.bottom).contains(&y)
+                            && sat(p) <= 2
+                            && luma(p) < 207
+                    })
+            }
         })
         .count()
 }
@@ -24,13 +42,107 @@ pub(crate) fn residual_title_toolbar_pixels(img: &RgbImage, end: u32, protect: &
 pub(crate) struct Navigation {
     pub left: u32,
     pub number_span: (u32, u32),
+    arrow_centers: [u32; 4],
     right: u32,
     pub top: u32,
     pub bottom: u32,
     fill: [u8; 3],
 }
 
+impl Navigation {
+    /// A weak label can span the first four controls and a final two-mark
+    /// pictogram. Only accept it on a physically verified Station row.
+    pub(crate) fn arrow_label(&self, img: &RgbImage, r: &crate::model::Region, rect: BoxN) -> bool {
+        if r.kind != Kind::Label
+            || r.manual
+            || r.independently_confirmed
+            || r.review_choice.is_some()
+            || r.confidence.unwrap_or(1.) >= 0.7
+        {
+            return false;
+        }
+        let mut words = r.text.split_whitespace();
+        let first = words.by_ref().take(4).collect::<Vec<_>>();
+        let extra = words.next();
+        if first.len() != 4
+            || !first
+                .iter()
+                .all(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_uppercase())
+            || !first
+                .iter()
+                .any(|s| first.iter().filter(|&v| v == s).count() >= 3)
+            || extra.is_some_and(|s| !matches!(s.as_bytes(), [b'A'..=b'Z', b'=']))
+            || words.next().is_some()
+        {
+            return false;
+        }
+        let (a, b, c, d) = rect.to_pixel_rect(img.width(), img.height());
+        let pitch = self.number_span.1 - self.number_span.0;
+        let width = if extra.is_some() {
+            6 * pitch..=7 * pitch
+        } else {
+            4 * pitch..=6 * pitch
+        };
+        a.abs_diff(self.left) <= pitch / 4
+            && width.contains(&(c - a))
+            && c <= self.left + *width.end()
+            && b >= self.top
+            && d <= self.bottom
+            && (b..d).all(|y| (a..c).all(|x| luma(img.get_pixel(x, y).0) >= 95))
+    }
+}
+
 pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
+    navigation_row(img, end, None)
+}
+
+fn pale_row(img: &RgbImage, y: u32) -> bool {
+    (0..80)
+        .filter(|i| {
+            let p = img.get_pixel(img.width() * i / 80, y).0;
+            sat(p) <= 12 && (204..=240).contains(&luma(p))
+        })
+        .count()
+        >= 36
+}
+
+// The softer luminance test is restricted to an already identified heading.
+// Never use it to change the viewport crop or establish a process frame.
+fn navigation_row(img: &RgbImage, end: u32, heading: Option<u32>) -> Option<Navigation> {
+    control_row(img, end, heading, false)
+}
+
+// Some Station views have an empty page well. Require a complete rectangle
+// on all four sides with no ink or interior discontinuity. Only cleanup of
+// an existing title may use this proof, never viewport or alarm detection.
+fn empty_page_well(img: &RgbImage, (left, right): (u32, u32), start: u32, end: u32) -> bool {
+    if left == 0 || right + 1 >= img.width() {
+        return false;
+    }
+    let well = |x, y| img.get_pixel(x, y).0 == [192; 3];
+    let paper = |x, y| img.get_pixel(x, y).0 == [221; 3];
+    let mut rows = (start..end).filter(|&y| well(left, y));
+    let Some(top) = rows.next() else { return false };
+    let Some(bottom) = rows.next_back() else {
+        return false;
+    };
+    let width = right + 1 - left;
+    let height = bottom + 1 - top;
+    top > start
+        && bottom + 1 < end
+        && (width / 3..=width * 2 / 3).contains(&height)
+        && (left..=right).all(|x| paper(x, top - 1) && paper(x, bottom + 1))
+        && (top..=bottom).all(|y| {
+            paper(left - 1, y) && paper(right + 1, y) && (left..=right).all(|x| well(x, y))
+        })
+}
+
+fn control_row(
+    img: &RgbImage,
+    end: u32,
+    heading: Option<u32>,
+    allow_empty: bool,
+) -> Option<Navigation> {
     let (w, h) = img.dimensions();
     if w < 800 || end < 8 || end > h / 4 {
         return None;
@@ -38,14 +150,23 @@ pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
     // In a full window the row of tabs above the title can also contain
     // blue glyphs. Count icons only on the contiguous, pale heading band.
     // A thin viewport border can separate that band from the canvas.
-    let pale = |y| {
-        (0..80)
-            .filter(|i| {
-                let p = img.get_pixel(w * i / 80, y).0;
-                sat(p) <= 12 && (204..=240).contains(&luma(p))
-            })
-            .count()
-            >= 36
+    let pale = |y| pale_row(img, y);
+    // A second pale row of process headers may follow a very short canvas
+    // gap. Stop at the first break below the title, before that second row.
+    let end = if let Some(middle) = heading {
+        if middle >= end || !pale(middle) {
+            return None;
+        }
+        (middle..end).find(|&y| !pale(y)).unwrap_or(end)
+    } else {
+        end
+    };
+    let stroke = |p| {
+        if heading.is_some() {
+            sat(p) <= 24 && (135..207).contains(&luma(p))
+        } else {
+            toolbar_pixel(p)
+        }
     };
     let limit = end.saturating_sub(w / 35);
     let mut start = (limit..end).rev().find(|&y| pale(y))?;
@@ -56,7 +177,7 @@ pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
     let gap = (w / 255).max(2);
     for x in w * 2 / 3..w {
         let count = (start..end)
-            .filter(|&y| toolbar_pixel(img.get_pixel(x, y).0))
+            .filter(|&y| stroke(img.get_pixel(x, y).0))
             .count();
         if count < (w / 1600).max(1) as usize {
             continue;
@@ -66,6 +187,46 @@ pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
         } else {
             groups.push((x, x));
         }
+    }
+    let mut blank_well = false;
+    if heading.is_some() {
+        // Compression may suppress blue channels, but four tall dividers
+        // still separate the control groups and the page well is a wide
+        // rectangle between the two single arrows.
+        let strip = groups.windows(17).find(|g| {
+            let center = |i: usize| (g[i].0 + g[i].1) / 2;
+            let pitch = (center(4) - center(1)) / 3;
+            let height = |i: usize| {
+                (start..end)
+                    .filter(|&y| (g[i].0..=g[i].1).any(|x| stroke(img.get_pixel(x, y).0)))
+                    .count() as u32
+            };
+            (w / 60..=w / 38).contains(&pitch)
+                && [0, 5, 7, 11].into_iter().all(|i| {
+                    g[i].1 - g[i].0 <= pitch / 12
+                        && height(i) >= pitch / 2
+                        && (center(i + 1) - center(i)).abs_diff(pitch * 3 / 5) < pitch / 6
+                })
+                && (pitch..=pitch * 3 / 2).contains(&(g[14].1 - g[14].0))
+                && height(14) >= pitch / 3
+                && center(14).abs_diff((center(13) + center(15)) / 2) < pitch / 10
+        })?;
+        let icons = [1, 2, 3, 4, 6, 8, 9, 10, 12, 13, 15, 16].map(|i| strip[i]);
+        let blue = icons
+            .iter()
+            .filter(|&&(a, b)| {
+                (start..end).any(|y| (a..=b).any(|x| toolbar_pixel(img.get_pixel(x, y).0)))
+            })
+            .count();
+        blank_well = allow_empty && blue >= 6 && empty_page_well(img, strip[14], start, end);
+        if blue < 6
+            && !icons.iter().all(|&(a, b)| {
+                (start..end).all(|y| (a..=b).all(|x| sat(img.get_pixel(x, y).0) <= 2))
+            })
+        {
+            return None;
+        }
+        groups = icons.to_vec();
     }
     // Subpixel rendering of the page number can make a thin blue stroke
     // between the two arrow pairs. The digit must also have dark ink and
@@ -108,9 +269,14 @@ pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
         }
         let (mut y0, mut y1) = (end, 0);
         for y in start..end {
+            // A compressed transition into the canvas can cross the entire
+            // strip. The gap between controls must still be clear.
+            if heading.is_some() && stroke(img.get_pixel((icons[0].1 + icons[1].0) / 2, y).0) {
+                continue;
+            }
             let aligned = icons
                 .iter()
-                .filter(|&&(a, b)| (a..=b).any(|x| toolbar_pixel(img.get_pixel(x, y).0)))
+                .filter(|&&(a, b)| (a..=b).any(|x| stroke(img.get_pixel(x, y).0)))
                 .count();
             if aligned >= 4 {
                 y0 = y0.min(y);
@@ -139,7 +305,7 @@ pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
                 }
             }
         }
-        if !number || foreign {
+        if (!number && !blank_well) || foreign {
             continue;
         }
         let fill = img.get_pixel(left, middle).0;
@@ -205,6 +371,7 @@ pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
         return Some(Navigation {
             left,
             number_span: (field - pitch / 2, (field + pitch / 2).min(w)),
+            arrow_centers: [0, 1, 2, 3].map(center),
             right,
             top,
             bottom,
@@ -214,11 +381,66 @@ pub(crate) fn navigation(img: &RgbImage, end: u32) -> Option<Navigation> {
     None
 }
 
-fn clean_navigation(img: &mut RgbImage, page: &Page, end: u32, heading: Option<BoxN>) {
-    let Some(nav) = navigation(img, end) else {
-        return;
-    };
+/// An arrow can OCR as the low alarm limit "L". Resolve only a weak
+/// automatic reading on the original blue icon, before review choices are
+/// merged. The export guard continues to veto every surviving alarm.
+pub(crate) fn navigation_alarm_fragment(img: &RgbImage, r: &crate::model::Region) -> bool {
+    if r.kind != Kind::Alarm
+        || r.text.trim() != "L"
+        || r.manual
+        || r.remove
+        || r.removal_requested
+        || r.review_choice.is_some()
+        || r.independently_confirmed
+        || !r.confidence.is_some_and(|c| c < 0.8)
+    {
+        return false;
+    }
     let (w, h) = img.dimensions();
+    let (a, b, c, d) = r.rect.to_pixel_rect(w, h);
+    if a < w * 2 / 3 || d > h / 4 || a >= c || b >= d {
+        return false;
+    }
+    let Some(nav) = navigation_row(img, h / 4, Some((b + d) / 2)) else {
+        return false;
+    };
+    let pitch = nav.number_span.1 - nav.number_span.0;
+    if a < nav.left
+        || b < nav.top
+        || d > nav.bottom
+        || !(pitch / 6..=pitch * 2 / 3).contains(&(c - a))
+        || !(pitch / 6..=pitch * 2 / 3).contains(&(d - b))
+        || !nav
+            .arrow_centers
+            .iter()
+            .any(|x| x.abs_diff((a + c) / 2) <= pitch / 6)
+    {
+        return false;
+    }
+    let mut blue = 0u32;
+    for y in b..d {
+        for x in a..c {
+            let p = img.get_pixel(x, y).0;
+            if luma(p) < 135 {
+                return false;
+            }
+            blue += u32::from(toolbar_pixel(p));
+        }
+    }
+    blue * 25 >= (c - a) * (d - b)
+}
+
+fn clean_navigation(
+    img: &mut RgbImage,
+    page: &Page,
+    end: u32,
+    heading: Option<BoxN>,
+) -> Option<BoxN> {
+    let (w, h) = img.dimensions();
+    let nav = navigation(img, end).or_else(|| {
+        let (_, t, _, b) = heading?.to_pixel_rect(w, h);
+        control_row(img, end, Some((t + b) / 2), true)
+    })?;
     let bounds = BoxN {
         x: nav.left as f32 / w as f32,
         y: nav.top as f32 / h as f32,
@@ -230,6 +452,12 @@ fn clean_navigation(img: &mut RgbImage, page: &Page, end: u32, heading: Option<B
     // in the icon strip can override that automatic label, never a caption.
     let icon_fragments = |r: &crate::model::Region| {
         let mut words = r.text.split_whitespace();
+        if r.rect
+            .clipped_local(page.crop)
+            .is_some_and(|rect| nav.arrow_label(img, r, rect))
+        {
+            return true;
+        }
         r.kind == Kind::Label
             && r.review_choice.is_none()
             && words.next().is_some_and(|s| {
@@ -254,13 +482,14 @@ fn clean_navigation(img: &mut RgbImage, page: &Page, end: u32, heading: Option<B
                     .is_some_and(|rect| rect.iou(bounds) > 0.)
         })
     {
-        return;
+        return None;
     }
     for y in nav.top..nav.bottom {
         for x in nav.left..nav.right {
             img.put_pixel(x, y, Rgb(nav.fill));
         }
     }
+    Some(bounds.global(page.crop))
 }
 
 /// The selected Station viewport can have a cyan perimeter even when the
@@ -426,15 +655,15 @@ pub(crate) fn clean_title_toolbar(
     page: &Page,
     end: u32,
     heading: Option<BoxN>,
-) {
+) -> Option<BoxN> {
     let (w, h) = img.dimensions();
     if end == 0 || end >= h || end > h / 3 {
-        return;
+        return None;
     }
     clean_viewport_frame(img, page, end);
-    clean_navigation(img, page, end, heading);
+    let cleared = clean_navigation(img, page, end, heading);
     let Some(heading) = heading else {
-        return;
+        return cleared;
     };
     let tone = crate::cv::Tone::new(img);
     let (x0, y0, x1, y1) = heading.to_pixel_rect(w, h);
@@ -462,7 +691,7 @@ pub(crate) fn clean_title_toolbar(
         .filter(|&(_, top, _, bottom)| top < end && bottom <= end)
         .collect();
     if actions.is_empty() {
-        return;
+        return cleared;
     }
     let mut protected: Vec<_> = page
         .regions
@@ -502,6 +731,7 @@ pub(crate) fn clean_title_toolbar(
             }
         }
     }
+    cleared
 }
 
 #[cfg(test)]
@@ -555,6 +785,156 @@ mod tests {
             }
         }
         image
+    }
+
+    #[test]
+    #[ignore = "requires a local grayscale export with a complete Station strip"]
+    fn gray_station_native_replay() {
+        let img = image::open(std::env::var_os("HMI_GRAY_STATION").unwrap())
+            .unwrap()
+            .into_rgb8();
+        assert!(residual_title_toolbar_pixels(&img, img.height() / 5, &[]) > 6);
+    }
+
+    fn faded_controls() -> RgbImage {
+        let mut image = station_with_viewport_frame(false);
+        for i in [1, 4, 6, 9] {
+            for x in 1430 + i * 40..1442 + i * 40 {
+                for y in 20..35 {
+                    image.put_pixel(x, y, Rgb([169, 175, 177]));
+                }
+            }
+        }
+        for x in [1412, 1572, 1612, 1732] {
+            for y in 15..41 {
+                image.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        for x in 1814..1858 {
+            for y in 17..39 {
+                image.put_pixel(x, y, Rgb([192; 3]));
+            }
+        }
+        image.put_pixel(1835, 28, Rgb([0; 3]));
+        for y in 54..67 {
+            for x in 0..2000 {
+                image.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        image
+    }
+
+    #[test]
+    fn weak_low_alarm_requires_a_blue_station_arrow_before_review() {
+        let mut img = faded_controls();
+        let alarm = Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Alarm,
+            text: "L".into(),
+            rect: BoxN {
+                x: 0.774,
+                y: 0.019,
+                w: 0.008,
+                h: 0.017,
+            },
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(0.75),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        };
+        assert!(navigation_alarm_fragment(&img, &alarm));
+        let mut other = alarm.clone();
+        other.review_choice = Some(crate::model::ReviewChoice::Keep);
+        assert!(!navigation_alarm_fragment(&img, &other));
+        other = alarm.clone();
+        other.manual = true;
+        assert!(!navigation_alarm_fragment(&img, &other));
+        other = alarm.clone();
+        other.independently_confirmed = true;
+        assert!(!navigation_alarm_fragment(&img, &other));
+        other = alarm.clone();
+        other.confidence = Some(0.99);
+        assert!(!navigation_alarm_fragment(&img, &other));
+        other = alarm.clone();
+        other.rect.x += 0.02;
+        assert!(!navigation_alarm_fragment(&img, &other));
+        img.put_pixel(1556, 27, Rgb([110; 3]));
+        assert!(!navigation_alarm_fragment(&img, &alarm));
+        img.put_pixel(1556, 27, Rgb([150, 166, 172]));
+        img.put_pixel(1835, 28, Rgb([192; 3]));
+        assert!(!navigation_alarm_fragment(&img, &alarm));
+    }
+
+    #[test]
+    fn empty_well_requires_complete_controls_four_dividers_and_unmarked_paper() {
+        let mut src = faded_controls();
+        src.put_pixel(1835, 28, Rgb([192; 3]));
+        let page = Page::new(0, "controls".into(), Source::Image("fixture.png".into()));
+        let title = BoxN {
+            x: 0.3,
+            y: 0.02,
+            w: 0.1,
+            h: 0.017,
+        };
+        assert!(navigation_row(&src, 70, Some(28)).is_none());
+        assert!(navigation(&src, 46).is_none());
+        for x in [1412, 1835] {
+            let mut broken = src.clone();
+            for y in 15..41 {
+                broken.put_pixel(x, y, Rgb([221; 3]));
+            }
+            assert!(clean_navigation(&mut broken, &page, 70, Some(title)).is_none());
+        }
+        let mut changed = src.clone();
+        changed.put_pixel(1835, 28, Rgb([150; 3]));
+        assert!(clean_navigation(&mut changed, &page, 70, Some(title)).is_none());
+        assert!(clean_navigation(&mut src, &page, 70, Some(title)).is_some());
+        assert_eq!(src.get_pixel(1835, 28).0, [221; 3]);
+    }
+
+    #[test]
+    fn faded_controls_require_dividers_number_and_the_title_surface() {
+        let image = faded_controls();
+        let heading = BoxN {
+            x: 0.3,
+            y: 0.02,
+            w: 0.1,
+            h: 0.017,
+        };
+        let page = Page::new(0, "icons".into(), Source::Image("icons.png".into()));
+        let mut gray = image.clone();
+        for p in gray.pixels_mut() {
+            *p = Rgb([luma(p.0); 3]);
+        }
+        assert!(residual_title_toolbar_pixels(&gray, 70, &[]) > 6);
+        assert_eq!(
+            residual_title_toolbar_pixels(&gray, 70, &[BoxN::default()]),
+            0
+        );
+        let mut missing_page = gray.clone();
+        missing_page.put_pixel(1835, 28, Rgb([192; 3]));
+        assert_eq!(residual_title_toolbar_pixels(&missing_page, 70, &[]), 0);
+        assert!(clean_navigation(&mut gray, &page, 70, Some(heading)).is_some());
+        assert_eq!(residual_title_toolbar_pixels(&gray, 70, &[]), 0);
+        let mut cleaned = image.clone();
+        assert!(clean_navigation(&mut cleaned, &page, 70, None).is_none());
+        assert!(clean_navigation(&mut cleaned, &page, 70, Some(heading)).is_some());
+        assert_eq!(cleaned.get_pixel(1835, 28).0, [221; 3]);
+        assert_eq!(cleaned.get_pixel(1412, 23).0, [221; 3]);
+        for y in 46..70 {
+            assert_eq!(cleaned.get_pixel(1835, y), image.get_pixel(1835, y));
+        }
+        for x in [1412, 1835] {
+            let mut incomplete = image.clone();
+            for y in 15..41 {
+                incomplete.put_pixel(x, y, Rgb([221; 3]));
+            }
+            assert!(clean_navigation(&mut incomplete, &page, 70, Some(heading)).is_none());
+        }
     }
 
     #[test]
@@ -755,6 +1135,48 @@ mod tests {
         assert_eq!(navigation(&tabs, 46).unwrap().top, 10);
         // A second header increases the scan end and must never clip text.
         assert_eq!(navigation(&image, 73).unwrap().top, 10);
+        for (text, confidence, manual, removed) in [
+            ("R R G R", 0.61, false, true),
+            ("R R G R", 0.96, false, false),
+            ("R R G R", 0.61, true, false),
+            ("R A T E", 0.61, false, false),
+        ] {
+            let mut copy = image.clone();
+            page.regions.push(
+                serde_json::from_value(serde_json::json!({
+                    "text":text,"kind":"Label","confidence":confidence,"manual":manual,
+                    "rect":{"x":0.704,"y":0.015,"w":0.105,"h":0.025}
+                }))
+                .unwrap(),
+            );
+            assert_eq!(
+                clean_navigation(&mut copy, &page, 46, Some(heading)).is_some(),
+                removed
+            );
+            assert_eq!(copy.get_pixel(613, 30), image.get_pixel(613, 30));
+            page.regions.pop();
+        }
+        for (text, confidence, manual, removed) in [
+            ("R R G R T=", 0.61, false, true),
+            ("R R G R TF", 0.61, false, false),
+            ("R A T E T=", 0.61, false, false),
+            ("R R G R T=", 0.95, false, false),
+            ("R R G R T=", 0.61, true, false),
+        ] {
+            let mut copy = image.clone();
+            page.regions.push(
+                serde_json::from_value(serde_json::json!({
+                    "text":text,"kind":"Label","confidence":confidence,"manual":manual,
+                    "rect":{"x":0.704,"y":0.015,"w":0.13,"h":0.025}
+                }))
+                .unwrap(),
+            );
+            assert_eq!(
+                clean_navigation(&mut copy, &page, 46, Some(heading)).is_some(),
+                removed
+            );
+            page.regions.clear();
+        }
         for (text, removed) in [
             ("④ R G RR", true),
             ("④ R LCP RR", false),
@@ -771,10 +1193,11 @@ mod tests {
         assert_eq!(no_ocr.get_pixel(613, 30).0, [0; 3]);
         assert_eq!(no_ocr.get_pixel(1835, 28).0, [221; 3]);
         page.regions.push(serde_json::from_value(serde_json::json!({"text":"static","kind":"Protect","rect":{"x":0.71,"y":0.02,"w":0.05,"h":0.025}})).unwrap());
-        clean_title_toolbar(&mut image, &page, 46, Some(heading));
+        assert!(clean_title_toolbar(&mut image, &page, 46, Some(heading)).is_none());
         assert_eq!(image, original);
         page.regions.clear();
-        clean_title_toolbar(&mut image, &page, 46, Some(heading));
+        let cleared = clean_title_toolbar(&mut image, &page, 46, Some(heading)).unwrap();
+        assert!(cleared.valid());
         assert_eq!(image.get_pixel(1835, 28).0, [221; 3]);
         assert_eq!(image.get_pixel(613, 30).0, [0; 3]);
         assert_eq!(image.get_pixel(1450, 47).0, [192; 3]);

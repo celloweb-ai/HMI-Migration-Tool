@@ -6,6 +6,105 @@ fn font() -> FontRef<'static> {
     FontRef::try_from_slice(include_bytes!("../../runtime/models/NotoSans-Regular.ttf")).unwrap()
 }
 
+/// Each native Station strip is named <key>_<first banner row>_<heading offset>.png.
+/// Only inspect pixels in memory. Report skipped strips separately from clean ones.
+#[test]
+#[ignore = "Requires local Station strips under HMI_TEST_TITLE_ROOT"]
+fn native_station_title_edges() {
+    let root = std::env::var_os("HMI_TEST_TITLE_ROOT").expect("Set HMI_TEST_TITLE_ROOT");
+    let mut paths = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|s| s == "png"))
+        .collect::<Vec<_>>();
+    paths.sort();
+    assert!(!paths.is_empty());
+    let mut skipped = Vec::new();
+    let mut located = Vec::new();
+    let mut residual = Vec::new();
+    let mut changed = 0;
+    let mut pixels = 0usize;
+    for path in &paths {
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let mut parts = stem.rsplitn(3, '_');
+        let heading = parts.next().unwrap().parse::<i32>().unwrap();
+        let top = parts.next().unwrap().parse::<i32>().unwrap();
+        let key = parts.next().unwrap();
+        let img = image::open(path).unwrap().to_rgb8();
+        let (w, h) = img.dimensions();
+        let (top, heading) = if top < 0 || heading < 5 {
+            // A dense row of tabs can fool the strip index. Locate its
+            // trailing edge without consulting the function under test.
+            let found = (1..h.saturating_sub(6)).find_map(|y| {
+                if !(w * 3 / 4..w * 19 / 20).all(|x| {
+                    img.get_pixel(x, y - 1).0 == [192; 3] && img.get_pixel(x, y).0 == [221; 3]
+                }) {
+                    return None;
+                }
+                let first = (y..(y + 30).min(h)).find(|&j| {
+                    (w / 20..w * 3 / 4)
+                        .filter(|&x| img.get_pixel(x, j).0.iter().all(|&c| c < 120))
+                        .count()
+                        > w as usize / 50
+                })?;
+                (first >= y + 5).then_some((y, first - y))
+            });
+            let Some(pair) = found else {
+                skipped.push(stem);
+                continue;
+            };
+            located.push((key, pair));
+            pair
+        } else {
+            (top as u32, heading as u32)
+        };
+        assert!(top + heading < h, "{key}");
+        let before = imageops::crop_imm(&img, 0, top, w, h - top).to_image();
+        let mut after = before.clone();
+        let adjusted = title::align_tab_edge(&mut after, heading);
+        let mut count = 0;
+        let backed = |x, y| {
+            (y + 1..heading - 2).any(|j| (j..j + 3).all(|i| before.get_pixel(x, i).0 == [221; 3]))
+        };
+        for (x, y, p) in after.enumerate_pixels() {
+            let old = before.get_pixel(x, y);
+            if old != p {
+                assert!(y + 3 < heading && y < 20, "{key} at ({x},{y})");
+                assert!(
+                    matches!(
+                        old.0,
+                        [192, 192, 192] | [255, 198, 39] | [0, 191, 191] | [238, 49, 36]
+                    ),
+                    "{key}"
+                );
+                assert_eq!(p.0, [221; 3], "{key}");
+                assert!(backed(x, y), "{key} at {x}");
+                count += 1;
+            }
+        }
+        assert_eq!(adjusted, count > 0, "{key}");
+        assert!(!title::align_tab_edge(&mut after, heading), "{key}");
+        if adjusted {
+            changed += 1;
+            pixels += count;
+        }
+        // Exclude only margins that continue unchanged behind the heading.
+        let retained = (0..w)
+            .filter(|&x| {
+                let c = after.get_pixel(x, 0).0;
+                (c == [192; 3] || c[0].abs_diff(c[1]) > 48) && backed(x, 0)
+            })
+            .count();
+        if retained > 0 {
+            residual.push((key, retained));
+        }
+    }
+    eprintln!("{} strips, {changed} aligned, {pixels} pixels, relocated {located:?}, skipped {skipped:?}, remaining {residual:?}",paths.len());
+    assert!(changed > 0);
+    assert!(skipped.is_empty());
+    assert!(residual.is_empty());
+}
+
 #[test]
 fn legacy_mos_and_alarm_removals_keep_their_source_identifiers() {
     let mut image = RgbImage::from_pixel(800, 240, Rgb([221; 3]));
@@ -757,4 +856,43 @@ fn blank_station_rows_above_title_are_reclaimed_by_shared_geometry_with_protecti
         guarded.crop.1, before.1,
         "Explicit protection wins over space reclamation"
     );
+}
+
+/// Check both top cells against the local canvas, including very narrow margins.
+#[test]
+#[ignore = "requires archived native images and pairs of command boxes"]
+fn archived_unboxed_commands() -> anyhow::Result<()> {
+    type Bounds = [u32; 4];
+    type Case = (std::path::PathBuf, Vec<[Bounds; 2]>);
+    let cases: Vec<Case> = serde_json::from_str(&std::env::var("HMI_COMMAND_ARCHIVES")?)?;
+    assert!(!cases.is_empty());
+    for (dir, pairs) in cases {
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("quality.json"))?)?;
+        let g: ImageGeometry = serde_json::from_value(report["geometry"].clone())?;
+        let (x, y, w, h) = g.crop;
+        let (sw, sh) = g.source_size;
+        let file = dir.join("stage-capturing-audit.png");
+        let mut img = image::open(&file)?.into_rgb8();
+        assert_eq!(img.dimensions(), (w, h));
+        let mut page = Page::new(0, "archive".into(), crate::model::Source::Image(file));
+        page.crop = BoxN {
+            x: x as f32 / sw as f32,
+            y: y as f32 / sh as f32,
+            w: w as f32 / sw as f32,
+            h: h as f32 / sh as f32,
+        };
+        page.regions = serde_json::from_value(report["regions"].clone())?;
+        let canvas = dominant(&img);
+        pump_states::CommandCells::capture(&img, &page).apply(&mut img);
+        assert!(!pairs.is_empty());
+        for [a, b, w, h] in pairs.into_iter().flatten() {
+            let cell = image::imageops::crop_imm(&img, a, b, w, h).to_image();
+            let background = cell.pixels().filter(|p| p.0 == canvas).count();
+            let dark = cell.pixels().filter(|p| luma(p.0) < 80).count();
+            eprintln!("{dir:?} {a} {b}: {background} background, {dark} ink");
+            assert!(background * 2 > (w * h) as usize && dark > 0);
+        }
+    }
+    Ok(())
 }

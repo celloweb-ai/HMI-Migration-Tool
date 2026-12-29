@@ -1,6 +1,8 @@
 # Como medir a cobertura do OCR
 
-Uma tela pode parecer limpa e ainda conter um valor esquecido. Para medir o que faltou, o pipeline 34 compara o reconhecimento a uma lista de ocorrências esperadas. A lista é lida depois da análise e nunca fornece palavras ao reconhecedor. A precisão da conferência depende da qualidade do inventário.
+O pipeline 36 aplica as mesmas regras gerais de reconhecimento e normalização às telas, com base nas evidências da imagem. O processamento funciona sem inventário e sem referências por página.
+
+Uma tela pode parecer limpa e ainda conter um valor esquecido. Para aferir a cobertura, pode-se comparar o resultado a uma lista externa de ocorrências esperadas. Essa conferência complementar acontece depois da análise. A lista não fornece palavras ao reconhecedor, não define as remoções e não altera a imagem. A medição cobre apenas as ocorrências anotadas.
 
 ## Critérios usados na leitura
 

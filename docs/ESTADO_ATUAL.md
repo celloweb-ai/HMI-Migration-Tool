@@ -1,5 +1,11 @@
 # Estado atual — HMI Migration Tool
 
+Na **versão 4.1.10**, o pipeline 36 reforça a separação entre números e unidades, a limpeza de estados em campos variáveis e a preservação dos contornos. A revisão reúne as decisões da tela atual. Ao validar o lote, **Revisar bloqueio** abre a ocorrência que exige correção. Confira a nova prévia antes de avançar.
+
+Consulte as [notas da versão](RELEASE_4.1.10.md), os [critérios de verificação](QA_4.1.10.md) e o [guia de uso](GUIA_DE_USO.md). Os resultados das versões anteriores se aplicam apenas às compilações indicadas.
+
+## Histórico da 4.1.9
+
 Na **versão 4.1.9**, a normalização usa a geometria dos símbolos para conferir formas e conexões. A inspeção compara as leituras e unidades com os pixels finais. O aplicativo também verifica as imagens e a planilha dentro do ZIP temporário. Consulte as [notas da versão](RELEASE_4.1.9.md), os [critérios de inspeção](QA_4.1.9.md), a [cobertura do OCR](COBERTURA_OCR.md) e o [fluxo de revisão e exportação](REVISAO_E_EXPORTACAO.md).
 
 ## Histórico da 4.1.8
@@ -64,7 +70,7 @@ A limpeza retira leituras numéricas confirmadas e as indicações dinâmicas M,
 
 O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a leitura, a moldura e o símbolo de prioridade confirmam uma indicação de alarme ativo. As mesmas letras permanecem em limites fixos, legendas e unidades. A retirada de uma leitura composta exige que o programa consiga separar o número da unidade. Tags, textos de engenharia, contornos e regiões protegidas têm prioridade.
 
-Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros. Textos, unidades, contornos e graduações são preservados. Pendências trata exceções e correções da análise; opções rotineiras por ocorrência ou categoria foram retiradas. Ajuda por hover alcança botões, ícones e campos, inclusive desabilitados.
+Preenchimentos escuros comprovados de níveis, válvulas, atuadores e campos circulares passam a claros. Textos, unidades, contornos e graduações são preservados. Na revisão, escolha **Manter na imagem** ou **Remover da imagem** quando a ação estiver disponível. Passe o ponteiro sobre botões, ícones e campos para consultar a ajuda.
 
 ## Histórico de validação de versões anteriores
 
@@ -88,6 +94,6 @@ MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Men
 
 ## Distribuição e limites
 
-A distribuição [4.1.9](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.9) inclui o ZIP portátil, o MSI e o Setup EXE para Windows x64. Confira os arquivos com o SHA-256 antes de instalar.
+A distribuição [4.1.10](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.10) inclui o ZIP portátil, o MSI e o Setup EXE para Windows x64. Confira os arquivos com o SHA-256 antes de instalar.
 
 O [fluxo local de distribuição](RELEASE_LOCAL_WINDOWS.md) descreve as verificações do portátil e dos instaladores. Os critérios de inspeção orientam a revisão de engenharia. A cobertura de OCR depende das referências disponíveis, e uma amostra parcial limita as conclusões às ocorrências verificadas. Os documentos privados ficam fora da distribuição.

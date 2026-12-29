@@ -7,9 +7,15 @@ use std::collections::HashSet;
 mod bad_fragments;
 mod clipped_text;
 mod flow_mode;
+mod inverse_zero;
 mod mode_fragment;
+mod nested_readings;
 mod output_alarm;
+mod paired_reading;
+mod status_fragments;
+mod trimmed_zero;
 mod trip_hint;
+mod unit_split;
 
 fn reliable(r: &Region) -> bool {
     !r.manual
@@ -543,8 +549,13 @@ pub(super) fn apply(
 ) -> Result<()> {
     let _stage = timing::stage("field_review");
     check_cancel(cancel)?;
+    rows.retain(|r| !crate::experion_theme::navigation_alarm_fragment(rgb, r));
+    level_tables::retire_digit_shadows(rgb, rows);
+    mode_fragment::trim_selection_edge(rgb, rows);
     bad_fragments::retire(rgb, rows);
     mode_fragment::retire(rgb, rows);
+    status_fragments::resolve(rgb, rows);
+    processing::correct_standby_units(rgb, rows);
     captions(rows, rgb);
     qualified_readings::apply(rgb, rows);
     context::resolve(rows, rgb);
@@ -552,6 +563,8 @@ pub(super) fn apply(
 
     let Some(models) = models else {
         flow_mode::trim_unit_padding(rgb, rows);
+        unit_split::apply(rgb, rows);
+        nested_readings::prune(rows);
         return Ok(());
     };
     clipped_text::verify(rgb, rows, models, cancel)?;
@@ -559,6 +572,7 @@ pub(super) fn apply(
     tag_lines::verify(rgb, rows, models, cancel)?;
     safety_badges::verify_red_seals(rgb, rows, models, cancel)?;
     qualified_readings::verify(rgb, rows, models, cancel)?;
+    inverse_zero::apply(rgb, rows);
     inverse_fields::refine_numeric_plates(rgb, rows, models, cancel)?;
     split_positions(rgb, rows, models, cancel)?;
     totalizers(rgb, rows, models, cancel)?;
@@ -567,12 +581,14 @@ pub(super) fn apply(
     context::controls::dedup_positions(rgb, rows, models, cancel)?;
     local_fields::apply(rgb, rows, models, cancel)?;
     suo::apply(rgb, rows, models, cancel)?;
+    setpoints::confirm_pairs(rgb, rows, models, cancel)?;
     metering::apply(rgb, rows, models, cancel)?;
     flow_mode::trim_unit_padding(rgb, rows);
     flow_mode::confirm_setpoints(rgb, rows);
     alarm_slots::apply(rgb, rows);
     output_alarm::apply(rgb, rows);
     processing::last_good::retire_icon_zeros(rgb, rows);
+    paired_reading::apply(rgb, rows);
     let mut retries = 0;
     for i in 0..rows.len() {
         let r = &rows[i];
@@ -617,6 +633,8 @@ pub(super) fn apply(
         rows[i].independently_confirmed = true;
         rows[i].remove = true;
     }
+    unit_split::apply(rgb, rows);
+    nested_readings::prune(rows);
     check_cancel(cancel)
 }
 

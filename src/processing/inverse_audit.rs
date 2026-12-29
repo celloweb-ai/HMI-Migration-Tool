@@ -2,6 +2,7 @@
 //! light rim around an inverted field. Locate the dark plate independently of
 //! the value using an adjacent unit. This reference never authorizes painting.
 use super::*;
+mod recessed;
 
 #[derive(Default)]
 pub(super) struct Reference {
@@ -14,6 +15,7 @@ struct Plate {
     ink: Vec<(u32, u32)>,
     sample: (u32, u32),
     sealed: bool,
+    light_face: bool,
     // Sealed fields are checked pixel for pixel. Keep the exact horizontal
     // runs of the source ink for overlap queries, rather than one entry
     // per digit pixel. Unsealed fields still need their individual samples.
@@ -99,6 +101,7 @@ fn plate(image: &RgbImage, unit: BoxN) -> Option<Plate> {
             ink,
             sample: (seed, mid),
             sealed: false,
+            light_face: false,
             runs: vec![],
         });
     }
@@ -146,6 +149,7 @@ fn number_plate(src: &RgbImage, rect: BoxN) -> Option<Plate> {
         ink,
         sample: (l, t),
         sealed: true,
+        light_face: false,
         runs: vec![],
     })
 }
@@ -190,11 +194,18 @@ pub(super) fn finish_numbers(
         })
         .take(512)
     {
-        let Some(plate) = r
-            .effective_numeric_rect()
-            .clipped_local(page.crop)
-            .and_then(|rect| number_plate(src, rect))
-        else {
+        let Some(rect) = r.effective_numeric_rect().clipped_local(page.crop) else {
+            continue;
+        };
+        if recessed::restore_empty(src, dst, mask, page, rect, &guards, false)
+            || (r.text.trim() == "0"
+                && recessed::single_probe(src, rect).is_some_and(|probe| {
+                    recessed::restore_empty(src, dst, mask, page, probe, &guards, true)
+                }))
+        {
+            continue;
+        }
+        let Some(plate) = number_plate(src, rect) else {
             continue;
         };
         let (l, t, u, d) = plate.bounds;
@@ -219,6 +230,9 @@ pub(super) fn finish_numbers(
                 }
             }
         }
+        // A trapped counter can prevent the initial empty-face proof.
+        // Recheck the complete face after filling it, including its guards.
+        recessed::restore_empty(src, dst, mask, page, rect, &guards, false);
     }
 }
 
@@ -262,6 +276,7 @@ fn colored_reference(src: &RgbImage, rect: BoxN) -> Option<Plate> {
         ink,
         sample: (l, t),
         sealed: true,
+        light_face: false,
         runs: vec![],
     })
 }
@@ -310,6 +325,14 @@ impl Reference {
                 .effective_numeric_rect()
                 .clipped_local(page.crop)
                 .and_then(|rect| {
+                    if r.text.trim() == "0" {
+                        if let Some(mut plate) = recessed::single_probe(image, rect)
+                            .and_then(|probe| colored_reference(image, probe))
+                        {
+                            plate.light_face = true;
+                            return Some(plate);
+                        }
+                    }
                     number_plate(image, rect).or_else(|| colored_reference(image, rect))
                 })
             {
@@ -351,6 +374,9 @@ impl Reference {
             result.points += field.ink.len();
             result.plates.push(field);
         }
+        for field in &mut result.plates {
+            field.light_face |= recessed::has_bevel(image, field.bounds);
+        }
         result
     }
 
@@ -380,6 +406,31 @@ impl Reference {
             .filter_map(|field| {
                 let (sx, sy) = field.sample;
                 let (a, b, c, d) = field.bounds;
+                // A black rectangle without glyphs is still an active overlay
+                // when both bevel shoulders prove a light instrument face.
+                if field.light_face {
+                    if recessed::intact(image, field.bounds) {
+                        return None;
+                    }
+                    let rect = BoxN {
+                        x: a as f32 / w,
+                        y: b as f32 / h,
+                        w: (c - a) as f32 / w,
+                        h: (d - b) as f32 / h,
+                    };
+                    let dark = (b..d)
+                        .map(|j| {
+                            (a..c)
+                                .filter(|&i| luma(image.get_pixel(i, j).0) < 100)
+                                .count()
+                        })
+                        .sum::<usize>();
+                    if dark > 0 {
+                        return Some((rect.global(crop), dark));
+                    }
+                } else if field.sealed && recessed::intact(image, field.bounds) {
+                    return None;
+                }
                 // A fill can leave light islands in previously black counters.
                 // An inverse-field conversion may have deliberately lifted
                 // both rails to the light faceplate. Demand a uniform neutral

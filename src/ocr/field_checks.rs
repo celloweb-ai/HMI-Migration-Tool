@@ -87,6 +87,73 @@ fn automatic(r: &Region) -> bool {
     !r.manual && r.review_choice.is_none()
 }
 
+/// A colored alarm field can show an integer and unit without a tag above
+/// them. Require two matching full-width rails, individual digit runs and
+/// a clean number/unit gap before asking for two exact, number-only reads.
+fn outlined_integer(rgb: &RgbImage, number: BoxN, unit: BoxN, digits: usize) -> bool {
+    let (w, h) = rgb.dimensions();
+    let (x, y, r, b) = number.to_pixel_rect(w, h);
+    let (u, t, end, base) = unit.to_pixel_rect(w, h);
+    let g = b - y;
+    if !(2..=4).contains(&digits)
+        || !(18..=128).contains(&g)
+        || y.abs_diff(t) > 2
+        || b.abs_diff(base) > 2
+        || u < r + 3
+        || u - r > g / 3
+        || end - x > g * 8
+        || x < g / 5
+    {
+        return false;
+    }
+    let pixel = |xx, yy| rgb.get_pixel(xx, yy).0;
+    let rail = |yy| {
+        let color = pixel(x, yy);
+        processing::px_sat(color) >= 50
+            && (x..end).all(|xx| {
+                pixel(xx, yy)
+                    .iter()
+                    .zip(color)
+                    .all(|(a, b)| a.abs_diff(b) <= 18)
+            })
+    };
+    let pair = (y.saturating_sub(g / 2)..y).filter(|&i| rail(i)).any(|i| {
+        (b..(b + g / 2).min(h)).any(|j| {
+            pixel(x, i)
+                .iter()
+                .zip(pixel(x, j))
+                .all(|(a, b)| a.abs_diff(b) <= 15)
+                && rail(j)
+        })
+    });
+    if !pair {
+        return false;
+    }
+    let ink = |xx| {
+        (y + g / 6..b - g / 6)
+            .filter(|&yy| processing::luma(pixel(xx, yy)) < 130)
+            .count()
+            >= 2
+    };
+    if (x - g / 5..x).any(ink) || (r..u).any(ink) || !(u..end).any(ink) {
+        return false;
+    }
+    let mut runs = 0;
+    let mut width = 0;
+    for column in x..=r {
+        if ink(column) {
+            width += 1;
+        } else if width > 0 {
+            if width < g / 6 || width > g * 3 / 4 {
+                return false;
+            }
+            runs += 1;
+            width = 0;
+        }
+    }
+    runs == digits
+}
+
 // Locate the digit run, including a leading digit split by the text detector.
 // Do not cross a field boundary, a protected unit or an empty character cell.
 fn number_line(rgb: &RgbImage, target: BoxN, unit: BoxN) -> Option<BoxN> {
@@ -252,6 +319,13 @@ pub(super) fn verify(
     regions: &mut Vec<Region>,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    processing::crossed_nan::recover(rgb, regions, |area| {
+        let lines = paddle::lines_cancellable(models, rgb, &[area], cancel)?;
+        Ok(match lines.as_slice() {
+            [line] if line.text == "NaN" => Some(line.confidence),
+            _ => None,
+        })
+    })?;
     let original = regions.clone();
     let (w, h) = rgb.dimensions();
     let mut retired = std::collections::HashSet::new();
@@ -276,6 +350,34 @@ pub(super) fn verify(
             })
             .min_by(|a, b| a.rect.x.total_cmp(&b.rect.x));
         let Some(unit) = unit else { continue };
+        if !row.independently_confirmed
+            && !row.remove
+            && !row.removal_requested
+            && automatic(unit)
+            && !unit.remove
+            && [row.confidence, unit.confidence]
+                .into_iter()
+                .all(|c| c.is_some_and(|v| (0.95..=1.).contains(&v)))
+            && row.text.bytes().all(|c| c.is_ascii_digit())
+            && outlined_integer(rgb, num, unit.rect, row.text.len())
+            && !original
+                .iter()
+                .any(|r| r.uid != row.uid && r.uid != unit.uid && r.rect.iou(num) > 0.)
+        {
+            attempts += 1;
+            ensure!(
+                attempts <= 128,
+                "Limite da releitura de controladores atingido"
+            );
+            if let Some((word, score)) = reread(models, rgb, num, cancel)? {
+                if word == row.text {
+                    row.independently_confirmed = true;
+                    row.confidence = Some(row.confidence.unwrap_or(0.).min(score));
+                    row.remove = true;
+                    continue;
+                }
+            }
+        }
         let context = original.iter().any(|t| {
             t.kind == Kind::Tag
                 && t.confidence.unwrap_or_default() >= 0.9
@@ -483,6 +585,34 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_retry_needs_two_matching_rails_digit_runs_and_a_clear_unit_gap() {
+        let mut img = RgbImage::from_pixel(256, 128, image::Rgb([220; 3]));
+        let num = rect(img.dimensions(), 64, 32, 116, 96);
+        let unit = rect(img.dimensions(), 124, 32, 167, 96);
+        for x in (66..87).chain(92..114).chain(126..157) {
+            for y in 43..82 {
+                img.put_pixel(x, y, image::Rgb([30; 3]));
+            }
+        }
+        let rail = |img: &mut RgbImage, y, color| {
+            for x in 60..175 {
+                img.put_pixel(x, y, image::Rgb(color));
+            }
+        };
+        rail(&mut img, 25, [80, 162, 154]);
+        assert!(!outlined_integer(&img, num, unit, 2));
+        rail(&mut img, 102, [220, 194, 122]);
+        assert!(!outlined_integer(&img, num, unit, 2));
+        rail(&mut img, 102, [80, 162, 154]);
+        assert!(outlined_integer(&img, num, unit, 2));
+        assert!(!outlined_integer(&img, num, unit, 3));
+        for y in 43..82 {
+            img.put_pixel(120, y, image::Rgb([30; 3]));
+        }
+        assert!(!outlined_integer(&img, num, unit, 2));
+    }
 
     #[test]
     fn joined_fragment_stops_at_unit_and_never_consumes_the_next_cell() {

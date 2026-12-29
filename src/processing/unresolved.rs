@@ -134,7 +134,10 @@ fn pending(source: &RgbImage, page: &Page, r: &crate::model::Region) -> Option<(
     }
     // SET @ explicitly identifies a numeric readout, even on the bare canvas.
     // A compound that could not be safely split must not silently pass QA.
-    if r.kind == Kind::Label && crate::numeric::setpoint_reading(text).is_some() {
+    if r.kind == Kind::Label
+        && (crate::numeric::setpoint_reading(text).is_some()
+            || crate::numeric::setpoint_pair(text).is_some())
+    {
         return Some((false, true));
     }
     if r.kind == Kind::Label
@@ -397,6 +400,40 @@ impl Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_setpoint_pair_requires_review_without_removing_the_label() {
+        let source = RgbImage::from_pixel(600, 300, Rgb([192; 3]));
+        let page = Page::new(
+            0,
+            "set".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let mut r = crate::model::Region {
+            uid: 1,
+            kind: Kind::Label,
+            text: "SET @ -0.02/0.12".into(),
+            rect: BoxN {
+                x: 0.2,
+                y: 0.3,
+                w: 0.24,
+                h: 0.06,
+            },
+            number_bbox: None,
+            numeric_only: false,
+            manual: false,
+            remove: false,
+            removal_requested: false,
+            independently_confirmed: false,
+            confidence: Some(0.99),
+            review_choice: None,
+        };
+        assert_eq!(pending(&source, &page, &r), Some((false, true)));
+        for text in ["SET @", "SET @ P-21/22", "FLOW m3/hr"] {
+            r.text = text.into();
+            assert_eq!(pending(&source, &page, &r), None);
+        }
+    }
+
     #[test]
     fn an_unread_gray_mode_has_source_coordinates_and_cannot_hide_a_new_dark_glyph_or_rim() {
         let mut source = RgbImage::from_pixel(1000, 500, Rgb([192; 3]));

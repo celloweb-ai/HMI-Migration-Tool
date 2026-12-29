@@ -209,6 +209,63 @@ pub(super) fn proven_cell(source: &RgbImage, number: &Region, regions: &[Region]
     })
 }
 
+// A weak horizontal slice through several digits can be read as an "H".
+// Resolve the duplicate only in automatic OCR, before merging user choices.
+// Require agreement on a numeric row, a separate unit and a level table.
+pub(super) fn retire_digit_shadows(source: &RgbImage, rows: &mut Vec<Region>) {
+    let mut retired = std::collections::HashSet::new();
+    for alarm in rows.iter().filter(|a| {
+        a.kind == Kind::Alarm
+            && !a.manual
+            && !a.independently_confirmed
+            && a.text.trim() == "H"
+            && a.confidence.is_some_and(|c| c < 0.4)
+            && a.rect.w >= 2. * a.rect.h
+    }) {
+        let a = alarm.rect;
+        let Some(value) = rows.iter().find(|v| {
+            let n = v.rect;
+            v.kind == Kind::Value
+                && !v.manual
+                && v.independently_confirmed
+                && v.confidence.unwrap_or_default() >= 0.95
+                && v.text.len() >= 3
+                && v.text.bytes().all(|c| c.is_ascii_digit())
+                && a.h <= n.h * 0.35
+                && a.w >= n.w * 0.55
+                && a.w <= n.w * 1.1
+                && a.y >= n.y
+                && a.y + a.h <= n.y + n.h
+                && a.x >= n.x - n.w * 0.05
+                && a.x + a.w <= n.x + n.w * 1.05
+        }) else {
+            continue;
+        };
+        let n = value.rect;
+        if !rows.iter().any(|u| {
+            u.kind == Kind::Unit
+                && u.independently_confirmed
+                && !u.manual
+                && u.text.eq_ignore_ascii_case("mm")
+                && !u.remove
+                && u.rect.x >= n.x + n.w
+                && u.rect.x - n.x - n.w < n.w * 0.5
+                && (u.rect.y + u.rect.h * 0.5 - n.y - n.h * 0.5).abs() <= n.h * 0.25
+        }) {
+            continue;
+        }
+        let others: Vec<_> = rows
+            .iter()
+            .filter(|r| r.uid != alarm.uid)
+            .cloned()
+            .collect();
+        if proven_cell(source, value, &others) {
+            retired.insert(alarm.uid);
+        }
+    }
+    rows.retain(|r| !retired.contains(&r.uid));
+}
+
 pub(super) fn recover(
     models: &Path,
     source: &RgbImage,
@@ -417,6 +474,62 @@ mod tests {
                 "{text}"
             );
             assert!(proven_cell(&source, number, &regions), "{text}");
+            if text == "1436" {
+                let shadow = Region {
+                    uid: crate::model::new_region_id(),
+                    kind: Kind::Alarm,
+                    text: "H".into(),
+                    manual: false,
+                    rect: BoxN {
+                        h: number.rect.h * 0.2,
+                        ..number.rect
+                    },
+                    confidence: Some(0.2),
+                    independently_confirmed: false,
+                    remove: false,
+                    numeric_only: false,
+                    number_bbox: None,
+                    removal_requested: false,
+                    review_choice: Some(crate::model::ReviewChoice::Keep),
+                };
+                for (variant, keep) in [
+                    (shadow.clone(), false),
+                    (
+                        Region {
+                            manual: true,
+                            ..shadow.clone()
+                        },
+                        true,
+                    ),
+                    (
+                        Region {
+                            independently_confirmed: true,
+                            ..shadow.clone()
+                        },
+                        true,
+                    ),
+                    (
+                        Region {
+                            rect: number.rect,
+                            ..shadow.clone()
+                        },
+                        true,
+                    ),
+                    (
+                        Region {
+                            confidence: Some(0.99),
+                            ..shadow.clone()
+                        },
+                        true,
+                    ),
+                ] {
+                    let mut values = regions.clone();
+                    values.push(variant);
+                    retire_digit_shadows(&source, &mut values);
+                    assert_eq!(values.iter().any(|r| r.uid == shadow.uid), keep);
+                    assert!(values.iter().any(|r| r.uid == number.uid));
+                }
+            }
             for changed in [
                 Region {
                     manual: true,

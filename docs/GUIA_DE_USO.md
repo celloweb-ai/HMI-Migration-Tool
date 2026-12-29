@@ -1,6 +1,6 @@
 # HMI Migration Tool — Guia de uso
 
-Na versão 4.1.9, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
+Na versão 4.1.10, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
 
 Consulte os [critérios de normalização](QA_PIPELINE_33.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
 
@@ -16,7 +16,7 @@ A limpeza padrão é automática, preservando geometria, identificadores estáti
 2. Avance para Delimitar, confira o recorte de cada tela e inclua o título do sinótico.
 3. Clique em Confirmar recortes. A preparação começa automaticamente; acompanhe o OCR e as comparações prontas.
 4. Em Revisar, confira Original e Normalizada nos dois painéis. Use Mostrar revisão quando precisar conferir ou corrigir uma pendência.
-5. Clique em Validar e continuar ou em Continuar com avisos. Na etapa Exportar, confira o resumo, clique em Exportar ZIP e escolha o destino.
+5. Se aparecer Revisar bloqueio, corrija a retirada indicada e aguarde a nova verificação. Quando a validação permitir avançar, confira o resumo em Exportar, clique em Exportar ZIP e escolha o destino.
 
 Os arquivos de origem são preservados. Salve uma sessão antes de encerrar ou iniciar outro trabalho para retomar recortes e correções de análise.
 
@@ -84,7 +84,7 @@ Se uma tela falhar, leia o erro antes de repetir. Reanalisar recupera uma análi
 
 ## 3. Revisar
 
-Ao entrar nesta etapa, a revisão fica recolhida e Original e Normalizada aparecem em Dois painéis. Isso também vale ao voltar à etapa ou retomar uma sessão na revisão. Use Mostrar revisão para abrir a lateral. Se houver uma pendência, esse comando recebe destaque pulsante; abrir um item mostra seus detalhes e o destaque na imagem original.
+Ao entrar em Revisar, a lateral fica recolhida e o modo Dois painéis mostra Original e Normalizada lado a lado. Isso também vale ao voltar à etapa ou retomar uma sessão. Use Mostrar revisão para abrir a lateral e Recolher revisão para ampliar as imagens.
 
 Compare cada tela selecionada com a original. A limpeza retira leituras numéricas confirmadas e as indicações dinâmicas M, M*, SBY e DTY. As caixas **MOS, ASUO e MSUO** conservam a sigla e a moldura completa, inclusive a borda superior. A limpeza retira o realce de ativação e a contagem regressiva. Confira essas caixas também ao abrir uma sessão antiga.
 
@@ -92,19 +92,19 @@ Em tabelas identificadas de limites de nível, os números são retirados, mante
 
 Confira se as letras de comando das bombas ocupam as mesmas posições da origem. Compare também o título e a indicação de módulo depois da retirada dos controles da estação.
 
-Campos compostos são separados por geometria numérica comprovada ou pela tinta da origem. Se não houver separação segura, a retirada fica bloqueada para corrigir a análise. Tags, identificadores estáticos e áreas Proteger conservam prioridade.
+O aplicativo só separa uma leitura da unidade quando consegue localizar os dígitos na origem. Tags, identificadores estáticos e áreas Proteger têm prioridade. Se o número e a unidade ocuparem a mesma caixa, confira o resultado antes de pedir a retirada.
 
-### Cabeçalho, fila e editor
+### Como percorrer a revisão
 
-O cabeçalho identifica a tela atual, sua preparação, a qualidade vigente e o progresso do lote. Uma tela pronta pode ser revisada enquanto outras continuam em preparação. Os avisos das outras telas aparecem separadamente. A análise restante pode revelar novos problemas. Sem avisos automáticos não certifica cobertura integral do OCR nem substitui a conferência visual. Qualidade desatualizada não equivale a aprovação.
+O cabeçalho identifica a tela em foco. Você pode conferir uma comparação pronta enquanto as outras telas são preparadas. O progresso e os avisos das demais telas dizem respeito ao lote. Mesmo sem avisos automáticos, confira a imagem.
 
-- Pendências desta tela reúne problemas de origem, preparação, reconhecimento e qualidade. A orientação vem antes dos itens e indica o que conferir. Sem pendências, a navegação desaparece: confira a imagem normalizada e continue. Ver elementos detectados é uma consulta secundária; Voltar às pendências retoma a revisão das exceções.
-- O escopo é sempre Esta tela. Anterior e Próxima, com o contador da ocorrência, aparecem somente quando há mais de uma pendência. Alt+↑/↓ funciona com a fila focada. Use as setas de telas para outro sinótico. A validação do lote continua verificando todas as selecionadas.
-- Clique na fila para abrir a ocorrência. Ela pisca na imagem original, com enquadramento automático. Problemas de pixels sem caixa OCR também são localizados quando há prova. Uma causa global sem localização abre a comparação da tela; nenhum destaque arbitrário é criado.
-- Uma associação opcional incerta pode ficar em branco. Ela não bloqueia, por si só, a exportação nem autoriza apagar pixels.
-- Ver tags abre uma consulta temporária. Voltar à revisão preserva o contexto. Diagnóstico, O que é preservado? e Regras da estação ficam em Ajuda.
+- Pendências desta tela mostra quantas decisões e quantos avisos técnicos há na tela atual. Se houver vários motivos para conferir a mesma região, eles aparecem juntos.
+- Selecione uma decisão para localizar a ocorrência na imagem original. Com mais de uma decisão, Anterior e Próxima aparecem nas direções disponíveis. Use Alt+↑ ou Alt+↓ com a lista em foco. Para mudar de sinótico, use as setas ao lado do número da tela.
+- Avisos técnicos descrevem problemas sem uma decisão de imagem disponível. Leia a orientação. Se a preparação falhar, corrija a causa indicada e use Tentar novamente.
+- Ver elementos detectados abre a lista de regiões do recorte, inclusive as já tratadas. Voltar às pendências retorna às decisões dessa tela.
+- Ver tags abre uma consulta temporária. Use Voltar à revisão para retornar. Diagnóstico, O que é preservado? e Regras da estação ficam em Ajuda.
 
-Corrija na fila somente as exceções apontadas pela análise. As proteções automáticas e as de sessões antigas continuam válidas.
+A validação abrange todas as telas selecionadas. As proteções automáticas e as de sessões antigas continuam válidas.
 
 O fundo reserva espaço para os dados que a equipe vai inserir no PI Vision. Um campo vazio não indica que o equipamento esteja desligado, o tanque vazio ou o alarme inativo. A limpeza clareia os preenchimentos dinâmicos reconhecidos e conserva textos fixos, contornos, graduações e unidades.
 
@@ -112,18 +112,35 @@ O fundo reserva espaço para os dados que a equipe vai inserir no PI Vision. Um 
 
 Dois painéis mostra origem e normalizada lado a lado. Comparação alinha as camadas e permite arrastar a divisória na imagem. Sincronizar zoom é o padrão; percentuais podem diferir pelas dimensões distintas da página original e do canvas final. Use + e −, 100%, Ajustar e ampliar. Ctrl+roda aproxima no cursor; Space+arrastar ou botão do meio move. Na comparação, arraste o fundo para navegar e a divisória para revelar antes/depois.
 
-A revisão não oferece seleção pela imagem, desenho, criação de regiões ou nova proteção manual. Use o Navegador de Pendências para localizar e corrigir análises existentes. O destaque piscante é apenas visual e nunca entra nos pixels normalizados ou no ZIP. Ao terminar o OCR, os dois painéis são exibidos automaticamente; o modo Comparação continua disponível.
+Localize a região na lista de revisão. O destaque piscante na imagem original serve para conferência e não entra no ZIP. A imagem permite ampliar e comparar, sem desenhar novas regiões ou proteções.
 
-### Corrigir um item
+### Decidir o que fica na imagem
 
-1. Use Mostrar revisão, abra a ocorrência na fila ou navegue com Anterior e Próxima. A região pisca na original; não é necessário informar coordenadas.
-2. Confira o texto, o tipo reconhecido e o tratamento previsto. **Corrigir classificação** expande as opções somente quando o tipo estiver errado. Corrija apenas quando o reconhecimento estiver errado.
-3. Em um Valor composto, Separar valor e unidade mostra o número a retirar e a unidade a preservar. Sem prova segura, nada é apagado.
-4. Reconhecer texto nesta região atende uma leitura existente com texto vazio e sem confirmação numérica. A resposta entra no rascunho e não substitui uma edição mais recente.
-5. **Vínculos do inventário · opcional** permite conferir Tag, Unidade e função da leitura. A seção começa recolhida. Um vínculo opcional pode ficar vazio; mudar somente o vínculo não confirma a retirada de pixels.
-6. Aceitar análise confirma conteúdo estático. Remover aplica a retirada prevista para leitura ou estado dinâmico. Remover resíduo neutraliza somente o componente colorido comprovado pela qualidade. Essas ações recalculam a prévia e o QA. Use Ver elementos detectados para consultar também os itens já tratados, que aparecem em outra cor. Desfazer reverte uma decisão.
+1. Abra Mostrar revisão e selecione a ocorrência. Confira a área destacada na original e a mesma área na normalizada.
+2. Em Corrigir análise, confira o texto reconhecido e o resultado previsto. Se o tipo estiver incorreto, abra Corrigir classificação. Para separar uma leitura recém-classificada como Valor, confirme a classificação primeiro.
+3. Quando o conteúdo permitir, escolha Manter na imagem para preservar o elemento ou Remover da imagem para retirar a leitura ou o estado dinâmico identificado. Para uma leitura com unidade, confira a separação antes de remover.
+4. Se o QA localizar um componente colorido, confira sua função. Use Manter na imagem para um símbolo fixo ou Remover da imagem para o resíduo indicado. A ação se limita ao componente identificado.
+5. Aguarde a atualização da prévia e do QA. Confira a unidade, a moldura e os símbolos vizinhos. O item tratado aparece na lista com a decisão aplicada. Ctrl+Z desfaz a alteração.
 
-As edições permanecem em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, inventário ou ZIP. Ao sair de uma edição alterada, o app permite confirmar, descartar ou continuar editando. Não existe exclusão de marcação como substituto para remover um resíduo da imagem.
+Para uma leitura com texto vazio e sem confirmação numérica, use Reconhecer texto nesta região quando disponível. Confira o resultado no rascunho antes de confirmar.
+
+As alterações ficam em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, no inventário ou no ZIP.
+
+### Quando aparecer Revisar bloqueio
+
+Um pedido ativo para apagar uma leitura sem confirmação dos dígitos ou sem separá-los da unidade impede a exportação. Use Revisar bloqueio para abrir a ocorrência indicada.
+
+- Para conservar o campo completo, escolha Manter na imagem. Em um campo com 12,5 bar, o número e a unidade ficam juntos.
+- Para retirar apenas 12,5, use Separar valor e unidade. Confira se a prévia identifica 12,5 como número e bar como unidade. Só então escolha Remover da imagem, se disponível.
+- Se o aplicativo não conseguir delimitar o número, confira o texto e o tipo na origem. Preserve o campo inteiro se a separação continuar incerta. Não apague a unidade do texto reconhecido para forçar a retirada.
+
+Aguarde a nova verificação. Se Revisar bloqueio continuar visível, abra a ocorrência indicada e confira o motivo. A exportação depende da validação do lote inteiro.
+
+### Conferir os vínculos do inventário
+
+Em Vínculos do inventário · opcional, confira a tag, a unidade e a função de cada leitura. Pesquise por texto ou por # seguido do identificador. Informe PV ou SP apenas quando a documentação distinguir a variável de processo do valor de referência. Em caso de dúvida, deixe o vínculo opcional em branco. Aplicar vínculo atualiza o inventário e mantém a decisão sobre a imagem.
+
+Se uma leitura desaparecer após novo reconhecimento, confira o vínculo indicado. Use Descartar vínculo sem leitura somente se a associação tiver perdido a validade. O comando descarta apenas esse vínculo e preserva as regiões e os demais vínculos. Ctrl+Z desfaz.
 
 ## Tratamento automático da imagem
 
@@ -145,9 +162,9 @@ Sessões antigas revalidam a análise na versão vigente do pipeline. Preferênc
 
 ### Ajustes do lote e regras da estação
 
-Em Ajustes do lote, Tratar imagem degradada usa intensidade conservadora de 15%. O tom de cinza do fundo pode ser personalizado. Experimente na tela em foco: mover o controle de tom não reaplica o lote. Aplicar ao lote (N) informa o alcance, confirma uma revisão e uma operação de desfazer. Descartar prévia recompõe fundo, contraste e ajustes confirmados.
+Em Ajustes do lote, escolha a resolução de saída. Para mudar o fundo, marque Personalizar tom do fundo e ajuste Tom de cinza. Confira textos e contornos na prévia da tela atual. Aplicar ao lote (N) estende a mudança às N telas selecionadas. Descartar prévia restaura os ajustes confirmados.
 
-Restaurar aparência afeta os filtros e o fundo do rascunho, mantendo recortes, OCR, correções e regras da estação. Confirme o resultado para aplicar. Ajustes antigos que ainda influenciam a imagem são identificados; confira a aparência ao retomar uma sessão legada.
+Restaurar aparência repõe os ajustes visuais padrão no rascunho e preserva recortes, OCR, correções manuais e regras da estação. Confira a aparência ao retomar uma sessão com ajustes antigos.
 
 Em Ajuda → Regras da estação, use uma regra por linha: texto exato ou prefixo com asterisco final. O curinga isolado, mais de 64 regras ou mais de 4.096 caracteres são rejeitados integralmente. Verificar candidatos no lote executa as mesmas condições de identificação do processamento e permite inspecionar cada candidato. Confira um identificador mal classificado como rótulo antes de confirmar; tags, proteções e marcações manuais preservadas são excluídas pelo motor. As regras pertencem ao projeto. Restaurar regras da estação é uma operação separada de Restaurar aparência.
 
@@ -157,15 +174,15 @@ Prefira uma origem nítida: ampliar ou tratar a imagem não recupera detalhes au
 
 ## 4. Exportar e conferir o pacote
 
-Na quarta etapa, confira o resumo e clique em Exportar ZIP. O lote inclui as telas que reprovaram no QA e as que têm pendências de análise. O relatório indica quais foram exportadas com avisos. Para localizar uma ocorrência antes de exportar, volte à etapa Revisar e use Revisar avisos.
+Quando a preparação terminar, use Validar e continuar. Se aparecer Revisar bloqueio, confira a ocorrência na etapa Revisar. Com apenas avisos, use Revisar avisos para consultá-los ou Continuar com avisos para seguir ao resumo. Continuar para exportação aparece quando o lote já foi validado.
 
-O QA verifica a dimensão final, as proteções, os contornos e os resíduos. Uma reprovação continua visível após a exportação. A geração do ZIP mantém as pendências e as decisões sobre os pixels. Confira os avisos antes do uso operacional.
+O QA verifica dimensões, proteções, contornos e resíduos. Um aviso de QA ou uma análise pendente com o elemento preservado não exclui a tela do ZIP. O relatório mantém os avisos. Exportar não confirma novas retiradas nem substitui a conferência de engenharia.
 
-A preparação das telas precisa estar completa. Confira os arquivos de origem, os recortes e a análise quando o aplicativo pedir nova validação. Uma solicitação de apagar um valor que não tem máscara numérica confirmada precisa ser corrigida. Cancelar o destino permite continuar a revisão. Use um nome novo se o destino já existir.
+Na etapa Exportar, confira o resumo e clique em Exportar ZIP. Confira a pasta e edite o nome sugerido, se necessário. Escolha um nome livre para preservar um pacote anterior. Se a origem ou o recorte mudou, conclua a preparação e a validação solicitadas antes de exportar.
 
 ### Conteúdo do ZIP
 
-- A pasta displays/ contém um PNG sem perdas por tela exportada. Por padrão, inclui também um JPG de qualidade 100. Para exportar apenas as imagens PNG e a planilha, marque Omitir a cópia JPG com perdas.
+- A pasta displays/ contém um PNG sem perdas por tela exportada e, por padrão, uma cópia JPG de qualidade 100.
 - Tags.xlsx: tags, valores originais, unidades, coordenadas e nomes dos arquivos correspondentes.
 - Por padrão, as imagens usam 3072 × 1806 px, com proporções preservadas e margens quando necessárias. Para incluir apenas PNG e planilha, marque **Omitir a cópia JPG com perdas** em Ajustes do lote.
 
@@ -181,7 +198,7 @@ Depois de mudar a revisão, o resultado anterior fica identificado como históri
 
 Tags.xlsx acompanha obrigatoriamente o ZIP. A aba Tags traz as ocorrências elegíveis pela geometria final, inclusive tags literais sem normalização, tela, valor original e unidade associados, posição e tamanho normalizados e em pixels, e nomes de PNG/JPG. As leituras originais são conservadas na planilha mesmo quando retiradas da imagem. Coordenadas normalizadas usam 0 a 1 e se referem ao canvas final.
 
-Uma tag pode ter várias ocorrências. Valor ou unidade podem ficar vazios sem uma associação única comprovada. Confira Associação para o inventário para corrigir o vínculo.
+Uma tag pode ter várias ocorrências. Valor ou unidade podem ficar vazios se faltar uma associação única e confirmada. Para revisar a associação, abra Vínculos do inventário · opcional na leitura correspondente.
 
 Para editar regiões em planilha ou integrar outro fluxo, use Arquivo → Inventário → Exportar inventário… em CSV UTF-8, XLSX ou JSON. Esse inventário de edição é diferente de Tags.xlsx.
 
@@ -205,8 +222,6 @@ Em Preferências, escolha também o tema e configure o armazenamento local. As a
 
 Em Preferências → Armazenamento local, Desativar cache em disco (somente RAM) mantém temporários de OCR e miniaturas na memória. Ao encerrar, esses temporários são perdidos. Limpar cache de OCR apaga o reconhecimento armazenado em RAM e no disco; uma próxima análise pode precisar refazê-lo. Essa ação não apaga origens, sessões ou ZIPs e não desfaz a revisão salva.
 
-Use Revisar avisos para consultar os achados. Continuar com avisos permite seguir para o resumo sem resolver cada ocorrência. Continuar para exportação aparece quando o lote já foi validado. Recolher revisão amplia as imagens; Mostrar revisão devolve o painel sem perder o contexto.
-
 ### Privacidade dos documentos
 
 O processamento das imagens e o reconhecimento de texto ocorrem localmente. Sessões e pacotes são gravados nos destinos escolhidos pelo operador. Os controles de armazenamento administram temporários; não são opções de compartilhamento de documentos.
@@ -227,7 +242,7 @@ Compare em 100% com a origem. Confira caixa, tipo, confirmação e associações
 
 ### Exportação bloqueada, Excel vazio ou resultado antigo
 
-Confira a mensagem de erro e a disponibilidade da origem e do destino. Avisos de QA permitem exportar. Para tags ausentes, confira se a análise terminou e os identificadores aparecem em Ver tags. Ajuste classificação ou associações. Confira o lote exportado e abra Tags.xlsx no ZIP novo, não em um resultado anterior.
+Use Revisar bloqueio se houver uma retirada numérica sem confirmação. Se a preparação falhou, confira a origem e o recorte. Para falhas ao salvar, verifique a pasta e o nome escolhido. Se faltarem tags, consulte Ver tags, confira a classificação e os vínculos e abra Tags.xlsx no ZIP mais recente.
 
 ### O app não inicia no Windows
 
@@ -247,6 +262,6 @@ Os atalhos seguem o foco e a disponibilidade da operação. Enquanto digita, con
 - Ctrl+roda: ampliar ou reduzir no cursor.
 - Space+arrastar ou botão do meio: mover a imagem.
 - Alt+← / Alt+→ ou PgUp / PgDn: percorrer selecionadas em Delimitar/Revisar.
-- Alt+↑ / Alt+↓ com a fila focada: percorrer pendências somente na tela atual.
+- Alt+↑ / Alt+↓ com a fila em foco percorrem as decisões da tela atual.
 - Enter na fila: abrir a ocorrência. Tab: percorrer campos sem aplicar.
 - Esc: cancelar o arrasto ou sair do modo; ao fechar uma edição alterada, decidir sobre o rascunho.

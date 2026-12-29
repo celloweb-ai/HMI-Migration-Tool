@@ -136,6 +136,51 @@ fn zero_glyph(rgb: &RgbImage, rect: BoxN) -> bool {
     cc.points.len() == holes.len()
 }
 
+// A low contrast second I can be read as 1. Require two unbroken rectangular
+// stems with identical dimensions, followed by a gap. Keep the printed tag
+// and restrict this evidence to an independently confirmed current reading.
+fn twin_stems(rgb: &RgbImage, rect: BoxN) -> bool {
+    let (l, t, r, b) = rect.to_pixel_rect(rgb.width(), rgb.height());
+    let height = b - t;
+    if !(16..=100).contains(&height) || r - l < height * 3 {
+        return false;
+    }
+    let ink = |x, y| {
+        let p = rgb.get_pixel(x, y).0;
+        processing::px_sat(p) < 12 && processing::luma(p) < 180
+    };
+    let mut x = l;
+    let limit = r.min(l + height);
+    let mut reference = None;
+    for _ in 0..2 {
+        while x < limit && !(t..b).any(|y| ink(x, y)) {
+            x += 1;
+        }
+        if x == limit {
+            return false;
+        }
+        let start = x;
+        let top = (t..b).find(|&y| ink(x, y)).unwrap();
+        let bottom = (t..b).rfind(|&y| ink(x, y)).unwrap() + 1;
+        while x < limit && (t..b).any(|y| ink(x, y)) {
+            if !(t..b).all(|y| ink(x, y) == (top..bottom).contains(&y)) {
+                return false;
+            }
+            x += 1;
+        }
+        let width = x - start;
+        let shape = (width, top, bottom);
+        if x == limit
+            || !(2..=height / 3).contains(&width)
+            || (bottom - top) * 3 < height * 2
+            || *reference.get_or_insert(shape) != shape
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn field(rgb: &RgbImage, r: &Region, rows: &[Region], unit: &str) -> Option<BoxN> {
     if r.manual || r.review_choice.is_some() || r.confidence.unwrap_or_default() < 0.85 {
         return None;
@@ -184,10 +229,19 @@ fn field(rgb: &RgbImage, r: &Region, rows: &[Region], unit: &str) -> Option<BoxN
                     && other.rect.x > tag.rect.x + tag.rect.w
                     && other.rect.x + other.rect.w < b.x
             });
-        tag.kind == Kind::Tag
-            && !tag.manual
-            && tag.confidence.unwrap_or_default() >= 0.85
-            && is_measurement_tag(&tag.text)
+        if tag.kind != Kind::Tag || tag.manual || tag.confidence.unwrap_or_default() < 0.85 {
+            return false;
+        }
+        if prefix == "I1" && unit == "A" {
+            return above
+                && r.independently_confirmed
+                && r.confidence.unwrap_or_default() >= 0.95
+                && r.text.contains('.')
+                && tag.confidence.unwrap_or_default() >= 0.90
+                && is_measurement_tag(&tag.text.replacen("I1-", "II-", 1))
+                && twin_stems(rgb, tag.rect);
+        }
+        is_measurement_tag(&tag.text)
             && (above || row)
             && match unit {
                 "m" => matches!(prefix, "LI" | "LIC" | "LIT" | "LT" | "ZI"),
@@ -649,6 +703,29 @@ mod tests {
         }
         (image, rows)
     }
+    #[test]
+    fn compact_amperes_need_two_straight_stems_for_an_ambiguous_instrument() {
+        let (mut source, mut rows) = fixture("-0.03", "A", "I1-5678B-05", false);
+        for y in 79..98 {
+            for x in (422..426).chain(430..434) {
+                source.put_pixel(x, y, Rgb([128; 3]));
+            }
+        }
+        let mut hooked = source.clone();
+        hooked.put_pixel(429, 80, Rgb([128; 3]));
+        let mut blocked = rows.clone();
+        apply(&hooked, &mut blocked);
+        assert_eq!(blocked, rows);
+        let tag = rows[1].clone();
+        apply(&source, &mut rows);
+        assert!(rows[0].authorized_for_removal());
+        assert_eq!(rows[0].text, "-0.03");
+        assert_eq!(rows[1], tag);
+        assert_eq!(rows[2].kind, Kind::Unit);
+        assert_eq!(rows[2].text, "A");
+        assert!(!rows[2].remove);
+    }
+
     #[test]
     fn confirmed_compounds_need_a_real_field_and_above_or_same_row_instrument() {
         for row in [false, true] {

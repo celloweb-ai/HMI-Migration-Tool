@@ -230,6 +230,76 @@ pub(super) fn detect(img: &RgbImage, rows: &[Region], crop: BoxN) -> Vec<Icon> {
     icons
 }
 
+// A compressed warning can also be embedded at the left end of a PV.
+// The low-confidence OCR proposal alone is never proof of an icon. Require
+// a separate numeric value and unit, the same wall/gap/mark as rendering,
+// and no competing OCR evidence or explicit decision over the icon.
+fn inset_shadow(img: &RgbImage, rows: &[Region], zero: &Region) -> bool {
+    if zero.kind != Kind::Value
+        || zero.text.trim() != "0"
+        || zero.manual
+        || zero.review_choice.is_some()
+        || zero.independently_confirmed
+        || !zero.confidence.is_some_and(|c| c < 0.90)
+    {
+        return false;
+    }
+    let (w, h) = img.dimensions();
+    let (x, y, r, b) = zero.rect.to_pixel_rect(w, h);
+    let g = b - y;
+    if !(24..=80).contains(&g) || (r - x).abs_diff(g) > g / 5 {
+        return false;
+    }
+    let aligned = |r: &Region| {
+        let p = r.rect.to_pixel_rect(w, h);
+        (!r.manual
+            && r.confidence.is_some_and(|c| c >= 0.95)
+            && (p.1 + p.3).abs_diff(y + b) <= g / 2)
+            .then_some(p)
+    };
+    let mut values = rows
+        .iter()
+        .filter(|v| {
+            v.kind == Kind::Value
+                && v.independently_confirmed
+                && !matches!(
+                    v.review_choice,
+                    Some(ReviewChoice::Keep | ReviewChoice::Pending)
+                )
+                && crate::numeric::parse_numeric_reading(&v.text).is_some()
+        })
+        .filter_map(aligned)
+        .filter(|v| (r + g / 2..=r + 4 * g).contains(&v.0));
+    let Some(number) = values.next() else {
+        return false;
+    };
+    if values.next().is_some()
+        || rows
+            .iter()
+            .filter(|u| u.kind == Kind::Unit)
+            .filter_map(aligned)
+            .filter(|u| u.0 + 2 >= number.2 && u.0 <= number.2 + g / 2)
+            .count()
+            != 1
+    {
+        return false;
+    }
+    let field = [x.saturating_sub(g / 2), y, number.0, b].map(|n| n as usize);
+    let Some([l, t, right, bottom]) = super::valve_alarms::compressed_inset(img, field) else {
+        return false;
+    };
+    let bounds = BoxN {
+        x: (l - 2) as f32 / w as f32,
+        y: (t - 1) as f32 / h as f32,
+        w: (right + 4 - l) as f32 / w as f32,
+        h: (bottom + 3 - t) as f32 / h as f32,
+    };
+    shadow(zero, bounds, BoxN::default())
+        && !rows
+            .iter()
+            .any(|other| !std::ptr::eq(other, zero) && other.rect.iou(bounds) > 0.)
+}
+
 pub(crate) fn retire_icon_zeros(img: &RgbImage, rows: &mut Vec<Region>) {
     if !rows.iter().any(|r| {
         r.kind == Kind::Value && r.text.trim() == "0" && r.confidence.is_some_and(|c| c < 0.90)
@@ -238,6 +308,15 @@ pub(crate) fn retire_icon_zeros(img: &RgbImage, rows: &mut Vec<Region>) {
     }
     let crop = BoxN::default();
     let icons = detect(img, rows, crop);
+    let retired: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| inset_shadow(img, rows, r))
+        .map(|(i, _)| i)
+        .collect();
+    for index in retired.into_iter().rev() {
+        rows.remove(index);
+    }
     rows.retain(|r| !icons.iter().any(|i| shadow(r, i.bounds, crop)));
 }
 
@@ -293,6 +372,75 @@ mod tests {
         ];
         (img, rows)
     }
+    #[test]
+    fn compressed_inset_retires_only_an_unconfirmed_zero_inside_the_mark() {
+        let (_, mut rows) = fixture();
+        let mut img = RgbImage::from_pixel(512, 256, Rgb([221; 3]));
+        rows.truncate(3);
+        rows[0].rect = BoxN {
+            x: 102. / 512.,
+            y: 82. / 256.,
+            w: 36. / 512.,
+            h: 36. / 256.,
+        };
+        rows[0].independently_confirmed = false;
+        rows[0].remove = false;
+        for y in 68..132 {
+            for x in 87..91 {
+                img.put_pixel(x, y, Rgb([175, 104, 104]));
+            }
+        }
+        for y in 80..120 {
+            for x in 100..140 {
+                let p = if (118..122).contains(&x) && (88..112).contains(&y) {
+                    [78, 11, 10]
+                } else {
+                    [202, 33, 34]
+                };
+                img.put_pixel(x, y, Rgb(p));
+            }
+        }
+        let mut cleaned = rows.clone();
+        retire_icon_zeros(&img, &mut cleaned);
+        assert_eq!(cleaned, rows[1..]);
+        for scenario in 0..10 {
+            let mut test = rows.clone();
+            let mut image = img.clone();
+            match scenario {
+                0 => test[0].manual = true,
+                1 => test[0].review_choice = Some(ReviewChoice::Keep),
+                2 => test[0].review_choice = Some(ReviewChoice::Pending),
+                3 => test[0].independently_confirmed = true,
+                4 => test[0].confidence = Some(0.99),
+                5 => test[1].independently_confirmed = false,
+                6 => test[2].kind = Kind::Label,
+                7 => {
+                    let mut alarm = test[0].clone();
+                    alarm.kind = Kind::Alarm;
+                    alarm.text = "HH".into();
+                    test.push(alarm);
+                }
+                8 => {
+                    for y in 80..120 {
+                        for x in 87..91 {
+                            image.put_pixel(x, y, Rgb([221; 3]));
+                        }
+                    }
+                }
+                _ => {
+                    for y in 88..112 {
+                        for x in 118..122 {
+                            image.put_pixel(x, y, Rgb([202, 33, 34]));
+                        }
+                    }
+                }
+            }
+            let before = test.clone();
+            retire_icon_zeros(&image, &mut test);
+            assert_eq!(test, before, "scenario {scenario}");
+        }
+    }
+
     #[test]
     fn last_good_icon_requires_a_separate_value_and_intact_proofs() {
         let (image, raw) = fixture();

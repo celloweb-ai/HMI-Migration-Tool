@@ -86,6 +86,83 @@ fn unit_score(v: &Region, u: &Region) -> Option<f32> {
 fn rect_key(rect: BoxN) -> [u32; 4] {
     [rect.x, rect.y, rect.w, rect.h].map(|v| if v == 0. { 0 } else { v.to_bits() })
 }
+/// OCR cache UIDs belong to the recognition which produced them. Only
+/// transfer an identity across passes when both sets prove one identical
+/// glyph. Manual regions were already carried over by the merge.
+pub(crate) fn preserve_linked_ids(previous: &[Region], links: &[ReadoutLink], next: &mut [Region]) {
+    if links.is_empty() {
+        return;
+    }
+    let reserved: std::collections::HashSet<_> = links
+        .iter()
+        .flat_map(|l| [l.value_uid, l.tag_uid, l.unit_uid])
+        .flatten()
+        .collect();
+    let mut used = reserved.clone();
+    used.extend(next.iter().map(|r| r.uid));
+    for region in next
+        .iter_mut()
+        .filter(|r| !r.manual && reserved.contains(&r.uid))
+    {
+        loop {
+            let uid = crate::model::new_region_id();
+            if used.insert(uid) {
+                region.uid = uid;
+                break;
+            }
+        }
+    }
+    let unique_boxes = |regions: &[Region]| {
+        let mut map = HashMap::new();
+        for (i, r) in regions.iter().enumerate() {
+            map.entry((r.kind, rect_key(r.rect)))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(i));
+        }
+        map
+    };
+    let current = unique_boxes(next);
+    for (key, old) in unique_boxes(previous) {
+        let (Some(before), Some(&Some(after))) = (old, current.get(&key)) else {
+            continue;
+        };
+        let old = &previous[before];
+        let new = &mut next[after];
+        if reserved.contains(&old.uid) && !old.manual && !new.manual && old.text == new.text {
+            new.uid = old.uid;
+        }
+    }
+}
+
+/// Keep unresolved reviewer decisions in the session and signal them
+/// separately from pixel removal. Blank optional associations are valid.
+pub(crate) fn unresolved_links(page: &Page) -> Vec<Option<usize>> {
+    if page.readout_links.is_empty() {
+        return Vec::new();
+    }
+    let ids: HashMap<_, _> = page
+        .regions
+        .iter()
+        .enumerate()
+        .map(|(i, r)| ((r.uid, r.kind), i))
+        .collect();
+    page.readout_links
+        .iter()
+        .filter_map(|link| {
+            let value = link.value_uid?;
+            let index = ids.get(&(value, Kind::Value)).copied();
+            (index.is_none()
+                || link
+                    .tag_uid
+                    .is_some_and(|uid| !ids.contains_key(&(uid, Kind::Tag)))
+                || link
+                    .unit_uid
+                    .is_some_and(|uid| !ids.contains_key(&(uid, Kind::Unit))))
+            .then_some(index)
+        })
+        .collect()
+}
+
 pub fn occurrences(page: &Page) -> Vec<Occurrence> {
     let regions = &page.regions;
     let values: Vec<_> = regions
@@ -140,6 +217,7 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
     };
     let mut manual = HashMap::new();
     let mut reserved = HashMap::new();
+    let mut unresolved = std::collections::HashSet::new();
     for link in &page.readout_links {
         if let Some(value) = resolve(link.value_uid, Some(link.value), Kind::Value) {
             let unit = resolve(link.unit_uid, link.unit, Kind::Unit);
@@ -155,6 +233,8 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
                     unit,
                 },
             );
+        } else if link.value_uid.is_some() {
+            unresolved.insert(rect_key(link.value));
         }
     }
     let mut reverse = HashMap::new();
@@ -165,6 +245,15 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
                 return link.clone();
             }
             let v = &regions[index];
+            // An unresolved manual value must not fall through to proximity.
+            if unresolved.contains(&rect_key(v.rect)) {
+                return Occurrence {
+                    role: ReadoutRole::default(),
+                    value: index,
+                    tag: None,
+                    unit: None,
+                };
+            }
             let unit = units
                 .query(expanded(v.rect, 4. * v.rect.h, v.rect.h))
                 .and_then(|candidates| {
@@ -221,6 +310,8 @@ pub fn occurrences(page: &Page) -> Vec<Occurrence> {
         .collect()
 }
 
+pub(crate) const UNPROVEN_REMOVAL: &str = "A leitura solicitada não tem tinta numérica confirmada";
+
 pub struct Policy {
     page: Page,
 }
@@ -250,7 +341,7 @@ impl Policy {
             return None;
         }
         if r.blocks_export() {
-            return Some("A leitura solicitada não tem tinta numérica confirmada");
+            return Some(UNPROVEN_REMOVAL);
         }
         // Pixel guards own Unit/Protect/static overlaps; a coarse rectangle
         // intersection must not create an impossible operator choice.
@@ -273,6 +364,7 @@ impl Policy {
         }
     }
 }
+#[cfg(test)]
 pub fn issue(page: &Page, index: usize) -> Option<&'static str> {
     Policy::new(page).issue(index)
 }
