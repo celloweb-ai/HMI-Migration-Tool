@@ -82,7 +82,16 @@ impl Recent {
 pub(super) fn suggest(pages: &[Page]) -> String {
     static RECENT: LazyLock<Mutex<Recent>> = LazyLock::new(Default::default);
     let selected = selection(pages.iter().filter(|p| p.selected).map(|p| &p.source));
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
+    let stamp = format!(
+        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
     RECENT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
