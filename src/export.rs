@@ -280,7 +280,19 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
                 &p.crop_approval,
                 p.pipeline_version,
                 &p.analysis_recognition,
-                &p.source,
+                (
+                    p.source.path().as_os_str().as_encoded_bytes(),
+                    match &p.source {
+                        Source::Image(_) => (None, None),
+                        Source::Pdf { page, .. } => (Some(page), None),
+                        Source::Docx {
+                            member,
+                            occurrence,
+                            transform,
+                            ..
+                        } => (None, Some((member, occurrence, transform))),
+                    },
+                ),
                 p.source.version().ok(),
                 p.crop,
                 p.angle,
@@ -290,16 +302,20 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
             )
         })
         .collect();
-    let bytes = serde_json::to_vec(&(
+    let snapshot = (
         sources,
         settings,
         model,
-        crate::model::PIPELINE_VERSION,
-        ocr::recognition_identity(),
+        crate::versions::RENDER_PIPELINE,
+        ocr::fresh_recognition_identity(),
         ocr::recognition_content_identity(),
         crate::privacy::generation(),
-    ))
-    .expect("validated export snapshot");
+    );
+    // Never reuse an approval after a serialization failure.
+    let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+        static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        return format!("invalid-{}", FAILED.fetch_add(1, Ordering::Relaxed));
+    };
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -394,18 +410,34 @@ pub fn display_stem(page: &Page, fallback_index: usize) -> String {
     let banner_title = page
         .regions
         .iter()
-        .filter(|r| r.kind == Kind::Label && r.rect.valid())
+        .filter(|r| matches!(r.kind, Kind::Label | Kind::Tag) && r.rect.valid())
         .filter_map(|r| {
             let local = r.rect.local(page.crop);
             let txt = r.text.trim();
-            if local.valid() && local.y < 0.14 && txt.len() >= 6 && !txt.contains("..") {
-                Some((txt.len(), local.w, txt))
-            } else {
-                None
-            }
+            let center = local.x + local.w * 0.5;
+            let baseline = local.y + local.h * 0.5;
+            // The Station strip carries tabs above the title, controls at
+            // the right and process notes below. Titles containing a skid
+            // identifier are sometimes classified as equipment tags.
+            let heading = (0.043..=0.079).contains(&baseline)
+                && (0.24..=0.58).contains(&center)
+                && local.h >= 0.012
+                && local.w >= 0.035
+                && r.confidence.unwrap_or(1.) >= 0.65;
+            (local.valid()
+                && local.y < 0.14
+                && txt.len() >= 6
+                && !txt.contains("..")
+                && !txt.ends_with(['.', '…'])
+                && (heading || r.kind == Kind::Label))
+                .then_some((heading, txt.len(), local.w, txt))
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)))
-        .map(|(_, _, t)| t)
+        .max_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        })
+        .map(|(_, _, _, t)| t)
         .unwrap_or_else(|| page.label.as_str());
     let clean_title = sanitize_title_token(banner_title);
     if clean_title.is_empty() {
@@ -437,9 +469,26 @@ fn unique_display_stem(stem: String, used: &mut HashMap<String, usize>) -> Strin
 }
 
 fn partial_zip_path(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".partial");
-    PathBuf::from(os)
+    crate::preferences::unique_temp_path(path).with_extension("partial")
+}
+
+fn create_partial(mut next_path: impl FnMut() -> PathBuf) -> std::io::Result<(Partial, fs::File)> {
+    // PID reuse after a crash can collide with an orphan. Only guard a file
+    // that this export actually created.
+    let mut retries = 16;
+    loop {
+        let path = next_path();
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((Partial(path), file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 const RENDER_BUDGET: u64 = 1024 * 1024 * 1024;
@@ -492,6 +541,16 @@ pub fn export_reviewed(
     export_impl(pages, settings, path, cancel, &mut progress, Some(approved))
 }
 
+/// A reviewed snapshot already contains the decisions used by the preview.
+/// Re-running bounded candidate discovery can select a different set of values.
+fn page_for_render(original: &image::DynamicImage, page: Page, approved: Option<&str>) -> Page {
+    if approved.is_some() {
+        page
+    } else {
+        processing::operational_page(original, &page)
+    }
+}
+
 fn export_impl(
     pages: Vec<Page>,
     settings: Settings,
@@ -500,6 +559,13 @@ fn export_impl(
     mut progress: impl FnMut(usize, usize, String),
     approved: Option<&str>,
 ) -> Result<ExportReport> {
+    struct LayoutGuard;
+    impl Drop for LayoutGuard {
+        fn drop(&mut self) {
+            ingest::release_shared_layouts();
+        }
+    }
+    let _layouts = LayoutGuard;
     let settings = package_settings(&settings);
     let mut pages = pages;
     for page in &mut pages {
@@ -507,6 +573,7 @@ fn export_impl(
     }
     let approved_pages = approved.map(|_| pages.clone());
     let check_approval = || -> Result<()> {
+        ocr::fresh_recognition_identity();
         if let (Some(expected), Some(snapshot)) = (approved, approved_pages.as_ref()) {
             anyhow::ensure!(
                 snapshot
@@ -530,14 +597,8 @@ fn export_impl(
     if pages.is_empty() {
         bail!("Selecione pelo menos uma tela");
     }
-    let partial = partial_zip_path(path);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&partial)
+    let (guard, file) = create_partial(|| partial_zip_path(path))
         .context("Não foi possível criar o ZIP temporário; escolha outro destino")?;
-    let guard = Partial(partial.clone());
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut tag_rows = Vec::new();
@@ -601,6 +662,7 @@ fn export_impl(
                 };
                 check_cancel()?;
                 let mut p = page_ref.clone();
+                ocr::fresh_recognition_identity();
                 if p.needs_ocr() {
                     anyhow::ensure!(approved.is_none(), "A análise mudou. Refaça a revisão.");
                     ocr::analyze_with_cancel(&mut p,&cancel).context(
@@ -615,13 +677,13 @@ fn export_impl(
                 check_cancel()?;
                 let stem = display_stem(&p, *i);
                 let original = ingest::load_native(&p.source)?;
-                p = processing::operational_page(&original, &p);
+                p = page_for_render(&original, p, approved);
                 let blocked = validate_for_export(std::slice::from_ref(&p), settings_ref);
                 anyhow::ensure!(blocked.is_empty(),
                     "Exportação bloqueada: retirada sem confirmação numérica ou separação de unidade: {}", blocked.join("; "));
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
-                let processed = processing::render_final(&original, &p, settings_ref);
+                let processed = processing::render_operational(&original, &p, settings_ref).0;
                 let final_tags=output_tags(&p,&processed.geometry);
                 let output = processed.image;
                 let post_report = processed.report;
@@ -719,7 +781,7 @@ fn export_impl(
         settings.png_only,
         &cancel,
     )?;
-    let bytes = publish_verified(file, &partial, path, &cancel, check_approval)?;
+    let bytes = publish_verified(file, &guard.0, path, &cancel, check_approval)?;
     drop(guard);
     progress(total, total, "Pacote pronto".into());
     Ok(ExportReport {
@@ -791,7 +853,19 @@ fn publish(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::PIPELINE_VERSION;
+    #[cfg(windows)]
+    #[test]
+    fn export_snapshot_distinguishes_non_unicode_source_paths_without_panicking() {
+        use std::os::windows::ffi::OsStringExt;
+        let key = |last| {
+            let path = std::ffi::OsString::from_wide(&[65, last]);
+            let page = Page::new(0, "sample".into(), Source::Image(path.into()));
+            configuration(&[page], &Settings::default())
+        };
+        assert_eq!(key(0xD800), key(0xD800));
+        assert_ne!(key(0xD800), key(0xD801));
+    }
+
     use crate::model::{BoxN, Region, Source};
     #[test]
     fn report_uses_actual_png_only_policy_and_review_ignores_encoding() {
@@ -1098,7 +1172,7 @@ mod tests {
         let make_page = |id, label: &str, path: PathBuf, confirmed: bool| {
             let mut p = Page::new(id, label.into(), Source::Image(path));
             p.analyzed = true;
-            p.pipeline_version = PIPELINE_VERSION;
+            p.pipeline_version = crate::versions::PAGE_ANALYSIS;
             p.regions = vec![
                 Region {
                     manual: false,
@@ -1196,6 +1270,8 @@ mod tests {
         );
 
         let zip_a = dir.join("out_a.zip");
+        let orphan = dir.join("out_a.zip.partial");
+        fs::write(&orphan, b"previous").unwrap();
         let zip_b = dir.join("out_b.zip");
         let batch = vec![
             make_page(0, "Tela_1", img1, true),
@@ -1213,6 +1289,7 @@ mod tests {
             |_, _, _| {},
         )
         .unwrap();
+        assert_eq!(fs::read(&orphan).unwrap(), b"previous");
         let selected = vec![batch[0].clone()];
         let png = dir.join("png.zip");
         let png_settings = Settings {
@@ -1322,10 +1399,50 @@ mod tests {
     }
 
     #[test]
-    fn partial_zip_path_preserves_dots() {
-        assert_eq!(
-            partial_zip_path(Path::new("display.v2.zip")),
-            PathBuf::from("display.v2.zip.partial")
+    fn partial_zip_path_is_unique_and_cancel_preserves_other_exports() {
+        let dir = crate::preferences::unique_temp_path(&std::env::temp_dir().join("export-test"));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("display.v2.zip");
+        let other = partial_zip_path(&path);
+        let ours = partial_zip_path(&path);
+        assert_ne!(other, ours);
+        assert_eq!(ours.parent(), Some(dir.as_path()));
+        let name = ours.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("display.v2.zip.") && name.ends_with(".partial"));
+        fs::write(&other, b"previous").unwrap();
+        let mut candidates = [other.clone(), ours.clone()].into_iter();
+        let (guard, file) = create_partial(|| candidates.next().unwrap()).unwrap();
+        assert_eq!(guard.0, ours);
+        assert!(
+            publish_verified(file, &guard.0, &path, &AtomicBool::new(true), || Ok(())).is_err()
         );
+        drop(guard);
+        assert!(!path.exists() && !ours.exists());
+        assert_eq!(fs::read(&other).unwrap(), b"previous");
+        fs::remove_file(other).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
+}
+
+#[test]
+fn approved_export_never_restarts_bounded_candidate_discovery() {
+    let mut page = Page::new(0, "Review".into(), Source::Image("test.png".into()));
+    page.regions.push(
+        serde_json::from_value(serde_json::json!({
+            "kind":"Value", "text":"10%", "remove":true, "numeric_only":true,
+            "confidence":0.99, "independently_confirmed":true, "removal_requested":true,
+            "rect":{"x":0.1,"y":0.1,"w":0.4,"h":0.12},
+            "number_bbox":{"x":0.1,"y":0.1,"w":0.18,"h":0.12}
+        }))
+        .unwrap(),
+    );
+    let image = image::DynamicImage::new_rgb8(240, 160);
+    let unchanged = page_for_render(&image, page.clone(), Some("verified"));
+    assert_eq!(unchanged.regions, page.regions);
+    let normalized = page_for_render(&image, page, None);
+    assert_eq!(normalized.regions.len(), 2);
+    assert!(normalized
+        .regions
+        .iter()
+        .any(|u| u.kind == Kind::Unit && u.text == "%" && !u.remove));
 }

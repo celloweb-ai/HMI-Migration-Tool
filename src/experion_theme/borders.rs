@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain_profile::PumpContext;
 mod interrupted;
 
 /// Keep the border proof intact while text cleanup changes neighboring ink.
@@ -13,16 +14,16 @@ impl Reference {
         Self { pixels }
     }
 
-    pub(crate) fn capture(source: &RgbImage, page: &Page, settings: &Settings) -> Self {
-        let mut cleaned = source.clone();
-        super::remove_colored_borders(&mut cleaned, page, settings);
-        let pixels = source
-            .enumerate_pixels()
-            .filter_map(|(x, y, before)| {
-                let after = cleaned.get_pixel(x, y).0;
-                (before.0 != after && sat(before.0) >= 10).then_some((x, y, after))
-            })
-            .collect();
+    pub(crate) fn capture(source: &RgbImage, page: &Page, _settings: &Settings) -> Self {
+        // The classifier visits each masked pixel exactly once, in row order.
+        // Keep the same delta as comparing a cleaned copy to the original.
+        let mut pixels = Vec::new();
+        classify_borders(source, page, |x, y, after| {
+            let before = source.get_pixel(x, y).0;
+            if before != after && sat(before) >= 10 {
+                pixels.push((x, y, after));
+            }
+        });
         Self { pixels }
     }
 
@@ -272,8 +273,14 @@ fn hour_stem(src: &RgbImage, x: u32, y: u32, end: u32, base: u32) -> Option<u32>
 /// magenta) around indicator pills, valves, vessel level bars, and top navigation tabs, while
 /// preserving neutral gray borders, crossing pipes/signal lines, solid badges (`PSD`, `R U T O`),
 /// non-border colored pipes, and `Kind::Protect` regions.
+#[cfg(test)]
 pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Settings) {
-    let (w, h) = (img.width() as usize, img.height() as usize);
+    let source = img.clone();
+    classify_borders(&source, page, |x, y, after| img.put_pixel(x, y, Rgb(after)));
+}
+
+fn classify_borders(src: &RgbImage, page: &Page, mut replace: impl FnMut(u32, u32, [u8; 3])) {
+    let (w, h) = (src.width() as usize, src.height() as usize);
     let scale = crate::cv::Scale::for_page(w, h, page);
     if w < 24 || h < 24 {
         return;
@@ -292,7 +299,6 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .collect();
 
-    let src = img.clone();
     let mut sat_mask = vec![false; w * h];
     let mut hue_grid = vec![4u8; w * h];
     for y in 0..h {
@@ -397,7 +403,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         if bh < scale.pixels(4.) {
             // A second crossing can detach a thin middle run. It may
             // help join the sides, but never authorizes removal itself.
-            return interrupted::between_signals(&src, scale, [c.minx, c.miny, c.maxx, c.maxy]);
+            return interrupted::between_signals(src, scale, [c.minx, c.miny, c.maxx, c.maxy]);
         }
         let fill = c.pts.len() as f32 / (bw * bh) as f32;
         if fill > 0.48 {
@@ -618,9 +624,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         // Warning triangles have already been removed at this stage.
         let pump = page.regions.iter().any(|r| {
             r.kind == Kind::Tag
-                && ["PBE-", "CBE-"]
-                    .iter()
-                    .any(|s| r.text.trim().starts_with(s))
+                && PumpContext::AmberBorder.matches(r.text.trim())
                 && r.rect.clipped_local(page.crop).is_some_and(|rect| {
                     let (l, _, right, bottom) = rect.to_pixel_rect(w as u32, h as u32);
                     let center = (l + right) as usize / 2;
@@ -723,7 +727,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         }
     }
 
-    reserve_unit_strokes(&src, page, &mut border_mask);
+    reserve_unit_strokes(src, page, &mut border_mask);
 
     // Coarse dominant background luma so parallel dark lines never bleed into erased borders.
     let mut bg_lums = Vec::new();
@@ -740,7 +744,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
         sy += 4;
     }
     let dom_lum = if bg_lums.is_empty() {
-        luma(crate::processing::dominant(&src))
+        luma(crate::pixel_ops::dominant(src))
     } else {
         bg_lums.sort_unstable();
         bg_lums[bg_lums.len() / 2]
@@ -793,8 +797,8 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
             if !border_mask[y * w + x] {
                 continue;
             }
-            if let Some(ink) = underlying_rule(&src, &border_mask, x, y) {
-                img.put_pixel(x as u32, y as u32, Rgb(ink));
+            if let Some(ink) = underlying_rule(src, &border_mask, x, y) {
+                replace(x as u32, y as u32, ink);
                 continue;
             }
             let mut h_run = 1usize;
@@ -884,7 +888,7 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
                     ]
                 }
             };
-            img.put_pixel(x as u32, y as u32, Rgb(final_rgb));
+            replace(x as u32, y as u32, final_rgb);
         }
     }
 }
@@ -892,6 +896,32 @@ pub fn remove_colored_borders(img: &mut RgbImage, page: &Page, _settings: &Setti
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sparse_capture_matches_full_raster_diff_including_pixel_order() {
+        let source = two_readout_frames();
+        let page = Page::new(
+            0,
+            "border".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        let settings = Settings::default();
+        let mut cleaned = source.clone();
+        remove_colored_borders(&mut cleaned, &page, &settings);
+        let expected: Vec<_> = source
+            .enumerate_pixels()
+            .filter_map(|(x, y, before)| {
+                let after = cleaned.get_pixel(x, y).0;
+                (before.0 != after && sat(before.0) >= 10).then_some((x, y, after))
+            })
+            .collect();
+        let reference = Reference::capture(&source, &page, &settings);
+        assert!(!expected.is_empty());
+        assert_eq!(reference.pixels, expected);
+        let mut replay = source.clone();
+        reference.apply(&mut replay, &page);
+        assert_eq!(replay, cleaned);
+    }
+
     #[test]
     fn scan_status_border_crossing_a_rule_keeps_only_source_proved_ink() {
         let mut source = RgbImage::from_pixel(1000, 600, Rgb([192; 3]));
@@ -975,7 +1005,7 @@ mod tests {
         let uid = std::env::var("HMI_BORDER_UNIT")?.parse::<u64>()?;
         let report: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("quality.json"))?)?;
-        let g: crate::processing::ImageGeometry =
+        let g: crate::image_geometry::ImageGeometry =
             serde_json::from_value(report["geometry"].clone())?;
         let (x, y, w, h) = g.crop;
         let (sw, sh) = g.source_size;

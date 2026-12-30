@@ -168,12 +168,15 @@ pub fn run(directory: &Path) -> Result<()> {
         .is_err(),
         "Cancelamento não foi respeitado"
     );
-    let mut cancelled_partial = cancelled.as_os_str().to_os_string();
-    cancelled_partial.push(".partial");
-    ensure!(
-        !cancelled.exists() && !Path::new(&cancelled_partial).exists(),
-        "Cancelamento deixou arquivos parciais"
-    );
+    ensure!(!cancelled.exists(), "Cancelamento publicou o ZIP final");
+    for entry in fs::read_dir(directory)? {
+        let name = entry?.file_name();
+        let name = name.to_string_lossy();
+        ensure!(
+            !(name.starts_with("cancelled.zip") && name.ends_with(".partial")),
+            "Cancelamento deixou arquivos parciais"
+        );
+    }
     fs::write(
         directory.join("self-test.json"),
         serde_json::to_vec_pretty(&serde_json::json!({

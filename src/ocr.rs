@@ -1,8 +1,11 @@
+mod last_good;
+pub(crate) mod valve_alarms;
+#[cfg(test)]
+use crate::processing;
 use crate::{
     ingest::{self, PdfTextToken},
     model::{BoxN, Kind, Page, Region},
     numeric::{self, ParsedNumeric},
-    processing,
 };
 use anyhow::{ensure, Context, Result};
 use image::{DynamicImage, RgbImage};
@@ -16,7 +19,9 @@ use std::{
 };
 
 mod alarm_slots;
+mod banner;
 pub(crate) use alarm_slots::measuring_point;
+pub(crate) use alarm_slots::printed;
 mod context;
 pub(crate) use context::{badge_interior, enclosure};
 mod counts;
@@ -29,6 +34,7 @@ mod fire_zones;
 mod fusion;
 mod indicators;
 mod paddle;
+mod page;
 use fusion::fuse_detections_with_verifier;
 pub(crate) use fusion::proven_bad_field;
 mod modes;
@@ -46,6 +52,7 @@ mod readouts;
 mod recognition_cache;
 mod recovery;
 mod refine;
+mod runtime;
 mod safety_badges;
 mod setpoints;
 mod side_readings;
@@ -56,36 +63,120 @@ mod timing;
 pub(crate) use timing::last_report as last_timing_report;
 pub(crate) fn clear_memory_cache() {
     recognition_cache::clear_memory();
+    invalidate_recognition_identity();
+}
+
+// A frame can ask for the same identity once per page. Only the metadata
+// digest is memoized. Worker-side model content proofs are never skipped.
+const IDENTITY_TTL: std::time::Duration = std::time::Duration::from_millis(500);
+static IDENTITY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static IDENTITY: std::cell::RefCell<Option<RecognitionIdentity>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(PartialEq, Eq)]
+struct RecognitionConfig {
+    force_cpu: Option<std::ffi::OsString>,
+    directml: Option<std::ffi::OsString>,
+    generation: u64,
+}
+struct RecognitionIdentity {
+    checked: std::time::Instant,
+    config: RecognitionConfig,
+    digest: Vec<u8>,
+}
+
+pub(crate) fn invalidate_recognition_identity() {
+    IDENTITY_GENERATION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub(crate) fn recognition_identity() -> Vec<u8> {
-    let root = models_dir();
-    let mut files = paddle::ASSETS.to_vec();
-    files.extend([
+    current_identity(false)
+}
+
+/// Refresh this thread before a correctness gate, regardless of the UI TTL.
+pub(crate) fn fresh_recognition_identity() -> Vec<u8> {
+    current_identity(true)
+}
+
+fn current_identity(force: bool) -> Vec<u8> {
+    let config = RecognitionConfig {
+        force_cpu: std::env::var_os("HMI_MIGRATION_FORCE_CPU"),
+        directml: std::env::var_os("HMI_MIGRATION_DIRECTML"),
+        generation: IDENTITY_GENERATION.load(Ordering::Acquire),
+    };
+    IDENTITY.with_borrow_mut(|slot| {
+        identity_at(slot, config, std::time::Instant::now(), force, models_dir)
+    })
+}
+
+fn identity_at(
+    slot: &mut Option<RecognitionIdentity>,
+    config: RecognitionConfig,
+    now: std::time::Instant,
+    force: bool,
+    resolve: impl FnOnce() -> Option<PathBuf>,
+) -> Vec<u8> {
+    if let Some(hit) = slot {
+        if !force && hit.config == config && now.duration_since(hit.checked) < IDENTITY_TTL {
+            return hit.digest.clone();
+        }
+    }
+    let digest = recognition_digest(
+        resolve().as_deref(),
+        config.force_cpu.as_deref(),
+        config.directml.as_deref(),
+    );
+    *slot = Some(RecognitionIdentity {
+        checked: now,
+        config,
+        digest: digest.clone(),
+    });
+    digest
+}
+
+// Only the digest may be persisted in a session. Use native path bytes, including
+// unpaired UTF-16 surrogates on Windows. A missing variable differs from an empty one.
+fn recognition_digest(
+    root: Option<&Path>,
+    force_cpu: Option<&std::ffi::OsStr>,
+    directml: Option<&std::ffi::OsStr>,
+) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"oar-ocr-0.11.0/recognition-4\0");
+    hash.update(paddle::ENGINE_ID);
+    for value in [root.map(Path::as_os_str), force_cpu, directml] {
+        match value {
+            Some(v) => {
+                let bytes = v.as_encoded_bytes();
+                hash.update((bytes.len() as u64).to_le_bytes());
+                hash.update(bytes);
+            }
+            None => hash.update(u64::MAX.to_le_bytes()),
+        }
+    }
+    for name in paddle::ASSETS.into_iter().chain([
         "onnxruntime.dll",
         "directml/onnxruntime.dll",
         "directml/DirectML.dll",
-    ]);
-    let revisions: Vec<_> = files
-        .into_iter()
-        .map(|name| {
-            let stamp = root.as_ref().and_then(|root| {
-                crate::model::source_revision::fingerprint(&root.join(name))
+    ]) {
+        hash.update(name);
+        hash.update([0]);
+        // Only the metadata stamp is serialized, never a path or environment value.
+        let stamp = root
+            .and_then(|dir| {
+                crate::model::source_revision::fingerprint(&dir.join(name))
                     .ok()
                     .flatten()
-            });
-            (name, stamp)
-        })
-        .collect();
-    serde_json::to_vec(&(
-        paddle::ENGINE_ID,
-        "oar-ocr-0.11.0/recognition-4",
-        root,
-        revisions,
-        std::env::var_os("HMI_MIGRATION_FORCE_CPU"),
-        std::env::var_os("HMI_MIGRATION_DIRECTML"),
-    ))
-    .expect("recognition identity")
+            })
+            .and_then(|stamp| serde_json::to_vec(&stamp).ok());
+        if let Some(bytes) = stamp {
+            hash.update(bytes);
+        }
+        hash.update([0]);
+    }
+    hash.finalize().to_vec()
 }
 
 /// Worker-side content proof. UI validity checks use metadata; reusable raw OCR
@@ -216,6 +307,7 @@ fn model_directories() -> Vec<PathBuf> {
             candidates.push(dir.join("models"));
         }
     }
+    #[cfg(debug_assertions)]
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/models"));
     candidates
 }
@@ -238,47 +330,7 @@ pub fn shared_ort_environment(models: &Path) -> Result<ort::environment::Environ
     if let Some(env) = ENV.get() {
         return Ok(env.clone());
     }
-    let runtime = device::runtime_dir(models);
-    #[cfg(windows)]
-    let mut runtime = runtime;
-    #[cfg(windows)]
-    if runtime != models && runtime.join("DirectML.dll").is_file() {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::{
-            core::PCWSTR,
-            Win32::System::LibraryLoader::{
-                LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-            },
-        };
-        static DIRECTML: OnceLock<usize> = OnceLock::new();
-        if DIRECTML.get().is_none() {
-            let path: Vec<u16> = runtime
-                .join("DirectML.dll")
-                .as_os_str()
-                .encode_wide()
-                .chain(Some(0))
-                .collect();
-            let module = unsafe {
-                LoadLibraryExW(
-                    PCWSTR(path.as_ptr()),
-                    None,
-                    LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-                )
-            };
-            match module {
-                Ok(module) => {
-                    let _ = DIRECTML.set(module.0 as usize);
-                }
-                Err(error) => {
-                    timing::warning(format!(
-                        "Runtime DirectML indisponível; usando CPU: {error}"
-                    ));
-                    runtime = models.to_owned();
-                }
-            }
-        }
-    }
-    let dll = runtime.join("onnxruntime.dll");
+    let dll = runtime::prepare(models)?;
     let env = ort::init_from(&dll)
         .map_err(|e| anyhow::anyhow!("Falha ao carregar ONNX Runtime {}: {e}", dll.display()))?
         .build()
@@ -416,8 +468,8 @@ pub(crate) fn detect_indicator_pill_boxes(rgb: &RgbImage) -> Vec<(usize, usize, 
     if w < 120 || h < 80 {
         return Vec::new();
     }
-    let luma = processing::luma;
-    let sat = processing::px_sat;
+    let luma = crate::pixel_ops::luma;
+    let sat = crate::pixel_ops::px_sat;
 
     let mut lums = Vec::new();
     let mut sy = 0usize;
@@ -527,7 +579,7 @@ pub(crate) fn digital_state_field(
     if !(8..=128).contains(&glyph) {
         return None;
     }
-    let canvas = processing::dominant(rgb);
+    let canvas = crate::pixel_ops::dominant(rgb);
     let (left, top, right, bottom) = discrete_fields::bright_frame(rgb, rect)
         .map(|field| {
             let (a, b, c, d) = field.to_pixel_rect(w, h);
@@ -548,7 +600,7 @@ pub(crate) fn digital_state_field(
     // An icon on the left and a right-aligned letter can occupy both edge
     // probes. Use the dominant bounded interior, so glyphs cannot choose
     // the field's surface or hide an otherwise valid status chamber.
-    let surface = processing::dominant(
+    let surface = crate::pixel_ops::dominant(
         &image::imageops::crop_imm(
             rgb,
             (left + inset) as u32,
@@ -558,7 +610,7 @@ pub(crate) fn digital_state_field(
         )
         .to_image(),
     );
-    if processing::luma(surface) < 180
+    if crate::pixel_ops::luma(surface) < 180
         || surface.iter().zip(canvas).all(|(a, b)| a.abs_diff(b) < 10)
     {
         return None;
@@ -691,7 +743,7 @@ fn split_number_unit_with_upscale_fallback(
     unit_non_ws: usize,
 ) -> Option<(BoxN, BoxN)> {
     if let Some(split) =
-        processing::split_number_unit_by_ink_projection(rgb, rect, num_non_ws, unit_non_ws)
+        crate::cv::ink::split_number_unit_by_ink_projection(rgb, rect, num_non_ws, unit_non_ws)
     {
         return Some(split);
     }
@@ -714,7 +766,7 @@ fn split_number_unit_with_upscale_fallback(
     let up_w = (cw * 3).min(1200);
     let up_h = (ch * 3).min(240);
     let upscaled = image::imageops::resize(&sub, up_w, up_h, image::imageops::FilterType::Lanczos3);
-    let (nb_up, ub_up) = processing::split_number_unit_by_ink_projection(
+    let (nb_up, ub_up) = crate::cv::ink::split_number_unit_by_ink_projection(
         &upscaled,
         BoxN::default(),
         num_non_ws,
@@ -868,7 +920,7 @@ fn split_number_and_unit_geometry(
             return None;
         }
         let patch = image::imageops::crop_imm(rgb, a, b, c - a, d - b).to_image();
-        let background = processing::dominant(&patch);
+        let background = crate::pixel_ops::dominant(&patch);
         let contrast = |p: [u8; 3]| p.iter().zip(background).any(|(a, b)| a.abs_diff(b) > 16);
         let left = (((last.x + last.w * 0.5) * w as f32).ceil() as u32).clamp(a, c);
         let right = (((first.x + first.w * 0.5) * w as f32).floor() as u32).clamp(a, c);
@@ -1146,7 +1198,7 @@ fn expand_detection_with_reading(
         })
         .or_else(|| {
             let up = trimmed.to_ascii_uppercase();
-            for suffix in ["ASUO", "MSUO", "MOS"] {
+            for suffix in crate::domain_profile::OVERRIDE_SUFFIXES {
                 if up.ends_with(suffix) && trimmed.len() > suffix.len() {
                     let split_at = trimmed.len() - suffix.len();
                     if trimmed.is_char_boundary(split_at) {
@@ -1165,7 +1217,7 @@ fn expand_detection_with_reading(
                 .count();
             let tail_nws = tail_trimmed.chars().filter(|c| !c.is_whitespace()).count();
             if let Some((num_box, badge_box)) =
-                processing::find_dark_prefix_before_faint_suffix(rgb, det.rect).or_else(|| {
+                crate::cv::ink::find_dark_prefix_before_faint_suffix(rgb, det.rect).or_else(|| {
                     split_number_unit_with_upscale_fallback(rgb, det.rect, num_nws, tail_nws)
                 })
             {
@@ -1488,6 +1540,7 @@ pub(crate) fn recognize_with_pdf(
             Err(error) => return Err(error),
         }
         check_cancel(cancel)?;
+        banner::recover(models, &original_rgb, &mut detections, cancel)?;
         let inverse = inverse_fields::Plan::from_detections(&original_rgb, &detections);
         if inverse.limited {
             complete = false;
@@ -1621,10 +1674,10 @@ pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
     TEST_ANALYSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     check_cancel(cancel)?;
     let source_version = page.source.version()?;
-    let recognition = recognition_identity();
+    let recognition = fresh_recognition_identity();
     let original = ingest::load_native(&page.source)?;
     check_cancel(cancel)?;
-    let cropped = processing::crop(&original, page.crop);
+    let cropped = crate::image_geometry::crop(&original, page.crop);
     let pdf_tokens = ingest::extract_pdf_text_tokens(&page.source, page.crop)?;
     let (mut regions, angle) = recognize_with_pdf(&cropped, pdf_tokens, cancel)?;
     for r in &mut regions {
@@ -1636,7 +1689,7 @@ pub fn analyze_with_cancel(page: &mut Page, cancel: &AtomicBool) -> Result<()> {
         "O arquivo de origem mudou durante o OCR. Tente novamente."
     );
     anyhow::ensure!(
-        recognition_identity() == recognition,
+        fresh_recognition_identity() == recognition,
         "O reconhecimento mudou durante o OCR. Tente novamente."
     );
     check_cancel(cancel)?;
@@ -1763,6 +1816,102 @@ fn recognize_manual_rgb_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_model_lookup_has_no_checkout_fallback() {
+        let dirs = model_directories();
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(dirs[0], exe.parent().unwrap().join("models"));
+        assert!(dirs.iter().all(|d| d.is_absolute()));
+        assert_eq!(dirs.len(), if cfg!(debug_assertions) { 2 } else { 1 });
+    }
+
+    #[test]
+    fn ui_identity_skips_repeated_io_but_rechecks_expiry_settings_and_critical_gates() {
+        let mut slot = None;
+        let now = std::time::Instant::now();
+        let scans = std::cell::Cell::new(0);
+        let mut read = |at, generation, cpu: Option<&str>, force| {
+            let config = RecognitionConfig {
+                force_cpu: cpu.map(Into::into),
+                directml: None,
+                generation,
+            };
+            identity_at(&mut slot, config, at, force, || {
+                scans.set(scans.get() + 1);
+                None
+            })
+        };
+        let initial = read(now, 1, None, false);
+        for frame in 1..30 {
+            assert_eq!(
+                read(
+                    now + std::time::Duration::from_millis(frame * 16),
+                    1,
+                    None,
+                    false
+                ),
+                initial
+            );
+        }
+        assert_eq!(scans.get(), 1);
+        let expired = now + IDENTITY_TTL;
+        assert_eq!(read(expired, 1, None, false), initial);
+        assert_eq!(scans.get(), 2);
+        let cpu = read(expired, 1, Some("1"), false);
+        assert_ne!(cpu, initial);
+        assert_eq!(scans.get(), 3);
+        assert_eq!(read(expired, 2, Some("1"), false), cpu);
+        assert_eq!(scans.get(), 4);
+        assert_eq!(read(expired, 2, Some("1"), true), cpu);
+        assert_eq!(scans.get(), 5);
+    }
+
+    #[test]
+    fn saved_recognition_is_a_digest_without_model_paths() {
+        use crate::{
+            model::{Settings, Source},
+            session,
+        };
+        let file = std::env::temp_dir().join(format!(
+            "ocr-private-{}-{}.pivision",
+            std::process::id(),
+            crate::model::new_region_id()
+        ));
+        let page = Page::new(0, "Sample".into(), Source::Image("sample.png".into()));
+        let expected = page.analysis_recognition.clone().unwrap();
+        session::write_session_file(&file, &[page], &Settings::default()).unwrap();
+        let session: session::Session =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let bytes = session.pages[0].analysis_recognition.as_deref().unwrap();
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(bytes, expected);
+        assert!(!bytes.windows(b"models".len()).any(|w| w == b"models"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recognition_hash_preserves_non_unicode_path_and_environment_identity() {
+        use std::{
+            ffi::{OsStr, OsString},
+            os::windows::ffi::OsStringExt,
+        };
+        let first = OsString::from_wide(&[0xd800]);
+        let second = OsString::from_wide(&[0xd801]);
+        let root = Path::new(&first);
+        let bytes = recognition_digest(Some(root), Some(&first), None);
+        assert_eq!(bytes.len(), 32);
+        assert_ne!(
+            bytes,
+            recognition_digest(Some(Path::new(&second)), Some(&first), None)
+        );
+        assert_ne!(bytes, recognition_digest(Some(root), Some(&second), None));
+        assert_ne!(
+            bytes,
+            recognition_digest(Some(root), Some(&first), Some(OsStr::new("")))
+        );
+    }
+
     #[test]
     fn unqualified_valve_strokes_do_not_trigger_expensive_patch_recognition() {
         let image = RgbImage::from_pixel(400, 200, image::Rgb([217; 3]));
@@ -2075,7 +2224,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_mp_separator_page_114() {
         use crate::model::{Settings, Source};
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
@@ -2132,7 +2281,7 @@ mod tests {
         }
 
         let orig = ingest::load(&source, 3200).unwrap();
-        let before = processing::crop(&orig, page.crop).to_rgb8();
+        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
         let settings = Settings {
             sharpness: false,
             deskew: false,
@@ -2147,7 +2296,7 @@ mod tests {
         let fitted = processing::fit(
             &after,
             settings.size(),
-            processing::dominant(&after),
+            crate::pixel_ops::dominant(&after),
             &settings,
         );
         let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
@@ -2216,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_electrostatic_treater_page_88() {
         use crate::model::{Settings, Source};
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
@@ -2272,7 +2421,7 @@ mod tests {
         }
 
         let orig = ingest::load(&source, 3200).unwrap();
-        let before = processing::crop(&orig, page.crop).to_rgb8();
+        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
         let settings = Settings {
             sharpness: false,
             deskew: false,
@@ -2287,7 +2436,7 @@ mod tests {
         let fitted = processing::fit(
             &after,
             settings.size(),
-            processing::dominant(&after),
+            crate::pixel_ops::dominant(&after),
             &settings,
         );
         let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
@@ -2329,7 +2478,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_et_flash_vessel_page_119() {
         use crate::model::{Settings, Source};
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
@@ -2392,7 +2541,7 @@ mod tests {
         }
 
         let orig = ingest::load(&source, 3200).unwrap();
-        let before = processing::crop(&orig, page.crop).to_rgb8();
+        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
         let settings = Settings {
             sharpness: false,
             deskew: false,
@@ -2407,7 +2556,7 @@ mod tests {
         let fitted = processing::fit(
             &after,
             settings.size(),
-            processing::dominant(&after),
+            crate::pixel_ops::dominant(&after),
             &settings,
         );
         let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
@@ -2459,7 +2608,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_compact_flotation_cell_1st_stage_c() {
         use crate::model::{Settings, Source};
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
@@ -2526,7 +2675,7 @@ mod tests {
         }
 
         let orig = ingest::load(&source, 3200).unwrap();
-        let before = processing::crop(&orig, page.crop).to_rgb8();
+        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
         let settings = Settings {
             sharpness: false,
             deskew: false,
@@ -2541,7 +2690,7 @@ mod tests {
         let fitted = processing::fit(
             &after,
             settings.size(),
-            processing::dominant(&after),
+            crate::pixel_ops::dominant(&after),
             &settings,
         );
         let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
@@ -2590,7 +2739,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_gas_dehydration_page_93() {
         use crate::model::{Settings, Source};
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
@@ -2626,7 +2775,7 @@ mod tests {
         }
 
         let orig = ingest::load(&source, 3200).unwrap();
-        let before = processing::crop(&orig, page.crop).to_rgb8();
+        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
         let settings = Settings::default();
         let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
         let title_end = processed.geometry.title_end(processed.title_height);
@@ -2637,7 +2786,7 @@ mod tests {
         let fitted = processing::fit(
             &after,
             settings.size(),
-            processing::dominant(&after),
+            crate::pixel_ops::dominant(&after),
             &settings,
         );
         let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);

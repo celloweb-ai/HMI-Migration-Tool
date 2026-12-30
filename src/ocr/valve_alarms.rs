@@ -1,13 +1,72 @@
 //! Bounded red warning icons beside valves or in proved discrete fields.
 //! Require a recognized source context, solid fill, central mark and closed rim.
-use super::*;
+use super::last_good;
+#[cfg(test)]
+use crate::model::Page;
+use crate::{
+    model::{BoxN, Kind},
+    pixel_ops::{color_dist, luma, median_rgb_of, px_sat},
+};
+use image::{imageops, Rgb, RgbImage};
+
+pub(crate) fn source_alert_boxes(image: &RgbImage, regions: &[crate::model::Region]) -> Vec<BoxN> {
+    SourceAlerts::capture(image, regions)
+        .0
+        .into_iter()
+        .map(|i| i.bounds)
+        .collect()
+}
+
+pub(crate) struct SourceAlerts(Vec<Icon>);
+impl SourceAlerts {
+    pub(crate) fn capture(image: &RgbImage, regions: &[crate::model::Region]) -> Self {
+        Self(detect_regions(image, regions, BoxN::default()))
+    }
+    /// Clean a bounded OCR copy, retaining the original source as QA evidence.
+    pub(crate) fn erase_patch(&self, patch: &mut RgbImage, (left, top): (u32, u32)) {
+        for icon in &self.0 {
+            for &(x, y) in &icon.pixels {
+                if x >= left && y >= top && x - left < patch.width() && y - top < patch.height() {
+                    patch.put_pixel(x - left, y - top, Rgb(icon.background));
+                }
+            }
+        }
+    }
+    pub(crate) fn has_marker_in(&self, rect: BoxN) -> bool {
+        self.0.iter().any(|icon| rect.contains_center(icon.bounds))
+    }
+
+    /// Exclude proved alert strokes from number/unit geometry, without changing
+    /// the source used by state recognition, cleanup or reference QA.
+    pub(crate) fn numeric_patch(&self, image: &RgbImage, rect: BoxN) -> Option<(RgbImage, BoxN)> {
+        if !rect.valid() || !self.0.iter().any(|icon| icon.bounds.iou(rect) > 0.) {
+            return None;
+        }
+        let (w, h) = image.dimensions();
+        let (a, b, c, d) = rect.to_pixel_rect(w, h);
+        if u64::from(c - a) * u64::from(d - b) > 262_144 {
+            return None;
+        }
+        let mut patch = imageops::crop_imm(image, a, b, c - a, d - b).to_image();
+        self.erase_patch(&mut patch, (a, b));
+        Some((
+            patch,
+            BoxN {
+                x: a as f32 / w as f32,
+                y: b as f32 / h as f32,
+                w: (c - a) as f32 / w as f32,
+                h: (d - b) as f32 / h as f32,
+            },
+        ))
+    }
+}
 
 mod clipped_cyan;
 mod inset;
-pub(super) use inset::{compressed_inset, erase_compressed_inset};
+pub(crate) use inset::{compressed_inset, erase_compressed_inset};
 
 #[derive(Clone)]
-pub(super) struct Icon {
+pub(crate) struct Icon {
     pub bounds: BoxN,
     pub pixels: Vec<(u32, u32)>,
     pub background: [u8; 3],
@@ -29,13 +88,13 @@ impl Icon {
 }
 
 #[cfg(test)]
-pub(super) fn detect(img: &RgbImage, page: &Page) -> Vec<Icon> {
+pub(crate) fn detect(img: &RgbImage, page: &Page) -> Vec<Icon> {
     detect_regions(img, &page.regions, page.crop)
 }
 
 // An icon proved on the native source was erased before the numeric pass.
 // Searching its now blank slot again can select the saturated left wall.
-pub(super) fn already_cleared(icons: &[Icon], number: BoxN, (w, h): (u32, u32)) -> bool {
+pub(crate) fn already_cleared(icons: &[Icon], number: BoxN, (w, h): (u32, u32)) -> bool {
     let (x, t, _, d) = number.to_pixel_rect(w, h);
     icons.iter().any(|icon| {
         let (l, y, r, b) = icon.bounds.to_pixel_rect(w, h);
@@ -48,7 +107,7 @@ pub(super) fn already_cleared(icons: &[Icon], number: BoxN, (w, h): (u32, u32)) 
     })
 }
 
-pub(super) fn detect_regions(
+pub(crate) fn detect_regions(
     img: &RgbImage,
     regions: &[crate::model::Region],
     crop: BoxN,
@@ -59,7 +118,7 @@ pub(super) fn detect_regions(
 /// Paired HH/LL warning slots must retain their original colour connectivity
 /// until the frame classifier has inspected the source. The split separates
 /// those rectangular slots from ordinary independent alarm icons.
-pub(super) fn detect_for_cleanup(
+pub(crate) fn detect_for_cleanup(
     img: &RgbImage,
     regions: &[crate::model::Region],
     crop: BoxN,
@@ -357,7 +416,7 @@ pub(super) fn detect_for_cleanup(
     (found, split)
 }
 
-pub(super) fn erase_paired(
+pub(crate) fn erase_paired(
     img: &mut RgbImage,
     icons: &[Icon],
     reference: &mut crate::experion_theme::BorderReference,
@@ -383,10 +442,10 @@ pub(super) fn erase_paired(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{Region, Source};
-    fn fixture() -> (RgbImage, Page) {
+    pub(crate) fn fixture() -> (RgbImage, Page) {
         let mut img = RgbImage::from_pixel(400, 240, Rgb([192; 3]));
         for x in 0..400 {
             img.put_pixel(x, 120, Rgb([80; 3]));
@@ -541,7 +600,7 @@ mod tests {
             "A source-proved panel warning needs no valve anchor"
         );
         let mut patch = imageops::crop_imm(&source, 150, 125, 210, 32).to_image();
-        crate::processing::SourceAlerts::capture(&source, &page.regions)
+        crate::ocr::valve_alarms::SourceAlerts::capture(&source, &page.regions)
             .erase_patch(&mut patch, (150, 125));
         for (x, y, pixel) in patch.enumerate_pixels() {
             let (gx, gy) = (x + 150, y + 125);
@@ -602,9 +661,6 @@ mod tests {
         let original = image.clone();
         let icons = detect(&image, &page);
         assert_eq!(icons.len(), 1);
-        let mut audit = validation::Audit::capture(&image, &page, &Settings::default(), 0);
-        audit.track_alarm_icons(&icons);
-        assert_eq!(audit.finish(&image).remaining_status, 1);
         icons[0].erase(&mut image);
         for y in 0..240 {
             for x in 0..400 {

@@ -12,7 +12,7 @@ pub(super) fn estimate(image: &RgbImage) -> Option<f32> {
     let mut vertical = Vec::new();
     for y in (step..h - step).step_by(step as usize) {
         for x in (step..w - step).step_by(step as usize) {
-            let gray = |x, y| crate::processing::luma(image.get_pixel(x, y).0) as i16;
+            let gray = |x, y| crate::pixel_ops::luma(image.get_pixel(x, y).0) as i16;
             let gx = (gray(x + step, y) - gray(x - step, y)).unsigned_abs();
             let gy = (gray(x, y + step) - gray(x, y - step)).unsigned_abs();
             let point = (
@@ -93,7 +93,7 @@ mod tests {
             }
         }
         for angle in [-3., 0., 2.5] {
-            let rotated = crate::processing::rotate(&image, angle, [192; 3]);
+            let rotated = crate::pixel_ops::rotate(&image, angle, [192; 3]);
             let result = estimate(&rotated).unwrap();
             assert!(
                 (result - angle).abs() <= 0.2,

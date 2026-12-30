@@ -25,15 +25,15 @@ fn window(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     }
     let gray = |x, y, tone: u8| {
         let p = rgb.get_pixel(x, y).0;
-        processing::px_sat(p) <= 12 && processing::luma(p).abs_diff(tone) <= 3
+        crate::pixel_ops::px_sat(p) <= 12 && crate::pixel_ops::luma(p).abs_diff(tone) <= 3
     };
     let mut columns = Vec::new();
     for x in a..(a + glyph / 2).min(c) {
         let mut count = [0u16; 256];
         for y in b - glyph..d + glyph {
             let p = rgb.get_pixel(x, y).0;
-            let l = processing::luma(p);
-            if processing::px_sat(p) <= 12 && (55..=115).contains(&l) {
+            let l = crate::pixel_ops::luma(p);
+            if crate::pixel_ops::px_sat(p) <= 12 && (55..=115).contains(&l) {
                 count[l as usize] += 1;
             }
         }
@@ -60,7 +60,7 @@ fn window(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     let quiet = |x| {
         (b..d).all(|y| {
             let p = rgb.get_pixel(x, y).0;
-            processing::px_sat(p) <= 18 && processing::luma(p) >= 175
+            crate::pixel_ops::px_sat(p) <= 18 && crate::pixel_ops::luma(p) >= 175
         })
     };
     let gap = (glyph / 12).max(2);
@@ -71,7 +71,7 @@ fn window(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     for y in b..d {
         for x in a..cut {
             let p = rgb.get_pixel(x, y).0;
-            if processing::luma(p) < 175 && (x + 2 < left || x > right + 1) {
+            if crate::pixel_ops::luma(p) < 175 && (x + 2 < left || x > right + 1) {
                 return None;
             }
         }
@@ -188,7 +188,7 @@ mod tests {
         let original = rect.to_pixel_rect(rgb.width(), rgb.height());
         for yy in original.1..original.3 {
             for xx in 68..original.2 {
-                if processing::luma(rgb.get_pixel(xx, yy).0) < 175 {
+                if crate::pixel_ops::luma(rgb.get_pixel(xx, yy).0) < 175 {
                     assert!(xx >= x && xx < r && yy >= y && yy < b);
                 }
             }

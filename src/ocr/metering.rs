@@ -47,7 +47,7 @@ fn split(rgb: &RgbImage, area: BoxN) -> Option<(BoxN, BoxN)> {
     }
     let light = |i, j| {
         let p = rgb.get_pixel(i, j).0;
-        processing::px_sat(p) <= 16 && processing::luma(p) >= 202
+        crate::pixel_ops::px_sat(p) <= 16 && crate::pixel_ops::luma(p) >= 202
     };
     if !(y - g / 3..=y + g / 5).any(|j| (x..c).all(|i| light(i, j)))
         || !(b - g / 5..b + g / 3).any(|j| (x..c).all(|i| light(i, j)))
@@ -57,7 +57,7 @@ fn split(rgb: &RgbImage, area: BoxN) -> Option<(BoxN, BoxN)> {
     let cols: Vec<u32> = (x..c)
         .filter(|&i| {
             (y..b)
-                .filter(|&j| processing::luma(rgb.get_pixel(i, j).0) < 127)
+                .filter(|&j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 127)
                 .count()
                 >= 2
         })

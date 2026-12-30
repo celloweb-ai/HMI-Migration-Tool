@@ -1,6 +1,7 @@
 //! Recheck isolated readings beside an instrument caption. Source pixels and
 //! a second recognizer must agree; geometry alone cannot authorize removal.
 use super::*;
+use crate::domain_profile::side_reading_tag;
 
 fn anchored(number: &Detection, detections: &[Detection], (w, h): (u32, u32)) -> bool {
     let b = number.rect;
@@ -10,11 +11,7 @@ fn anchored(number: &Detection, detections: &[Detection], (w, h): (u32, u32)) ->
             return false;
         };
         tag.confidence >= 0.9
-            && [
-                "PI-", "PDI-", "TI-", "FI-", "LI-", "PIC-", "TIC-", "FIC-", "LIC-",
-            ]
-            .iter()
-            .any(|p| text.starts_with(p))
+            && side_reading_tag(&text)
             && tag.rect.x >= b.x + b.w
             && (tag.rect.x - b.x - b.w) * w as f32 <= glyph * 3.
             && (tag.rect.y + tag.rect.h * 0.5 - b.y - b.h * 0.5).abs() * h as f32 <= glyph * 0.5
@@ -44,11 +41,12 @@ fn isolated_patch(rgb: &RgbImage, rect: BoxN) -> (RgbImage, BoxN) {
         (d + pad).min(h),
     );
     let mut patch = image::imageops::crop_imm(rgb, x0, y0, x1 - x0, y1 - y0).to_image();
-    let canvas = processing::dominant(&patch);
+    let canvas = crate::pixel_ops::dominant(&patch);
     let gray_line = |x, y| {
         let p = rgb.get_pixel(x, y).0;
-        processing::px_sat(p) <= 18
-            && (45..processing::luma(canvas).saturating_sub(24)).contains(&processing::luma(p))
+        crate::pixel_ops::px_sat(p) <= 18
+            && (45..crate::pixel_ops::luma(canvas).saturating_sub(24))
+                .contains(&crate::pixel_ops::luma(p))
     };
     let top = b.saturating_sub(glyph);
     let bottom = (d + glyph).min(h);

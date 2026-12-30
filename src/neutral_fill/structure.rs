@@ -1,7 +1,7 @@
 //! Reject non-fill structures before applying the v12 size limit. Only
 //! recognize source topology retained by the preceding cleanup.
 use super::*;
-use crate::processing::{luma, px_sat};
+use crate::pixel_ops::{luma, px_sat};
 
 /// The first segments of a horizontal line can meet a rasterized arrow tip.
 /// Require complementary solid half-rows, a white diagonal step and an

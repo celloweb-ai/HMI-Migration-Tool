@@ -207,16 +207,17 @@ fn field_bounds(
     }
     let samples: Vec<_> = (t + inset..bot - inset)
         .flat_map(|y| [l + inset, r - inset - 1].map(move |x| rgb.get_pixel(x as u32, y as u32).0))
-        .filter(|p| processing::px_sat(*p) <= 18)
+        .filter(|p| crate::pixel_ops::px_sat(*p) <= 18)
         .collect();
-    let surface = processing::median_rgb_of(&samples, canvas);
+    let surface = crate::pixel_ops::median_rgb_of(&samples, canvas);
     #[cfg(test)]
     if std::env::var_os("HMI_DEBUG_FIELD_READOUTS").is_some() {
         eprintln!("READOUT FIELD SURFACE {rect:?} {surface:?}");
     }
-    (processing::luma(surface) >= 206
+    (crate::pixel_ops::luma(surface) >= 206
         && (local_field.is_some()
-            || processing::luma(surface) >= processing::luma(canvas).saturating_add(14)))
+            || crate::pixel_ops::luma(surface)
+                >= crate::pixel_ops::luma(canvas).saturating_add(14)))
     .then_some(field)
 }
 
@@ -393,7 +394,7 @@ fn windows(
 ) -> Vec<Window> {
     let (w, h) = rgb.dimensions();
     let mut output: Vec<Window> = Vec::new();
-    let canvas = processing::dominant(rgb);
+    let canvas = crate::pixel_ops::dominant(rgb);
     let mut candidates: Vec<_> = detections
         .iter()
         .filter(|d| {
@@ -826,7 +827,7 @@ fn recover_ambiguous_prefix(
     {
         return Ok(None);
     }
-    let Some((numeric_ink, unit_ink)) = processing::split_number_unit_by_ink_projection(
+    let Some((numeric_ink, unit_ink)) = crate::cv::ink::split_number_unit_by_ink_projection(
         rgb,
         window.rect,
         glyph_count,
@@ -1224,7 +1225,7 @@ mod tests {
                 .unwrap();
         let page = &session.pages[0];
         let native = crate::ingest::load_native(&page.source).unwrap();
-        let image = processing::crop(&native, page.crop).to_rgb8();
+        let image = crate::image_geometry::crop(&native, page.crop).to_rgb8();
         let mut detections: Vec<_> = page
             .regions
             .iter()
@@ -1444,7 +1445,7 @@ mod tests {
             // beyond its actual ink, which the localizer correctly rejects.
             let ink: Vec<_> = (121..163)
                 .flat_map(|y| (180..320).map(move |x| (x, y)))
-                .filter(|&(x, y)| processing::luma(rgb.get_pixel(x, y).0) < 128)
+                .filter(|&(x, y)| crate::pixel_ops::luma(rgb.get_pixel(x, y).0) < 128)
                 .collect();
             let left = ink.iter().map(|&(x, _)| x).min().unwrap();
             let right = ink.iter().map(|&(x, _)| x).max().unwrap() + 1;
@@ -1584,11 +1585,11 @@ mod tests {
             let (a, b, c, d) = value.effective_numeric_rect().to_pixel_rect(800, 1400);
             let source_ink = (b..d)
                 .flat_map(|y| (a..c).map(move |x| (x, y)))
-                .filter(|&(x, y)| processing::luma(rgb.get_pixel(x, y).0) < 128)
+                .filter(|&(x, y)| crate::pixel_ops::luma(rgb.get_pixel(x, y).0) < 128)
                 .count();
             let remaining = (b..d)
                 .flat_map(|y| (a..c).map(move |x| (x, y)))
-                .filter(|&(x, y)| processing::luma(cleaned.get_pixel(x, y).0) < 128)
+                .filter(|&(x, y)| crate::pixel_ops::luma(cleaned.get_pixel(x, y).0) < 128)
                 .count();
             assert!(source_ink > 50 && remaining * 20 < source_ink);
         }
@@ -1639,7 +1640,7 @@ mod tests {
             );
             let ink: Vec<_> = glyph
                 .enumerate_pixels()
-                .filter(|(_, _, p)| processing::luma(p.0) < 128)
+                .filter(|(_, _, p)| crate::pixel_ops::luma(p.0) < 128)
                 .map(|(x, y, _)| (x, y))
                 .collect();
             let a = ink.iter().map(|&(x, _)| x).min().unwrap();
@@ -1794,7 +1795,7 @@ mod tests {
         let (a, b, c, d) = value.effective_numeric_rect().to_pixel_rect(800, 1400);
         let remaining = (b..d)
             .flat_map(|y| (a..c).map(move |x| (x, y)))
-            .filter(|&(x, y)| processing::luma(cleaned.get_pixel(x, y).0) < 128)
+            .filter(|&(x, y)| crate::pixel_ops::luma(cleaned.get_pixel(x, y).0) < 128)
             .count();
         assert_eq!(
             remaining, 0,

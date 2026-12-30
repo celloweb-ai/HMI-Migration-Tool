@@ -146,7 +146,7 @@ mod tests {
                 kind: Kind::Label,
             });
             history.push_back(Session {
-                version: crate::model::PIPELINE_VERSION,
+                version: crate::versions::SESSION_SCHEMA,
                 pages: vec![page],
                 settings: Settings::default(),
                 workflow: None,

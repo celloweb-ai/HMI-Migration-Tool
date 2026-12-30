@@ -20,11 +20,29 @@ const NATIVE_SIDE: u32 = 16_000;
 pub const MAX_PIXELS: u64 = 36_000_000;
 pub(crate) const SUPPORTED_EXTENSIONS: &[&str] =
     &["pdf", "docx", "png", "jpg", "jpeg", "bmp", "tif", "tiff"];
-pub(crate) const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) use crate::model::source_revision::MAX_SOURCE_BYTES;
 const MAX_MEMBER: u64 = 80 * 1024 * 1024;
 const MAX_DOCX_LAYOUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DOCX_RELS_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DOCX_SEARCH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_XML_DEPTH: usize = 256;
+const MAX_PDF_SCAN_OBJECTS: usize = 10_000;
+const MAX_PDF_SEARCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PDF_PAGE_CHARS: i32 = 262_144;
+const MAX_PDF_PAGE_TOKENS: usize = 65_536;
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 static PDFIUM_INIT: Mutex<()> = Mutex::new(());
+
+fn pdfium_candidates(exe_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    [
+        exe_dir.join("pdfium.dll"),
+        #[cfg(debug_assertions)]
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/pdfium.dll"),
+    ]
+    .into_iter()
+    .filter(|candidate| candidate.is_absolute())
+}
 
 pub fn pdfium() -> Result<&'static Pdfium> {
     if let Some(pdf) = PDFIUM.get() {
@@ -41,13 +59,10 @@ pub fn pdfium() -> Result<&'static Pdfium> {
         .parent()
         .context("Diretório do executável inválido")?
         .to_path_buf();
-    let candidates = [
-        exe.join("pdfium.dll"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/pdfium.dll"),
-    ];
     let mut errors = vec![];
-    for p in candidates {
-        if p.exists() {
+    for p in pdfium_candidates(&exe) {
+        if p.is_file() {
+            let p = p.canonicalize()?;
             match Pdfium::bind_to_library(&p) {
                 Ok(bindings) => {
                     let _ = PDFIUM.set(Pdfium::new(bindings));
@@ -81,6 +96,10 @@ thread_local! { static DOCUMENTS: RefCell<Vec<OpenDocument>> = const { RefCell::
 
 pub fn release_thread_documents() {
     DOCUMENTS.with(|cache| cache.borrow_mut().clear());
+}
+
+/// Shared DOCX metadata belongs to the project, never to a single render job.
+pub(crate) fn release_shared_layouts() {
     docx_source::release();
 }
 
@@ -127,13 +146,30 @@ fn enforce_source_size(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_docx_archive(path: &Path) -> Result<zip::ZipArchive<File>> {
-    enforce_source_size(path)?;
-    let ar = zip::ZipArchive::new(File::open(path)?)?;
+struct DocxArchive {
+    zip: zip::ZipArchive<File>,
+    expanded: u64,
+}
+
+fn open_docx_archive(path: &Path) -> Result<DocxArchive> {
+    // ZIP needs random access. Check the opened file, then cap each decompressed
+    // member independently rather than copying the whole container into RAM.
+    open_docx_file(File::open(path)?, MAX_SOURCE_BYTES)
+}
+
+fn open_docx_file(file: File, limit: u64) -> Result<DocxArchive> {
+    anyhow::ensure!(
+        file.metadata()?.len() <= limit,
+        "Arquivo excede o limite de tamanho do DOCX"
+    );
+    let ar = zip::ZipArchive::new(file)?;
     if ar.len() > 20000 {
         bail!("DOCX contém mais de 20.000 membros");
     }
-    Ok(ar)
+    Ok(DocxArchive {
+        zip: ar,
+        expanded: 0,
+    })
 }
 
 // quick-xml checks paired tag names, but EOF can still arrive inside a wrapper.
@@ -150,6 +186,10 @@ impl XmlStructure {
                     anyhow::ensure!(!self.root, "Mais de uma raiz XML no DOCX");
                     self.root = true;
                 }
+                anyhow::ensure!(
+                    self.depth < MAX_XML_DEPTH,
+                    "Profundidade XML excessiva no DOCX"
+                );
                 self.depth += usize::from(matches!(event, Event::Start(_)));
             }
             Event::End(_) => {
@@ -165,7 +205,7 @@ impl XmlStructure {
     }
 }
 
-fn read_docx_relationships(ar: &mut zip::ZipArchive<File>) -> Result<HashMap<String, String>> {
+fn read_docx_relationships(ar: &mut DocxArchive) -> Result<HashMap<String, String>> {
     let mut targets = HashMap::new();
     {
         let xml = member_bytes(ar, "word/_rels/document.xml.rels")
@@ -230,17 +270,35 @@ fn blip_embed_target<'a>(
     Ok(None)
 }
 
-fn member_bytes(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
-    let mut f = archive.by_name(name)?;
-    if f.size() > MAX_MEMBER {
-        bail!("Imagem/XML maior que o limite de 80 MiB: {name}");
-    }
-    let mut b = Vec::new();
-    f.by_ref().take(MAX_MEMBER + 1).read_to_end(&mut b)?;
-    if b.len() as u64 > MAX_MEMBER {
-        bail!("Membro ZIP excede o limite");
-    }
-    Ok(b)
+fn member_bytes(archive: &mut DocxArchive, name: &str) -> Result<Vec<u8>> {
+    let limit = match name {
+        "word/document.xml" => MAX_DOCX_XML_BYTES,
+        "word/_rels/document.xml.rels" => MAX_DOCX_RELS_BYTES,
+        _ => MAX_MEMBER,
+    };
+    let member = archive.zip.by_name(name)?;
+    anyhow::ensure!(
+        member.size() <= limit,
+        "Membro DOCX excede o limite de {} MiB: {name}",
+        limit / (1024 * 1024)
+    );
+    let remaining = MAX_SOURCE_BYTES.saturating_sub(archive.expanded);
+    let mut bytes = Vec::new();
+    let result = member
+        .take(limit.min(remaining) + 1)
+        .read_to_end(&mut bytes);
+    // Count even partial reads. A CRC failure is not a refund of the work done.
+    archive.expanded += bytes.len() as u64;
+    anyhow::ensure!(
+        archive.expanded <= MAX_SOURCE_BYTES,
+        "DOCX descomprimido excede 512 MiB"
+    );
+    result?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "Membro DOCX excede o limite: {name}"
+    );
+    Ok(bytes)
 }
 
 /// Resolves a relationship `Target` inside `word/_rels/document.xml.rels` into a normalized
@@ -301,27 +359,14 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
                 start.saturating_add(figures.len()) <= crate::session::MAX_PAGES,
                 "O DOCX excede o limite de páginas da sessão"
             );
+            let checks = docx::validate_media(&mut ar, &figures)?;
             let mut discarded = Vec::new();
-            for (occurrence, figure) in figures.into_iter().enumerate() {
+            for (occurrence, (figure, check)) in figures.into_iter().zip(checks).enumerate() {
                 let n = figure.member;
-                let ext = n.rsplit('.').next().unwrap_or("").to_lowercase();
-                if !["png", "jpg", "jpeg", "bmp", "tif", "tiff"].contains(&ext.as_str()) {
-                    discarded.push(format!(
-                        "Figura {} ({n}): formato ou vínculo não suportado",
-                        occurrence + 1
-                    ));
-                    continue;
-                }
-                let usable = (|| -> Result<Option<String>> {
-                    let bytes = member_bytes(&mut ar, &n)?;
-                    let decoded =
-                        decode(ImageReader::new(Cursor::new(bytes)).with_guessed_format()?)?;
-                    Ok(alpha_warning(&docx::apply(decoded, figure.transform)?))
-                })();
-                let warning = match usable {
+                let warning = match check {
                     Ok(warning) => warning,
                     Err(error) => {
-                        discarded.push(format!("Figura {} ({n}): {error:#}", occurrence + 1));
+                        discarded.push(format!("Figura {} ({n}): {error}", occurrence + 1));
                         continue;
                     }
                 };
@@ -481,6 +526,9 @@ pub fn load_native(source: &Source) -> Result<DynamicImage> {
 fn alpha_background(image: &DynamicImage) -> [u8; 3] {
     use image::GenericImageView;
     let (w, h) = image.dimensions();
+    if w == 0 || h == 0 {
+        return [255; 3];
+    }
     let mut counts = HashMap::new();
     let edges = (0..w)
         .flat_map(|x| [(x, 0), (x, h - 1)])
@@ -577,14 +625,14 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
             )
         })?,
     };
+    if img.width() == 0 || img.height() == 0 {
+        bail!("Imagem vazia");
+    }
     let img = if img.color().has_alpha() {
         DynamicImage::ImageRgb8(opaque(&img, alpha_background(&img)))
     } else {
         img
     };
-    if img.width() == 0 || img.height() == 0 {
-        bail!("Imagem vazia");
-    }
     if img.width() > max_width || img.height() > max_side {
         Ok(img.resize(max_width, max_side, image::imageops::FilterType::Triangle))
     } else {
@@ -652,6 +700,8 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
             return Ok(vec![]);
         }
         let text_page = pdf.text()?;
+        // Pdfium allocates a complete index vector in chars().
+        check_pdf_chars(text_page.len())?;
         // Use PDFium's own page-to-device transform (including /Rotate and CropBox).
         // A large square device preserves subpixel precision in normalized coordinates
         // without allocating a bitmap or depending on the chosen render resolution.
@@ -664,10 +714,11 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
 
         let flush = |cur_text: &mut String,
                      cur_chars: &mut Vec<(char, BoxN)>,
-                     tokens: &mut Vec<PdfTextToken>| {
+                     tokens: &mut Vec<PdfTextToken>|
+         -> Result<()> {
             if cur_chars.is_empty() {
                 cur_text.clear();
-                return;
+                return Ok(());
             }
             let x0 = cur_chars.iter().map(|(_, b)| b.x).fold(1.0_f32, f32::min);
             let y0 = cur_chars.iter().map(|(_, b)| b.y).fold(1.0_f32, f32::min);
@@ -686,6 +737,10 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
                 h: (y1 - y0).max(0.0001).min(1. - y0.clamp(0., 1.)),
             };
             if rect.valid() && !cur_text.trim().is_empty() {
+                anyhow::ensure!(
+                    tokens.len() < MAX_PDF_PAGE_TOKENS,
+                    "Excesso de tokens na página PDF"
+                );
                 tokens.push(PdfTextToken {
                     text: std::mem::take(cur_text),
                     rect,
@@ -695,22 +750,23 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
                 cur_text.clear();
                 cur_chars.clear();
             }
+            Ok(())
         };
 
         for ch in text_page.chars().iter() {
             let Some(c) = ch.unicode_char() else {
                 previous_raw = None;
-                flush(&mut cur_text, &mut cur_chars, &mut tokens);
+                flush(&mut cur_text, &mut cur_chars, &mut tokens)?;
                 continue;
             };
             if c.is_whitespace() || c.is_control() {
                 previous_raw = None;
-                flush(&mut cur_text, &mut cur_chars, &mut tokens);
+                flush(&mut cur_text, &mut cur_chars, &mut tokens)?;
                 continue;
             }
             let Ok(bounds) = ch.tight_bounds() else {
                 previous_raw = None;
-                flush(&mut cur_text, &mut cur_chars, &mut tokens);
+                flush(&mut cur_text, &mut cur_chars, &mut tokens)?;
                 continue;
             };
             let mut gx0 = 1.0_f32;
@@ -735,7 +791,7 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
             let cy = (gy0 + gy1) * 0.5;
             if !crop.contains(cx, cy) {
                 previous_raw = None;
-                flush(&mut cur_text, &mut cur_chars, &mut tokens);
+                flush(&mut cur_text, &mut cur_chars, &mut tokens)?;
                 continue;
             }
             let cx0 = gx0.clamp(crop.x, crop.x + crop.w);
@@ -765,125 +821,168 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
                     || gap > max_h * 0.65
                     || raw.0 + raw.2 * 0.5 < prev.0
                 {
-                    flush(&mut cur_text, &mut cur_chars, &mut tokens);
+                    flush(&mut cur_text, &mut cur_chars, &mut tokens)?;
                 }
             }
             cur_text.push(c);
             cur_chars.push((c, local_box));
             previous_raw = Some(raw);
         }
-        flush(&mut cur_text, &mut cur_chars, &mut tokens);
+        flush(&mut cur_text, &mut cur_chars, &mut tokens)?;
         Ok(tokens)
     })
+}
+
+fn check_pdf_chars(len: i32) -> Result<()> {
+    anyhow::ensure!(
+        (0..=MAX_PDF_PAGE_CHARS).contains(&len),
+        "Quantidade inválida de caracteres na página PDF"
+    );
+    Ok(())
+}
+
+fn collect_pdf_texts(
+    count: u16,
+    mut remaining: usize,
+    mut read: impl FnMut(u16) -> Result<String>,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        usize::from(count) <= crate::session::MAX_PAGES,
+        "Documento excede 10.000 páginas"
+    );
+    let mut out = Vec::with_capacity(usize::from(count));
+    for index in 0..count {
+        let text = read(index)?;
+        remaining = remaining
+            .checked_sub(text.len())
+            .context("Busca PDF excede o limite de 32 MiB")?;
+        out.push(text);
+    }
+    Ok(out)
 }
 
 /// Extract searchable plain text for every page of a PDF document.
 pub fn extract_pdf_page_texts(path: &Path) -> Result<Vec<String>> {
     with_document(path, |doc| {
-        let count = doc.pages().len();
-        let mut out = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let text = doc
-                .pages()
-                .get(index)
-                .ok()
-                .and_then(|p| p.text().ok().map(|t| t.all()))
-                .unwrap_or_default();
-            out.push(text);
-        }
-        Ok(out)
+        collect_pdf_texts(doc.pages().len(), MAX_PDF_SEARCH_BYTES, |index| {
+            let Ok(page) = doc.pages().get(index) else {
+                return Ok(String::new());
+            };
+            let Ok(text) = page.text() else {
+                return Ok(String::new());
+            };
+            check_pdf_chars(text.len())?;
+            Ok(text.all())
+        })
     })
 }
 
-fn parse_docx_paragraphs(
+#[derive(Default)]
+struct SearchParagraph<'a> {
+    ordinal: usize,
+    text: String,
+    media: Vec<&'a str>,
+    in_text: bool,
+}
+
+fn charge_docx_search(remaining: &mut usize, bytes: usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .context("Busca DOCX excede o limite de 16 MiB")?;
+    Ok(())
+}
+
+fn parse_docx_paragraphs<'a>(
     xml: &[u8],
-    targets: &HashMap<String, String>,
-) -> Result<Vec<(usize, String, Vec<String>)>> {
-    let mut paragraphs: Vec<(usize, String, Vec<String>)> = Vec::new();
+    targets: &'a HashMap<String, String>,
+) -> Result<Vec<SearchParagraph<'a>>> {
+    let mut paragraphs = Vec::new();
     let mut reader = Reader::from_reader(xml);
-    let mut p_stack: Vec<(String, Vec<String>, bool, usize)> = Vec::new();
+    let mut stack: Vec<SearchParagraph<'a>> = Vec::new();
     let mut next_paragraph = 0;
+    let mut structure = XmlStructure::default();
+    let mut remaining = MAX_DOCX_SEARCH_BYTES;
+    let mut references = 0usize;
     loop {
-        match reader.read_event()? {
-            Event::Start(e) => match e.local_name().as_ref() {
+        let event = reader.read_event()?;
+        structure.check(&event)?;
+        let opens = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
                 b"p" => {
-                    p_stack.push((String::new(), Vec::new(), false, next_paragraph));
+                    if opens {
+                        charge_docx_search(&mut remaining, std::mem::size_of::<SearchParagraph>())?;
+                        stack.push(SearchParagraph {
+                            ordinal: next_paragraph,
+                            ..Default::default()
+                        });
+                    }
                     next_paragraph += 1;
                 }
                 b"tab" | b"br" | b"cr" => {
-                    if let Some((text, ..)) = p_stack.last_mut() {
-                        text.push(if e.local_name().as_ref() == b"tab" {
+                    if let Some(top) = stack.last_mut() {
+                        charge_docx_search(&mut remaining, 1)?;
+                        top.text.push(if e.local_name().as_ref() == b"tab" {
                             '\t'
                         } else {
                             '\n'
                         });
                     }
                 }
-                b"t" => {
-                    if let Some(top) = p_stack.last_mut() {
-                        top.2 = true;
+                b"t" if opens => {
+                    if let Some(top) = stack.last_mut() {
+                        top.in_text = true;
                     }
                 }
                 b"blip" => {
-                    if let Some(top) = p_stack.last_mut() {
-                        if let Some(m) = blip_embed_target(&e, reader.decoder(), targets)? {
-                            top.1.push(m.clone());
+                    if let Some(top) = stack.last_mut() {
+                        if let Some(member) = blip_embed_target(&e, reader.decoder(), targets)? {
+                            references += 1;
+                            anyhow::ensure!(
+                                references <= crate::session::MAX_PAGES,
+                                "Referências de imagens DOCX excedem o limite de páginas"
+                            );
+                            // Charge the potential output key as well as its borrowed slot.
+                            charge_docx_search(
+                                &mut remaining,
+                                member.len() + std::mem::size_of::<&str>(),
+                            )?;
+                            top.media.push(member.as_str());
                         }
                     }
                 }
                 _ => (),
             },
-            Event::Empty(e) if e.local_name().as_ref() == b"p" => {
-                next_paragraph += 1;
-            }
-            Event::Empty(e) if e.local_name().as_ref() == b"blip" => {
-                if let Some(top) = p_stack.last_mut() {
-                    if let Some(m) = blip_embed_target(&e, reader.decoder(), targets)? {
-                        top.1.push(m.clone());
-                    }
-                }
-            }
-            Event::Empty(ref e) if matches!(e.local_name().as_ref(), b"tab" | b"br" | b"cr") => {
-                if let Some((text, ..)) = p_stack.last_mut() {
-                    text.push(if e.local_name().as_ref() == b"tab" {
-                        '\t'
-                    } else {
-                        '\n'
-                    });
-                }
-            }
-            Event::CData(e) => {
-                if let Some((text, _, true, _)) = p_stack.last_mut() {
-                    text.push_str(&e.decode()?);
-                }
-            }
-            Event::GeneralRef(e) => {
-                if let Some((text, _, true, _)) = p_stack.last_mut() {
-                    text.push_str(&quick_xml::escape::unescape(&format!("&{};", e.decode()?))?);
-                }
-            }
-            Event::Text(e) => {
-                if let Some((text, _, true, _)) = p_stack.last_mut() {
-                    text.push_str(&e.xml10_content()?);
-                }
-            }
             Event::End(e) => match e.local_name().as_ref() {
                 b"t" => {
-                    if let Some(top) = p_stack.last_mut() {
-                        top.2 = false;
+                    if let Some(top) = stack.last_mut() {
+                        top.in_text = false;
                     }
                 }
                 b"p" => {
-                    if let Some((text, media, _, ordinal)) = p_stack.pop() {
-                        if !text.trim().is_empty() || !media.is_empty() {
-                            paragraphs.push((ordinal, text, media));
+                    if let Some(top) = stack.pop() {
+                        if !top.text.trim().is_empty() || !top.media.is_empty() {
+                            paragraphs.push(top);
                         }
                     }
                 }
                 _ => (),
             },
             Event::Eof => break,
-            _ => (),
+            event => {
+                if let Some(top) = stack.last_mut().filter(|p| p.in_text) {
+                    let text = match event {
+                        Event::CData(e) => e.decode()?.into_owned(),
+                        Event::GeneralRef(e) => {
+                            quick_xml::escape::unescape(&format!("&{};", e.decode()?))?.into_owned()
+                        }
+                        Event::Text(e) => e.xml10_content()?.into_owned(),
+                        _ => continue,
+                    };
+                    charge_docx_search(&mut remaining, text.len())?;
+                    top.text.push_str(&text);
+                }
+            }
         }
     }
     Ok(paragraphs)
@@ -895,34 +994,41 @@ pub fn extract_docx_figure_texts(path: &Path) -> Result<HashMap<(String, usize),
     let targets = read_docx_relationships(&mut ar)?;
     let xml = member_bytes(&mut ar, "word/document.xml")?;
     let mut paragraphs = parse_docx_paragraphs(&xml, &targets)?;
-    paragraphs.sort_by_key(|(id, _, _)| *id);
+    paragraphs.sort_by_key(|p| p.ordinal);
+    // Trim once, rather than rescanning long whitespace runs for every picture.
+    let paragraphs: Vec<_> = paragraphs
+        .iter()
+        .map(|p| (p.ordinal, p.text.trim(), &p.media))
+        .collect();
     let parsed = docx::figures(&xml, &targets)?;
     let figures: Vec<_> = if parsed.is_empty() {
         paragraphs
             .iter()
-            .flat_map(|(id, _, media)| media.iter().map(move |m| (m.clone(), Some(*id))))
+            .flat_map(|(id, _, media)| media.iter().map(move |&m| (m, Some(*id))))
             .collect()
     } else {
         parsed
-            .into_iter()
-            .map(|f| (f.member, f.paragraph))
+            .iter()
+            .map(|f| (f.member.as_str(), f.paragraph))
             .collect()
     };
     let mut anchors: Vec<_> = figures.iter().filter_map(|(_, id)| *id).collect();
     anchors.sort_unstable();
     anchors.dedup();
     let mut output = HashMap::new();
+    let mut remaining = MAX_DOCX_SEARCH_BYTES;
     for (occurrence, (member, own)) in figures.iter().enumerate() {
         let Some(own) = own else {
             continue;
         };
+        charge_docx_search(&mut remaining, member.len())?;
         let mut context = Vec::new();
         let first = paragraphs.partition_point(|(id, _, _)| *id < own.saturating_sub(2));
         for (id, text, media) in &paragraphs[first..] {
             if *id > own.saturating_add(2) {
                 break;
             }
-            if text.trim().is_empty() {
+            if text.is_empty() {
                 continue;
             }
             let right = anchors.partition_point(|a| a < id);
@@ -931,10 +1037,14 @@ pub fn extract_docx_figure_texts(path: &Path) -> Result<HashMap<(String, usize),
                 .min_by_key(|p| (id.abs_diff(**p), **p));
             let selected = id == own || (media.is_empty() && nearest == Some(own));
             if selected {
-                context.push(text.trim());
+                charge_docx_search(
+                    &mut remaining,
+                    text.len() + usize::from(!context.is_empty()),
+                )?;
+                context.push(*text);
             }
         }
-        output.insert((member.clone(), occurrence), context.join("\n"));
+        output.insert(((*member).to_owned(), occurrence), context.join("\n"));
     }
     Ok(output)
 }
@@ -953,8 +1063,16 @@ fn pdf_layout(source: &Source) -> Result<Option<PdfLayout>> {
             points: (width, height),
             ..Default::default()
         };
+        let mut remaining = MAX_PDF_SCAN_OBJECTS;
         for object in pdf.objects().iter() {
-            scan_image_objects(&object, &pdf, 0, [1., 0., 0., 1., 0., 0.], &mut layout)?;
+            scan_image_objects(
+                &object,
+                &pdf,
+                0,
+                [1., 0., 0., 1., 0., 0.],
+                &mut layout,
+                &mut remaining,
+            )?;
         }
         Ok(Some(layout))
     })
@@ -1050,8 +1168,13 @@ fn scan_image_objects(
     depth: usize,
     parent: [f32; 6],
     layout: &mut PdfLayout,
+    remaining: &mut usize,
 ) -> Result<()> {
     anyhow::ensure!(depth < 32, "PDF com formulários excessivamente aninhados");
+    // A bounded depth alone cannot prevent repeated visits to shared XObjects.
+    *remaining = remaining
+        .checked_sub(1)
+        .context("Excesso de objetos na página PDF")?;
     if let Some(image) = object.as_image_object() {
         layout.images += 1;
         if let Ok(q) = object.bounds() {
@@ -1110,7 +1233,14 @@ fn scan_image_objects(
     } else if let Some(form) = object.as_x_object_form_object() {
         let matrix = multiply(parent, form.matrix()?);
         for index in form.as_range() {
-            scan_image_objects(&form.get(index)?, page, depth + 1, matrix, layout)?;
+            scan_image_objects(
+                &form.get(index)?,
+                page,
+                depth + 1,
+                matrix,
+                layout,
+                remaining,
+            )?;
         }
     } else {
         layout.overlay = true;

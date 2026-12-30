@@ -2,6 +2,7 @@
 //! obscures the full-height gap. Require another independently separated
 //! occurrence in the same instrument column and an adjacent limit badge.
 use super::*;
+use crate::domain_profile::is_suo;
 
 fn split(rgb: &RgbImage, rows: &[Region], r: &Region) -> Option<(String, String, BoxN, BoxN)> {
     if !reliable(r)
@@ -85,7 +86,7 @@ fn split(rgb: &RgbImage, rows: &[Region], r: &Region) -> Option<(String, String,
     let mid = (t + b) / 2;
     let column = |x| {
         (mid - g / 3..mid + g / 3)
-            .filter(|&y| processing::luma(rgb.get_pixel(x, y).0) < 150)
+            .filter(|&y| crate::pixel_ops::luma(rgb.get_pixel(x, y).0) < 150)
             .count()
     };
     let nominal = l + reference;
@@ -128,7 +129,7 @@ fn split(rgb: &RgbImage, rows: &[Region], r: &Region) -> Option<(String, String,
 // Only trim as far as the first blank column within a continuous gap.
 fn badge_edge(rgb: &RgbImage, rows: &[Region], badge: &Region) -> Option<(usize, BoxN)> {
     if badge.kind != Kind::Status
-        || !matches!(badge.text.trim(), "MSUO" | "ASUO")
+        || !is_suo(badge.text.trim())
         || !badge.independently_confirmed
         || !reliable(badge)
         || badge.remove
@@ -169,7 +170,7 @@ fn badge_edge(rgb: &RgbImage, rows: &[Region], badge: &Region) -> Option<(usize,
     let core = mid - g / 4..mid + g / 4;
     let connected = core
         .clone()
-        .filter(|&j| (x - 2..=x).all(|i| processing::luma(rgb.get_pixel(i, j).0) < 130))
+        .filter(|&j| (x - 2..=x).all(|i| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 130))
         .count();
     if connected < (g / 5) as usize {
         return None;
@@ -178,7 +179,7 @@ fn badge_edge(rgb: &RgbImage, rows: &[Region], badge: &Region) -> Option<(usize,
         (i..i + g / 8).all(|u| {
             core.clone().all(|j| {
                 let p = rgb.get_pixel(u, j).0;
-                processing::px_sat(p) < 25 && (170..=214).contains(&processing::luma(p))
+                crate::pixel_ops::px_sat(p) < 25 && (170..=214).contains(&crate::pixel_ops::luma(p))
             })
         })
     })?;

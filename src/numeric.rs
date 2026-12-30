@@ -1,3 +1,4 @@
+use crate::domain_profile::{ASUO, MOS, MSUO};
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedNumeric {
     pub numeric_text: String,
@@ -609,19 +610,7 @@ fn parse_mantissa(mantissa: &str) -> Option<f64> {
 pub fn is_scada_mode_badge(tok: &str) -> bool {
     matches!(
         tok.to_ascii_uppercase().as_str(),
-        "M" | "A"
-            | "C"
-            | "L"
-            | "B"
-            | "H"
-            | "LL"
-            | "HH"
-            | "SI"
-            | "M*"
-            | "A*"
-            | "MOS"
-            | "ASUO"
-            | "MSUO"
+        "M" | "A" | "C" | "L" | "B" | "H" | "LL" | "HH" | "SI" | "M*" | "A*" | MOS | ASUO | MSUO
     )
 }
 

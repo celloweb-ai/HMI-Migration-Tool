@@ -86,7 +86,7 @@ fn text_veto_includes_pending_numeric_text_and_real_crop_offsets() {
         review_choice: None,
     });
     let geometry =
-        crate::processing::ImageGeometry::new((256, 128), (12, 8, 128, 96), 0., (3072, 1806));
+        crate::image_geometry::ImageGeometry::new((256, 128), (12, 8, 128, 96), 0., (3072, 1806));
     let mut mask = GrayImage::new(128, 96);
     controller::protect_text(&mut mask, &page, &geometry).unwrap();
     assert!(mask.get_pixel(32, 30)[0] > 0);
@@ -111,7 +111,7 @@ fn patches_use_neutral_padding_and_preserve_native_coordinates() {
 fn centered_heading_protects_both_positions_without_hiding_the_process_canvas() {
     let page = Page::new(0, "heading".into(), Source::Image("unused.png".into()));
     let mut geometry =
-        crate::processing::ImageGeometry::new((256, 128), (0, 0, 256, 128), 0., (3072, 1806));
+        crate::image_geometry::ImageGeometry::new((256, 128), (0, 0, 256, 128), 0., (3072, 1806));
     geometry.title_relocation = Some((
         BoxN {
             x: 10. / 256.,
@@ -476,6 +476,64 @@ fn cleared_bar_requires_intact_rails_and_a_complete_uniform_surface() {
         broken.put_pixel(x, 60, Rgb([tone; 3]));
         assert!(check(&broken).is_err());
     }
+}
+
+#[test]
+fn step_reference_requires_an_intact_arrow_bevel_and_printed_number() {
+    let mut source = RgbImage::from_pixel(330, 240, Rgb([192; 3]));
+    for y in 20..110 {
+        let r = match y {
+            80..88 => 12,
+            88..102 => 6,
+            _ => 2,
+        };
+        for x in 162 - r..162 + r {
+            source.put_pixel(x, y, Rgb([95; 3]));
+        }
+    }
+    for y in 120..=220 {
+        for x in 12..=312 {
+            let shade = if x == 312 || y == 220 {
+                48
+            } else if x < 15 || y < 123 {
+                144
+            } else if (153..187).contains(&y)
+                && ((147..153).contains(&x)
+                    || ((165..180).contains(&x)
+                        && (!(170..175).contains(&x) || !(158..182).contains(&y))))
+            {
+                0
+            } else {
+                128
+            };
+            source.put_pixel(x, y, Rgb([shade; 3]));
+        }
+    }
+    let mut current = source.clone();
+    for pixel in current.pixels_mut() {
+        if pixel.0 == [128; 3] {
+            *pixel = Rgb([192; 3]);
+        }
+    }
+    let mask = GrayImage::new(330, 240);
+    let check = |image: &RgbImage| controller::visit_candidates(&source, image, &mask, |_| Ok(()));
+    assert_eq!(
+        check(&current).unwrap().static_symbols,
+        [[12, 120, 300, 100]]
+    );
+    assert!(check(&source).is_err());
+    for (x, y) in [(162, 84), (12, 122), (31, 220), (149, 154)] {
+        let mut broken = current.clone();
+        broken.put_pixel(x, y, Rgb([192; 3]));
+        assert!(check(&broken).is_err());
+    }
+    for y in 20..110 {
+        for x in 150..174 {
+            source.put_pixel(x, y, Rgb([192; 3]));
+            current.put_pixel(x, y, Rgb([192; 3]));
+        }
+    }
+    assert!(controller::visit_candidates(&source, &current, &mask, |_| Ok(())).is_err());
 }
 
 #[test]

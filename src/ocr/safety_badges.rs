@@ -1,11 +1,6 @@
 //! Recover missed, compact active seals without inferring their identifier from color.
 use super::*;
-
-fn shutdown_tag(name: &str) -> bool {
-    ["SDV-", "ESDV-", "BDV-", "XV-"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-}
+use crate::domain_profile::shutdown_tag;
 
 fn candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
     let (w, h) = rgb.dimensions();
@@ -78,7 +73,7 @@ fn candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
 
 fn gray_candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
     let (w, h) = rgb.dimensions();
-    let canvas = processing::dominant(rgb);
+    let canvas = crate::pixel_ops::dominant(rgb);
     let mut output: Vec<BoxN> = Vec::new();
     for hint in detections.iter().filter(|d| {
         d.confidence >= 0.65
@@ -108,12 +103,12 @@ fn gray_candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
         };
         let (a, b, c, d) = frame.to_pixel_rect(w, h);
         let core = image::imageops::crop_imm(rgb, a + 1, b + 1, c - a - 2, d - b - 2).to_image();
-        let surface = processing::dominant(&core);
-        if processing::px_sat(surface) > 18
-            || !(32..180).contains(&processing::luma(surface))
+        let surface = crate::pixel_ops::dominant(&core);
+        if crate::pixel_ops::px_sat(surface) > 18
+            || !(32..180).contains(&crate::pixel_ops::luma(surface))
             || !core
                 .pixels()
-                .any(|p| processing::px_sat(p.0) <= 18 && processing::luma(p.0) >= 200)
+                .any(|p| crate::pixel_ops::px_sat(p.0) <= 18 && crate::pixel_ops::luma(p.0) >= 200)
             || output.iter().any(|r| r.iou(frame) > 0.5)
         {
             continue;
@@ -176,9 +171,9 @@ pub(super) fn recover(
         let (a, b, c, d) = rect.to_pixel_rect(rgb.width(), rgb.height());
         let mut patch =
             image::imageops::crop_imm(rgb, a + 1, b + 1, c - a - 2, d - b - 2).to_image();
-        let background = processing::luma(processing::dominant(&patch));
+        let background = crate::pixel_ops::luma(crate::pixel_ops::dominant(&patch));
         for p in patch.pixels_mut() {
-            let alpha = f32::from(processing::luma(p.0).saturating_sub(background))
+            let alpha = f32::from(crate::pixel_ops::luma(p.0).saturating_sub(background))
                 / f32::from(255u8.saturating_sub(background).max(1));
             p.0 = [((1. - alpha.clamp(0., 1.)) * 221.).round() as u8; 3];
         }

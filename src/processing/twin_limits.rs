@@ -1,6 +1,7 @@
 //! Verify an unconfirmed lower limit against a second, independently read
 //! display on this page. Never propagate a decision using OCR spelling alone.
 use super::*;
+use crate::domain_profile::is_suo;
 use crate::model::Region;
 
 struct Limit<'a> {
@@ -45,7 +46,7 @@ fn capture<'a>(image: &RgbImage, page: &'a Page, value: &Region) -> Option<Limit
         {
             upper = Some(other.text.as_str());
         } else if other.kind == Kind::Status
-            && matches!(other.text.as_str(), "ASUO" | "MSUO")
+            && is_suo(other.text.as_str())
             && (2 * g..=4 * g).contains(&u.saturating_sub(cx))
             && v.abs_diff(cy) < g / 3
         {

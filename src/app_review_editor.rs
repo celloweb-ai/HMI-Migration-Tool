@@ -22,7 +22,7 @@ fn association_search_distinguishes_equal_text_by_uid() {
 
 impl App {
     pub(super) fn review_region_editor(&mut self, ui: &mut egui::Ui) {
-        let Some(mut draft) = self.workspace.draft.clone() else {
+        let Some(mut draft) = self.review.workspace.draft.clone() else {
             return;
         };
         let before = draft.value.clone();
@@ -35,10 +35,11 @@ impl App {
             }
             ui.label(RichText::new(tr("Corrigir análise")).strong());
         });
-        if self.workspace.draft.is_none() {
+        if self.review.workspace.draft.is_none() {
             return;
         }
         if self
+            .review
             .workspace
             .draft
             .as_ref()
@@ -60,7 +61,7 @@ impl App {
             });
             let text_response=ui.soft_input_enabled(true,egui::TextEdit::singleline(&mut draft.value.text).id(egui::Id::new(("region-draft-text", draft.page, draft.value.uid))).desired_width(f32::INFINITY))
                 .help_on_hover(tr("Corrija o texto da ocorrência e confira a ação indicada no botão. Tab muda de campo sem salvar."));
-            if self.workspace.editor_focus{text_response.request_focus();self.workspace.editor_focus=false;}
+            if self.review.workspace.editor_focus{text_response.request_focus();self.review.workspace.editor_focus=false;}
             if text_response.changed() {
                 draft.split = None;
                 draft.value.numeric_only = false;
@@ -79,11 +80,11 @@ impl App {
             if draft.value.kind==Kind::Value {
                 if draft.pending_compound() && draft.base.kind == Kind::Value && ui.soft_button(tr("Separar valor e unidade"))
                     .help_on_hover(tr("Mostra os limites comprovados do número e da unidade. Confirme em Remover para retirar apenas o número e preservar a unidade."))
-                    .clicked(){self.workspace.draft=Some(draft.clone());self.split_draft();draft=self.workspace.draft.clone().unwrap();}
+                    .clicked(){self.review.workspace.draft=Some(draft.clone());self.split_draft();let Some(updated)=self.review.workspace.draft.clone() else {return;}; draft=updated;}
                 let ocr_available=draft.value.text.trim().is_empty()&&!draft.value.numeric_only&&draft.version.is_some();
-                if ocr_available && ui.soft_add_enabled(!self.busy&&self.workspace.ocr.is_none(),egui::Button::new(tr("Reconhecer texto nesta região")))
+                if ocr_available && ui.soft_add_enabled(!self.worker.busy&&self.review.workspace.ocr.is_none(),egui::Button::new(tr("Reconhecer texto nesta região")))
                     .help_on_hover(tr("Reconhece uma leitura Valor com campo vazio e sem confirmação numérica. O resultado vai ao rascunho; confira e aplique para incorporá-lo."))
-                    .clicked(){self.workspace.draft=Some(draft.clone());self.recognize_draft();}
+                    .clicked(){self.review.workspace.draft=Some(draft.clone());self.recognize_draft();}
             }
             egui::CollapsingHeader::new(tr("Corrigir classificação")).id_salt(("draft-classification",draft.page,draft.value.uid)).show(ui,|ui|{
                 egui::ComboBox::from_id_salt("draft-kind").selected_text(tr(draft.value.kind.name())).soft_show_ui(ui,|ui|{
@@ -107,12 +108,12 @@ impl App {
                     ui.label(tr(label));
                     egui::ComboBox::from_id_salt(("draft-association",kind.name())).width(ui.available_width().min(250.))
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .selected_text(selected.and_then(|uid|self.pages[draft.page].regions.iter().find(|r|r.uid==uid)).map_or_else(||tr("Sem associação"),|r|r.text.clone()))
+                        .selected_text(selected.and_then(|uid|self.project.pages[draft.page].regions.iter().find(|r|r.uid==uid)).map_or_else(||tr("Sem associação"),|r|r.text.clone()))
                         .soft_show_ui(ui,|ui|{
                             ui.soft_input_enabled(true,egui::TextEdit::singleline(filter).hint_text(tr("Buscar por texto ou #UID")));
                             if ui.soft_selectable_value(selected,None,tr("Sem associação")).clicked(){ui.close();}
                             let mut matched=false;
-                            for r in self.pages[draft.page].regions.iter().filter(|r|r.kind==kind && association_matches(&r.text,r.uid,filter)){
+                            for r in self.project.pages[draft.page].regions.iter().filter(|r|r.kind==kind && association_matches(&r.text,r.uid,filter)){
                                 matched=true;
                                 if ui.soft_selectable_value(selected,Some(r.uid),format!("{} · #{}",r.text,r.uid)).clicked(){ui.close();}
                             }
@@ -135,18 +136,18 @@ impl App {
                 || draft.initial_role != draft.role;
         }
         let changed = value_changed || association != (draft.tag, draft.unit, draft.role);
-        if self.workspace.draft.is_some() {
-            self.workspace.draft = Some(draft);
+        if self.review.workspace.draft.is_some() {
+            self.review.workspace.draft = Some(draft);
             if changed {
                 self.draft_changed();
             }
         }
         ui.separator();
-        let Some(draft) = self.workspace.draft.as_ref() else {
+        let Some(draft) = self.review.workspace.draft.as_ref() else {
             return;
         };
         let dirty = draft.dirty();
-        let available = self.workspace.ocr.is_none();
+        let available = self.review.workspace.ocr.is_none();
         let alternate_keep = draft.can_keep_element();
         let restore_removal = draft.can_restore_removal();
         let treatment = draft.treatment();

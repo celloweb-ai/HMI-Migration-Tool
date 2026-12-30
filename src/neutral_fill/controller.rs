@@ -19,7 +19,7 @@ fn neutral(pixel: &[u8]) -> bool {
 pub(super) fn protect_text(
     mask: &mut GrayImage,
     page: &crate::model::Page,
-    geometry: &crate::processing::ImageGeometry,
+    geometry: &crate::image_geometry::ImageGeometry,
 ) -> Result<()> {
     let (sw, sh) = geometry.source_size;
     let (cx, cy, _, _) = geometry.crop;
@@ -294,6 +294,7 @@ pub(super) fn visit_page(
                 }
                 if oversized.static_symbols.len() < MAX_PLAN_REGIONS
                     && (structure::composite(source, current, bounds)
+                        || drawings::sequence_exit(source, current, bounds)
                         || (legend && drawings::sample(source, current, bounds)))
                 {
                     oversized.static_symbols.push(bounds);

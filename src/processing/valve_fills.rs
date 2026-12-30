@@ -207,7 +207,21 @@ fn connected(
 
 pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
     let (w, h) = img.dimensions();
-    let source = img.clone();
+    let mut candidates = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Tag && r.confidence.unwrap_or(0.) >= 0.9)
+        .filter_map(|tag| {
+            let text = tag.text.to_ascii_uppercase();
+            let shape = symbol_catalog::Valve::candidate(&text)?;
+            let r = tag.rect.clipped_local(page.crop)?;
+            Some((text, shape, r))
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return;
+    }
+    let source = candidate_snapshot(img);
     let canvas = dominant(&source);
     let keep: Vec<_> = page
         .regions
@@ -220,19 +234,8 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page) {
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .collect();
     let mut flood = crate::cv::components::FloodFill::default();
-    for tag in page
-        .regions
-        .iter()
-        .filter(|r| r.kind == Kind::Tag && r.confidence.unwrap_or(0.) >= 0.9)
-    {
-        let text = tag.text.to_ascii_uppercase();
-        let Some(shape) = symbol_catalog::Valve::candidate(&text) else {
-            continue;
-        };
+    for (text, shape, r) in candidates {
         let legacy_tag = crate::model::is_valve_tag(&text);
-        let Some(r) = tag.rect.clipped_local(page.crop) else {
-            continue;
-        };
         let (tx, ty, ex, ey) = r.to_pixel_rect(w, h);
         let glyph = (ey - ty).max(5);
         let center = (tx + ex) / 2;

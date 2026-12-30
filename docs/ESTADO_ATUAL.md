@@ -1,8 +1,8 @@
 # Estado atual — HMI Migration Tool
 
-Na **versão 4.1.10**, o pipeline 36 reforça a separação entre números e unidades, a limpeza de estados em campos variáveis e a preservação dos contornos. A revisão reúne as decisões da tela atual. Ao validar o lote, **Revisar bloqueio** abre a ocorrência que exige correção. Confira a nova prévia antes de avançar.
+Na **versão 4.1.11**, o pipeline 38 reforça a separação entre números e unidades, a limpeza de estados em campos variáveis e a preservação dos contornos. A revisão reúne as decisões da tela atual. Ao validar o lote, **Revisar bloqueio** abre a ocorrência que exige correção. Confira a nova prévia antes de avançar.
 
-Consulte as [notas da versão](RELEASE_4.1.10.md), os [critérios de verificação](QA_4.1.10.md) e o [guia de uso](GUIA_DE_USO.md). Os resultados das versões anteriores se aplicam apenas às compilações indicadas.
+Consulte as [notas da versão](RELEASE_4.1.11.md), os [critérios de verificação](QA_4.1.11.md) e o [guia de uso](GUIA_DE_USO.md). Os resultados das versões anteriores se aplicam apenas às compilações indicadas.
 
 ## Histórico da 4.1.9
 
@@ -94,6 +94,6 @@ MSI e Setup passam a criar atalho na área de trabalho do usuário, além do Men
 
 ## Distribuição e limites
 
-A distribuição [4.1.10](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.10) inclui o ZIP portátil, o MSI e o Setup EXE para Windows x64. Confira os arquivos com o SHA-256 antes de instalar.
+A distribuição [4.1.11](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.11) inclui o ZIP portátil, o MSI e o Setup EXE para Windows x64. Confira os arquivos com o SHA-256 antes de instalar.
 
 O [fluxo local de distribuição](RELEASE_LOCAL_WINDOWS.md) descreve as verificações do portátil e dos instaladores. Os critérios de inspeção orientam a revisão de engenharia. A cobertura de OCR depende das referências disponíveis, e uma amostra parcial limita as conclusões às ocorrências verificadas. Os documentos privados ficam fora da distribuição.

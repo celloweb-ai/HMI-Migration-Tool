@@ -1,8 +1,8 @@
-# HMI Migration Tool 4.1.10 — Manual rápido
+# HMI Migration Tool 4.1.11 — Manual rápido
 
 Revise o fundo na escala de destino antes de inserir os dados dinâmicos no PI Vision. Confira os contornos e as unidades. Na aba Ocorrências, consulte a função PV ou SP e o identificador da unidade, quando disponíveis.
 
-O aplicativo prepara imagens de fundo de sinóticos industriais para o PI Vision. No Windows 10 ou 11 x64, escolha uma opção da versão 4.1.10. O MSI e o Setup EXE instalam o programa para o usuário atual. Para usar o ZIP portátil, siga as instruções abaixo e mantenha as pastas de modelos e as DLLs junto ao executável. A ajuda completa abre com F1 ou Ajuda → Guia de uso.
+O aplicativo prepara imagens de fundo de sinóticos industriais para o PI Vision. No Windows 10 ou 11 x64, escolha uma opção da versão 4.1.11. O MSI e o Setup EXE instalam o programa para o usuário atual. Para usar o ZIP portátil, siga as instruções abaixo e mantenha as pastas de modelos e as DLLs junto ao executável. A ajuda completa abre com F1 ou Ajuda → Guia de uso.
 
 ## Desbloqueio do pacote no Windows
 
@@ -11,7 +11,7 @@ O pacote é destinado ao uso interno. Use a origem autorizada pela organização
 1. Depois de baixar o ZIP pelo navegador e **antes de extrair**, abra suas Propriedades, marque **Desbloquear** e clique em Aplicar. A opção aparece quando o arquivo possui a marca de download. Em PowerShell, a alternativa é:
 
    ```powershell
-   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.10_Windows_x64_Portatil.zip'
+   Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.11_Windows_x64_Portatil.zip'
    ```
 
 2. Extraia todo o ZIP. Se o download do Actions vier em um ZIP externo contendo o `Portatil.zip`, desbloqueie também o ZIP interno antes de extraí-lo.
@@ -24,10 +24,10 @@ A marca da Web (MOTW) é o fluxo NTFS `Zone.Identifier`, aplicado ao arquivo no 
 
 ### Outros canais internos
 
-Com a CLI do GitHub instalada e acesso ao repositório, obtenha o portátil e os arquivos de conferência da versão 4.1.10 pelo terminal.
+Com a CLI do GitHub instalada e acesso ao repositório, obtenha o portátil e os arquivos de conferência da versão 4.1.11 pelo terminal.
 
 ```powershell
-gh release download v4.1.10 --repo celloweb-ai/HMI-Migration-Tool --pattern '*_Portatil.zip' --pattern 'SHA256SUMS.txt' --dir '.\downloads'
+gh release download v4.1.11 --repo celloweb-ai/HMI-Migration-Tool --pattern '*_Portatil.zip' --pattern 'SHA256SUMS.txt' --dir '.\downloads'
 ```
 
 Compare o SHA-256 do ZIP com a linha correspondente em `SHA256SUMS.txt`. Depois, extraia o pacote e execute `Desbloquear.cmd`. Consulte o [manual da CLI do GitHub](https://cli.github.com/manual/gh_release_download).

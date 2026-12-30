@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain_profile::is_trip_valve_prefix;
 
 /// OCR may include the rails in a short label, e.g. "[PSU]". Keep the
 /// transcription intact. A closed plate with a centred valve stem owns only
@@ -9,7 +10,7 @@ pub(crate) fn align_ambiguous_seals(image: &mut RgbImage, page: &Page) {
         r.kind == Kind::Tag
             && !r.manual
             && r.confidence.unwrap_or_default() >= 0.90
-            && matches!(r.text.split('-').next(), Some("SDV" | "ESDV" | "BDV"))
+            && r.text.split('-').next().is_some_and(is_trip_valve_prefix)
     }) {
         if let Some(rect) = tag.rect.clipped_local(page.crop) {
             inverse(image, page, rect.to_pixel_rect(w, h));
@@ -40,7 +41,11 @@ pub(crate) fn align_ambiguous_seals(image: &mut RgbImage, page: &Page) {
             let (a, t, c, d) = rect.to_pixel_rect(w, h);
             if other.kind == Kind::Tag
                 && other.confidence.unwrap_or_default() >= 0.85
-                && matches!(other.text.split('-').next(), Some("SDV" | "ESDV" | "BDV"))
+                && other
+                    .text
+                    .split('-')
+                    .next()
+                    .is_some_and(is_trip_valve_prefix)
                 && d <= y
                 && y - d <= g
                 && (a + c).abs_diff(x + r) <= g

@@ -17,6 +17,7 @@ use std::{
 };
 
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_XLSX_EXPANDED: u64 = 128 * 1024 * 1024;
 const MAX_ROWS: usize = 100_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -352,6 +353,24 @@ fn parse_csv(bytes: &[u8]) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+// Exercise the decompressor and its CRC checks even for members Calamine skips.
+// Limit the bytes actually produced across the whole archive, not just the
+// declared sizes or the size of an individual worksheet.
+fn validate_xlsx_archive(bytes: &[u8], mut remaining: u64) -> Result<()> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    ensure!(archive.len() <= 2000, "XLSX com membros excessivos");
+    for index in 0..archive.len() {
+        let member = archive.by_index(index).context("Membro XLSX inválido")?;
+        let declared = member.size();
+        let actual = std::io::copy(&mut member.take(remaining + 1), &mut std::io::sink())
+            .context("Membro XLSX inválido ou maior que o tamanho declarado")?;
+        ensure!(actual <= remaining, "XLSX descompactado excede 128 MiB");
+        ensure!(actual == declared, "Tamanho de membro XLSX incorreto");
+        remaining -= actual;
+    }
+    Ok(())
+}
+
 pub fn decode(bytes: &[u8], extension: &str) -> Result<Vec<Row>> {
     ensure!(bytes.len() as u64 <= MAX_BYTES, "Inventário excede 32 MiB");
     let rows: Vec<Row> = match extension.to_ascii_lowercase().as_str() {
@@ -359,16 +378,7 @@ pub fn decode(bytes: &[u8], extension: &str) -> Result<Vec<Row>> {
         "csv" => parse_csv(bytes)?,
         "xlsx" => {
             use calamine::Reader;
-            let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
-            ensure!(archive.len() <= 2000, "XLSX com membros excessivos");
-            let mut expanded = 0u64;
-            for index in 0..archive.len() {
-                expanded = expanded.saturating_add(archive.by_index(index)?.size());
-            }
-            ensure!(
-                expanded <= 128 * 1024 * 1024,
-                "XLSX descompactado excede 128 MiB"
-            );
+            validate_xlsx_archive(bytes, MAX_XLSX_EXPANDED)?;
             let mut workbook: calamine::Xlsx<_> =
                 calamine::open_workbook_from_rs(std::io::Cursor::new(bytes))?;
             let sheet = workbook
@@ -427,19 +437,23 @@ pub fn write_file(path: &Path, rows: &[Row]) -> Result<()> {
         "Inventário excede 32 MiB; exporte uma seleção menor"
     );
     let temporary = crate::preferences::unique_temp_path(path);
+    publish_inventory(path, &temporary, &bytes)
+}
+
+fn publish_inventory(path: &Path, temporary: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)?;
     let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, path)?;
+        fs::rename(temporary, path)?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(temporary);
     }
     result
 }
@@ -459,10 +473,11 @@ pub fn read_file(path: &Path) -> Result<Vec<Row>> {
 }
 
 /// A background preparation can finish while the inventory is being read.
-/// Return just the edited regions, with the snapshot used to validate them.
+/// Return the edited regions and their links, with the snapshot used to validate them.
 pub struct Edit {
     pub before: Page,
     pub regions: Vec<crate::model::Region>,
+    pub readout_links: Vec<crate::review::ReadoutLink>,
 }
 
 impl Edit {
@@ -487,12 +502,61 @@ pub fn import_edits(rows: &[Row], mut pages: Vec<Page>, cancel: &AtomicBool) -> 
     Ok(pages
         .into_iter()
         .zip(updated)
-        .filter(|(before, after)| before.regions != after.regions)
+        .filter(|(before, after)| {
+            before.regions != after.regions || before.readout_links != after.readout_links
+        })
         .map(|(before, after)| Edit {
             before,
             regions: after.regions,
+            readout_links: after.readout_links,
         })
         .collect())
+}
+
+// Match legacy links against the original page, not against rectangles that
+// may already belong to someone else after multiple simultaneous edits.
+fn sync_readout_links(before: &Page, page: &mut Page) {
+    use crate::review::rect_key;
+    if page.readout_links.is_empty() {
+        return;
+    }
+    let mut original = HashMap::new();
+    let mut changed = HashMap::new();
+    for (old, new) in before.regions.iter().zip(&page.regions) {
+        original
+            .entry((old.kind, rect_key(old.rect)))
+            .and_modify(|id| *id = None)
+            .or_insert(Some(old.uid));
+        if old.rect != new.rect || old.kind != new.kind {
+            changed.insert(old.uid, new);
+        }
+    }
+    let resolve = |uid: Option<u64>, rect: Option<BoxN>, kind| {
+        let id = match uid {
+            Some(id) => id,
+            None => original.get(&(kind, rect_key(rect?))).copied().flatten()?,
+        };
+        changed.get(&id).copied()
+    };
+    page.readout_links.retain_mut(|link| {
+        if let Some(value) = resolve(link.value_uid, Some(link.value), Kind::Value) {
+            if value.kind != Kind::Value {
+                return false;
+            }
+            link.value_uid = Some(value.uid);
+            link.value = value.rect;
+        }
+        for (uid, rect, kind) in [
+            (&mut link.tag_uid, &mut link.tag, Kind::Tag),
+            (&mut link.unit_uid, &mut link.unit, Kind::Unit),
+        ] {
+            if let Some(region) = resolve(*uid, *rect, kind) {
+                *uid = (region.kind == kind).then_some(region.uid);
+                *rect = (region.kind == kind).then_some(region.rect);
+            }
+        }
+        true
+    });
 }
 
 pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Page>> {
@@ -650,12 +714,13 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             page.touch_review();
         }
     }
-    for page in &mut updated {
+    for (before, page) in pages.iter().zip(&mut updated) {
         cancelled(cancel)?;
         ensure!(
             !hashes.contains_key(&page.id) || !page.needs_ocr(),
             "A origem mudou durante a importação do inventário"
         );
+        sync_readout_links(before, page);
         page.apply_operational_policy();
     }
     Ok(updated)
@@ -664,6 +729,23 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_collision_preserves_the_unowned_temporary() {
+        let target = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("inventory-collision.csv"),
+        );
+        let temporary = crate::preferences::unique_temp_path(&target);
+        File::create_new(&temporary)
+            .unwrap()
+            .write_all(b"other")
+            .unwrap();
+        assert!(publish_inventory(&target, &temporary, b"ours").is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), b"other");
+        assert!(!target.exists());
+        fs::remove_file(temporary).unwrap();
+    }
+
     #[test]
     fn repeated_tag_spellings_keep_each_occurrences_value_and_unit_in_all_formats() {
         use crate::model::{Region, Source};
@@ -784,6 +866,15 @@ mod tests {
             rect,
             kind: Kind::Value,
         });
+        page.readout_links.push(crate::review::ReadoutLink {
+            role: crate::review::ReadoutRole::Pv,
+            value_uid: Some(page.regions[0].uid),
+            value: rect,
+            tag_uid: None,
+            unit_uid: None,
+            tag: None,
+            unit: None,
+        });
         let mut settings = Settings {
             resolution: OutputResolution::FullHd1920x1080,
             ..Settings::default()
@@ -810,11 +901,20 @@ mod tests {
         }
         let mut shifted = rows.clone();
         shifted[0].x_px += 20;
-        let imported = apply(&shifted, std::slice::from_ref(&page), &cancel).unwrap();
+        let imported = import_edits(&shifted, vec![page.clone()], &cancel).unwrap();
+        assert_eq!(
+            imported[0].readout_links[0].value,
+            imported[0].regions[0].rect
+        );
         assert!(
             imported[0].regions[0].rect.x + imported[0].regions[0].rect.w * 0.5
                 > rect.x + rect.w * 0.5
         );
+        let mut reclassified = rows.clone();
+        reclassified[0].kind = Kind::Status;
+        reclassified[0].text = "NORMAL".into();
+        let edits = import_edits(&reclassified, vec![page.clone()], &cancel).unwrap();
+        assert!(edits[0].readout_links.is_empty());
         let mut invalid = rows.clone();
         invalid[0].text = "99".into();
         invalid.push(rows[0].clone());
@@ -1020,6 +1120,33 @@ mod regression {
         }
         fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn xlsx_expansion_budget_counts_streamed_bytes_across_all_members() {
+        use std::io::Cursor;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for member in ["first.xml", "second.xml"] {
+            zip.start_file(member, options).unwrap();
+            zip.write_all(&[b' '; 32 * 1024]).unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        assert!(bytes.len() < 1024);
+        validate_xlsx_archive(&bytes, 64 * 1024).unwrap();
+        for budget in [32 * 1024 - 1, 64 * 1024 - 1] {
+            let err = validate_xlsx_archive(&bytes, budget).unwrap_err();
+            assert!(err.to_string().contains("XLSX descompactado excede"));
+        }
+
+        // Corrupt both length fields equally so a comparison of ZIP headers
+        // alone cannot detect the mismatch. The stream check must run first.
+        let central = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bytes[22..26].copy_from_slice(&1u32.to_le_bytes());
+        bytes[central + 24..central + 28].copy_from_slice(&1u32.to_le_bytes());
+        let err = decode(&bytes, "xlsx").unwrap_err();
+        assert!(err.to_string().contains("Membro XLSX inválido"));
+    }
+
     #[test]
     fn sparse_xlsx_coordinates_are_rejected_before_dense_materialization() {
         let mut workbook = rust_xlsxwriter::Workbook::new();

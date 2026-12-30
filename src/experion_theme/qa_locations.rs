@@ -5,7 +5,7 @@ use std::collections::HashSet;
 pub(super) fn locate(
     image: &RgbImage,
     report: &QaGateReport,
-    geometry: &crate::processing::ImageGeometry,
+    geometry: &crate::image_geometry::ImageGeometry,
     protected: &[BoxN],
     semantic: Option<&image::GrayImage>,
     title_height: u32,
@@ -129,7 +129,7 @@ mod tests {
         }
         let mut report = super::super::run_qa_gate(&image, (300, 200), 0);
         report.reasons = vec!["pixels vermelhos residuais: 75".into()];
-        let geometry = crate::processing::ImageGeometry::new(
+        let geometry = crate::image_geometry::ImageGeometry::new(
             (1000, 800),
             (100, 100, 600, 400),
             0.,
@@ -163,7 +163,7 @@ mod tests {
         let mut report = super::super::run_qa_gate(&image, (600, 200), 0);
         report.reasons = vec!["pixels vermelhos residuais: 120000".into()];
         let geometry =
-            crate::processing::ImageGeometry::new((600, 200), (0, 0, 600, 200), 0., (600, 200));
+            crate::image_geometry::ImageGeometry::new((600, 200), (0, 0, 600, 200), 0., (600, 200));
         assert!(locate(&image, &report, &geometry, &[], None, 0, [192; 3]).is_empty());
     }
 }

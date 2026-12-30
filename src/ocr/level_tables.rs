@@ -69,7 +69,7 @@ fn pieces(source: &RgbImage, detection: &Detection) -> Option<Vec<Detection>> {
             .chars()
             .filter(|c| !c.is_whitespace())
             .count();
-    let (prefix, tail) = processing::split_number_unit_by_ink_projection(
+    let (prefix, tail) = crate::cv::ink::split_number_unit_by_ink_projection(
         source,
         detection.rect,
         prefix_count,
@@ -194,12 +194,14 @@ pub(super) fn proven_cell(source: &RgbImage, number: &Region, regions: &[Region]
             let Some(row) = union_boxes(&[caption.rect, bounds]) else {
                 return false;
             };
-            let Some((caption_ink, numeric_ink)) = processing::split_number_unit_by_ink_projection(
-                source,
-                row,
-                caption.text.chars().filter(|c| !c.is_whitespace()).count(),
-                number.text.chars().filter(|c| !c.is_whitespace()).count(),
-            ) else {
+            let Some((caption_ink, numeric_ink)) =
+                crate::cv::ink::split_number_unit_by_ink_projection(
+                    source,
+                    row,
+                    caption.text.chars().filter(|c| !c.is_whitespace()).count(),
+                    number.text.chars().filter(|c| !c.is_whitespace()).count(),
+                )
+            else {
                 return false;
             };
             // A printed number, including a real bottom zero, has its own ink
@@ -348,7 +350,7 @@ mod tests {
             h: 60. / 300.,
         };
         let (_, wrong_unit) =
-            processing::split_number_unit_by_ink_projection(&source, rect(130., 287.), 4, 2)
+            crate::cv::ink::split_number_unit_by_ink_projection(&source, rect(130., 287.), 4, 2)
                 .unwrap();
         assert!(
             wrong_unit.x > 215. / 600.,

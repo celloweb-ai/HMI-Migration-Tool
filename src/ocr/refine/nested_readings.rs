@@ -1,6 +1,7 @@
 //! A tiled read can leave a second removable token inside an already
 //! complete reading. Resolve only the exact position of the repeated ink.
 use super::*;
+use crate::domain_profile::ASUO;
 
 fn automatic(r: &Region) -> bool {
     reliable(r) && !r.removal_requested && r.review_choice.is_none()
@@ -128,7 +129,7 @@ pub(super) fn prune(rows: &mut Vec<Region>) {
             && rows.iter().any(|badge| {
                 let (a, b) = (r.rect, badge.rect);
                 badge.kind == Kind::Status
-                    && badge.text.trim() == "ASUO"
+                    && badge.text.trim() == ASUO
                     && badge.independently_confirmed
                     && reliable(badge)
                     && !badge.remove

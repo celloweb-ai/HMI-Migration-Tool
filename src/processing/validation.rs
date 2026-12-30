@@ -7,6 +7,8 @@ pub(super) const INVERSE_BUDGET: usize = MAX_POINTS / 2;
 #[derive(Default)]
 pub(super) struct Audit {
     edges: Vec<(u32, u32, [u8; 3])>,
+    pub(super) rails: residual_fields::Rails,
+    pub(super) verified_badges: Vec<(structural_details::Bounds, u8)>,
     override_frames: Vec<(u32, u32, u32, u32)>,
     readouts: Vec<Readout>,
     frames: Vec<(u64, framed_status::Reference)>,
@@ -118,6 +120,8 @@ fn omitted_prefix(img: &RgbImage, page: &Page, target: BoxN) -> Vec<(u32, u32)> 
 }
 #[derive(Default)]
 pub(super) struct Report {
+    pub missing_captions: Vec<u64>,
+    pub broken_frames: Vec<(BoxN, usize)>,
     pub navigation_left: bool,
     pub colors: review_cleanup::Evidence,
     pub marker_findings: Vec<(BoxN, usize)>,
@@ -135,6 +139,44 @@ pub(super) struct Report {
     pub limited: bool,
     pub checked_protected: usize,
     pub damaged_protected: usize,
+}
+
+#[cfg(test)]
+#[test]
+fn restored_bevel_checks_every_pixel_and_does_not_excuse_a_nearby_line() {
+    let audit = || {
+        let mut a = Audit::default();
+        a.edges.extend([(4, 6, [0; 3]), (12, 6, [94; 3])]);
+        a.rails.pixels.extend((3..8).map(|x| (x, 6)));
+        a
+    };
+    let mut img = RgbImage::from_pixel(24, 16, Rgb([150; 3]));
+    img.put_pixel(12, 6, Rgb([94; 3]));
+    let ok = audit().finish(&img);
+    assert_eq!((ok.checked_edges, ok.damaged_edges), (6, 0));
+    for x in [3, 4, 7, 12] {
+        let mut broken = img.clone();
+        broken.put_pixel(x, 6, Rgb([151; 3]));
+        assert_eq!(audit().finish(&broken).damaged_edges, 1);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn line_touching_an_inverse_badge_must_start_at_its_original_pixel() {
+    let audit = || {
+        let mut a = Audit::default();
+        a.edges.extend([(7, 6, [128; 3]), (8, 6, [95; 3])]);
+        a.verified_badges.push(((2, 2, 8, 12), 192));
+        a
+    };
+    let mut img = RgbImage::from_pixel(24, 16, Rgb([192; 3]));
+    img.put_pixel(8, 6, Rgb([95; 3]));
+    assert_eq!(audit().finish(&img).damaged_edges, 0);
+    img.put_pixel(8, 6, Rgb([192; 3]));
+    assert_eq!(audit().finish(&img).damaged_edges, 1);
+    img.put_pixel(7, 6, Rgb([95; 3]));
+    assert_eq!(audit().finish(&img).damaged_edges, 2);
 }
 
 impl Audit {
@@ -812,8 +854,23 @@ impl Audit {
             .iter()
             .filter(|icon| icon.remains(img))
             .count();
+        // At a proven underscore the original ink conceals the bottom
+        // bevel. Check its entire width and both shoulders, with no
+        // tolerance, including positions between the regular samples.
         let edge_changed = |&&(x, y, before): &&(u32, u32, [u8; 3])| {
             let after = img.get_pixel(x, y).0;
+            if self.rails.pixels.contains(&(x, y)) {
+                return after != [150; 3];
+            }
+            // Only a proved, uniform backing can be recolored. Keep the
+            // original samples of every connected line, right up to the box.
+            if before == [128; 3]
+                && self.verified_badges.iter().any(|&((l, t, r, b), base)| {
+                    after == [base; 3] && x >= l && x < r && y >= t && y < b
+                })
+            {
+                return false;
+            }
             before.iter().zip(after).any(|(a, b)| a.abs_diff(b) > 16)
                 && !(after == [128; 3]
                     && self.override_frames.iter().any(|&(l, t, r, b)| {
@@ -825,6 +882,18 @@ impl Audit {
                     }))
         };
         result.damaged_edges = self.edges.iter().filter(edge_changed).count();
+        result.limited |= self.rails.limited;
+        if !self.rails.pixels.is_empty() {
+            let mut extra = self.rails.pixels.clone();
+            for &(x, y, _) in &self.edges {
+                extra.remove(&(x, y));
+            }
+            result.checked_edges += extra.len();
+            result.damaged_edges += extra
+                .iter()
+                .filter(|&&(x, y)| img.get_pixel(x, y).0 != [150; 3])
+                .count();
+        }
         #[cfg(test)]
         if std::env::var_os("HMI_DEBUG_CLEANUP").is_some() {
             let changed: Vec<_> = self.edges.iter().filter(edge_changed).take(60).collect();
@@ -905,6 +974,28 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
             .push("barra de navegação ainda visível antes da conversão para cinza".into());
     }
     cleanup.colors.report(report);
+    for &(rect, pixels) in &cleanup.broken_frames {
+        report
+            .pixel_findings
+            .push(crate::experion_theme::PixelFinding {
+                component: None,
+                reason: "pixels de contorno estático alterados".into(),
+                rect,
+                pixels,
+            });
+    }
+    if !cleanup.missing_captions.is_empty() {
+        let reason = "letras de alarme ou legendas fixas danificadas";
+        report
+            .reasons
+            .push(format!("{reason}: {}", cleanup.missing_captions.len()));
+        for &uid in &cleanup.missing_captions {
+            report.findings.push(crate::experion_theme::QualityFinding {
+                reason: reason.into(),
+                region_uid: Some(uid),
+            });
+        }
+    }
     for &(uid, status, label) in &cleanup.pending_regions {
         report.findings.push(crate::experion_theme::QualityFinding {
             reason: if status {
@@ -1019,6 +1110,16 @@ pub(super) fn apply(report: &mut crate::experion_theme::QaGateReport, cleanup: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn closed_warning_must_still_block_before_erasure() {
+        let (image, page) = crate::ocr::valve_alarms::tests::fixture();
+        let icons = crate::ocr::valve_alarms::detect(&image, &page);
+        assert_eq!(icons.len(), 1);
+        let mut audit = Audit::capture(&image, &page, &Settings::default(), 0);
+        audit.track_alarm_icons(&icons);
+        assert_eq!(audit.finish(&image).remaining_status, 1);
+    }
+
     use super::*;
     use crate::model::{Region, Source};
     #[test]

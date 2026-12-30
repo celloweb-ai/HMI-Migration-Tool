@@ -70,7 +70,7 @@ fn local_review_replay() {
         serde_json::from_slice(&std::fs::read(root.join("page.json")).unwrap()).unwrap();
     let version = page.source.version().unwrap();
     page.analyzed = true;
-    page.pipeline_version = PIPELINE_VERSION;
+    page.pipeline_version = crate::versions::PAGE_ANALYSIS;
     page.analysis_source_version = Some(version);
     page.analysis_recognition = Some(crate::ocr::recognition_identity());
     let original = crate::ingest::load(&page.source, 3200).unwrap();
@@ -430,9 +430,9 @@ fn red_psd_state_is_neutralized_with_its_letters_and_adjacent_valve_preserved() 
     let mut out = image.clone();
     let records = crate::safety::restore(&mut out, &snapshots, &Settings::default());
     assert_eq!(out.get_pixel(35, 45).0, [221; 3]);
-    assert!(processing::luma(out.get_pixel(45, 45).0) < 45);
+    assert!(crate::pixel_ops::luma(out.get_pixel(45, 45).0) < 45);
     assert_eq!(out.get_pixel(165, 45).0, [221; 3]);
-    assert!(processing::luma(out.get_pixel(175, 45).0) < 45);
+    assert!(crate::pixel_ops::luma(out.get_pixel(175, 45).0) < 45);
     assert_eq!(out.get_pixel(40, 66), image.get_pixel(40, 66));
     assert_eq!(records[0].action, "color_neutralized");
     assert_eq!(records[1].action, "color_neutralized");

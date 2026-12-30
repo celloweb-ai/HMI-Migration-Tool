@@ -71,7 +71,7 @@ fn native_inverse_source_reconciles_the_old_ink_without_touching_source_pixels()
                     && k > i
             }) && (t..d).all(|j| {
                 (l..u).all(|i| {
-                    processing::luma(rgb.get_pixel(i, j).0) <= 12
+                    crate::pixel_ops::luma(rgb.get_pixel(i, j).0) <= 12
                         || (x <= i && i < a && y <= j && j < b)
                 })
             })

@@ -49,17 +49,18 @@ impl Drop for Preparation {
 impl App {
     #[cfg(test)]
     pub(super) fn fixture_prepared(&mut self, id: usize, qa: crate::experion_theme::QaGateReport) {
-        self.workspace.problem_cache = None;
-        self.preparation.entries.insert(
+        self.review.workspace.problem_cache = None;
+        self.flow.preparation.entries.insert(
             id,
             Entry {
-                input: worker::preparation_key(&self.pages[id], &self.settings).unwrap(),
+                input: worker::preparation_key(&self.project.pages[id], &self.project.settings)
+                    .unwrap(),
                 ticket: 0,
                 token: Arc::new(AtomicBool::new(false)),
                 stage: Stage::Ready,
                 configuration: export::review_configuration(
-                    std::slice::from_ref(&self.pages[id]),
-                    &self.settings,
+                    std::slice::from_ref(&self.project.pages[id]),
+                    &self.project.settings,
                 ),
                 qa: Some(qa),
                 message: "OCR concluído · comparação pronta".into(),
@@ -70,21 +71,27 @@ impl App {
     }
     #[cfg(test)]
     pub(super) fn fixture_pending(&mut self, id: usize, phase: Option<worker::AnalysisPhase>) {
-        self.workspace.problem_cache = None;
-        let entry = self.preparation.entries.get_mut(&id).unwrap();
+        self.review.workspace.problem_cache = None;
+        let entry = self
+            .flow
+            .preparation
+            .entries
+            .get_mut(&id)
+            .expect("queued fixture must be prepared");
         entry.stage = Stage::Queued;
         entry.qa = None;
         entry.phase = phase;
         entry.message = "Na fila".into();
     }
     pub(super) fn invalidate_preparation_validation(&mut self) {
-        self.preparation.waiting_validation = false;
+        self.flow.preparation.waiting_validation = false;
     }
     pub(super) fn prepared_quality(
         &self,
         id: usize,
     ) -> Option<&crate::experion_theme::QaGateReport> {
-        self.preparation
+        self.flow
+            .preparation
             .entries
             .get(&id)
             .filter(|_| self.preparation_ready(id))
@@ -94,7 +101,7 @@ impl App {
         if self.preparation_ready(id) {
             return tr("Imagem preparada");
         }
-        self.preparation.entries.get(&id).map_or_else(
+        self.flow.preparation.entries.get(&id).map_or_else(
             || tr("Aguardando preparação"),
             |e| {
                 if e.stage == Stage::Ready {
@@ -106,20 +113,22 @@ impl App {
         )
     }
     pub(super) fn preparation_failure(&self, id: usize) -> Option<String> {
-        self.preparation
+        self.flow
+            .preparation
             .entries
             .get(&id)
             .filter(|e| e.stage == Stage::Failed)
             .map(|e| e.message.clone())
     }
     pub(super) fn preparation_paused(&self) -> bool {
-        self.preparation.paused
+        self.flow.preparation.paused
     }
     pub(super) fn validation_waiting(&self) -> bool {
-        self.preparation.waiting_validation || self.validation_request.is_some()
+        self.flow.preparation.waiting_validation || self.flow.validation_request.is_some()
     }
     pub(super) fn retry_preparation(&mut self, id: usize) {
         if let Some(entry) = self
+            .flow
             .preparation
             .entries
             .get_mut(&id)
@@ -130,14 +139,18 @@ impl App {
         self.start_preparation(false);
     }
     pub(super) fn ocr_activity(&self) -> Option<(String, usize, usize)> {
-        if self.busy && self.foreground_ocr && !self.cancel.load(Ordering::Relaxed) {
+        if self.worker.busy
+            && self.worker.foreground_ocr
+            && !self.worker.cancel.load(Ordering::Relaxed)
+        {
             return Some((
                 tr("Região selecionada"),
-                self.progress.0,
-                self.progress.1.max(1),
+                self.worker.progress.0,
+                self.worker.progress.1.max(1),
             ));
         }
         let (id, _) = self
+            .flow
             .preparation
             .entries
             .iter()
@@ -145,31 +158,33 @@ impl App {
                 entry.stage == Stage::Queued
                     && entry.phase == Some(worker::AnalysisPhase::Recognizing)
                     && !entry.token.load(Ordering::Relaxed)
-                    && self.pages.get(**id).is_some_and(|p| p.selected)
+                    && self.project.pages.get(**id).is_some_and(|p| p.selected)
             })
-            .min_by_key(|(id, _)| (Some(**id) != self.focus, **id))?;
+            .min_by_key(|(id, _)| (Some(**id) != self.selection.focus, **id))?;
         let ready = self
+            .project
             .pages
             .iter()
             .filter(|p| p.selected && self.preparation_ready(p.id))
             .count();
-        Some((self.pages[*id].label.clone(), ready, self.count()))
+        Some((self.project.pages[*id].label.clone(), ready, self.count()))
     }
 
     pub(super) fn ocr_detail(&self) -> crate::ocr::progress::Progress {
-        if self.busy && self.foreground_ocr {
-            return self.foreground_ocr_progress;
+        if self.worker.busy && self.worker.foreground_ocr {
+            return self.worker.foreground_ocr_progress;
         }
-        self.preparation
+        self.flow
+            .preparation
             .entries
             .iter()
             .filter(|(id, e)| {
                 e.stage == Stage::Queued
                     && e.phase == Some(worker::AnalysisPhase::Recognizing)
                     && !e.token.load(Ordering::Relaxed)
-                    && self.pages.get(**id).is_some_and(|p| p.selected)
+                    && self.project.pages.get(**id).is_some_and(|p| p.selected)
             })
-            .min_by_key(|(id, _)| (Some(**id) != self.focus, **id))
+            .min_by_key(|(id, _)| (Some(**id) != self.selection.focus, **id))
             .map_or_else(Default::default, |(_, e)| e.detail)
     }
 
@@ -179,24 +194,23 @@ impl App {
         id: usize,
         detail: crate::ocr::progress::Progress,
     ) {
-        if let Some(entry) = self.preparation.entries.get_mut(&id).filter(|e| {
+        if let Some(entry) = self.flow.preparation.entries.get_mut(&id).filter(|e| {
             e.ticket == ticket
                 && e.stage == Stage::Queued
                 && !e.token.load(Ordering::Relaxed)
-                && self.pages.get(id).is_some_and(|p| {
-                    p.selected
-                        && worker::preparation_key(p, &self.settings).ok().as_ref()
-                            == Some(&e.input)
-                })
+                // Progress belongs to the running job. Only accepting its output
+                // requires reopening sources and checking the full input key.
+                && self.project.pages.get(id).is_some_and(|p| p.selected)
         }) {
             entry.detail.update(detail);
         }
     }
 
     fn cancel_preparation(&mut self) {
-        self.preparation.paused = true;
-        self.preparation.waiting_validation = false;
+        self.flow.preparation.paused = true;
+        self.flow.preparation.waiting_validation = false;
         for entry in self
+            .flow
             .preparation
             .entries
             .values_mut()
@@ -208,25 +222,26 @@ impl App {
     }
 
     pub(super) fn cancel_analysis(&mut self) {
-        if self.busy && self.foreground_ocr {
-            self.cancel.store(true, Ordering::Relaxed);
+        if self.worker.busy && self.worker.foreground_ocr {
+            self.worker.cancel.store(true, Ordering::Relaxed);
         } else {
             self.cancel_preparation();
         }
     }
 
     pub(super) fn interrupt_preparation(&mut self) {
-        for entry in self.preparation.entries.values_mut() {
+        for entry in self.flow.preparation.entries.values_mut() {
             entry.token.store(true, Ordering::Relaxed);
             if entry.stage == Stage::Queued {
                 entry.stage = Stage::Waiting;
             }
         }
-        self.preparation.waiting_validation = false;
-        self.preparation.dirty = true;
+        self.flow.preparation.waiting_validation = false;
+        self.flow.preparation.dirty = true;
     }
     pub(super) fn preparation_started(&mut self, ticket: u64, id: usize) {
         if let Some(entry) = self
+            .flow
             .preparation
             .entries
             .get_mut(&id)
@@ -242,7 +257,7 @@ impl App {
         id: usize,
         phase: worker::AnalysisPhase,
     ) {
-        if let Some(entry) = self.preparation.entries.get_mut(&id).filter(|e| {
+        if let Some(entry) = self.flow.preparation.entries.get_mut(&id).filter(|e| {
             e.ticket == ticket && e.stage == Stage::Queued && !e.token.load(Ordering::Relaxed)
         }) {
             entry.message = tr(phase.label());
@@ -250,10 +265,11 @@ impl App {
         }
     }
     pub(super) fn start_preparation(&mut self, retry: bool) {
-        self.preparation.paused = false;
-        self.preparation.dirty = true;
+        self.flow.preparation.paused = false;
+        self.flow.preparation.dirty = true;
         if retry {
             for entry in self
+                .flow
                 .preparation
                 .entries
                 .values_mut()
@@ -265,22 +281,25 @@ impl App {
         self.schedule_preparation();
     }
     pub(super) fn schedule_preparation(&mut self) {
-        if !self.preparation.dirty
+        if !self.flow.preparation.dirty
             && self
+                .flow
                 .preparation
                 .scanned
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
         {
             return;
         }
-        self.preparation.dirty = false;
-        self.preparation.scanned = Some(Instant::now());
+        self.flow.preparation.dirty = false;
+        self.flow.preparation.scanned = Some(Instant::now());
         // Invalid crops cancel their own work even while the operator is back in step 2.
-        for (&id, entry) in &mut self.preparation.entries {
-            let valid = self.pages.get(id).is_some_and(|p| {
+        for (&id, entry) in &mut self.flow.preparation.entries {
+            let valid = self.project.pages.get(id).is_some_and(|p| {
                 p.selected
                     && p.crop_confirmed()
-                    && worker::preparation_key(p, &self.settings).ok().as_ref()
+                    && worker::preparation_key(p, &self.project.settings)
+                        .ok()
+                        .as_ref()
                         == Some(&entry.input)
             });
             if !valid {
@@ -289,41 +308,47 @@ impl App {
                 entry.message = tr("Origem ou recorte alterado · confirme novamente");
             }
         }
-        if self.step != 2 || self.busy || self.preparation.paused {
+        if self.flow.step != 2 || self.worker.busy || self.flow.preparation.paused {
             return;
         }
         let mut pages = self.selected();
-        pages.sort_by_key(|p| Some(p.id) != self.focus);
+        pages.sort_by_key(|p| Some(p.id) != self.selection.focus);
         for page in pages.into_iter().filter(|p| p.crop_confirmed()) {
-            let Ok(input) = worker::preparation_key(&page, &self.settings) else {
+            let Ok(input) = worker::preparation_key(&page, &self.project.settings) else {
                 continue;
             };
             let configuration =
-                export::review_configuration(std::slice::from_ref(&page), &self.settings);
-            if self.preparation.entries.get(&page.id).is_some_and(|entry| {
-                entry.input == input
-                    && (entry.stage == Stage::Queued
-                        || entry.stage == Stage::Failed
-                        || entry.stage == Stage::Ready && entry.configuration == configuration)
-            }) {
+                export::review_configuration(std::slice::from_ref(&page), &self.project.settings);
+            if self
+                .flow
+                .preparation
+                .entries
+                .get(&page.id)
+                .is_some_and(|entry| {
+                    entry.input == input
+                        && (entry.stage == Stage::Queued
+                            || entry.stage == Stage::Failed
+                            || entry.stage == Stage::Ready && entry.configuration == configuration)
+                })
+            {
                 continue;
             }
-            if let Some(old) = self.preparation.entries.get(&page.id) {
+            if let Some(old) = self.flow.preparation.entries.get(&page.id) {
                 old.token.store(true, Ordering::Relaxed);
             }
-            self.preparation.next = self.preparation.next.wrapping_add(1);
+            self.flow.preparation.next = self.flow.preparation.next.wrapping_add(1);
             let token = Arc::new(AtomicBool::new(false));
-            let ticket = self.preparation.next;
+            let ticket = self.flow.preparation.next;
             let id = page.id;
             let job = worker::PreparationJob {
                 ticket,
                 input: input.clone(),
                 page: Box::new(page),
-                settings: self.settings.clone(),
-                focused: Some(id) == self.focus,
+                settings: self.project.settings.clone(),
+                focused: Some(id) == self.selection.focus,
                 cancel: token.clone(),
             };
-            self.preparation.entries.insert(
+            self.flow.preparation.entries.insert(
                 id,
                 Entry {
                     input,
@@ -338,13 +363,13 @@ impl App {
                 },
             );
             if !self.send_task(Task::PreparePage(Box::new(job))) {
-                if let Some(entry) = self.preparation.entries.get_mut(&id) {
+                if let Some(entry) = self.flow.preparation.entries.get_mut(&id) {
                     entry.stage = Stage::Failed;
                     entry.message = tr("Não foi possível enfileirar a preparação.");
                 }
             }
         }
-        if let Some(id) = self.focus {
+        if let Some(id) = self.selection.focus {
             let _ = self.send_task(Task::PrioritizePreparation(id));
         }
     }
@@ -356,26 +381,29 @@ impl App {
         input: Vec<u8>,
         result: Result<Box<worker::PreparedPage>, String>,
     ) {
-        let Some(entry) = self.preparation.entries.get(&id) else {
+        let Some(entry) = self.flow.preparation.entries.get(&id) else {
             return;
         };
         if entry.ticket != ticket || entry.input != input {
             return;
         }
-        if self.pages.get(id).is_none_or(|p| {
-            worker::preparation_key(p, &self.settings).ok().as_ref() != Some(&input)
+        if self.project.pages.get(id).is_none_or(|p| {
+            worker::preparation_key(p, &self.project.settings)
+                .ok()
+                .as_ref()
+                != Some(&input)
         }) {
             return;
         }
         let cancelled = entry.token.load(Ordering::Relaxed);
-        let same_review = self.pages.get(id).is_some_and(|page| {
+        let same_review = self.project.pages.get(id).is_some_and(|page| {
             entry.configuration
-                == export::review_configuration(std::slice::from_ref(page), &self.settings)
+                == export::review_configuration(std::slice::from_ref(page), &self.project.settings)
         });
         match result {
             Ok(prepared) => {
                 let recognized = prepared.ocr_regions.is_some();
-                let current = &mut self.pages[id];
+                let current = &mut self.project.pages[id];
                 if same_review {
                     // Adopt the normalized regions and their stable UIDs together. Raw OCR
                     // alone would lose compound splitting and enqueue this input forever.
@@ -386,7 +414,7 @@ impl App {
                         || current.warnings != prepared.page.warnings
                     {
                         *current = (*prepared.page).clone();
-                        self.dirty = true;
+                        self.project.dirty = true;
                         self.bump_content();
                     }
                 } else if current.needs_ocr() && prepared.page.analyzed {
@@ -396,88 +424,94 @@ impl App {
                         current.apply_ocr_result(automatic, prepared.page.angle, version);
                         current.warnings = prepared.page.warnings.clone();
                     }
-                    self.dirty = true;
+                    self.project.dirty = true;
                     self.bump_content();
                 }
                 if !same_review {
                     let policy_changed = if let Some(images) = &prepared.images {
-                        let normalized =
-                            crate::processing::operational_page(&images.original, &self.pages[id]);
-                        let changed = normalized.regions != self.pages[id].regions;
-                        self.pages[id] = normalized;
+                        let normalized = crate::processing::operational_page(
+                            &images.original.pixels,
+                            &self.project.pages[id],
+                        );
+                        let changed = normalized.regions != self.project.pages[id].regions;
+                        self.project.pages[id] = normalized;
                         changed
                     } else {
-                        self.pages[id].apply_operational_policy()
+                        self.project.pages[id].apply_operational_policy()
                     };
                     if policy_changed {
-                        self.dirty = true;
+                        self.project.dirty = true;
                         self.bump_content();
                     }
                 }
                 let configuration = export::review_configuration(
-                    std::slice::from_ref(&self.pages[id]),
-                    &self.settings,
+                    std::slice::from_ref(&self.project.pages[id]),
+                    &self.project.settings,
                 );
-                let entry = self.preparation.entries.get_mut(&id).unwrap();
+                let Some(entry) = self.flow.preparation.entries.get_mut(&id) else {
+                    return;
+                };
                 if prepared.cancelled && prepared.qa.is_none() {
                     entry.stage = Stage::Waiting;
                     entry.message = prepared.effective;
-                } else if prepared.configuration == configuration && !self.pages[id].needs_ocr() {
+                } else if prepared.configuration == configuration
+                    && !self.project.pages[id].needs_ocr()
+                {
                     entry.stage = Stage::Ready;
                     entry.configuration = configuration;
                     entry.qa = prepared.qa.clone();
                     entry.message = prepared.effective;
-                    if recognized && self.focus == Some(id) && self.step == 2 {
-                        self.review_comparison = false;
-                        self.expanded = None;
+                    if recognized && self.selection.focus == Some(id) && self.flow.step == 2 {
+                        self.views.comparison = false;
+                        self.views.expanded = None;
                     }
-                    if self.focus == Some(id)
-                        && self.step == 2
-                        && self.workspace.adjustment.is_none()
+                    if self.selection.focus == Some(id)
+                        && self.flow.step == 2
+                        && self.review.workspace.adjustment.is_none()
                     {
                         if let Some(images) = prepared.images {
                             self.set_preview_geometry(images.geometry);
-                            self.pixels = Some(images.original.to_rgb8());
-                            self.original = Some(texture(ctx, "preview-before", &images.original));
-                            self.preview_source_version = images.source_version;
-                            self.cleaned = images
-                                .normalized
-                                .as_ref()
-                                .map(|i| texture(ctx, "preview-after", i));
-                            self.comparison_original = images
+                            self.preview.pixels = Some(images.original.pixels);
+                            self.preview.original =
+                                Some(texture(ctx, "preview-before", images.original.image));
+                            self.preview.source_version = images.source_version;
+                            self.preview.cleaned =
+                                images.normalized.map(|i| texture(ctx, "preview-after", i));
+                            self.preview.comparison_original = images
                                 .comparison_original
-                                .as_ref()
                                 .map(|i| texture(ctx, "comparison-before", i));
-                            self.preview_qa = images.qa_gate;
-                            self.preview_filters = images.filters_applied;
-                            self.preview_error = images.warning;
-                            self.preview_due = None;
+                            self.preview.qa = images.qa_gate;
+                            self.preview.filters = images.filters_applied;
+                            self.preview.rendered(images.warning);
+                            self.preview.due = None;
                             self.align_pending_region();
                         } else {
-                            self.preview_due = Some(Instant::now());
+                            self.preview.due = Some(Instant::now());
                         }
                     }
                 } else {
                     entry.stage = Stage::Waiting;
-                    self.preparation.dirty = true;
+                    self.flow.preparation.dirty = true;
                 }
             }
             Err(error) => {
-                let entry = self.preparation.entries.get_mut(&id).unwrap();
+                let Some(entry) = self.flow.preparation.entries.get_mut(&id) else {
+                    return;
+                };
                 entry.stage = if cancelled {
                     Stage::Waiting
                 } else {
                     Stage::Failed
                 };
                 entry.message = error;
-                if self.focus == Some(id) {
-                    self.preview_due = Some(Instant::now());
+                if self.selection.focus == Some(id) {
+                    self.preview.due = Some(Instant::now());
                 }
             }
         }
-        if self.focus == Some(id)
-            && self.step == 2
-            && self.workspace.adjustment.is_some()
+        if self.selection.focus == Some(id)
+            && self.flow.step == 2
+            && self.review.workspace.adjustment.is_some()
             && self.preparation_ready(id)
         {
             self.preview_only();
@@ -485,38 +519,102 @@ impl App {
         self.finish_prepared_validation();
     }
     pub(super) fn preparation_pending(&self, id: usize) -> bool {
-        self.preparation
+        self.flow
+            .preparation
             .entries
             .get(&id)
             .is_some_and(|e| e.stage == Stage::Queued)
     }
     pub(super) fn preparation_ready(&self, id: usize) -> bool {
-        self.preparation.entries.get(&id).is_some_and(|e| {
+        if let Some(c) = self.flow.paint_checks.borrow_mut().as_mut() {
+            *c.ready
+                .entry(id)
+                .or_insert_with(|| self.check_preparation_ready(id))
+        } else {
+            self.check_preparation_ready(id)
+        }
+    }
+    fn check_preparation_ready(&self, id: usize) -> bool {
+        self.flow.preparation.entries.get(&id).is_some_and(|e| {
             e.stage == Stage::Ready
-                && self.pages.get(id).is_some_and(|p| {
+                && self.project.pages.get(id).is_some_and(|p| {
                     e.configuration
-                        == export::review_configuration(std::slice::from_ref(p), &self.settings)
+                        == export::review_configuration(
+                            std::slice::from_ref(p),
+                            &self.project.settings,
+                        )
                 })
         })
     }
+    fn cached_validation(&self, pages: &[Page]) -> Vec<worker::PreparedValidation> {
+        pages
+            .iter()
+            .filter_map(|page| {
+                let entry = self.flow.preparation.entries.get(&page.id)?;
+                if entry.stage != Stage::Ready {
+                    return None;
+                }
+                Some(worker::PreparedValidation {
+                    page_id: page.id,
+                    configuration: entry.configuration.clone(),
+                    qa: entry.qa.clone()?,
+                })
+            })
+            .collect()
+    }
+    /// Undo may return to a previously approved revision. Never inherit the
+    /// outgoing review. Rebuild it only from complete, still-valid QA evidence.
+    pub(super) fn revalidate_history(&self, expected: &str) -> Option<worker::ValidatedReview> {
+        let pages = self.selected();
+        let cached = self.cached_validation(&pages);
+        if cached.len() != pages.len()
+            || pages.is_empty()
+            || pages.iter().any(|p| !p.crop_confirmed())
+        {
+            return None;
+        }
+        worker::validate_review(
+            pages,
+            &self.project.settings,
+            &AtomicBool::new(false),
+            cached,
+            |_, _, _| {},
+        )
+        .ok()
+        .filter(|review| review.configuration == expected)
+    }
     pub(super) fn validate_preparation(&mut self) {
-        self.preparation.waiting_validation = true;
-        self.preparation.dirty = true;
+        self.flow.preparation.waiting_validation = true;
+        self.flow.preparation.dirty = true;
         self.schedule_preparation();
         self.finish_prepared_validation();
     }
     pub(super) fn finish_prepared_validation(&mut self) {
-        if self.busy || self.review_draft_dirty() || !self.preparation.waiting_validation {
+        if self.flow.step != 2 {
+            self.invalidate_preparation_validation();
             return;
         }
-        if let Some((id, message)) = self.pages.iter().filter(|p| p.selected).find_map(|p| {
-            self.preparation
-                .entries
-                .get(&p.id)
-                .filter(|e| e.stage == Stage::Failed)
-                .map(|e| (p.id, e.message.clone()))
-        }) {
-            self.preparation.waiting_validation = false;
+        if self.worker.busy
+            || self.review_draft_dirty()
+            || !self.flow.preparation.waiting_validation
+        {
+            return;
+        }
+        if let Some((id, message)) =
+            self.project
+                .pages
+                .iter()
+                .filter(|p| p.selected)
+                .find_map(|p| {
+                    self.flow
+                        .preparation
+                        .entries
+                        .get(&p.id)
+                        .filter(|e| e.stage == Stage::Failed)
+                        .map(|e| (p.id, e.message.clone()))
+                })
+        {
+            self.flow.preparation.waiting_validation = false;
             self.set_focus(id);
             self.set_notice(
                 tr(format!("A preparação desta tela falhou: {message}")),
@@ -524,35 +622,31 @@ impl App {
             );
             return;
         }
-        let ready = self.pages.iter().filter(|p| p.selected).all(|p| {
-            self.preparation.entries.get(&p.id).is_some_and(|e| {
-                e.stage == Stage::Ready
-                    && e.configuration
-                        == export::review_configuration(std::slice::from_ref(p), &self.settings)
+        let mut selected = self.project.pages.iter().filter(|p| p.selected).peekable();
+        if selected.peek().is_none()
+            || !selected.clone().all(|p| {
+                self.flow
+                    .preparation
+                    .entries
+                    .get(&p.id)
+                    .is_some_and(|e| e.stage == Stage::Ready)
             })
-        });
-        if !ready || self.count() == 0 {
+        {
+            return;
+        }
+        if !selected.all(|p| self.check_preparation_ready(p.id)) {
+            self.flow.preparation.dirty = true;
             return;
         }
         let pages = self.selected();
-        let cached = pages
-            .iter()
-            .filter_map(|page| {
-                let entry = self.preparation.entries.get(&page.id)?;
-                Some(worker::PreparedValidation {
-                    page_id: page.id,
-                    configuration: entry.configuration.clone(),
-                    qa: entry.qa.clone()?,
-                })
-            })
-            .collect();
-        self.preparation.waiting_validation = false;
-        let revision = self.content_rev;
-        self.validation_request = Some(revision);
-        self.workspace.validation_job = Some(revision);
+        let cached = self.cached_validation(&pages);
+        self.flow.preparation.waiting_validation = false;
+        let revision = self.project.content_rev;
+        self.flow.validation_request = Some(revision);
+        self.review.workspace.validation_job = Some(revision);
         self.dispatch(Task::ValidateReview(
             pages,
-            self.settings.clone(),
+            self.project.settings.clone(),
             revision,
             cached,
         ));
@@ -569,7 +663,7 @@ mod tests {
             let ctx = egui::Context::default();
             let (mut app, out, work) = app(&ctx);
             let source = source("validation-during-inventory");
-            app.pages = (0..2)
+            app.project.pages = (0..2)
                 .map(|id| {
                     let mut page = Page::new(id, format!("Tela {id}"), source.clone());
                     page.selected = true;
@@ -587,14 +681,14 @@ mod tests {
             let preparation = queued.remove(0);
 
             app.validate_preparation();
-            assert!(app.preparation.waiting_validation);
-            assert!(app.validation_request.is_none());
+            assert!(app.flow.preparation.waiting_validation);
+            assert!(app.flow.validation_request.is_none());
             app.dispatch(Task::ExportInventory(
                 app.selected(),
-                app.settings.clone(),
+                app.project.settings.clone(),
                 PathBuf::from("fixture-inventory.csv"),
             ));
-            assert!(app.busy);
+            assert!(app.worker.busy);
             let foreground = work.try_iter().collect::<Vec<_>>();
             assert_eq!(
                 foreground
@@ -607,9 +701,9 @@ mod tests {
             // The last background result must preserve the deferred intent while
             // foreground work owns dispatch, rather than recording an unsent job.
             complete(&mut app, &ctx, preparation);
-            assert!(app.preparation.waiting_validation);
-            assert!(app.validation_request.is_none());
-            assert!(app.workspace.validation_job.is_none());
+            assert!(app.flow.preparation.waiting_validation);
+            assert!(app.flow.validation_request.is_none());
+            assert!(app.review.workspace.validation_job.is_none());
             assert!(work
                 .try_iter()
                 .all(|(_, task)| !matches!(task, Task::ValidateReview(..))));
@@ -619,8 +713,11 @@ mod tests {
             } else {
                 Err("Inventory fixture failure".into())
             };
-            out.send((app.project_generation, Message::InventoryExported(result)))
-                .unwrap();
+            out.send((
+                app.worker.project_generation,
+                Message::InventoryExported(result),
+            ))
+            .unwrap();
             app.receive(&ctx);
             assert_eq!(
                 work.try_iter()
@@ -628,10 +725,13 @@ mod tests {
                     .count(),
                 1
             );
-            assert!(app.busy);
-            assert!(app.validation_request.is_some());
-            assert_eq!(app.workspace.validation_job, app.validation_request);
-            assert!(!app.preparation.waiting_validation);
+            assert!(app.worker.busy);
+            assert!(app.flow.validation_request.is_some());
+            assert_eq!(
+                app.review.workspace.validation_job,
+                app.flow.validation_request
+            );
+            assert!(!app.flow.preparation.waiting_validation);
             app.receive(&ctx);
             assert!(work
                 .try_iter()
@@ -646,7 +746,7 @@ mod tests {
         let source = source("ocr-visible-progress");
         let mut page = Page::new(0, "Tela em análise".into(), source.clone());
         page.selected = true;
-        app.pages = vec![page];
+        app.project.pages = vec![page];
         app.set_focus(0);
         app.advance_workflow();
         app.advance_workflow();
@@ -669,8 +769,13 @@ mod tests {
             0,
             "Late progress must match the active job"
         );
+        // Replacing a file cannot stall progress reporting for an active job,
+        // but the worker result must still be rejected by receive_prepared.
+        std::fs::write(source.path(), b"replaced during OCR").unwrap();
         app.preparation_progress(job.ticket, 0, detail);
         assert_eq!(app.ocr_detail(), detail);
+        app.receive_prepared(&ctx, job.ticket, 0, job.input.clone(), Err("stale".into()));
+        assert!(app.preparation_pending(0));
         app.preparation_progress(
             job.ticket,
             0,
@@ -687,12 +792,12 @@ mod tests {
         app.cancel_analysis();
         assert!(job.cancel.load(Ordering::Relaxed));
         assert!(app.ocr_activity().is_none());
-        app.foreground_ocr = true;
-        app.busy = true;
-        app.progress = (0, 1, String::new());
-        app.cancel.store(false, Ordering::Relaxed);
+        app.worker.foreground_ocr = true;
+        app.worker.busy = true;
+        app.worker.progress = (0, 1, String::new());
+        app.worker.cancel.store(false, Ordering::Relaxed);
         assert!(app.ocr_activity().is_some());
-        app.busy = false;
+        app.worker.busy = false;
         assert!(app.ocr_activity().is_none());
         std::fs::remove_file(source.path()).unwrap();
     }
@@ -755,7 +860,7 @@ mod tests {
         worker::PreparedPage {
             configuration: export::review_configuration(std::slice::from_ref(&page), &job.settings),
             images: images.then(|| {
-                Box::new(worker::PreviewImages {
+                worker::PreviewImages {
                     geometry: None,
                     analyzed_page: None,
                     source_version: page.source.version().ok(),
@@ -765,7 +870,8 @@ mod tests {
                     warning: String::new(),
                     qa_gate: Some(qa.clone()),
                     filters_applied: vec![],
-                })
+                }
+                .into_ui()
             }),
             page: Box::new(page),
             ocr_regions,
@@ -788,10 +894,10 @@ mod tests {
             page.confirm_crop();
             page.apply_ocr_result(raw.clone(), 0., source.version().unwrap());
             page.analyzed = !needs_ocr;
-            app.pages = vec![page];
+            app.project.pages = vec![page];
             app.set_focus(0);
-            app.step = 2;
-            app.workflow_reached = 2;
+            app.flow.step = 2;
+            app.flow.reached = 2;
             app.schedule_preparation();
             let mut queued = jobs(&work);
             assert_eq!(queued.len(), 1);
@@ -800,18 +906,18 @@ mod tests {
             let result = normalized_result(&job, &raw, false);
             assert_eq!(result.page.regions.len(), 2);
             let expected = result.page.regions.clone();
-            app.review_comparison = true;
+            app.views.comparison = true;
             app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
             assert_eq!(
-                app.review_comparison, !needs_ocr,
+                app.views.comparison, !needs_ocr,
                 "New OCR opens the two panels; cached render preserves a later view choice"
             );
-            assert_eq!(app.pages[0].regions, expected);
+            assert_eq!(app.project.pages[0].regions, expected);
             assert!(app.preparation_ready(0));
-            assert!(app.preparation.entries[&0].qa.as_ref().unwrap().passed);
-            assert!(!app.pages[0].needs_ocr());
-            assert!(app.pages[0].regions[0].authorized_for_removal());
-            let unit = &app.pages[0].regions[1];
+            assert!(app.flow.preparation.entries[&0].qa.as_ref().unwrap().passed);
+            assert!(!app.project.pages[0].needs_ocr());
+            assert!(app.project.pages[0].regions[0].authorized_for_removal());
+            let unit = &app.project.pages[0].regions[1];
             assert_eq!(unit.kind, Kind::Unit);
             assert_eq!(unit.text, "%");
             assert!(!unit.remove);
@@ -825,7 +931,7 @@ mod tests {
             );
             // An appearance edit requires one render, while the reviewed OCR
             // and generated unit identity remain reusable.
-            app.settings.background = Some([221; 3]);
+            app.project.settings.background = Some([221; 3]);
             app.invalidate();
             app.schedule_preparation();
             let mut queued = jobs(&work);
@@ -837,7 +943,7 @@ mod tests {
             assert_eq!(result.page.regions[1].uid, unit_uid);
             app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
             assert!(app.preparation_ready(0));
-            assert_eq!(app.pages[0].regions[1].uid, unit_uid);
+            assert_eq!(app.project.pages[0].regions[1].uid, unit_uid);
             app.schedule_preparation();
             assert!(jobs(&work).is_empty());
             std::fs::remove_file(source.path()).unwrap();
@@ -855,10 +961,10 @@ mod tests {
             page.selected = true;
             page.confirm_crop();
             page.apply_ocr_result(raw.clone(), 0., source.version().unwrap());
-            app.pages = vec![page];
+            app.project.pages = vec![page];
             app.set_focus(0);
-            app.step = 2;
-            app.workflow_reached = 2;
+            app.flow.step = 2;
+            app.flow.reached = 2;
             app.schedule_preparation();
             let mut queued = jobs(&work);
             assert_eq!(queued.len(), 1);
@@ -871,26 +977,26 @@ mod tests {
             guard.numeric_only = false;
             guard.number_bbox = None;
             guard.choose(ReviewChoice::Keep);
-            app.pages[0].regions.push(guard.clone());
+            app.project.pages[0].regions.push(guard.clone());
             app.invalidate();
-            let before_receive = app.content_rev;
+            let before_receive = app.project.content_rev;
             app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
-            assert!(app.pages[0].regions.contains(&guard));
+            assert!(app.project.pages[0].regions.contains(&guard));
             assert!(!app.preparation_ready(0));
             assert_eq!(
-                app.preparation.entries[&0].stage as u8,
+                app.flow.preparation.entries[&0].stage as u8,
                 Stage::Waiting as u8
             );
             assert!(
-                app.preparation.entries[&0].qa.is_none(),
+                app.flow.preparation.entries[&0].qa.is_none(),
                 "Never adopt the stale result's QA"
             );
-            assert!(app.preview_qa.is_none());
+            assert!(app.preview.qa.is_none());
             assert_ne!(
-                export::review_configuration(&app.pages, &app.settings),
+                export::review_configuration(&app.project.pages, &app.project.settings),
                 stale_configuration
             );
-            let current_unit = app.pages[0]
+            let current_unit = app.project.pages[0]
                 .regions
                 .iter()
                 .find(|r| r.kind == Kind::Unit)
@@ -898,7 +1004,7 @@ mod tests {
             if with_images {
                 assert!(current_unit.is_some());
                 assert!(
-                    app.content_rev > before_receive,
+                    app.project.content_rev > before_receive,
                     "Derived regions must invalidate cached counters"
                 );
             }
@@ -927,12 +1033,12 @@ mod tests {
             }
             let final_regions = result.page.regions.clone();
             app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
-            assert_eq!(app.pages[0].regions, final_regions);
-            assert!(app.pages[0].regions.contains(&guard));
+            assert_eq!(app.project.pages[0].regions, final_regions);
+            assert!(app.project.pages[0].regions.contains(&guard));
             assert!(app.preparation_ready(0));
             assert_eq!(
-                app.preparation.entries[&0].configuration,
-                export::review_configuration(&app.pages, &app.settings)
+                app.flow.preparation.entries[&0].configuration,
+                export::review_configuration(&app.project.pages, &app.project.settings)
             );
             app.schedule_preparation();
             assert!(
@@ -984,7 +1090,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _, work) = app(&ctx);
         let source = source("automatic-focus");
-        app.pages = (0..3)
+        app.project.pages = (0..3)
             .map(|id| {
                 let mut p = Page::new(id, format!("page{id}"), source.clone());
                 p.selected = true;
@@ -994,28 +1100,31 @@ mod tests {
         app.set_focus(2);
         app.advance_workflow();
         app.advance_workflow();
-        assert_eq!(app.step, 2);
-        assert!(app.workspace.collapsed);
-        assert!(!app.review_comparison);
-        assert!(!app.busy);
+        assert_eq!(app.flow.step, 2);
+        assert!(app.review.workspace.collapsed);
+        assert!(!app.views.comparison);
+        assert!(!app.worker.busy);
         let mut pending = jobs(&work);
         assert_eq!(pending.len(), 3);
         assert_eq!(pending[0].page.id, 2);
-        app.workspace.collapsed = false;
-        app.review_comparison = true;
+        app.review.workspace.collapsed = false;
+        app.views.comparison = true;
         app.go(1);
         app.go(2);
-        assert!(app.workspace.collapsed);
-        assert!(!app.review_comparison);
+        assert!(app.review.workspace.collapsed);
+        assert!(!app.views.comparison);
         app.schedule_preparation();
         assert!(jobs(&work).is_empty());
         complete(&mut app, &ctx, pending.remove(0));
-        assert!(app.pages[2].analyzed);
-        assert!(!app.busy);
-        assert_eq!(app.focus, Some(2));
-        assert_eq!(app.preparation.entries[&2].stage as u8, Stage::Ready as u8);
+        assert!(app.project.pages[2].analyzed);
+        assert!(!app.worker.busy);
+        assert_eq!(app.selection.focus, Some(2));
+        assert_eq!(
+            app.flow.preparation.entries[&2].stage as u8,
+            Stage::Ready as u8
+        );
         app.advance_workflow();
-        assert!(app.validation_request.is_none());
+        assert!(app.flow.validation_request.is_none());
         assert!(jobs(&work).is_empty());
         for job in pending {
             complete(&mut app, &ctx, job);
@@ -1025,7 +1134,7 @@ mod tests {
             .filter(|(_, task)| matches!(task, Task::ValidateReview(..)))
             .collect();
         assert_eq!(validation.len(), 1);
-        assert!(app.busy);
+        assert!(app.worker.busy);
         std::fs::remove_file(source.path()).unwrap();
     }
     #[test]
@@ -1033,7 +1142,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _, work) = app(&ctx);
         let source = source("automatic-crop");
-        app.pages = (0..2)
+        app.project.pages = (0..2)
             .map(|id| {
                 let mut p = Page::new(id, format!("page{id}"), source.clone());
                 p.selected = true;
@@ -1047,7 +1156,7 @@ mod tests {
             complete(&mut app, &ctx, job);
         }
         app.go(1);
-        app.pages[1].set_crop(BoxN {
+        app.project.pages[1].set_crop(BoxN {
             x: 0.1,
             y: 0.1,
             w: 0.8,
@@ -1059,11 +1168,11 @@ mod tests {
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].page.id, 1);
         let old = changed.remove(0);
-        app.pages[1].set_crop(BoxN::default());
+        app.project.pages[1].set_crop(BoxN::default());
         app.invalidate();
         complete(&mut app, &ctx, old);
-        assert!(!app.pages[1].analyzed);
-        assert!(app.pages[0].analyzed);
+        assert!(!app.project.pages[1].analyzed);
+        assert!(app.project.pages[0].analyzed);
         std::fs::remove_file(source.path()).unwrap();
     }
     #[test]
@@ -1071,7 +1180,7 @@ mod tests {
         let ctx = egui::Context::default();
         let (mut app, _, work) = app(&ctx);
         let source = source("automatic-retry");
-        app.pages = (0..3)
+        app.project.pages = (0..3)
             .map(|id| {
                 let mut p = Page::new(id, format!("page{id}"), source.clone());
                 p.selected = true;
@@ -1092,23 +1201,23 @@ mod tests {
             Err("OCR fixture failure".into()),
         );
         app.interrupt_preparation();
-        app.preparation.paused = true;
+        app.flow.preparation.paused = true;
         assert!(pending[0].cancel.load(Ordering::Relaxed));
-        assert!(app.pages[0].analyzed);
+        assert!(app.project.pages[0].analyzed);
         app.start_preparation(true);
         let resumed = jobs(&work);
         assert_eq!(resumed.len(), 2);
         assert!(resumed
             .iter()
             .all(|job| job.page.id != 0 && !job.cancel.load(Ordering::Relaxed)));
-        let generation = app.project_generation;
+        let generation = app.worker.project_generation;
         app.reset_project_state();
-        assert!(app.project_generation > generation);
+        assert!(app.worker.project_generation > generation);
         for job in resumed {
             assert!(job.cancel.load(Ordering::Relaxed));
             complete(&mut app, &ctx, job);
         }
-        assert!(app.preparation.entries.is_empty());
+        assert!(app.flow.preparation.entries.is_empty());
         std::fs::remove_file(source.path()).unwrap();
     }
     #[test]
@@ -1118,14 +1227,14 @@ mod tests {
         let source = source("automatic-paused-preview");
         let mut page = Page::new(0, "paused".into(), source.clone());
         page.selected = true;
-        app.pages = vec![page];
+        app.project.pages = vec![page];
         app.set_focus(0);
         app.advance_workflow();
         app.advance_workflow();
         assert_eq!(jobs(&work).len(), 1);
         app.interrupt_preparation();
-        app.preparation.paused = true;
-        app.preview_due = Some(Instant::now());
+        app.flow.preparation.paused = true;
+        app.preview.due = Some(Instant::now());
         app.receive(&ctx);
         let previews: Vec<_> = work
             .try_iter()
@@ -1147,20 +1256,20 @@ mod tests {
         page.selected = true;
         page.confirm_crop();
         page.apply_ocr_result(Vec::new(), 0., source.version().unwrap());
-        app.pages = vec![page];
-        app.workflow_reached = 2;
-        app.step = 2;
+        app.project.pages = vec![page];
+        app.flow.reached = 2;
+        app.flow.step = 2;
         let file = source.path().with_extension("pivision");
         crate::session::write_session_with_workflow(
             &file,
-            &app.pages,
-            &app.settings,
+            &app.project.pages,
+            &app.project.settings,
             Some(app.workflow()),
         )
         .unwrap();
-        let old_generation = app.project_generation;
+        let old_generation = app.worker.project_generation;
         app.configure_start(None, Some(file.clone()));
-        assert_eq!(app.step, 2);
+        assert_eq!(app.flow.step, 2);
         let resumed = jobs(&work);
         assert_eq!(resumed.len(), 1);
         assert!(!resumed[0].page.needs_ocr());
@@ -1180,7 +1289,7 @@ mod tests {
         app.receive_prepared(&ctx, job.ticket, 0, job.input, Ok(Box::new(result)));
         assert!(app.preparation_ready(0));
         assert!(
-            !app.dirty,
+            !app.project.dirty,
             "Reusing saved OCR must not prompt for another save"
         );
         std::fs::remove_file(file).unwrap();
@@ -1208,13 +1317,13 @@ mod tests {
             review_choice: None,
         };
         page.regions.push(region.clone());
-        app.pages = vec![page];
+        app.project.pages = vec![page];
         app.set_focus(0);
         app.advance_workflow();
         app.advance_workflow();
         let mut pending = jobs(&work);
         assert_eq!(pending.len(), 1);
-        app.pages[0].regions[0].choose(crate::model::ReviewChoice::Keep);
+        app.project.pages[0].regions[0].choose(crate::model::ReviewChoice::Keep);
         let mut recognized = region;
         recognized.text = "12.5".into();
         recognized.manual = false;
@@ -1223,15 +1332,15 @@ mod tests {
         recognized.independently_confirmed = true;
         recognized.confidence = Some(1.);
         complete_with_ocr(&mut app, &ctx, &mut pending[0], vec![recognized]);
-        assert!(app.pages[0].analyzed);
-        assert_eq!(app.pages[0].regions.len(), 1);
-        assert_eq!(app.pages[0].regions[0].text, "12.5");
+        assert!(app.project.pages[0].analyzed);
+        assert_eq!(app.project.pages[0].regions.len(), 1);
+        assert_eq!(app.project.pages[0].regions[0].text, "12.5");
         assert_eq!(
-            app.pages[0].regions[0].review_choice,
+            app.project.pages[0].regions[0].review_choice,
             Some(crate::model::ReviewChoice::Keep)
         );
-        assert!(!app.pages[0].regions[0].remove);
-        assert!(app.preparation.dirty);
+        assert!(!app.project.pages[0].regions[0].remove);
+        assert!(app.flow.preparation.dirty);
         std::fs::remove_file(source.path()).unwrap();
     }
 }

@@ -1,7 +1,10 @@
 from pathlib import Path
 import json
+import re
 import tempfile
+import tomllib
 import unittest
+from unittest.mock import patch
 import zipfile
 from package import (ROOT, check_document_links, check_portable, copy_unblock_scripts,
                      copy_user_documents, publish_directory)
@@ -41,6 +44,11 @@ class PublishTest(unittest.TestCase):
 
 
 class PortableProofTest(unittest.TestCase):
+    def test_missing_release_criteria_cannot_fall_back_to_an_older_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("package.package_version", return_value="0.0.0"):
+            with self.assertRaisesRegex(FileNotFoundError, r"QA_0\.0\.0\.md"):
+                copy_user_documents(Path(tmp))
+
     def test_selected_guides_are_self_contained_and_examples_are_explicit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -49,15 +57,26 @@ class PortableProofTest(unittest.TestCase):
             check_document_links(root)
             self.assertEqual({x.name for x in (root / "templates").iterdir()}, {
                 "preferences.example.json", "session.example.pivision", "tag_map.example.csv", "README.md"})
+            version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+            criteria = f"QA_{version}.md"
             self.assertEqual({x.name for x in (root / "docs").iterdir()}, {
-                "GUIA_DE_USO.md", "USER_GUIDE.md", "INSTALADORES_WINDOWS.md", "QA_PIPELINE_33.md",
+                "GUIA_DE_USO.md", "USER_GUIDE.md", "INSTALADORES_WINDOWS.md", criteria,
                 "COBERTURA_OCR.md", "INTEGRACAO_MODELO_V12.md", "REVISAO_E_EXPORTACAO.md"})
+            self.assertEqual((root / "docs/USER_GUIDE.md").read_bytes(), (ROOT / "docs/USER_GUIDE.md").read_bytes())
+            self.assertIn(f"]({criteria})", (root / "docs/GUIA_DE_USO.md").read_text(encoding="utf-8"))
+            qa = (root / "docs" / criteria).read_text(encoding="utf-8")
+            versions = (ROOT / "src/versions.rs").read_text(encoding="utf-8")
+            pipeline = re.search(r"const RENDER_PIPELINE:\s*u32\s*=\s*(\d+);", versions).group(1)
+            self.assertRegex(qa, rf"pipeline {pipeline}\b")
+            for marker in ("## Decisões e bloqueios", "## Comparação visual", "--inspect", "Tags.xlsx"):
+                self.assertIn(marker, qa)
+            self.assertNotIn("cargo test", qa)
             manuals = "\n".join(f.read_text(encoding="utf-8") for f in root.rglob("*.md"))
             examples = (root / "templates" / "README.md").read_text(encoding="utf-8")
             self.assertIn("sem referências específicas de cada página", examples)
             self.assertIn("region_revision", examples)
             self.assertNotIn("## Compatibilidade das sessões", examples)
-            for marker in ("QA_PIPELINE_32.md", ".github/workflows", "gh run download",
+            for marker in ("QA_PIPELINE_", "RELEASE_LOCAL_WINDOWS.md", ".github/workflows", "gh run download",
                            "pipeline 29", "revisão UX", "## Gerar a partir do checkout"):
                 self.assertNotIn(marker, manuals)
             (root / "docs/COBERTURA_OCR.md").unlink()

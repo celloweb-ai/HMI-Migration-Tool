@@ -1,7 +1,103 @@
 //! Source proofs for oversized non-fill components. These never draw pixels.
 //! The complete 8-connected component stays outside the inference window.
 use super::*;
-use crate::processing::{luma, px_sat};
+use crate::pixel_ops::{luma, px_sat};
+
+/// Sequence diagrams end in a step reference below a downward arrow. The
+/// reference can be absent from OCR. Only certify an already cleared face
+/// with the original bevel, arrow and both printed glyphs still present.
+pub(super) fn sequence_exit(source: &RgbImage, current: &RgbImage, [x, y, w, h]: [u32; 4]) -> bool {
+    if !(40..=160).contains(&h)
+        || !(5 * h / 2..=7 * h / 2).contains(&w)
+        || y < h
+        || x + w >= source.width()
+        || y + h >= source.height()
+    {
+        return false;
+    }
+    let retained = |i, j, tone| {
+        source.get_pixel(i, j).0 == [tone; 3] && current.get_pixel(i, j).0 == [tone; 3]
+    };
+    if !(x..x + w).all(|i| retained(i, y, 144) && retained(i, y + h, 48))
+        || !(y..y + h).all(|j| retained(x, j, 144) && retained(x + w, j, 48))
+    {
+        return false;
+    }
+    // A narrow stem widens abruptly into a stepped, tapering head.
+    // Require clear space between its tip and the top of the bevel.
+    let center = x + w / 2;
+    let mut widths = Vec::with_capacity(h as usize);
+    for j in y - h..y {
+        let mut width = 0;
+        let mut end = 0;
+        for i in center - h / 4..=center + h / 4 {
+            if retained(i, j, 95) {
+                if width > 0 && end != i {
+                    return false;
+                }
+                end = i + 1;
+                width += 1;
+            } else if !retained(i, j, 192) {
+                return false;
+            }
+        }
+        if width > 0 && (end - width / 2).abs_diff(center) > h / 12 {
+            return false;
+        }
+        widths.push(width);
+    }
+    let Some(head) = widths.iter().position(|&width| width > h / 6) else {
+        return false;
+    };
+    let stem = widths[0];
+    if !(1..=h / 12).contains(&stem)
+        || !(h / 2..=h * 3 / 4).contains(&(head as u32))
+        || !widths[..head].iter().all(|&n| n == stem)
+        || widths[head] < 3 * stem
+        || widths[head..].windows(2).any(|pair| pair[0] < pair[1])
+        || !widths[head..].iter().any(|&n| n > stem && n < widths[head])
+        || widths[(h * 4 / 5) as usize] == 0
+        || widths.last() != Some(&0)
+    {
+        return false;
+    }
+    let mut glyphs = 0;
+    let mut in_glyph = false;
+    let (mut top, mut bottom) = (h, 0);
+    for i in 0..w {
+        let mut dark = false;
+        for j in 0..h {
+            let p = source.get_pixel(x + i, y + j).0;
+            let q = current.get_pixel(x + i, y + j).0;
+            if p == [144; 3] && (i < h / 10 || j < h / 10) && p == q {
+                continue;
+            }
+            if p == [128; 3] && q == [192; 3] {
+                continue;
+            }
+            // Permit only the earlier grayscale conversion of ClearType
+            // fringes. The interior fill itself must already be neutral.
+            if p == [128; 3]
+                || p.iter().any(|&v| v > 128)
+                || i.abs_diff(w / 2) > h / 3
+                || j.abs_diff(h / 2) > h / 4
+                || (p != q && q != [luma(p); 3])
+            {
+                return false;
+            }
+            if luma(p) < 65 {
+                dark = true;
+                top = top.min(j);
+                bottom = bottom.max(j);
+            }
+        }
+        if dark && !in_glyph {
+            glyphs += 1;
+        }
+        in_glyph = dark;
+    }
+    glyphs == 2 && bottom >= top + h / 4
+}
 
 /// Compressed background plans have interleaved light and dark strokes
 /// along both axes. A narrow segment needs longitudinal detail as well
@@ -75,7 +171,7 @@ pub(super) fn grid(source: &RgbImage, current: &RgbImage, [x, y, w, h]: [u32; 4]
 /// station header above the content crop, never a filename or page ID.
 pub(super) fn legend(
     page: &crate::model::Page,
-    geometry: &crate::processing::ImageGeometry,
+    geometry: &crate::image_geometry::ImageGeometry,
 ) -> bool {
     let mut heading = false;
     let mut examples = false;
@@ -224,7 +320,7 @@ mod tests {
 
     #[test]
     fn symbol_proof_requires_both_header_tokens_above_the_crop() {
-        let geometry = crate::processing::ImageGeometry::new(
+        let geometry = crate::image_geometry::ImageGeometry::new(
             (1000, 1000),
             (0, 100, 1000, 900),
             0.,

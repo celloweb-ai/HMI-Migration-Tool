@@ -6,16 +6,32 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 import zipfile
 import zlib
 
 from package import ROOT, publish_package, ui_smoke_stages, validate_ui_evidence
+
+
+class RepositoryHygiene(unittest.TestCase):
+    def test_ignored_rust_tests_have_explicit_reasons(self):
+        unexplained = []
+        for path in (ROOT / "src").rglob("*.rs"):
+            for line, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if re.match(r'^\s*#\[\s*ignore\s*(?:=\s*"\s*"\s*)?\]', text):
+                    unexplained.append(f"{path.relative_to(ROOT)}:{line}")
+        self.assertEqual(unexplained, [])
+
+    def test_deny_does_not_grant_unused_license_exception(self):
+        policy = tomllib.loads((ROOT / "deny.toml").read_text(encoding="utf-8"))
+        self.assertNotIn("CDLA-Permissive-2.0", policy["licenses"]["allow"])
 
 
 @contextmanager

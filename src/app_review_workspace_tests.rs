@@ -48,8 +48,8 @@ fn fixture(n: usize) -> AppFixture {
         "ux-rev02-{}",
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    app.demo_temp_paths.push(src.path().to_path_buf());
-    app.pages = (0..n)
+    app.shell.demo_temp_paths.push(src.path().to_path_buf());
+    app.project.pages = (0..n)
         .map(|i| {
             let mut p = Page::new(i, format!("Screen {}", i + 1), src.clone());
             p.selected = true;
@@ -61,19 +61,112 @@ fn fixture(n: usize) -> AppFixture {
             p
         })
         .collect();
-    app.focus = Some(0);
-    app.step = 2;
-    app.workflow_reached = 2;
-    app.preparation.dirty = false;
+    app.selection.focus = Some(0);
+    app.flow.step = 2;
+    app.flow.reached = 2;
+    app.flow.preparation.dirty = false;
     for i in 0..n {
         app.fixture_prepared(i, qa());
     }
     (ctx, app, work, out)
 }
 fn existing_draft(app: &mut App, page: usize, kind: Kind, text: &str) {
-    let index = app.pages[page].regions.len();
-    app.pages[page].regions.push(region(kind, text));
+    let index = app.project.pages[page].regions.len();
+    app.project.pages[page].regions.push(region(kind, text));
     app.open_region_draft(page, index);
+}
+
+#[test]
+fn direct_and_deferred_review_panes_expand_and_drop_irrelevant_previews() {
+    let (ctx, mut app, _work, _out) = fixture(1);
+    for deferred in [false, true] {
+        for pane in [Pane::Tags, Pane::Queue] {
+            app.review.workspace.collapsed = true;
+            if deferred {
+                app.perform_review_action(Action::Pane(Pane::Rules), &ctx);
+            } else {
+                app.open_review_pane(Pane::Rules);
+            }
+            assert!(app.review.workspace.pane == Pane::Rules);
+            assert!(!app.review.workspace.collapsed && app.review.workspace.adjustment.is_some());
+            app.review.workspace.rule_preview = Some(("preview".into(), vec![]));
+            app.review.workspace.collapsed = true;
+            if deferred {
+                app.perform_review_action(Action::Pane(pane), &ctx);
+            } else {
+                app.open_review_pane(pane);
+            }
+            assert!(app.review.workspace.pane == pane);
+            assert!(!app.review.workspace.collapsed);
+            assert!(
+                app.review.workspace.adjustment.is_none()
+                    && app.review.workspace.rule_preview.is_none()
+            );
+        }
+    }
+    app.open_review_pane(Pane::Adjustments);
+    app.review.workspace.rule_preview = Some(("preview".into(), vec![]));
+    app.review.workspace.collapsed = true;
+    existing_draft(&mut app, 0, Kind::Value, "12");
+    assert!(app.review.workspace.pane == Pane::Queue && !app.review.workspace.collapsed);
+    assert!(
+        app.review.workspace.adjustment.is_none() && app.review.workspace.rule_preview.is_none()
+    );
+}
+
+#[test]
+fn applying_a_broken_manual_association_keeps_the_pixel_decision_and_valid_slot() {
+    use crate::review::{ReadoutLink, ReadoutRole};
+    for missing_tag in [true, false] {
+        let (_, mut app, _work, _out) = fixture(1);
+        let mut value = region(Kind::Value, "12");
+        value.manual = true;
+        value.review_choice = Some(ReviewChoice::Keep);
+        let tag = region(Kind::Tag, "PT-101");
+        let unit = region(Kind::Unit, "bar");
+        let old = ReadoutLink {
+            role: ReadoutRole::Pv,
+            value: value.rect,
+            value_uid: Some(value.uid),
+            tag: Some(tag.rect),
+            unit: Some(unit.rect),
+            tag_uid: Some(if missing_tag {
+                new_region_id()
+            } else {
+                tag.uid
+            }),
+            unit_uid: Some(if missing_tag {
+                unit.uid
+            } else {
+                new_region_id()
+            }),
+        };
+        let resolved = (
+            (!missing_tag).then_some(tag.uid),
+            missing_tag.then_some(unit.uid),
+        );
+        app.project.pages[0].regions = vec![value.clone(), tag, unit];
+        app.project.pages[0].readout_links.push(old.clone());
+        app.open_region_draft(0, 0);
+        let draft = app.review.workspace.draft.as_ref().unwrap();
+        assert_eq!(draft.initial_link, Some((old.tag_uid, old.unit_uid)));
+        assert_eq!((draft.tag, draft.unit), resolved);
+        assert_eq!(draft.action_label(), "Aplicar vínculo");
+        assert_eq!(app.project.pages[0].readout_links[0], old);
+        assert!(app.apply_region_draft());
+        assert_eq!(app.project.pages[0].regions[0], value);
+        assert!(crate::review::unresolved_links(&app.project.pages[0]).is_empty());
+        assert_eq!(app.project.pages[0].readout_links.len(), 1);
+        let saved = &app.project.pages[0].readout_links[0];
+        assert_eq!((saved.tag_uid, saved.unit_uid), resolved);
+        assert_eq!(saved.role, ReadoutRole::Pv);
+        assert_eq!(
+            (saved.tag.is_none(), saved.unit.is_none()),
+            (missing_tag, !missing_tag)
+        );
+        app.open_region_draft(0, 0);
+        assert!(!app.review_draft_dirty());
+    }
 }
 
 #[test]
@@ -82,9 +175,14 @@ fn optional_inventory_tools_preserve_the_review_draft_guard() {
     let (ctx, mut app, _work, _out) = fixture(2);
     existing_draft(&mut app, 0, Kind::Value, "12.3");
     let mut repeated = region(Kind::Value, "12.3");
-    repeated.uid = app.pages[0].regions[0].uid;
-    app.pages[1].regions.push(repeated);
-    let before: Vec<_> = app.pages.iter().map(|p| p.regions.clone()).collect();
+    repeated.uid = app.project.pages[0].regions[0].uid;
+    app.project.pages[1].regions.push(repeated);
+    let before: Vec<_> = app
+        .project
+        .pages
+        .iter()
+        .map(|p| p.regions.clone())
+        .collect();
     let mut shapes = Vec::new();
     for _ in 0..3 {
         shapes = frame(&ctx, &mut app, vec![]);
@@ -142,9 +240,10 @@ fn optional_inventory_tools_preserve_the_review_draft_guard() {
     }
     assert!(app.review_draft_dirty());
     assert!(app.guard_review(Action::Advance));
-    assert_eq!(app.step, 2);
+    assert_eq!(app.flow.step, 2);
     assert_eq!(
-        app.pages
+        app.project
+            .pages
             .iter()
             .map(|p| p.regions.clone())
             .collect::<Vec<_>>(),
@@ -153,7 +252,8 @@ fn optional_inventory_tools_preserve_the_review_draft_guard() {
     );
     app.discard_review_drafts();
     assert_eq!(
-        app.pages
+        app.project
+            .pages
             .iter()
             .map(|p| p.regions.clone())
             .collect::<Vec<_>>(),
@@ -196,9 +296,9 @@ fn reviewed_alarm_action_matches_render_policy_and_never_erases_limits() {
         let shapes = frame(&ctx, &mut app, vec![]);
         let button = regression::ux_text_centers(&shapes, expected_action);
         assert!(app.apply_region_draft(), "{text}");
-        let page = &app.pages[0];
+        let page = &app.project.pages[0];
         assert_eq!(
-            crate::processing::removal_action(&page.regions[0], page, &app.settings),
+            crate::processing::removal_action(&page.regions[0], page, &app.project.settings),
             expected,
             "{text}"
         );
@@ -216,69 +316,62 @@ fn proved_alarm(word: &str) -> Region {
 }
 
 #[test]
-fn proved_active_alarm_editor_shows_and_commits_removal_with_unchanged_proof() {
+fn proved_active_alarm_editor_keeps_the_original_glyph_and_proof() {
     for word in ["L", "LL", "H", "HH"] {
         let (ctx, mut app, _work, _out) = fixture(1);
-        app.pages[0].regions.push(proved_alarm(word));
-        let uid = app.pages[0].regions[0].uid;
+        app.project.pages[0].regions.push(proved_alarm(word));
+        let uid = app.project.pages[0].regions[0].uid;
         app.open_region_draft(0, 0);
         let shapes = frame(&ctx, &mut app, vec![]);
         assert_eq!(
-            regression::ux_text_centers(&shapes, "Remover da imagem").len(),
+            regression::ux_text_centers(&shapes, "Manter na imagem").len(),
             1,
             "{word}"
         );
         assert!(app.apply_region_draft());
-        let page = &app.pages[0];
+        let page = &app.project.pages[0];
         let alarm = &page.regions[0];
         assert_eq!(alarm.uid, uid);
         assert_eq!(alarm.kind, Kind::ActiveAlarm);
         assert!(alarm.manual && alarm.independently_confirmed);
-        assert_eq!(alarm.review_choice, Some(ReviewChoice::Remove));
-        assert!(crate::safety::active_alarm(alarm));
+        assert_eq!(alarm.review_choice, Some(ReviewChoice::Keep));
+        assert!(crate::safety::preserved_alarm_limit(alarm));
         assert_eq!(
-            crate::processing::removal_action(alarm, page, &app.settings),
-            "remove_status"
+            crate::processing::removal_action(alarm, page, &app.project.settings),
+            "preserved"
         );
         let session = page.source.path().with_extension("active-alarm.pivision");
-        crate::session::write_session_file(&session, &app.pages, &app.settings).unwrap();
+        crate::session::write_session_file(&session, &app.project.pages, &app.project.settings)
+            .unwrap();
         let reopened = crate::session::load_validated_session(&session).unwrap();
-        assert!(crate::safety::active_alarm(&reopened.pages[0].regions[0]));
+        assert!(crate::safety::preserved_alarm_limit(
+            &reopened.pages[0].regions[0]
+        ));
         std::fs::remove_file(session).unwrap();
     }
 }
 
 #[test]
-fn explicit_alarm_removal_can_reverse_keep_or_pending_without_changing_its_glyph() {
+fn kept_and_pending_alarm_letters_do_not_offer_removal() {
     for choice in [ReviewChoice::Keep, ReviewChoice::Pending] {
         let (_, mut app, _work, _out) = fixture(1);
         let mut alarm = proved_alarm("LL");
         alarm.choose(choice);
         alarm.apply_operational_policy();
-        assert!(!crate::safety::active_alarm(&alarm));
-        app.pages[0].regions.push(alarm);
+        assert!(crate::safety::preserved_alarm_limit(&alarm));
+        app.project.pages[0].regions.push(alarm);
         assert_eq!(
             crate::processing::removal_action(
-                &app.pages[0].regions[0],
-                &app.pages[0],
-                &app.settings
+                &app.project.pages[0].regions[0],
+                &app.project.pages[0],
+                &app.project.settings
             ),
             "preserved"
         );
         app.open_region_draft(0, 0);
-        assert!(app.workspace.draft.as_ref().unwrap().requests_removal());
-        assert!(app.apply_region_draft());
-        assert!(crate::safety::active_alarm(&app.pages[0].regions[0]));
-        assert_eq!(
-            app.history.len(),
-            1,
-            "Reversing Keep is a committed transaction"
-        );
-        app.undo();
-        assert_eq!(app.pages[0].regions[0].review_choice, Some(choice));
-        assert!(!crate::safety::active_alarm(&app.pages[0].regions[0]));
-        app.redo();
-        assert!(crate::safety::active_alarm(&app.pages[0].regions[0]));
+        let draft = app.review.workspace.draft.as_ref().unwrap();
+        assert!(!draft.requests_removal());
+        assert!(!draft.can_restore_removal());
     }
 }
 
@@ -291,12 +384,12 @@ fn changed_alarm_text_kind_geometry_or_missing_proof_cannot_authorize_removal() 
             alarm.independently_confirmed = false;
             alarm.choose(ReviewChoice::Pending);
         }
-        app.pages[0].regions.push(alarm);
+        app.project.pages[0].regions.push(alarm);
         if scenario == 5 {
-            app.pages[0].analyzed = false;
+            app.project.pages[0].analyzed = false;
         }
         app.open_region_draft(0, 0);
-        let draft = app.workspace.draft.as_mut().unwrap();
+        let draft = app.review.workspace.draft.as_mut().unwrap();
         match scenario {
             0 => draft.value.text = "H".into(),
             1 => draft.value.kind = Kind::Alarm,
@@ -307,11 +400,11 @@ fn changed_alarm_text_kind_geometry_or_missing_proof_cannot_authorize_removal() 
         }
         assert!(!draft.requests_removal(), "{scenario}");
         assert!(app.apply_region_draft());
-        let page = &app.pages[0];
+        let page = &app.project.pages[0];
         let alarm = &page.regions[0];
-        assert!(!crate::safety::active_alarm(alarm), "{scenario}");
+        assert!(!alarm.remove, "{scenario}");
         assert_eq!(
-            crate::processing::removal_action(alarm, page, &app.settings),
+            crate::processing::removal_action(alarm, page, &app.project.settings),
             "preserved",
             "{scenario}"
         );
@@ -323,7 +416,7 @@ fn changed_alarm_text_kind_geometry_or_missing_proof_cannot_authorize_removal() 
 }
 
 #[test]
-fn reviewed_alarm_removes_only_its_native_glyph_and_preserves_a_limit_liter_and_pipe() {
+fn reviewed_alarm_preserves_its_native_glyph_a_limit_liter_and_pipe() {
     let (_, mut app, _work, _out) = fixture(1);
     let mut source = image::RgbImage::from_pixel(256, 128, image::Rgb([192; 3]));
     let glyph = |image: &mut image::RgbImage, x| {
@@ -341,9 +434,9 @@ fn reviewed_alarm_removes_only_its_native_glyph_and_preserves_a_limit_liter_and_
     for x in 12..244 {
         source.put_pixel(x, 96, image::Rgb([0; 3]));
     }
-    source.save(app.pages[0].source.path()).unwrap();
-    app.pages[0].analysis_source_version = app.pages[0].source.version().ok();
-    app.pages[0].confirm_crop();
+    source.save(app.project.pages[0].source.path()).unwrap();
+    app.project.pages[0].analysis_source_version = app.project.pages[0].source.version().ok();
+    app.project.pages[0].confirm_crop();
     let mut alarm = proved_alarm("L");
     let native = |x| BoxN {
         x: x as f32 / 256.,
@@ -363,7 +456,7 @@ fn reviewed_alarm_removes_only_its_native_glyph_and_preserves_a_limit_liter_and_
         w: 232. / 256.,
         h: 3. / 128.,
     };
-    app.pages[0].regions = vec![alarm, limit, liter, pipe];
+    app.project.pages[0].regions = vec![alarm, limit, liter, pipe];
     app.open_region_draft(0, 0);
     assert!(app.apply_region_draft());
     let settings = Settings {
@@ -372,30 +465,16 @@ fn reviewed_alarm_removes_only_its_native_glyph_and_preserves_a_limit_liter_and_
         clean_experion_controls: false,
         contrast: false,
         deskew: false,
-        ..app.settings.clone()
+        ..app.project.settings.clone()
     };
     let image = image::DynamicImage::ImageRgb8(source.clone());
-    // The legacy clean() test helper omits model/finishing passes. Use the
-    // production native path, including the proved-slot finishing pass.
-    let (removed, _) =
-        crate::processing::clean_with_trace(&image, &app.pages[0], &settings, |_, _| {});
-    assert_eq!(removed.dimensions(), source.dimensions());
-    for y in 0..source.height() {
-        for x in 0..source.width() {
-            if (74..90).contains(&x) && (31..57).contains(&y) {
-                assert_eq!(removed.get_pixel(x, y).0, [192; 3]);
-            } else {
-                assert_eq!(
-                    removed.get_pixel(x, y),
-                    source.get_pixel(x, y),
-                    "Untargeted ({x},{y})"
-                );
-            }
-        }
-    }
-    app.pages[0].regions[0].choose(ReviewChoice::Keep);
+    // Exercise the production finishing passes and a legacy removal request.
+    let (reviewed, _) =
+        crate::processing::clean_with_trace(&image, &app.project.pages[0], &settings, |_, _| {});
+    assert_eq!(reviewed, source);
+    app.project.pages[0].regions[0].choose(ReviewChoice::Remove);
     let (kept, _) =
-        crate::processing::clean_with_trace(&image, &app.pages[0], &settings, |_, _| {});
+        crate::processing::clean_with_trace(&image, &app.project.pages[0], &settings, |_, _| {});
     assert_eq!(kept, source);
 }
 
@@ -428,10 +507,10 @@ fn guided_review_empty_state_has_no_disabled_navigation_or_duplicate_filter() {
         app.workflow_instruction(),
         "Confira a imagem normalizada e continue para exportação."
     );
-    app.review_validation = Some(worker::ValidatedReview {
+    app.flow.review_validation = Some(worker::ValidatedReview {
         pages: app.selected(),
         issues: vec![],
-        configuration: export::review_configuration(&app.selected(), &app.settings),
+        configuration: export::review_configuration(&app.selected(), &app.project.settings),
     });
     assert_eq!(app.advance_label(), "Continuar para exportação");
 }
@@ -441,7 +520,7 @@ fn advisory_qa_pending_region_does_not_show_a_clean_header_or_prevent_continuing
     let (ctx, mut app, _work, _out) = fixture(1);
     let mut label = region(Kind::Label, "ASUO");
     label.review_choice = Some(ReviewChoice::Pending);
-    app.pages[0].regions.push(label);
+    app.project.pages[0].regions.push(label);
     app.fixture_prepared(0, qa());
     let shapes = frame(&ctx, &mut app, vec![]);
     assert!(
@@ -460,7 +539,7 @@ fn advisory_qa_advances_with_visible_warnings_and_preserves_the_session_stamp() 
     app.fixture_prepared(0, report);
     let mut r = region(Kind::Label, "ASUO");
     r.review_choice = Some(ReviewChoice::Pending);
-    app.pages[1].regions.push(r);
+    app.project.pages[1].regions.push(r);
     app.fixture_prepared(1, qa());
     assert_eq!(app.review_problems(true).len(), 2);
     app.advance_workflow();
@@ -476,12 +555,12 @@ fn advisory_qa_advances_with_visible_warnings_and_preserves_the_session_stamp() 
             .unwrap();
     assert_eq!(checked.issues.len(), 2);
     app.receive_validation(revision, Ok(checked));
-    assert_eq!(app.step, 3);
+    assert_eq!(app.flow.step, 3);
     assert_eq!(app.checked_workflow_limit(), 3);
     let stamp = app.workflow().approval.unwrap();
     assert_eq!(
         stamp,
-        export::review_configuration(&app.selected(), &app.settings)
+        export::review_configuration(&app.selected(), &app.project.settings)
     );
     let shapes = ctx
         .run(
@@ -520,7 +599,7 @@ fn guided_review_navigation_follows_the_heading_and_preserves_the_new_draft() {
     for text in ["12,5 bar", "44,0 bar"] {
         let mut r = region(Kind::Value, text);
         r.review_choice = Some(ReviewChoice::Pending);
-        app.pages[0].regions.push(r);
+        app.project.pages[0].regions.push(r);
     }
     let mut shapes = Vec::new();
     for _ in 0..3 {
@@ -530,16 +609,16 @@ fn guided_review_navigation_follows_the_heading_and_preserves_the_new_draft() {
     let next = regression::ux_text_centers(&shapes, "Próxima")[0];
     assert!(heading.y < next.y);
     assert_eq!(app.advance_label(), "Continuar com avisos");
-    app.workspace.collapsed = true;
+    app.review.workspace.collapsed = true;
     let pending = app.review_problems(true).remove(0);
     app.focus_problem(&pending);
-    assert!(!app.workspace.collapsed);
+    assert!(!app.review.workspace.collapsed);
     assert!(
         work.try_iter()
             .all(|(_, task)| !matches!(task, Task::PreparePage(_) | Task::ValidateReview(..))),
         "A known pending item must open directly"
     );
-    let first = app.workspace.draft.as_ref().unwrap().base.uid;
+    let first = app.review.workspace.draft.as_ref().unwrap().base.uid;
     for _ in 0..2 {
         shapes = frame(&ctx, &mut app, vec![]);
     }
@@ -547,7 +626,7 @@ fn guided_review_navigation_follows_the_heading_and_preserves_the_new_draft() {
     for pressed in [true, false] {
         frame(&ctx, &mut app, regression::ux_pointer_events(next, pressed));
     }
-    let second = app.workspace.draft.as_ref().unwrap().base.uid;
+    let second = app.review.workspace.draft.as_ref().unwrap().base.uid;
     assert_ne!(
         first, second,
         "Rendering the previous editor must not replace the newly selected draft"
@@ -563,24 +642,24 @@ fn guided_review_navigation_follows_the_heading_and_preserves_the_new_draft() {
             regression::ux_pointer_events(previous, pressed),
         );
     }
-    assert_eq!(app.workspace.draft.as_ref().unwrap().base.uid, first);
+    assert_eq!(app.review.workspace.draft.as_ref().unwrap().base.uid, first);
 }
 
 #[test]
 fn t10_t11_t26_only_applied_edits_reach_session_and_inventory() {
     let (_, mut app, _, _out) = fixture(1);
     existing_draft(&mut app, 0, Kind::Tag, "OLD-TAG");
-    let uid = app.pages[0].regions[0].uid;
-    app.workspace.draft.as_mut().unwrap().value.text = "IGNORED".into();
+    let uid = app.project.pages[0].regions[0].uid;
+    app.review.workspace.draft.as_mut().unwrap().value.text = "IGNORED".into();
     app.discard_review_drafts();
-    assert_eq!(app.pages[0].regions[0].text, "OLD-TAG");
+    assert_eq!(app.project.pages[0].regions[0].text, "OLD-TAG");
     app.open_region_draft(0, 0);
-    app.workspace.draft.as_mut().unwrap().value.text = "TAG-000".into();
+    app.review.workspace.draft.as_mut().unwrap().value.text = "TAG-000".into();
     assert!(app.apply_region_draft());
     let serialized = serde_json::to_vec(&crate::session::Session {
-        version: PIPELINE_VERSION,
-        pages: app.pages.clone(),
-        settings: app.settings.clone(),
+        version: crate::versions::SESSION_SCHEMA,
+        pages: app.project.pages.clone(),
+        settings: app.project.settings.clone(),
         workflow: Some(app.workflow()),
         session_path: None,
     })
@@ -589,7 +668,7 @@ fn t10_t11_t26_only_applied_edits_reach_session_and_inventory() {
     assert_eq!(saved.pages[0].regions.len(), 1);
     assert_eq!(saved.pages[0].regions[0].uid, uid);
     assert_eq!(export::tags(&saved.pages[0])[0].tag, "TAG-000");
-    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.history.undo.len(), 1);
 }
 
 #[test]
@@ -615,43 +694,45 @@ fn t12_t13_t27_shared_split_preserves_uid_links_unit_and_one_undo() {
         let uid = r.uid;
         let unit_uid = unit.uid;
         let tag_uid = tag.uid;
-        app.pages[0].regions = vec![r.clone(), tag, unit];
-        let tag_rect = app.pages[0].regions[1].rect;
-        app.pages[0].readout_links.push(crate::review::ReadoutLink {
-            role: crate::review::ReadoutRole::Sp,
-            value: r.rect,
-            value_uid: Some(uid),
-            tag: Some(tag_rect),
-            tag_uid: Some(tag_uid),
-            unit: Some(unit_box),
-            unit_uid: Some(unit_uid),
-        });
-        let before = app.pages[0].regions.clone();
+        app.project.pages[0].regions = vec![r.clone(), tag, unit];
+        let tag_rect = app.project.pages[0].regions[1].rect;
+        app.project.pages[0]
+            .readout_links
+            .push(crate::review::ReadoutLink {
+                role: crate::review::ReadoutRole::Sp,
+                value: r.rect,
+                value_uid: Some(uid),
+                tag: Some(tag_rect),
+                tag_uid: Some(tag_uid),
+                unit: Some(unit_box),
+                unit_uid: Some(unit_uid),
+            });
+        let before = app.project.pages[0].regions.clone();
         app.open_region_draft(0, 0);
         assert!(app.split_draft());
         assert_eq!(
-            app.workspace.draft.as_ref().unwrap().action_label(),
+            app.review.workspace.draft.as_ref().unwrap().action_label(),
             "Remover da imagem"
         );
         assert_eq!(
-            app.pages[0].regions, before,
+            app.project.pages[0].regions, before,
             "Preview mutated confirmed data"
         );
         assert!(app.apply_region_draft());
-        assert_eq!(app.pages[0].regions.len(), 3);
-        assert_eq!(app.pages[0].regions[0].uid, uid);
-        assert_eq!(app.pages[0].regions[0].rect, number_box);
-        assert_eq!(app.pages[0].regions[2].uid, unit_uid);
-        assert!(!app.pages[0].regions[2].remove);
-        let link = &app.pages[0].readout_links[0];
+        assert_eq!(app.project.pages[0].regions.len(), 3);
+        assert_eq!(app.project.pages[0].regions[0].uid, uid);
+        assert_eq!(app.project.pages[0].regions[0].rect, number_box);
+        assert_eq!(app.project.pages[0].regions[2].uid, unit_uid);
+        assert!(!app.project.pages[0].regions[2].remove);
+        let link = &app.project.pages[0].readout_links[0];
         assert_eq!(link.role, crate::review::ReadoutRole::Sp);
         assert_eq!(
             (link.tag_uid, link.unit_uid),
             (Some(tag_uid), Some(unit_uid))
         );
-        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.history.undo.len(), 1);
         app.undo();
-        assert_eq!(app.pages[0].regions, before);
+        assert_eq!(app.project.pages[0].regions, before);
     }
 }
 
@@ -662,17 +743,19 @@ fn t13_t28_unproved_or_static_split_has_no_effect() {
         let mut r = region(kind, "12 bar");
         r.manual = kind == Kind::Protect;
         let before = r.clone();
-        app.pages[0].regions.push(r);
+        app.project.pages[0].regions.push(r);
         app.open_region_draft(0, 0);
         assert!(!app.split_draft());
-        assert_eq!(app.pages[0].regions[0], before);
-        assert!(app.history.is_empty());
-        assert!(app.workspace.draft.as_ref().unwrap().split.is_none());
+        assert_eq!(app.project.pages[0].regions[0], before);
+        assert!(app.history.undo.is_empty());
+        assert!(app.review.workspace.draft.as_ref().unwrap().split.is_none());
     }
     let (_, mut app, _, _out) = fixture(1);
-    app.pages[0].regions.push(region(Kind::Label, "12 bar"));
+    app.project.pages[0]
+        .regions
+        .push(region(Kind::Label, "12 bar"));
     app.open_region_draft(0, 0);
-    app.workspace.draft.as_mut().unwrap().value.kind = Kind::Value;
+    app.review.workspace.draft.as_mut().unwrap().value.kind = Kind::Value;
     assert!(
         !app.split_draft(),
         "Classification must be a separate confirmation"
@@ -686,29 +769,29 @@ fn t14_association_only_does_not_confirm_numeric_ink() {
     value.review_choice = Some(ReviewChoice::Pending);
     let tag = region(Kind::Tag, "PT-101");
     let tag_uid = tag.uid;
-    app.pages[0].regions = vec![value.clone(), tag];
+    app.project.pages[0].regions = vec![value.clone(), tag];
     app.open_region_draft(0, 0);
-    let d = app.workspace.draft.as_mut().unwrap();
+    let d = app.review.workspace.draft.as_mut().unwrap();
     d.tag = None;
     d.unit = None;
     d.association_changed = true;
     assert_eq!(d.action_label(), "Aplicar vínculo");
     assert!(app.apply_region_draft());
-    assert_eq!(app.pages[0].regions[0], value);
-    assert_eq!(app.pages[0].readout_links[0].tag_uid, None);
+    assert_eq!(app.project.pages[0].regions[0], value);
+    assert_eq!(app.project.pages[0].readout_links[0].tag_uid, None);
     app.open_region_draft(0, 0);
-    let d = app.workspace.draft.as_mut().unwrap();
+    let d = app.review.workspace.draft.as_mut().unwrap();
     d.tag = Some(tag_uid);
     d.role = crate::review::ReadoutRole::Pv;
     d.association_changed = true;
     assert_eq!(d.action_label(), "Aplicar vínculo");
     assert!(app.apply_region_draft());
-    assert_eq!(app.pages[0].regions[0], value);
+    assert_eq!(app.project.pages[0].regions[0], value);
     assert_eq!(
-        app.pages[0].readout_links[0].role,
+        app.project.pages[0].readout_links[0].role,
         crate::review::ReadoutRole::Pv
     );
-    assert_eq!(app.pages[0].readout_links[0].tag_uid, Some(tag_uid));
+    assert_eq!(app.project.pages[0].readout_links[0].tag_uid, Some(tag_uid));
 }
 
 #[test]
@@ -720,22 +803,22 @@ fn review_button_distinguishes_classification_and_pending_compounds_from_removal
     ] {
         let (ctx, mut app, _work, _out) = fixture(1);
         existing_draft(&mut app, 0, base, "12 bar");
-        app.workspace.draft.as_mut().unwrap().value.kind = Kind::Value;
+        app.review.workspace.draft.as_mut().unwrap().value.kind = Kind::Value;
         let shapes = frame(&ctx, &mut app, vec![]);
         assert_eq!(regression::ux_text_centers(&shapes, label).len(), 1);
         assert!(regression::ux_text_centers(&shapes, "Remover da imagem").is_empty());
         assert!(app.apply_region_draft());
-        let row = &app.pages[0].regions[0];
+        let row = &app.project.pages[0].regions[0];
         assert_eq!(row.review_choice, Some(ReviewChoice::Pending));
         assert!(!row.remove && row.removal_requested);
-        assert!(export::validate_for_export(&app.selected(), &app.settings).is_empty());
+        assert!(export::validate_for_export(&app.selected(), &app.project.settings).is_empty());
         assert_eq!(
-            worker::regional_issues(&app.pages[0], &app.settings).len(),
+            worker::regional_issues(&app.project.pages[0], &app.project.settings).len(),
             1
         );
         app.undo();
-        assert_eq!(app.pages[0].regions[0].kind, base);
-        assert_eq!(app.pages[0].regions[0].review_choice, None);
+        assert_eq!(app.project.pages[0].regions[0].kind, base);
+        assert_eq!(app.project.pages[0].regions[0].review_choice, None);
     }
 }
 
@@ -760,24 +843,25 @@ fn review_result_matches_the_committed_region_and_leaves_the_original_unchanged(
     ] {
         let (_ctx, mut app, _work, _out) = fixture(1);
         existing_draft(&mut app, 0, kind, text);
-        let original = app.pages[0].regions[0].clone();
-        let draft = app.workspace.draft.as_ref().unwrap();
+        let original = app.project.pages[0].regions[0].clone();
+        let draft = app.review.workspace.draft.as_ref().unwrap();
         assert_eq!(draft.treatment(), outcome, "{kind:?} {text}");
         assert_eq!(
             draft.action_label() == "Remover da imagem",
             outcome == Treatment::Remove
         );
         assert!(!draft.outcome().is_empty());
-        assert!(app.history.is_empty());
+        assert!(app.history.undo.is_empty());
         if outcome == Treatment::Invalid {
             assert!(!app.apply_region_draft());
-            assert!(app.history.is_empty());
-            assert_eq!(app.pages[0].regions[0], original);
+            assert!(app.history.undo.is_empty());
+            assert_eq!(app.project.pages[0].regions[0], original);
             continue;
         }
         assert!(app.apply_region_draft());
-        let page = &app.pages[0];
-        let actual = crate::processing::removal_action(&page.regions[0], page, &app.settings);
+        let page = &app.project.pages[0];
+        let actual =
+            crate::processing::removal_action(&page.regions[0], page, &app.project.settings);
         assert_eq!(
             actual == "preserved",
             outcome == Treatment::Keep,
@@ -786,9 +870,9 @@ fn review_result_matches_the_committed_region_and_leaves_the_original_unchanged(
         assert_eq!(page.regions[0].uid, original.uid);
         assert_eq!(page.regions[0].text, original.text);
         assert_eq!(page.regions[0].rect, original.rect);
-        assert_eq!(app.history.len(), 1);
+        assert_eq!(app.history.undo.len(), 1);
         app.undo();
-        assert_eq!(app.pages[0].regions[0], original);
+        assert_eq!(app.project.pages[0].regions[0], original);
     }
 }
 
@@ -798,16 +882,16 @@ fn manual_decision_is_not_applied_a_second_time_on_close() {
     let mut prior = region(Kind::Value, "1.2");
     prior.refresh_numeric_confirmation();
     prior.choose(ReviewChoice::Keep);
-    app.pages[0].regions = vec![prior.clone()];
+    app.project.pages[0].regions = vec![prior.clone()];
     app.open_region_draft(0, 0);
     assert_eq!(
-        app.workspace.draft.as_ref().unwrap().action_label(),
+        app.review.workspace.draft.as_ref().unwrap().action_label(),
         "Fechar revisão"
     );
     assert!(app.apply_region_draft());
-    assert!(app.workspace.draft.is_none());
-    assert!(app.history.is_empty());
-    assert_eq!(app.pages[0].regions[0], prior);
+    assert!(app.review.workspace.draft.is_none());
+    assert!(app.history.undo.is_empty());
+    assert_eq!(app.project.pages[0].regions[0], prior);
 }
 
 #[test]
@@ -818,29 +902,29 @@ fn proved_status_outside_manual_vocabulary_is_inspectable_without_authorizing_a_
         let mut prior = region(Kind::Status, text);
         prior.independently_confirmed = true;
         prior.remove = true;
-        app.pages[0].regions = vec![prior.clone()];
+        app.project.pages[0].regions = vec![prior.clone()];
         app.open_region_draft(0, 0);
-        let draft = app.workspace.draft.as_ref().unwrap();
+        let draft = app.review.workspace.draft.as_ref().unwrap();
         assert_eq!(draft.treatment(), Treatment::Unchanged);
         assert_eq!(draft.outcome().contains("porcentagem"), text.ends_with('%'));
         assert!(app.apply_region_draft());
-        assert!(app.history.is_empty());
-        assert_eq!(app.pages[0].regions[0], prior);
+        assert!(app.history.undo.is_empty());
+        assert_eq!(app.project.pages[0].regions[0], prior);
         app.open_region_draft(0, 0);
-        let draft = app.workspace.draft.as_mut().unwrap();
+        let draft = app.review.workspace.draft.as_mut().unwrap();
         draft.value.text = "90%".into();
         assert_eq!(draft.treatment(), Treatment::Invalid);
         assert!(!app.apply_region_draft());
-        assert_eq!(app.pages[0].regions[0], prior);
+        assert_eq!(app.project.pages[0].regions[0], prior);
         app.close_review_editor();
-        app.pages[0].regions[0].independently_confirmed = false;
+        app.project.pages[0].regions[0].independently_confirmed = false;
         app.open_region_draft(0, 0);
         assert_eq!(
-            app.workspace.draft.as_ref().unwrap().treatment(),
+            app.review.workspace.draft.as_ref().unwrap().treatment(),
             Treatment::Invalid
         );
         assert!(!app.apply_region_draft());
-        assert!(app.history.is_empty());
+        assert!(app.history.undo.is_empty());
     }
 }
 
@@ -871,9 +955,9 @@ fn discard_missing_link_is_scoped_to_the_selected_lost_value_and_undoable() {
         lost_tag,
     ];
     let regions = vec![reading, other, tag];
-    app.pages[0].regions = regions.clone();
-    app.pages[0].readout_links = links.clone();
-    let prior_settings = app.settings.clone();
+    app.project.pages[0].regions = regions.clone();
+    app.project.pages[0].readout_links = links.clone();
+    let prior_settings = app.project.settings.clone();
     let problems = app.review_problems(false);
     assert_eq!(problems.len(), 3);
     let lost = problems
@@ -897,82 +981,95 @@ fn discard_missing_link_is_scoped_to_the_selected_lost_value_and_undoable() {
     let mut stale = lost.clone();
     stale.epoch = stale.epoch.wrapping_add(1);
     app.discard_missing_link(&stale);
-    app.pages[0].regions.push(Region {
+    app.project.pages[0].regions.push(Region {
         uid: missing,
         ..region(Kind::Value, "12")
     });
     app.discard_missing_link(lost);
-    app.pages[0].regions.pop();
-    assert_eq!(app.pages[0].readout_links, links);
-    assert!(app.history.is_empty());
+    app.project.pages[0].regions.pop();
+    assert_eq!(app.project.pages[0].readout_links, links);
+    assert!(app.history.undo.is_empty());
     app.discard_missing_link(lost);
     let mut expected = links.clone();
     expected.remove(1);
-    assert_eq!(app.pages[0].readout_links, expected);
-    assert_eq!(app.pages[0].regions, regions);
-    assert_eq!(app.settings, prior_settings);
-    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.project.pages[0].readout_links, expected);
+    assert_eq!(app.project.pages[0].regions, regions);
+    assert_eq!(app.project.settings, prior_settings);
+    assert_eq!(app.history.undo.len(), 1);
     assert_eq!(
-        worker::regional_issues(&app.pages[0], &app.settings).len(),
+        worker::regional_issues(&app.project.pages[0], &app.project.settings).len(),
         2
     );
     app.discard_missing_link(lost);
-    assert_eq!(app.pages[0].readout_links, expected);
+    assert_eq!(app.project.pages[0].readout_links, expected);
     app.undo();
-    assert_eq!(app.pages[0].readout_links, links);
-    assert_eq!(app.pages[0].regions, regions);
+    assert_eq!(app.project.pages[0].readout_links, links);
+    assert_eq!(app.project.pages[0].regions, regions);
     app.redo();
-    assert_eq!(app.pages[0].readout_links, expected);
-    assert_eq!(app.settings, prior_settings);
+    assert_eq!(app.project.pages[0].readout_links, expected);
+    assert_eq!(app.project.settings, prior_settings);
 }
 
 #[test]
 fn t15_t16_t30_twenty_color_moves_do_not_prepare_or_change_confirmed_data() {
     let (ctx, mut app, work, _out) = fixture(3);
-    let before = app.settings.clone();
-    let revision = app.content_rev;
-    let epochs: Vec<_> = app.pages.iter().map(|p| p.review_epoch).collect();
+    let before = app.project.settings.clone();
+    let revision = app.project.content_rev;
+    let epochs: Vec<_> = app.project.pages.iter().map(|p| p.review_epoch).collect();
     app.open_adjustment();
     for i in 0..20 {
-        app.workspace.adjustment.as_mut().unwrap().value.background = Some([100 + i; 3]);
+        app.review
+            .workspace
+            .adjustment
+            .as_mut()
+            .unwrap()
+            .value
+            .background = Some([100 + i; 3]);
         app.preview_only();
         app.draft_changed();
-        app.preview_due = Some(Instant::now());
+        app.preview.due = Some(Instant::now());
         app.receive(&ctx);
     }
-    assert_eq!(app.settings, before);
-    assert_eq!(app.content_rev, revision);
+    assert_eq!(app.project.settings, before);
+    assert_eq!(app.project.content_rev, revision);
     assert_eq!(
-        app.pages.iter().map(|p| p.review_epoch).collect::<Vec<_>>(),
+        app.project
+            .pages
+            .iter()
+            .map(|p| p.review_epoch)
+            .collect::<Vec<_>>(),
         epochs
     );
     assert!(work
         .try_iter()
         .all(|(_, t)| !matches!(t, Task::PreparePage(_))));
     app.discard_review_drafts();
-    assert_eq!(app.settings, before);
+    assert_eq!(app.project.settings, before);
     app.open_adjustment();
-    let d = app.workspace.adjustment.as_mut().unwrap();
+    let d = app.review.workspace.adjustment.as_mut().unwrap();
     d.value.background = Some([160; 3]);
     d.value.contrast = false;
     assert!(app.apply_adjustment());
-    assert_eq!(app.history.len(), 1);
-    assert_eq!(app.content_rev, revision + 1);
+    assert_eq!(app.history.undo.len(), 1);
+    assert_eq!(app.project.content_rev, revision + 1);
     assert!(!app.preparation_ready(0));
     app.undo();
-    assert_eq!(app.settings, before);
+    assert_eq!(app.project.settings, before);
 }
 
 #[test]
 fn t16_restoring_appearance_preserves_rules_crops_and_regions() {
     let (_, mut app, _, _out) = fixture(1);
-    app.settings.background = Some([18; 3]);
-    app.settings.interactive_controls = vec!["SHOW *".into()];
-    app.pages[0].regions.push(region(Kind::Tag, "PT-101"));
-    let pages = app.pages.clone();
-    let before = app.settings.clone();
+    app.project.settings.background = Some([18; 3]);
+    app.project.settings.interactive_controls = vec!["SHOW *".into()];
+    app.project.pages[0]
+        .regions
+        .push(region(Kind::Tag, "PT-101"));
+    let pages = app.project.pages.clone();
+    let before = app.project.settings.clone();
     app.open_adjustment();
-    app.workspace
+    app.review
+        .workspace
         .adjustment
         .as_mut()
         .unwrap()
@@ -980,13 +1077,13 @@ fn t16_restoring_appearance_preserves_rules_crops_and_regions() {
         .reset_image_adjustments();
     assert!(app.apply_adjustment());
     assert_eq!(
-        app.settings.interactive_controls,
+        app.project.settings.interactive_controls,
         before.interactive_controls
     );
-    assert_eq!(app.pages[0].regions, pages[0].regions);
-    assert_eq!(app.pages[0].crop, pages[0].crop);
+    assert_eq!(app.project.pages[0].regions, pages[0].regions);
+    assert_eq!(app.project.pages[0].crop, pages[0].crop);
     app.undo();
-    assert_eq!(app.settings, before);
+    assert_eq!(app.project.settings, before);
 }
 
 #[test]
@@ -994,7 +1091,7 @@ fn t09_t29_global_quality_never_uses_first_region_as_a_destination() {
     let (_, mut app, _, _out) = fixture(1);
     let a = region(Kind::Value, "12");
     let b = region(Kind::Status, "ASUO");
-    app.pages[0].regions = vec![a.clone(), b.clone()];
+    app.project.pages[0].regions = vec![a.clone(), b.clone()];
     let mut report = qa();
     report.passed = false;
     report.reasons = vec![
@@ -1013,10 +1110,10 @@ fn t09_t29_global_quality_never_uses_first_region_as_a_destination() {
             region_uid: Some(a.uid),
         },
     ];
-    let expected = worker::quality_issues(&app.pages[0], &report);
+    let expected = worker::quality_issues(&app.project.pages[0], &report);
     report.reasons.reverse();
     report.findings.reverse();
-    let inverted = worker::quality_issues(&app.pages[0], &report);
+    let inverted = worker::quality_issues(&app.project.pages[0], &report);
     assert!(expected.iter().all(|i| inverted.contains(i)));
     assert_eq!(expected.len(), 3);
     app.fixture_prepared(0, report);
@@ -1028,15 +1125,15 @@ fn t09_t29_global_quality_never_uses_first_region_as_a_destination() {
         .unwrap();
     assert!(p.uid.is_none());
     app.focus_problem(&p);
-    assert!(app.review_comparison);
+    assert!(app.views.comparison);
     assert!(
-        app.selected_region.is_none()
-            && app.highlighted_bbox.is_none()
-            && app.workspace.draft.is_none()
+        app.review.selected_region.is_none()
+            && app.review.highlighted_bbox.is_none()
+            && app.review.workspace.draft.is_none()
     );
     let mut report = qa();
     report.numeric_labels_for_review = 12;
-    assert!(report.passed && worker::quality_issues(&app.pages[0], &report).is_empty());
+    assert!(report.passed && worker::quality_issues(&app.project.pages[0], &report).is_empty());
 }
 
 #[test]
@@ -1044,15 +1141,15 @@ fn t18_local_next_and_explicit_batch_return_keep_context() {
     let (_, mut app, _, _out) = fixture(2);
     let mut value = region(Kind::Value, "12");
     value.review_choice = Some(ReviewChoice::Pending);
-    app.pages[1].regions.push(value);
+    app.project.pages[1].regions.push(value);
     let scale = Some(1.7);
-    app.original_view.scale = scale;
+    app.views.original.scale = scale;
     app.next_review_problem(true);
-    assert_eq!(app.focus, Some(0));
+    assert_eq!(app.selection.focus, Some(0));
     app.remember_review_context();
     app.next_review_problem(true);
     assert_eq!(
-        app.focus,
+        app.selection.focus,
         Some(0),
         "The pending queue never expands to the batch"
     );
@@ -1062,28 +1159,28 @@ fn t18_local_next_and_explicit_batch_return_keep_context() {
         .find(|p| p.page == 1)
         .unwrap();
     app.focus_problem(&other);
-    assert_eq!(app.focus, Some(1));
-    assert!(app.workspace.draft.is_some());
+    assert_eq!(app.selection.focus, Some(1));
+    assert!(app.review.workspace.draft.is_some());
     app.return_to_review_context();
-    assert_eq!(app.focus, Some(0));
-    assert_eq!(app.original_view.scale, scale);
-    assert!(app.workspace.draft.is_none());
+    assert_eq!(app.selection.focus, Some(0));
+    assert_eq!(app.views.original.scale, scale);
+    assert!(app.review.workspace.draft.is_none());
 }
 
 #[test]
 fn t19_t25_dirty_draft_rejects_late_validation_and_preserves_edit() {
     let (_, mut app, _, _out) = fixture(8);
     let pages = app.selected();
-    let approved = export::review_configuration(&pages, &app.settings);
-    let revision = app.content_rev;
-    app.validation_request = Some(revision);
-    app.workspace.validation_job = Some(revision);
-    app.busy = true;
+    let approved = export::review_configuration(&pages, &app.project.settings);
+    let revision = app.project.content_rev;
+    app.flow.validation_request = Some(revision);
+    app.review.workspace.validation_job = Some(revision);
+    app.worker.busy = true;
     existing_draft(&mut app, 0, Kind::Tag, "OLD-TAG");
-    app.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
+    app.review.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
     app.draft_changed();
     assert!(app.guard_review(Action::Focus(1)));
-    assert_eq!(app.focus, Some(0));
+    assert_eq!(app.selection.focus, Some(0));
     app.receive_validation(
         revision,
         Ok(worker::ValidatedReview {
@@ -1092,10 +1189,13 @@ fn t19_t25_dirty_draft_rejects_late_validation_and_preserves_edit() {
             configuration: approved,
         }),
     );
-    assert!(!app.busy);
-    assert_eq!(app.step, 2);
-    assert!(app.review_validation.is_none());
-    assert_eq!(app.workspace.draft.as_ref().unwrap().value.text, "PT-101");
+    assert!(!app.worker.busy);
+    assert_eq!(app.flow.step, 2);
+    assert!(app.flow.review_validation.is_none());
+    assert_eq!(
+        app.review.workspace.draft.as_ref().unwrap().value.text,
+        "PT-101"
+    );
     assert!(app.workflow_limit() < 3);
 }
 
@@ -1120,8 +1220,8 @@ fn t25_draft_ocr_cannot_replace_typed_text_or_another_occurrence() {
             }
         })
         .unwrap();
-    let version = app.pages[0].source.version().ok();
-    app.workspace.draft.as_mut().unwrap().value.text = "99".into();
+    let version = app.project.pages[0].source.version().ok();
+    app.review.workspace.draft.as_mut().unwrap().value.text = "99".into();
     app.draft_changed();
     app.receive_draft_ocr(
         request,
@@ -1131,8 +1231,11 @@ fn t25_draft_ocr_cannot_replace_typed_text_or_another_occurrence() {
         version,
         Ok(Some(("12".into(), bounds, None))),
     );
-    assert_eq!(app.workspace.draft.as_ref().unwrap().value.text, "99");
-    assert_eq!(app.pages[0].regions.last().unwrap().text, "");
+    assert_eq!(
+        app.review.workspace.draft.as_ref().unwrap().value.text,
+        "99"
+    );
+    assert_eq!(app.project.pages[0].regions.last().unwrap().text, "");
     app.discard_review_drafts();
     existing_draft(&mut app, 0, Kind::Value, "");
     app.receive_draft_ocr(
@@ -1143,7 +1246,15 @@ fn t25_draft_ocr_cannot_replace_typed_text_or_another_occurrence() {
         version,
         Ok(Some(("12".into(), bounds, None))),
     );
-    assert!(app.workspace.draft.as_ref().unwrap().value.text.is_empty());
+    assert!(app
+        .review
+        .workspace
+        .draft
+        .as_ref()
+        .unwrap()
+        .value
+        .text
+        .is_empty());
 }
 
 #[test]
@@ -1167,21 +1278,21 @@ fn t25_discarding_during_local_ocr_releases_busy_on_completion() {
             }
         })
         .unwrap();
-    let version = app.pages[0].source.version().ok();
+    let version = app.project.pages[0].source.version().ok();
     app.discard_review_drafts();
-    assert!(app.busy);
+    assert!(app.worker.busy);
     app.receive_draft_ocr(request, 0, uid, bounds, version, Ok(None));
-    assert!(!app.busy);
-    assert!(app.workspace.draft.is_none());
-    assert_eq!(app.pages[0].regions[0].text, "");
+    assert!(!app.worker.busy);
+    assert!(app.review.workspace.draft.is_none());
+    assert_eq!(app.project.pages[0].regions[0].text, "");
 }
 
 #[test]
 fn a_current_local_ocr_result_also_opens_the_two_panels_without_applying_the_draft() {
     let (_, mut app, work, _out) = fixture(1);
     existing_draft(&mut app, 0, Kind::Value, "");
-    app.review_comparison = true;
-    app.expanded = Some(true);
+    app.views.comparison = true;
+    app.views.expanded = Some(true);
     app.recognize_draft();
     let (request, uid, bounds) = work
         .try_iter()
@@ -1195,7 +1306,7 @@ fn a_current_local_ocr_result_also_opens_the_two_panels_without_applying_the_dra
             _ => None,
         })
         .unwrap();
-    let version = app.pages[0].source.version().ok();
+    let version = app.project.pages[0].source.version().ok();
     app.receive_draft_ocr(
         request,
         0,
@@ -1204,9 +1315,12 @@ fn a_current_local_ocr_result_also_opens_the_two_panels_without_applying_the_dra
         version,
         Ok(Some(("12".into(), bounds, None))),
     );
-    assert!(!app.review_comparison && app.expanded.is_none());
-    assert_eq!(app.workspace.draft.as_ref().unwrap().value.text, "12");
-    assert_eq!(app.pages[0].regions[0].text, "");
+    assert!(!app.views.comparison && app.views.expanded.is_none());
+    assert_eq!(
+        app.review.workspace.draft.as_ref().unwrap().value.text,
+        "12"
+    );
+    assert_eq!(app.project.pages[0].regions[0].text, "");
 }
 
 #[test]
@@ -1236,18 +1350,18 @@ fn t31_rule_limits_reject_the_entire_list() {
     assert!(validate(&"A".repeat(4096)).is_ok());
     assert!(validate(&"A".repeat(4097)).is_err());
     let (_, mut app, _, _out) = fixture(1);
-    let before = app.settings.clone();
+    let before = app.project.settings.clone();
     app.open_adjustment();
-    app.workspace.adjustment.as_mut().unwrap().rules_text = "*".into();
+    app.review.workspace.adjustment.as_mut().unwrap().rules_text = "*".into();
     assert!(!app.apply_adjustment());
-    assert_eq!(app.settings, before);
-    assert!(app.history.is_empty() && app.workspace.adjustment.is_some());
+    assert_eq!(app.project.settings, before);
+    assert!(app.history.undo.is_empty() && app.review.workspace.adjustment.is_some());
 }
 
 #[test]
 fn t32_queue_uses_export_intersection_and_tags_use_output_geometry() {
     let (_, mut app, _, _out) = fixture(1);
-    app.pages[0].crop = BoxN {
+    app.project.pages[0].crop = BoxN {
         x: 0.2,
         y: 0.2,
         w: 0.5,
@@ -1261,7 +1375,7 @@ fn t32_queue_uses_export_intersection_and_tags_use_output_geometry() {
         h: 0.04,
     };
     value.review_choice = Some(ReviewChoice::Pending);
-    assert!(!app.pages[0].crop.contains_center(value.rect));
+    assert!(!app.project.pages[0].crop.contains_center(value.rect));
     let mut literal = region(Kind::Tag, "tag literal");
     literal.rect = BoxN {
         x: 0.25,
@@ -1275,10 +1389,10 @@ fn t32_queue_uses_export_intersection_and_tags_use_output_geometry() {
         w: 0.1,
         h: 0.04,
     };
-    app.pages[0].regions = vec![value.clone(), literal, outside];
-    assert!(export::validate_for_export(&app.selected(), &app.settings).is_empty());
+    app.project.pages[0].regions = vec![value.clone(), literal, outside];
+    assert!(export::validate_for_export(&app.selected(), &app.project.settings).is_empty());
     assert_eq!(
-        worker::regional_issues(&app.pages[0], &app.settings).len(),
+        worker::regional_issues(&app.project.pages[0], &app.project.settings).len(),
         1
     );
     assert!(app
@@ -1290,9 +1404,9 @@ fn t32_queue_uses_export_intersection_and_tags_use_output_geometry() {
         (100, 100),
         (20, 20, 50, 50),
         0.,
-        app.settings.size(),
+        app.project.settings.size(),
     );
-    let rows = export::output_tags(&app.pages[0], &geometry);
+    let rows = export::output_tags(&app.project.pages[0], &geometry);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tag, "tag literal");
 }
@@ -1305,19 +1419,19 @@ fn t04_t22_t23_queue_and_editor_fit_all_eighteen_logical_layouts() {
                 for width in [280., 316., 380.] {
                     for scale in [1., 1.25, 1.5] {
                         let (ctx, mut app, _, _out) = fixture(1);
-                        app.preferences.language = language;
-                        app.preferences.theme = theme;
-                        app.preferences.apply(&ctx);
+                        app.shell.preferences.language = language;
+                        app.shell.preferences.theme = theme;
+                        app.shell.preferences.apply(&ctx);
                         ctx.set_pixels_per_point(scale);
                         let mut r = region(Kind::Value, "12,5 bar");
                         r.review_choice = Some(ReviewChoice::Pending);
-                        app.pages[0].regions.push(r);
+                        app.project.pages[0].regions.push(r);
                         for state in 0..3 {
                             if state == 1 {
                                 app.open_region_draft(0, 0);
                             } else if state == 2 {
-                                app.workspace.draft = None;
-                                app.workspace.pane = Pane::Adjustments;
+                                app.review.workspace.draft = None;
+                                app.review.workspace.pane = Pane::Adjustments;
                                 app.open_adjustment();
                             }
                             for _ in 0..2 {
@@ -1360,12 +1474,12 @@ fn t04_queue_click_opens_editor_without_expanding_sections() {
     let mut r = region(Kind::Value, "12,5 bar");
     r.review_choice = Some(ReviewChoice::Pending);
     let uid = r.uid;
-    app.pages[0].regions.push(r);
+    app.project.pages[0].regions.push(r);
     let mut shapes = Vec::new();
     for _ in 0..3 {
         shapes = frame(&ctx, &mut app, vec![]);
     }
-    let label = crate::review::issue(&app.pages[0], 0).unwrap();
+    let label = crate::review::issue(&app.project.pages[0], 0).unwrap();
     let point = regression::ux_text_centers(&shapes, &format!("Valor · 12,5 bar\n{label}"))[0];
     for pressed in [true, false] {
         frame(
@@ -1374,8 +1488,8 @@ fn t04_queue_click_opens_editor_without_expanding_sections() {
             regression::ux_pointer_events(point, pressed),
         );
     }
-    assert_eq!(app.workspace.draft.as_ref().unwrap().value.uid, uid);
-    assert_eq!(app.highlighted_bbox, Some(rect()));
+    assert_eq!(app.review.workspace.draft.as_ref().unwrap().value.uid, uid);
+    assert_eq!(app.review.highlighted_bbox, Some(rect()));
     let shapes = frame(&ctx, &mut app, vec![]);
     assert_eq!(
         regression::ux_text_centers(&shapes, "Texto reconhecido").len(),
@@ -1423,10 +1537,10 @@ fn original_frame(
 #[test]
 fn t01_t03_t25_header_distinguishes_screen_quality_and_partial_batch() {
     let (ctx, mut app, _work, _out) = fixture(8);
-    app.focus = Some(2);
+    app.selection.focus = Some(2);
     let mut r = region(Kind::Value, "12");
     r.review_choice = Some(ReviewChoice::Pending);
-    app.pages[5].regions = vec![
+    app.project.pages[5].regions = vec![
         r.clone(),
         Region {
             uid: new_region_id(),
@@ -1450,7 +1564,7 @@ fn t01_t03_t25_header_distinguishes_screen_quality_and_partial_batch() {
         );
     }
     existing_draft(&mut app, 2, Kind::Tag, "OLD-TAG");
-    app.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
+    app.review.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
     let shapes = frame(&ctx, &mut app, vec![]);
     assert!(!regression::ux_text_centers(
         &shapes,
@@ -1526,23 +1640,26 @@ fn t31_candidates_use_the_renderers_area_type_and_protection_guards() {
         rect: BoxN { y: 0.26, ..r.rect },
         ..r.clone()
     };
-    app.pages[0].regions = vec![r, tag, protected, misplaced, preserved];
+    app.project.pages[0].regions = vec![r, tag, protected, misplaced, preserved];
     let image = image::RgbImage::from_pixel(320, 200, image::Rgb([192; 3]));
     for rules in [vec!["SHOW FQI".into()], vec!["SHOW *".into()]] {
-        let candidates =
-            crate::experion_theme::station_control_candidates(&image, &app.pages[0], &rules);
+        let candidates = crate::experion_theme::station_control_candidates(
+            &image,
+            &app.project.pages[0],
+            &rules,
+        );
         assert_eq!(
             candidates
                 .iter()
-                .map(|(i, _)| app.pages[0].regions[*i].uid)
+                .map(|(i, _)| app.project.pages[0].regions[*i].uid)
                 .collect::<Vec<_>>(),
             vec![label_uid]
         );
-        let mut settings = app.settings.clone();
+        let mut settings = app.project.settings.clone();
         settings.interactive_controls = rules;
         let rendered = crate::processing::render_final(
             &image::DynamicImage::ImageRgb8(image.clone()),
-            &app.pages[0],
+            &app.project.pages[0],
             &settings,
         );
         assert_eq!(rendered.qa.station_candidates, vec![label_uid]);
@@ -1568,7 +1685,7 @@ fn t27_ink_projection_keeps_a_spaced_unit_separate_from_a_mode_badge() {
     };
     let parsed = crate::numeric::parse_numeric_reading(&reading.text).unwrap();
     let unit = parsed.unit_suffix.unwrap();
-    let raw = crate::processing::split_number_unit_by_ink_projection(
+    let raw = crate::cv::ink::split_number_unit_by_ink_projection(
         &image,
         reading.rect,
         parsed.numeric_text.chars().count(),
@@ -1600,11 +1717,11 @@ fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
 #[test]
 fn t24_editor_returns_focus_to_the_queue_and_enter_reopens_the_same_region() {
     let (ctx, mut app, _work, _out) = fixture(2);
-    app.elements.all = true;
+    app.review.elements.all = true;
     let tag = region(Kind::Tag, "PT-101");
     let uid = tag.uid;
-    app.pages[0].regions.push(tag);
-    app.pages[1].regions.push(region(Kind::Value, "12"));
+    app.project.pages[0].regions.push(tag);
+    app.project.pages[1].regions.push(region(Kind::Value, "12"));
     app.open_region_draft(0, 0);
     frame(&ctx, &mut app, vec![]);
     assert_eq!(
@@ -1617,12 +1734,13 @@ fn t24_editor_returns_focus_to_the_queue_and_enter_reopens_the_same_region() {
         vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
     );
     assert!(!app.review_draft_dirty());
-    assert_eq!(app.pages[0].regions[0].text, "PT-101");
+    assert_eq!(app.project.pages[0].regions[0].text, "PT-101");
     app.close_review_editor();
     for _ in 0..2 {
         frame(&ctx, &mut app, vec![]);
     }
     let queue_focus = app
+        .review
         .workspace
         .queue_focus
         .expect("Closing the editor restores keyboard focus");
@@ -1632,7 +1750,7 @@ fn t24_editor_returns_focus_to_the_queue_and_enter_reopens_the_same_region() {
         &mut app,
         vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
     );
-    assert_eq!(app.workspace.draft.as_ref().unwrap().value.uid, uid);
+    assert_eq!(app.review.workspace.draft.as_ref().unwrap().value.uid, uid);
     app.close_review_editor();
     for _ in 0..2 {
         frame(&ctx, &mut app, vec![]);
@@ -1642,7 +1760,10 @@ fn t24_editor_returns_focus_to_the_queue_and_enter_reopens_the_same_region() {
         &mut app,
         vec![key_event(egui::Key::Tab, egui::Modifiers::NONE)],
     );
-    assert_ne!(ctx.memory(|m| m.focused()), app.workspace.queue_focus);
+    assert_ne!(
+        ctx.memory(|m| m.focused()),
+        app.review.workspace.queue_focus
+    );
     frame(
         &ctx,
         &mut app,
@@ -1650,49 +1771,51 @@ fn t24_editor_returns_focus_to_the_queue_and_enter_reopens_the_same_region() {
     );
     app.element_shortcuts(&ctx);
     assert_eq!(
-        app.focus,
+        app.selection.focus,
         Some(0),
         "Queue shortcuts must not act from a different control"
     );
-    assert!(app.workspace.draft.is_none());
+    assert!(app.review.workspace.draft.is_none());
 }
 
 #[test]
 fn t19_t25_discarding_a_draft_reuses_the_unchanged_validated_review() {
     let (_, mut app, _work, _out) = fixture(1);
-    app.pages[0].regions.push(region(Kind::Tag, "OLD-TAG"));
+    app.project.pages[0]
+        .regions
+        .push(region(Kind::Tag, "OLD-TAG"));
     let pages = app.selected();
-    app.review_validation = Some(worker::ValidatedReview {
-        configuration: export::review_configuration(&pages, &app.settings),
+    app.flow.review_validation = Some(worker::ValidatedReview {
+        configuration: export::review_configuration(&pages, &app.project.settings),
         pages,
         issues: Vec::new(),
     });
     assert_eq!(app.checked_workflow_limit(), 3);
-    let revision = app.content_rev;
+    let revision = app.project.content_rev;
     app.open_region_draft(0, 0);
-    app.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
+    app.review.workspace.draft.as_mut().unwrap().value.text = "PT-101".into();
     app.draft_changed();
     assert_eq!(app.checked_workflow_limit(), 2);
     assert!(
-        app.review_validation.is_some(),
+        app.flow.review_validation.is_some(),
         "A draft should not destroy proof for unchanged confirmed data"
     );
     app.discard_review_drafts();
-    assert_eq!(app.content_rev, revision);
+    assert_eq!(app.project.content_rev, revision);
     assert_eq!(app.checked_workflow_limit(), 3);
-    assert_eq!(app.pages[0].regions[0].text, "OLD-TAG");
+    assert_eq!(app.project.pages[0].regions[0].text, "OLD-TAG");
 }
 
 #[test]
 fn t07_escape_cancels_a_partial_gesture_without_interrupting_ocr() {
     let (_, mut app, _work, _out) = fixture(1);
-    app.drag = Some(Pos2::new(20., 30.));
-    app.busy = true;
+    app.crop.drag = Some(Pos2::new(20., 30.));
+    app.worker.busy = true;
     assert!(app.cancel_crop_gesture());
-    assert!(app.drag.is_none() && app.workspace.draft.is_none());
-    assert!(app.pages[0].regions.is_empty());
+    assert!(app.crop.drag.is_none() && app.review.workspace.draft.is_none());
+    assert!(app.project.pages[0].regions.is_empty());
     assert!(
-        app.busy,
+        app.worker.busy,
         "Local cancellation must not cancel the active OCR job"
     );
     assert!(!app.cancel_crop_gesture());
@@ -1732,22 +1855,25 @@ fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_expli
     ];
     app.fixture_prepared(0, qa.clone());
     app.fixture_prepared(1, qa);
-    let before = export::review_configuration(&app.selected(), &app.settings);
+    let before = export::review_configuration(&app.selected(), &app.project.settings);
     app.next_review_problem(true);
-    assert_eq!(app.highlighted_bbox, Some(first));
+    assert_eq!(app.review.highlighted_bbox, Some(first));
     app.next_review_problem(true);
-    assert_eq!(app.highlighted_bbox, Some(second));
+    assert_eq!(app.review.highlighted_bbox, Some(second));
     app.next_review_problem(false);
-    assert_eq!(app.highlighted_bbox, Some(first));
-    assert_eq!(app.focus, Some(0));
-    assert!(!app.review_comparison);
-    assert!(app.pages[0].regions.is_empty());
+    assert_eq!(app.review.highlighted_bbox, Some(first));
+    assert_eq!(app.selection.focus, Some(0));
+    assert!(!app.views.comparison);
+    assert!(app.project.pages[0].regions.is_empty());
     // Queue buttons are focusable widgets too. egui's generic
     // wants_keyboard_input() is true here and must not swallow their shortcuts.
     for (key, expected) in [(egui::Key::ArrowDown, second), (egui::Key::ArrowUp, first)] {
-        app.workspace.focus_queue = true;
+        app.review.workspace.focus_queue = true;
         frame(&ctx, &mut app, vec![]);
-        assert_eq!(ctx.memory(|m| m.focused()), app.workspace.queue_focus);
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            app.review.workspace.queue_focus
+        );
         assert!(ctx.wants_keyboard_input());
         let _ = ctx.run(
             egui::RawInput {
@@ -1760,16 +1886,18 @@ fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_expli
                 egui::CentralPanel::default().show(ctx, |ui| app.review_controls(ui));
             },
         );
-        assert_eq!(app.highlighted_bbox, Some(expected));
-        assert_eq!(app.focus, Some(0));
+        assert_eq!(app.review.highlighted_bbox, Some(expected));
+        assert_eq!(app.selection.focus, Some(0));
     }
     app.remove_pixel_problem();
-    assert_eq!(app.pages[0].pixel_cleanups.len(), 1);
-    assert!(app.pages[0].regions.is_empty() && app.pages[1].pixel_cleanups.is_empty());
-    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
+    assert!(
+        app.project.pages[0].regions.is_empty() && app.project.pages[1].pixel_cleanups.is_empty()
+    );
+    assert_eq!(app.history.undo.len(), 1);
     assert_ne!(
         before,
-        export::review_configuration(&app.selected(), &app.settings)
+        export::review_configuration(&app.selected(), &app.project.settings)
     );
     assert_eq!(
         app.checked_workflow_limit(),
@@ -1781,8 +1909,10 @@ fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_expli
 #[test]
 fn review_source_is_read_only_after_tool_removal_and_only_the_pending_box_is_highlighted() {
     let (ctx, mut app, _, _) = fixture(1);
-    app.pages[0].regions.push(region(Kind::Tag, "PT-101"));
-    let before = serde_json::to_vec(&app.pages).unwrap();
+    app.project.pages[0]
+        .regions
+        .push(region(Kind::Tag, "PT-101"));
+    let before = serde_json::to_vec(&app.project.pages).unwrap();
     let point = Pos2::new(160., 186.);
     for pressed in [true, false] {
         original_frame(
@@ -1791,13 +1921,13 @@ fn review_source_is_read_only_after_tool_removal_and_only_the_pending_box_is_hig
             regression::ux_pointer_events(point, pressed),
         );
     }
-    assert!(app.workspace.draft.is_none() && app.highlighted_bbox.is_none());
+    assert!(app.review.workspace.draft.is_none() && app.review.highlighted_bbox.is_none());
     app.focus_region(0, 0);
     let shapes = original_frame(&ctx, &mut app, vec![]);
     assert!(!shapes.is_empty());
     assert_eq!(
         before,
-        serde_json::to_vec(&app.pages).unwrap(),
+        serde_json::to_vec(&app.project.pages).unwrap(),
         "UI highlight is not image or analysis data"
     );
 }
@@ -1810,7 +1940,7 @@ fn t21_pipeline_upgrade_revalidates_legacy_analysis_and_keeps_manual_regions() {
     let mut protection = region(Kind::Protect, "");
     protection.manual = true;
     let expected = vec![tag, protection];
-    let page = &mut app.pages[0];
+    let page = &mut app.project.pages[0];
     page.regions = expected.clone();
     page.pipeline_version = 17;
     let crop = page.crop;
@@ -1824,12 +1954,12 @@ fn t21_pipeline_upgrade_revalidates_legacy_analysis_and_keeps_manual_regions() {
 fn validation_after_external_source_change_cannot_advance_or_override_the_review() {
     let (_, mut app, _, _out) = fixture(1);
     let pages = app.selected();
-    let configuration = export::review_configuration(&pages, &app.settings);
-    let revision = app.content_rev;
-    app.validation_request = Some(revision);
-    app.workspace.validation_job = Some(revision);
-    app.busy = true;
-    std::fs::write(app.pages[0].source.path(), b"replacement file").unwrap();
+    let configuration = export::review_configuration(&pages, &app.project.settings);
+    let revision = app.project.content_rev;
+    app.flow.validation_request = Some(revision);
+    app.review.workspace.validation_job = Some(revision);
+    app.worker.busy = true;
+    std::fs::write(app.project.pages[0].source.path(), b"replacement file").unwrap();
     app.receive_validation(
         revision,
         Ok(worker::ValidatedReview {
@@ -1838,9 +1968,9 @@ fn validation_after_external_source_change_cannot_advance_or_override_the_review
             configuration,
         }),
     );
-    assert!(!app.busy && app.validation_request.is_none());
-    assert!(app.review_validation.is_none());
-    assert_eq!(app.step, 2);
+    assert!(!app.worker.busy && app.flow.validation_request.is_none());
+    assert!(app.flow.review_validation.is_none());
+    assert_eq!(app.flow.step, 2);
     assert!(app.workflow_limit() < 3);
 }
 
@@ -1869,11 +1999,11 @@ fn review_clicks_preserve_identity_and_require_current_validation() {
         unit.rect.x = 0.51;
         let uid = r.uid;
         let original = vec![r, unit.clone()];
-        app.pages[0].regions = original.clone();
+        app.project.pages[0].regions = original.clone();
         app.fixture_prepared(0, qa());
         let mut old = worker::PreparedValidation {
             page_id: 0,
-            configuration: export::review_configuration(&app.selected(), &app.settings),
+            configuration: export::review_configuration(&app.selected(), &app.project.settings),
             qa: qa(),
         };
         let first = app.review_problems(false).remove(0);
@@ -1887,9 +2017,9 @@ fn review_clicks_preserve_identity_and_require_current_validation() {
                 "Remover da imagem"
             },
         );
-        assert!(app.workspace.draft.is_none());
-        assert!(app.review_validation.is_none());
-        let page = &app.pages[0];
+        assert!(app.review.workspace.draft.is_none());
+        assert!(app.flow.review_validation.is_none());
+        let page = &app.project.pages[0];
         let value = &page.regions[0];
         assert_eq!(value.uid, uid);
         assert_eq!(value.remove, !keep);
@@ -1902,21 +2032,21 @@ fn review_clicks_preserve_identity_and_require_current_validation() {
             })
         );
         assert_eq!(page.regions[1], unit);
-        assert!(worker::regional_issues(page, &app.settings).is_empty());
+        assert!(worker::regional_issues(page, &app.project.settings).is_empty());
         let validate = |cache| {
             worker::validate_review(
                 app.selected(),
-                &app.settings,
+                &app.project.settings,
                 &Default::default(),
                 vec![cache],
                 |_, _, _| {},
             )
         };
         assert!(validate(old.clone()).is_err(), "stale proof must not pass");
-        old.configuration = export::review_configuration(&app.selected(), &app.settings);
+        old.configuration = export::review_configuration(&app.selected(), &app.project.settings);
         assert!(validate(old).unwrap().issues.is_empty());
         app.undo();
-        assert_eq!(app.pages[0].regions, original);
+        assert_eq!(app.project.pages[0].regions, original);
     }
 }
 
@@ -1930,26 +2060,26 @@ fn review_blocker_navigates_to_unsafe_removal_and_keep_needs_no_fake_ocr() {
     r.review_choice = Some(ReviewChoice::Remove);
     r.numeric_only = false;
     let uid = r.uid;
-    app.pages[1].regions = vec![r];
+    app.project.pages[1].regions = vec![r];
     app.fixture_prepared(1, qa());
-    assert!(!export::validate_for_export(&app.selected(), &app.settings).is_empty());
+    assert!(!export::validate_for_export(&app.selected(), &app.project.settings).is_empty());
     assert_eq!(app.advance_label(), "Revisar bloqueio");
     app.advance_workflow();
-    assert_eq!(app.step, 2);
-    assert_eq!(app.focus, Some(1));
-    assert_eq!(app.workspace.draft.as_ref().unwrap().base.uid, uid);
+    assert_eq!(app.flow.step, 2);
+    assert_eq!(app.selection.focus, Some(1));
+    assert_eq!(app.review.workspace.draft.as_ref().unwrap().base.uid, uid);
     assert!(!app.commit_review_choice(Some(ReviewChoice::Remove)));
     assert!(work
         .try_iter()
         .all(|(_, task)| !matches!(task, Task::ValidateReview(..) | Task::Export(..))));
     click_review(&ctx, &mut app, "Manter na imagem");
-    let saved = &app.pages[1].regions[0];
+    let saved = &app.project.pages[1].regions[0];
     assert_eq!(saved.text, "12 barg");
     assert_eq!(saved.review_choice, Some(ReviewChoice::Keep));
     assert!(!saved.numeric_only && !saved.remove && !saved.removal_requested);
-    assert!(app.pages[1].readout_links.is_empty());
+    assert!(app.project.pages[1].readout_links.is_empty());
     assert!(app.removal_blocker().is_none());
-    assert!(export::validate_for_export(&app.selected(), &app.settings).is_empty());
+    assert!(export::validate_for_export(&app.selected(), &app.project.settings).is_empty());
     app.undo();
-    assert!(!export::validate_for_export(&app.selected(), &app.settings).is_empty());
+    assert!(!export::validate_for_export(&app.selected(), &app.project.settings).is_empty());
 }

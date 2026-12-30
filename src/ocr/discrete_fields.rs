@@ -1,6 +1,7 @@
 //! Recover discrete readouts from their real source fields. A clipped word is
 //! only a search hint; two localized OCR paths must agree before replacing it.
 use super::*;
+use crate::domain_profile::PumpContext;
 
 /// The station-control detector may prefer a larger surrounding enclosure.
 /// A connected light field supplies an independent, bounded readout boundary.
@@ -42,8 +43,8 @@ pub(crate) fn bright_frame(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     for y in top..bottom {
         for x in left..right {
             let p = rgb.get_pixel(x, y).0;
-            if processing::px_sat(p) <= 18 && processing::luma(p) >= 180 {
-                counts[processing::luma(p) as usize] += 1;
+            if crate::pixel_ops::px_sat(p) <= 18 && crate::pixel_ops::luma(p) >= 180 {
+                counts[crate::pixel_ops::luma(p) as usize] += 1;
             }
         }
     }
@@ -69,7 +70,7 @@ pub(crate) fn bright_frame(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     for tone in tones {
         let light = |x: usize, y: usize| {
             let p = rgb.get_pixel(left + x as u32, top + y as u32).0;
-            processing::px_sat(p) <= 18 && processing::luma(p).abs_diff(tone) <= 4
+            crate::pixel_ops::px_sat(p) <= 18 && crate::pixel_ops::luma(p).abs_diff(tone) <= 4
         };
         let mut seen = vec![false; sw * sh];
         let mut flood = crate::cv::components::FloodFill::default();
@@ -149,7 +150,7 @@ pub(crate) fn failed_readout(rgb: &RgbImage, bad: BoxN) -> Option<BoxN> {
     }
     let wall = |x, y| {
         let q = rgb.get_pixel(x, y).0;
-        processing::px_sat(q) < 12 && (60..=180).contains(&processing::luma(q))
+        crate::pixel_ops::px_sat(q) < 12 && (60..=180).contains(&crate::pixel_ops::luma(q))
     };
     if !(l..r).all(|x| wall(x, t - 1) && wall(x, u))
         || !(t..u).all(|y| wall(l - 1, y) && wall(r, y))
@@ -157,7 +158,7 @@ pub(crate) fn failed_readout(rgb: &RgbImage, bad: BoxN) -> Option<BoxN> {
         return None;
     }
     let paper = rgb.get_pixel(l, t).0;
-    if processing::px_sat(paper) > 10 || processing::luma(paper) < 205 {
+    if crate::pixel_ops::px_sat(paper) > 10 || crate::pixel_ops::luma(paper) < 205 {
         return None;
     }
     let mut baseline = None;
@@ -172,7 +173,7 @@ pub(crate) fn failed_readout(rgb: &RgbImage, bad: BoxN) -> Option<BoxN> {
                 continue;
             }
             if (a.saturating_sub(2)..c + 2).contains(&x) && (b..d).contains(&y) {
-                if processing::luma(p) < 125 {
+                if crate::pixel_ops::luma(p) < 125 {
                     ink += 1;
                 }
                 continue;
@@ -241,11 +242,7 @@ fn pump_pair(rgb: &RgbImage, d: &Detection, all: &[Detection]) -> Option<BoxN> {
     }
     let pump = all.iter().any(|p| {
         p.confidence >= 0.9
-            && normalize_tag(&p.text).is_some_and(|tag| {
-                ["PBE-", "PBA-", "PBT-", "PBC-", "PBP-", "PAT-"]
-                    .iter()
-                    .any(|prefix| tag.starts_with(prefix))
-            })
+            && normalize_tag(&p.text).is_some_and(|tag| PumpContext::ModePair.matches(&tag))
             && p.rect.y < field.y
             && field.y - p.rect.y <= p.rect.h.max(field.h) * 7.
             && (p.rect.x + p.rect.w * 0.5 - field.x - field.w * 0.5).abs() * w as f32 <= height * 5.
@@ -306,7 +303,7 @@ fn pair_for_recognition(source: &RgbImage) -> Option<RgbImage> {
     }
     let gray = |x, y| {
         let p = source.get_pixel(x, y).0;
-        processing::px_sat(p) <= 18 && (75..=145).contains(&processing::luma(p))
+        crate::pixel_ops::px_sat(p) <= 18 && (75..=145).contains(&crate::pixel_ops::luma(p))
     };
     let (mut a, mut b, mut c, mut d) = (w, h, 0, 0);
     let mut count = 0;
@@ -400,7 +397,7 @@ fn erased_alert_fragment(
     let mut changed = 0usize;
     let mut changed_color = 0usize;
     let mut ink = 0usize;
-    let background = processing::dominant(cleaned);
+    let background = crate::pixel_ops::dominant(cleaned);
     let changed_tone = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).any(|(a, b)| a.abs_diff(b) >= 12);
     for y in b..e {
         for x in a..c {
@@ -411,7 +408,8 @@ fn erased_alert_fragment(
                     if xx < cleaned.width() && yy < cleaned.height() {
                         let erased = changed_tone(before, cleaned.get_pixel(xx, yy).0);
                         changed += usize::from(erased);
-                        changed_color += usize::from(erased && processing::px_sat(before) >= 38);
+                        changed_color +=
+                            usize::from(erased && crate::pixel_ops::px_sat(before) >= 38);
                     }
                 }
             }
@@ -447,7 +445,7 @@ pub(super) fn recover(
             review_choice: None,
         })
         .collect();
-    let alerts = processing::SourceAlerts::capture(rgb, &context);
+    let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(rgb, &context);
     #[cfg(test)]
     if let Some(directory) = std::env::var_os("HMI_TEST_DISCRETE_CAPTURE").map(PathBuf::from) {
         std::fs::create_dir_all(&directory)?;
@@ -1071,7 +1069,7 @@ mod tests {
         for y in 10..40 {
             for x in [8, 9, 10, 55, 56, 57] {
                 assert!(
-                    processing::luma(prepared.get_pixel(x, y).0) <= 30,
+                    crate::pixel_ops::luma(prepared.get_pixel(x, y).0) <= 30,
                     "Both real source glyphs remain readable"
                 );
             }
@@ -1101,7 +1099,7 @@ mod tests {
         .unwrap();
         let page = &session.pages[0];
         let native = ingest::load_native(&page.source).unwrap();
-        let rgb = processing::crop(&native, page.crop).to_rgb8();
+        let rgb = crate::image_geometry::crop(&native, page.crop).to_rgb8();
         let mut detections = Vec::new();
         let captured = directory.join("raw-detections-local.json");
         if captured.exists() {

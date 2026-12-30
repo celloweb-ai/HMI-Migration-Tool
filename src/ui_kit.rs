@@ -434,26 +434,32 @@ pub fn ocr_activity(
                 .strong()
                 .color(color),
         );
+        ui.horizontal_wrapped(|ui| {
+            ui.small(tr(format!(
+                "{} · {} / {}",
+                tr(detail.stage),
+                detail.completed,
+                detail.total
+            )));
+            ui.separator();
+            ui.small(if total == 1 {
+                tr(format!("{} de 1 tela pronta", completed.min(1)))
+            } else {
+                tr(format!(
+                    "{} de {} telas prontas",
+                    completed.min(total),
+                    total
+                ))
+            });
+        });
+        // Rounded ends give egui a minimum fill width even at zero progress.
         ui.add(
             egui::ProgressBar::new(detail.completed as f32 / detail.total.max(1) as f32)
                 .desired_width(ui.available_width().min(460.))
-                .desired_height(18.)
+                .desired_height(6.)
+                .corner_radius(0)
                 .animate(false)
-                .fill(palette().danger)
-                .text(tr(format!(
-                    "{} · {} / {}",
-                    tr(detail.stage),
-                    detail.completed,
-                    detail.total
-                ))),
-        );
-        ui.label(
-            RichText::new(tr(format!(
-                "{} de {} telas prontas",
-                completed.min(total),
-                total
-            )))
-            .small(),
+                .fill(palette().danger),
         );
     });
     ui.ctx()

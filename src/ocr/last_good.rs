@@ -1,8 +1,12 @@
 //! A rasterized red annunciator can produce a false zero. Prove the badge
 //! independently of that OCR proposal so that cleanup and QA see exactly
 //! the same icon after refinement. Never touch the actual reading or unit.
-use super::{luma, px_sat, valve_alarms::Icon, BoxN, Kind, RgbImage};
-use crate::model::{Region, ReviewChoice};
+use super::valve_alarms::Icon;
+use crate::{
+    model::{BoxN, Kind, Region, ReviewChoice},
+    pixel_ops::{luma, px_sat},
+};
+use image::RgbImage;
 
 fn shadow(r: &Region, b: BoxN, crop: BoxN) -> bool {
     r.kind == Kind::Value

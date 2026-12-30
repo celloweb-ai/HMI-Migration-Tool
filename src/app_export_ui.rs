@@ -32,7 +32,7 @@ impl App {
             "Imagens normalizadas e inventário de tags em um único ZIP.",
         ));
         ui.add_space(16.);
-        let (w, h) = self.settings.size();
+        let (w, h) = self.project.settings.size();
         ui.label(
             RichText::new(tr(if self.count() == 1 {
                 format!("1 tela selecionada · {w} × {h} px")
@@ -47,7 +47,7 @@ impl App {
             ("JPG", "Com perdas · qualidade 100", "Uma cópia de cada tela para uso em sistemas que exigem JPG."),
             ("XLSX", "Inventário de tags", "Tags.xlsx com os tags lidos por OCR, leituras originais, unidades associadas e coordenadas."),
         ];
-        if self.settings.png_only {
+        if self.project.settings.png_only {
             cards.remove(1);
         }
         if ui.available_width() >= 780. {
@@ -63,12 +63,13 @@ impl App {
             }
         }
         ui.add_space(18.);
-        if self.checked_workflow_limit() != 3 {
+        if self.workflow_limit() != 3 {
             ui.colored_label(
                 palette().warning,
                 tr("A revisão precisa ser validada antes de salvar o pacote."),
             );
         } else if let Some(validation) = self
+            .flow
             .review_validation
             .as_ref()
             .filter(|v| !v.issues.is_empty())
@@ -114,7 +115,7 @@ impl App {
     }
 
     pub(super) fn export_action(&mut self, ui: &mut egui::Ui) {
-        let ready = self.checked_workflow_limit() == 3 && self.count() > 0 && !self.busy;
+        let ready = self.workflow_limit() == 3 && self.count() > 0 && !self.worker.busy;
         let export = ui.soft_add_enabled(ready,egui::Button::new(RichText::new(tr("Exportar ZIP")).strong().color(ui_kit::contrast_text(palette().accent))).fill(palette().accent).min_size(Vec2::new(210.,44.)))
             .help_on_hover(tr("Escolha onde salvar o pacote. O pacote inclui PNG, Tags.xlsx e a cópia JPG quando habilitada."));
         if !self.report_matches_current() {
@@ -152,27 +153,28 @@ impl App {
     }
 
     pub(super) fn report_matches_current(&mut self) -> bool {
-        if self.report.is_none() {
+        if self.export.report.is_none() {
             return false;
         }
         let key = self.workflow_key();
         if let Some((rev, current)) = self
-            .cached_export_current
+            .export
+            .cached_current
             .filter(|(rev, _)| Some(*rev) == key)
         {
             let _ = rev;
             return current;
         }
-        let current = self.report.as_ref().is_some_and(|r| {
-            r.configuration == export::configuration(&self.selected(), &self.settings)
+        let current = self.export.report.as_ref().is_some_and(|r| {
+            r.configuration == export::configuration(&self.selected(), &self.project.settings)
         });
-        self.cached_export_current = key.map(|k| (k, current));
+        self.export.cached_current = key.map(|k| (k, current));
         current
     }
 
     pub(super) fn export_report_panel(&mut self, ui: &mut egui::Ui) {
         let report_current = self.report_matches_current();
-        if let Some(report) = self.report.clone() {
+        if let Some(report) = self.export.report.clone() {
             let attention = report.failed > 0 || report.qa_warning_screens > 0;
             egui::Frame::new()
                 .fill(if attention {
@@ -275,16 +277,16 @@ impl App {
     }
 
     pub(super) fn choose_export(&mut self) {
-        if self.busy || self.count() == 0 {
+        if self.worker.busy || self.count() == 0 {
             return;
         }
-        if self.step != 3 || self.checked_workflow_limit() != 3 {
+        if self.flow.step != 3 || self.checked_workflow_limit() != 3 {
             self.set_notice(self.transition_reason(2), NoticeKind::Warning);
         } else {
             #[cfg(not(test))]
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter(tr("Pacote ZIP"), &["zip"])
-                .set_file_name(export_name::suggest(&self.pages))
+                .set_file_name(export_name::suggest(&self.project.pages))
                 .save_file()
             {
                 self.begin_export_to(path);
@@ -293,10 +295,11 @@ impl App {
     }
 
     pub(super) fn begin_export_to(&mut self, path: PathBuf) -> bool {
-        if self.busy || self.step != 3 || self.checked_workflow_limit() != 3 {
+        if self.worker.busy || self.flow.step != 3 || self.checked_workflow_limit() != 3 {
             return false;
         }
         let Some(approved) = self
+            .flow
             .review_validation
             .as_ref()
             .map(|v| v.configuration.clone())
@@ -305,10 +308,10 @@ impl App {
         };
         self.dispatch(Task::Export(
             self.selected(),
-            self.settings.clone(),
+            self.project.settings.clone(),
             path,
             approved,
         ));
-        self.busy
+        self.worker.busy
     }
 }

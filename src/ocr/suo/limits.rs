@@ -1,6 +1,7 @@
 //! Integer trip settings can be outside an inactive PV field. Require the
 //! complete instrument layout and a separate MOS plate on the same row.
 use super::*;
+use crate::domain_profile::{is_suo, MOS};
 
 type Well = (usize, usize, usize, usize);
 
@@ -39,13 +40,13 @@ fn slots(rgb: &RgbImage, rows: &[Region], wells: &[Well]) -> Vec<BoxN> {
         }
         for y in [t - g, d] {
             if !has(Kind::Status, b, y, b + 2 * g, y + g, &|r| {
-                r.text == "MOS" && !r.remove
+                r.text == MOS && !r.remove
             }) {
                 continue;
             }
             let mut edge = a + g * 3 / 2;
             if let Some(m) = rows.iter().find(|r| {
-                r.kind == Kind::Status && matches!(r.text.as_str(), "ASUO" | "MSUO") && {
+                r.kind == Kind::Status && is_suo(r.text.as_str()) && {
                     let (x, v) = center(r);
                     (y..y + g).contains(&v) && (a..mid).contains(&x)
                 }
@@ -68,7 +69,7 @@ pub(super) fn verify(
 ) -> Result<()> {
     if !rows
         .iter()
-        .any(|r| r.kind == Kind::Status && r.text == "MOS" && trusted(r))
+        .any(|r| r.kind == Kind::Status && r.text == MOS && trusted(r))
     {
         return Ok(());
     }
@@ -106,7 +107,7 @@ pub(super) fn verify(
         let mut bottom = t;
         for y in t + 2..d - 2 {
             for x in l..u {
-                if processing::luma(rgb.get_pixel(x, y).0) < 75 {
+                if crate::pixel_ops::luma(rgb.get_pixel(x, y).0) < 75 {
                     left = left.min(x);
                     right = right.max(x + 1);
                     top = top.min(y);
@@ -155,7 +156,7 @@ pub(super) fn verify(
                     && r.independently_confirmed
                     && trusted(r)
                     && !r.remove
-                    && matches!(r.text.as_str(), "ASUO" | "MSUO")
+                    && is_suo(r.text.as_str())
                     && {
                         let (a, y, _, b) = r.rect.to_pixel_rect(w, h);
                         (t..d).contains(&((y + b) / 2)) && (right..right + g / 2).contains(&a)

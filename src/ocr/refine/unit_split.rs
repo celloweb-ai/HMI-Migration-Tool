@@ -24,8 +24,8 @@ impl Glyph {
 fn glyphs(img: &RgbImage, area: Glyph, limit: u8) -> Vec<Glyph> {
     let mut runs: Vec<Glyph> = Vec::new();
     for x in area.left..area.right {
-        let mut ys =
-            (area.top..area.bottom).filter(|&y| processing::luma(img.get_pixel(x, y).0) < limit);
+        let mut ys = (area.top..area.bottom)
+            .filter(|&y| crate::pixel_ops::luma(img.get_pixel(x, y).0) < limit);
         let Some(top) = ys.next() else { continue };
         let bottom = ys.next_back().unwrap_or(top) + 1;
         if let Some(g) = runs.last_mut().filter(|g| g.right == x) {
@@ -85,7 +85,7 @@ fn percent(img: &RgbImage, runs: &[Glyph], unit_left: Option<u32>) -> Option<u32
     let h = sign.height();
     let gap = sign.left - zero.right;
     let mid = zero.left + zero.width() / 2;
-    let dark = |x, y| processing::luma(img.get_pixel(x, y).0) < 126;
+    let dark = |x, y| crate::pixel_ops::luma(img.get_pixel(x, y).0) < 126;
     if h < 12
         || !(2..=h / 3).contains(&gap)
         || !(h * 2 / 5..=h * 4 / 5).contains(&zero.width())

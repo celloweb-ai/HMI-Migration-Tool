@@ -67,6 +67,15 @@ fn flush_paragraph(chapter: &mut Option<Chapter>, paragraph: &mut Vec<String>) {
 /// The embedded manuals use headings, paragraphs, lists and fenced commands.
 /// Parsing once keeps the in-app guide and the shipped Markdown in sync.
 fn parse_guide(source: &str) -> Vec<Chapter> {
+    // Convert the manuals' inline links to readable file references before
+    // indexing. Fenced examples must retain the exact command text.
+    let links = regex::Regex::new(r"\[([^\[\]\n]+)\]\(([^()\n]+)\)").unwrap();
+    let plain = |text: &str| {
+        links
+            .replace_all(text, "$1 ($2)")
+            .replace("**", "")
+            .replace('\u{0060}', "")
+    };
     let mut result = Vec::new();
     let mut chapter: Option<Chapter> = None;
     let mut paragraph = Vec::new();
@@ -143,6 +152,15 @@ fn parse_guide(source: &str) -> Vec<Chapter> {
         result.push(chapter);
     }
     for chapter in &mut result {
+        chapter.title = plain(&chapter.title);
+        for block in &mut chapter.blocks {
+            match block {
+                Block::Heading(text) | Block::Paragraph(text) | Block::Bullet(text) => {
+                    *text = plain(text);
+                }
+                Block::Code(_) => {}
+            }
+        }
         chapter.searchable = folded(&format!(
             "{}\n{}",
             chapter.title,
@@ -189,24 +207,31 @@ fn matching(guide: &[Chapter], query: &str) -> Vec<usize> {
         .collect()
 }
 
-pub(super) fn handle_shortcuts(ctx: &egui::Context, open: &mut bool) {
+pub(super) fn handle_shortcuts(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) {
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F1)) {
         *open = !*open;
+        state.review = None;
     }
     if *open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         *open = false;
+        state.review = None;
     }
 }
 
 impl App {
+    pub(super) fn open_user_guide(&mut self) {
+        self.shell.help.review = None;
+        self.shell.show_help = true;
+    }
+
     pub(super) fn open_review_help(&mut self, topic: ReviewHelp) {
-        self.help.review = Some(topic);
-        self.show_help = true;
+        self.shell.help.review = Some(topic);
+        self.shell.show_help = true;
     }
 
     pub(super) fn help_window(&mut self, ctx: &egui::Context) {
-        if self.show_help && !self.confirm_close {
-            if let Some(topic) = self.help.review {
+        if self.shell.show_help && !self.shell.confirm_close {
+            if let Some(topic) = self.shell.help.review {
                 let response = egui::Modal::new(egui::Id::new("review-help-modal"))
                     .show(ctx, |ui| {
                         ui.set_width((ctx.content_rect().width() - 64.).clamp(280., 700.));
@@ -216,7 +241,7 @@ impl App {
                                 ReviewHelp::Preservation => {
                                     ui.heading(tr("O que é preservado?"));
                                     ui.label(tr("O fundo mantém unidades, tags, títulos e contornos. As caixas MOS, ASUO e MSUO conservam as siglas e as bordas. A limpeza retira os realces ativos e a contagem regressiva."));
-                                    ui.label(tr("O fundo reserva espaço para os dados do PI Vision. A limpeza retira leituras e indicações de alarme confirmadas. L, LL, H e HH permanecem nas legendas e nos limites fixos."));
+                                    ui.label(tr("A limpeza retira leituras e realces de ativação. As letras L, LL, H e HH presentes na origem permanecem visíveis, assim como as unidades e as legendas fixas."));
                                     ui.label(tr("Preenchimentos dinâmicos cinza-escuros reconhecidos ficam cinza-claros. Linhas, símbolos, números de etapas e legendas estáticas não são apagados por sua cor."));
                                     ui.label(tr("As proteções automáticas e as proteções de sessões antigas continuam válidas. A pendência selecionada pisca somente na original; a normalizada exibe os pixels de saída."));
                                     ui.label(tr("O inventário e Tags.xlsx mantêm os textos originais e os vínculos inequívocos. Uma associação opcional vazia não autoriza limpeza nem impede exportação."));
@@ -226,7 +251,7 @@ impl App {
                                     ui.heading(tr("Regras da estação"));
                                     ui.label(tr("As regras identificam controles da estação que não pertencem ao sinótico. O título, as tags, os contornos e as áreas protegidas são preservados."));
                                     ui.label(tr("Use um texto exato ou um prefixo com asterisco final, uma regra por linha. Confira os candidatos antes de aplicar ao lote."));
-                                    if self.step == 2 && self.focus.is_some() {
+                                    if self.flow.step == 2 && self.selection.focus.is_some() {
                                         edit_rules = ui.soft_button(tr("Editar regras da estação")).clicked();
                                     }
                                 }
@@ -238,17 +263,17 @@ impl App {
                         (edit_rules, guide, close)
                     });
                 if response.inner.0 {
-                    self.show_help = false;
-                    self.help.review = None;
+                    self.shell.show_help = false;
+                    self.shell.help.review = None;
                     self.open_review_pane(app_review_workspace::Pane::Rules);
                 } else if response.inner.1 {
-                    self.help.review = None;
+                    self.shell.help.review = None;
                 } else if response.inner.2 || response.should_close() {
-                    self.show_help = false;
-                    self.help.review = None;
+                    self.shell.show_help = false;
+                    self.shell.help.review = None;
                 }
             } else {
-                show_guide(ctx, &mut self.show_help, &mut self.help);
+                show_guide(ctx, &mut self.shell.show_help, &mut self.shell.help);
             }
         }
     }
@@ -383,7 +408,7 @@ fn guide_body(
             }
             for block in &chapter.blocks {
                 ui.add_space(6.);
-                let text = block.text().replace("**", "").replace('\u{0060}', "");
+                let text = block.text();
                 let response = match block {
                     Block::Heading(_) => {
                         ui.label(RichText::new(text).strong().color(palette().accent))
@@ -416,6 +441,72 @@ mod tests {
         fn drop(&mut self) {
             crate::localization::set_language(self.0);
         }
+    }
+
+    #[test]
+    fn guide_links_are_readable_and_searchable_without_changing_code() {
+        let guide = parse_guide(
+            "## [Ajuda](guide.md)\n### [OCR](coverage.md)\n\
+             Veja [referência](a.md) e **[exemplo](b.md)**.\n\
+             - [Outros arquivos](docs/list.md)\n~~~\n[literal](raw.md)\n~~~",
+        );
+        let chapter = &guide[0];
+        assert_eq!(chapter.title, "Ajuda (guide.md)");
+        assert_eq!(chapter.blocks[0].text(), "OCR (coverage.md)");
+        assert_eq!(
+            chapter.blocks[1].text(),
+            "Veja referência (a.md) e exemplo (b.md)."
+        );
+        assert_eq!(chapter.blocks[2].text(), "Outros arquivos (docs/list.md)");
+        assert_eq!(chapter.blocks[3].text(), "[literal](raw.md)");
+        assert_eq!(matching(&guide, "referencia a.md"), vec![0]);
+    }
+
+    #[test]
+    fn shipped_guides_match_controls_and_document_the_fixed_workbook() {
+        let pt = include_str!("../docs/GUIA_DE_USO.md");
+        let en = include_str!("../docs/USER_GUIDE.md");
+        let labels: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/i18n-en-US.json")).unwrap();
+        for key in [
+            "Buscar no documento:",
+            "Sugerir recorte",
+            "Detectar molduras do lote",
+            "Copiar recorte para selecionadas",
+            "Voltar à revisão",
+            "Retomar preparação",
+            "Tentar novamente",
+        ] {
+            let translated = labels[key].as_str().unwrap();
+            assert!(pt.contains(key), "{key}");
+            assert!(en.contains(translated), "{translated}");
+        }
+        for (source, heading) in [(pt, "Revisão e exportação"), (en, "Review and export")] {
+            let guide = parse_guide(source);
+            assert!(guide.iter().all(|c| !c.searchable.contains("](")));
+            assert!(!source.contains("Reanalisar") && !source.contains("Reanalyze"));
+            assert!(
+                !source.contains("Use Crop display") && !source.contains("Use Recortar display")
+            );
+            let chapter = guide.iter().find(|c| c.title == heading).unwrap();
+            for term in [
+                "--inspect",
+                "--ocr-reference",
+                "--session",
+                "--export",
+                "1908 × 1032",
+                "Tags.xlsx",
+                "Ocorrências",
+                "normalization_verified",
+                "qa_warning_screens",
+            ] {
+                assert!(
+                    chapter.searchable.contains(&folded(term)),
+                    "{heading} / {term}"
+                );
+            }
+        }
+        assert!(en.contains("fixed Portuguese convention"));
     }
 
     #[test]
@@ -459,10 +550,29 @@ mod tests {
     }
 
     #[test]
+    fn opening_general_guide_forgets_the_previous_review_topic() {
+        let ctx = egui::Context::default();
+        let (mut app, _out, _work) = regression::app(&ctx);
+        app.open_review_help(ReviewHelp::Rules);
+        assert!(app.shell.help.review.is_some());
+        app.open_user_guide();
+        assert!(app.shell.show_help && app.shell.help.review.is_none());
+    }
+
+    #[test]
     fn help_shortcuts_close_only_the_guide_and_leave_unhandled_escape_available() {
         let ctx = egui::Context::default();
         let mut open = false;
-        for (key, expected) in [(egui::Key::F1, true), (egui::Key::Escape, false)] {
+        let mut state = HelpState::default();
+        for (key, expected) in [
+            (egui::Key::F1, true),
+            (egui::Key::Escape, false),
+            (egui::Key::F1, true),
+            (egui::Key::F1, false),
+        ] {
+            if open {
+                state.review = Some(ReviewHelp::Diagnostics);
+            }
             let input = egui::RawInput {
                 events: vec![egui::Event::Key {
                     key,
@@ -474,8 +584,9 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                handle_shortcuts(ctx, &mut open);
+                handle_shortcuts(ctx, &mut open, &mut state);
                 assert_eq!(open, expected);
+                assert!(state.review.is_none());
             });
         }
         let input = egui::RawInput {
@@ -489,7 +600,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
-            handle_shortcuts(ctx, &mut open);
+            handle_shortcuts(ctx, &mut open, &mut state);
             assert!(ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
         });
     }

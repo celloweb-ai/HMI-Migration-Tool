@@ -1,5 +1,6 @@
 //! Source-proved selectors when OCR returned the caption but missed the buttons.
 use super::*;
+use crate::domain_profile::{LCP, UCP};
 
 type Bounds = (usize, usize, usize, usize);
 
@@ -87,6 +88,55 @@ pub(super) fn contains(outer: BoxN, inner: BoxN, size: (u32, u32)) -> bool {
 }
 
 impl SelectorRow {
+    /// Overlapping OCR tiles may report the same button twice, with one
+    /// rectangle extending through the bevel into the gap or the next button.
+    /// Require a second, contained reading on the same source-proved frame.
+    pub(super) fn duplicate_label(
+        &self,
+        page: &Page,
+        label: &crate::model::Region,
+        rect: BoxN,
+        size: (u32, u32),
+    ) -> bool {
+        if label.kind != Kind::Label
+            || protected(label)
+            || label.review_choice.is_some()
+            || label.confidence.unwrap_or_default() < 0.85
+            || !navigation_name(&label.text)
+            || crate::numeric::is_known_unit(&label.text)
+            || crate::numeric::is_operational_state(&label.text)
+            || !contains(self.bounds, rect, size)
+        {
+            return false;
+        }
+        let [first, second] = self.buttons;
+        let (left, top, right, bottom) = first.to_pixel_rect(size.0, size.1);
+        let (a, b, c, d) = rect.to_pixel_rect(size.0, size.1);
+        let next = second.to_pixel_rect(size.0, size.1).0;
+        let height = d - b;
+        if !first.contains_center(rect)
+            || a + 1 < left
+            || b + 1 < top
+            || d > bottom + 1
+            || c <= right
+            || c - right > height / 3 + 1
+            || c.saturating_sub(next) > height / 6 + 1
+        {
+            return false;
+        }
+        page.regions.iter().any(|r| {
+            r.uid != label.uid
+                && r.kind == Kind::Label
+                && !protected(r)
+                && r.review_choice.is_none()
+                && r.confidence.unwrap_or_default() >= 0.85
+                && r.text.trim().eq_ignore_ascii_case(label.text.trim())
+                && r.rect
+                    .clipped_local(page.crop)
+                    .is_some_and(|anchor| contains(first, anchor, size) && anchor.iou(rect) >= 0.70)
+        })
+    }
+
     /// A recognized button can include the last dot of the preceding
     /// caption. Admit only that left overhang, inside the proved row.
     pub(super) fn owns_label(
@@ -279,15 +329,30 @@ pub(super) fn evidence(
     img: &RgbImage,
     page: &Page,
     patterns: &[String],
+    source_controls: &[u64],
 ) -> Vec<(usize, BoxN, usize)> {
     let canvas = station_canvas(img);
     let proved = rows(img, page);
     let mut found = Vec::new();
     let count_ink = |rect: BoxN, require_contrast: bool| {
         let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
+        // A thin line continuing on both sides of a cleared button is a
+        // process border. Do not forgive surviving letters above/below it.
+        let pad = (y1 - y0) / 2;
+        let crossing = |y: u32| {
+            x0 > pad
+                && x1 + pad < img.width()
+                && pad > 2
+                && (x0 - pad..x1 + pad)
+                    .all(|x| luma(img.get_pixel(x, y).0).abs_diff(luma(canvas)) >= 10)
+        };
+        let lines = (y0..y1).filter(|&y| crossing(y)).count() as u32;
         let mut count = 0;
         let (mut darkest, mut lightest) = (u8::MAX, 0);
         for y in y0..y1 {
+            if lines > 0 && lines * 3 < y1 - y0 && crossing(y) {
+                continue;
+            }
             for x in x0..x1 {
                 let p = img.get_pixel(x, y).0;
                 darkest = darkest.min(luma(p));
@@ -363,6 +428,62 @@ pub(super) fn evidence(
             continue;
         }
         let pixels = count_ink(rect, true);
+        if pixels >= 6 {
+            found.push((index, rect, pixels));
+        }
+    }
+    // Once the caption and one button have disappeared, the remaining
+    // button cannot prove a pair on its own. Recheck the interior of the
+    // button names actually selected on the source, in final coordinates.
+    // Stay off the bevel and do not report a second box for the same ink.
+    for (index, r) in page.regions.iter().enumerate() {
+        if r.kind != Kind::Label
+            || !source_controls.contains(&r.uid)
+            || protected(r)
+            || !navigation_name(&r.text)
+            || crate::numeric::is_known_unit(&r.text)
+            || crate::numeric::is_operational_state(&r.text)
+            || r.text.trim().eq_ignore_ascii_case("CTRL")
+        {
+            continue;
+        }
+        let Some(rect) = r.rect.clipped_local(page.crop) else {
+            continue;
+        };
+        if found.iter().any(|(_, b, _)| b.iou(rect) > 0.)
+            || !page.regions.iter().any(|prefix| {
+                prefix.kind == Kind::Label
+                    && source_controls.contains(&prefix.uid)
+                    && !protected(prefix)
+                    && prefix
+                        .text
+                        .trim()
+                        .trim_end_matches(':')
+                        .trim_end()
+                        .eq_ignore_ascii_case("CTRL")
+                    && prefix.rect.clipped_local(page.crop).is_some_and(|p| {
+                        p.x < rect.x
+                            && (p.y - rect.y).abs() < p.h.max(rect.h)
+                            && rect.x - p.x - p.w <= 0.12
+                    })
+            })
+            || page.regions.iter().any(|other| {
+                protected(other)
+                    && other
+                        .rect
+                        .clipped_local(page.crop)
+                        .is_some_and(|b| b.iou(rect) > 0.)
+            })
+        {
+            continue;
+        }
+        let inner = BoxN {
+            x: rect.x + rect.w * 0.15,
+            y: rect.y + rect.h * 0.15,
+            w: rect.w * 0.7,
+            h: rect.h * 0.7,
+        };
+        let pixels = count_ink(inner, true);
         if pixels >= 6 {
             found.push((index, rect, pixels));
         }
@@ -551,7 +672,7 @@ pub(crate) fn navigation_name(text: &str) -> bool {
         && !command_name(&text)
         && !crate::safety::override_badge(&text)
         && crate::safety::semantic_kind(&text).is_none()
-        && !matches!(text.as_str(), "SIS" | "BAD" | "UCP" | "LCP")
+        && !matches!(text.as_str(), "SIS" | "BAD" | UCP | LCP)
 }
 
 pub(super) fn command_name(text: &str) -> bool {
@@ -732,10 +853,10 @@ mod tests {
             let source = image::open(folder.join("stage-area-filter.png"))
                 .unwrap()
                 .into_rgb8();
-            let before = evidence(&source, &page, &[]);
+            let before = evidence(&source, &page, &[], &[]);
             let mut after = source.clone();
             clean_experion_top_right_controls(&mut after, &page, &[]);
-            let remaining = evidence(&after, &page, &[]);
+            let remaining = evidence(&after, &page, &[], &[]);
             let mut checked = 0;
             for r in page.regions.iter().filter(|r| {
                 matches!(r.kind, Kind::Tag | Kind::Unit | Kind::Protect)
@@ -890,6 +1011,122 @@ mod tests {
     }
 
     #[test]
+    fn final_qa_checks_the_surviving_button_after_the_other_controls_disappear() {
+        let (mut source, mut page) = fixture(1);
+        let size = source.dimensions();
+        page.regions[0] = label("CTRL :", [768, 64, 50, 18], size);
+        page.regions.push(label("SITE", [820, 64, 64, 18], size));
+        page.regions.push(label("LAB", [906, 64, 56, 18], size));
+        for x in 830..870 {
+            for y in 68..77 {
+                source.put_pixel(x, y, Rgb([225; 3]));
+            }
+        }
+        let candidates = station_control_candidates(&source, &page, &[]);
+        let ids: Vec<_> = candidates
+            .iter()
+            .map(|(i, _)| page.regions[*i].uid)
+            .collect();
+        let mut clean = source.clone();
+        apply_station_candidates(&mut clean, &page, &candidates);
+        let geometry =
+            crate::image_geometry::ImageGeometry::new(size, (0, 0, size.0, size.1), 0., size);
+        let check = |image: &RgbImage, p: &Page, source_ids: &[u64]| {
+            run_qa_gate_for_settings(
+                image,
+                p,
+                &geometry,
+                0,
+                &Settings::default(),
+                None,
+                source_ids,
+            )
+        };
+        assert!(check(&clean, &page, &ids).passed);
+        for x in 823..890 {
+            for y in 64..82 {
+                clean.put_pixel(x, y, *source.get_pixel(x, y));
+            }
+        }
+        let failed = check(&clean, &page, &ids);
+        assert!(!failed.passed && failed.experion_chrome_detected);
+        assert_eq!(failed.review_regions, vec![4]);
+        assert_eq!(failed.pixel_findings.len(), 1);
+        assert!(check(&clean, &page, &[]).passed);
+        page.regions[4].review_choice = Some(ReviewChoice::Keep);
+        assert!(check(&clean, &page, &ids).passed);
+    }
+
+    #[test]
+    fn duplicate_button_reading_across_the_bevel_does_not_protect_the_selector() {
+        for factor in [1, 2] {
+            let (mut source, mut page) = fixture(factor);
+            let size = source.dimensions();
+            let reading = |text, rect: [u32; 4]| label(text, rect.map(|v| v * factor), size);
+            page.regions[0] = reading("CTRL :", [768, 64, 50, 18]);
+            page.regions.push(reading("SITE", [820, 64, 64, 18]));
+            page.regions.push(reading("LAB", [906, 64, 56, 18]));
+            page.regions.push(reading("SITE", [823, 64, 73, 18]));
+            for x in 830 * factor..870 * factor {
+                for y in 68 * factor..77 * factor {
+                    source.put_pixel(x, y, Rgb([225; 3]));
+                }
+            }
+            for reverse in [false, true] {
+                let mut test = page.clone();
+                if reverse {
+                    test.regions.reverse();
+                }
+                let candidates = station_control_candidates(&source, &test, &[]);
+                assert_eq!(
+                    candidates
+                        .iter()
+                        .filter(|(i, _)| test.regions[*i].text == "SITE")
+                        .count(),
+                    2
+                );
+                let mut clean = source.clone();
+                apply_station_candidates(&mut clean, &test, &candidates);
+                for (x, y, pixel) in source.enumerate_pixels() {
+                    let row = (768 * factor..970 * factor).contains(&x)
+                        && (60 * factor..86 * factor).contains(&y);
+                    assert_eq!(
+                        clean.get_pixel(x, y).0,
+                        if row { [192; 3] } else { pixel.0 },
+                        "{x},{y}"
+                    );
+                }
+            }
+            for variant in 0..9 {
+                let mut guarded = page.clone();
+                let r = &mut guarded.regions[6];
+                match variant {
+                    0 => r.manual = true,
+                    1 => r.review_choice = Some(ReviewChoice::Keep),
+                    2 => r.kind = Kind::Tag,
+                    3 => r.kind = Kind::Unit,
+                    4 => r.kind = Kind::Protect,
+                    5 => r.text = "STOP".into(),
+                    6 => r.text = "BASE".into(),
+                    7 => r.confidence = Some(0.60),
+                    _ => r.rect.x += 0.028,
+                }
+                let candidates = station_control_candidates(&source, &guarded, &[]);
+                assert!(!candidates.iter().any(|(i, _)| *i == 6), "guard {variant}");
+                let mut clean = source.clone();
+                apply_station_candidates(&mut clean, &guarded, &candidates);
+                let x = 865 * factor;
+                let y = 70 * factor;
+                assert_eq!(
+                    clean.get_pixel(x, y),
+                    source.get_pixel(x, y),
+                    "guard {variant}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn first_button_ocr_can_overlap_the_colon_of_a_proved_selector() {
         let (source, mut page) = fixture(1);
         let size = source.dimensions();
@@ -1016,7 +1253,7 @@ mod tests {
             let before = run_qa_gate_for_settings(
                 &source,
                 &page,
-                &crate::processing::ImageGeometry::new(
+                &crate::image_geometry::ImageGeometry::new(
                     source.dimensions(),
                     (0, 0, source.width(), source.height()),
                     0.,
@@ -1025,6 +1262,7 @@ mod tests {
                 0,
                 &Settings::default(),
                 None,
+                &[],
             );
             assert!(!before.passed);
             assert_eq!(before.review_regions, vec![0]);
@@ -1050,7 +1288,7 @@ mod tests {
             let after = run_qa_gate_for_settings(
                 &cleaned,
                 &page,
-                &crate::processing::ImageGeometry::new(
+                &crate::image_geometry::ImageGeometry::new(
                     source.dimensions(),
                     (0, 0, source.width(), source.height()),
                     0.,
@@ -1059,6 +1297,7 @@ mod tests {
                 0,
                 &Settings::default(),
                 None,
+                &[],
             );
             assert!(after.passed, "{:?}", after.reasons);
             assert!(after.pixel_findings.is_empty());
@@ -1208,14 +1447,14 @@ mod tests {
                 "station colon shadow native pixel {x},{y}"
             );
         }
-        let geometry = crate::processing::ImageGeometry::new(
+        let geometry = crate::image_geometry::ImageGeometry::new(
             source.dimensions(),
             (0, 0, source.width(), source.height()),
             0.,
             source.dimensions(),
         );
         let passed =
-            run_qa_gate_for_settings(&clean, &page, &geometry, 0, &Settings::default(), None);
+            run_qa_gate_for_settings(&clean, &page, &geometry, 0, &Settings::default(), None, &[]);
         assert!(passed.passed, "{:?}", passed.reasons);
         // Keep the final-pixel gate strict: the small black point alone must
         // still block if a future cleanup leaves it inside the recorded caption.
@@ -1225,8 +1464,15 @@ mod tests {
                 residual.put_pixel(x, y, Rgb([30; 3]));
             }
         }
-        let failed =
-            run_qa_gate_for_settings(&residual, &page, &geometry, 0, &Settings::default(), None);
+        let failed = run_qa_gate_for_settings(
+            &residual,
+            &page,
+            &geometry,
+            0,
+            &Settings::default(),
+            None,
+            &[],
+        );
         assert!(!failed.passed);
         assert!(failed
             .reasons

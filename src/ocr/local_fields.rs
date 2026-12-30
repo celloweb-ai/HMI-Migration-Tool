@@ -1,6 +1,7 @@
 //! Geometry-directed second reads for cropped tokens. No reference boxes,
 //! source names or expected values are used to locate the fields.
 use super::*;
+use crate::domain_profile::{is_suo, shutdown_tag, ESD, LCP, MOS, PSD, UCP};
 use crate::model::ReviewChoice;
 use image::Rgb;
 
@@ -18,9 +19,7 @@ fn valve_tag(r: &Region) -> bool {
     r.kind == Kind::Tag
         && !r.manual
         && r.confidence.unwrap_or_default() >= 0.9
-        && ["SDV-", "ESDV-", "BDV-", "XV-"]
-            .iter()
-            .any(|s| r.text.replace(' ', "").starts_with(s))
+        && shutdown_tag(&r.text.replace(' ', ""))
 }
 
 /// Read a plaque without including the black sides as brackets.
@@ -54,20 +53,21 @@ fn plaque(
         .last()
         .unwrap_or(b - 1);
     let mut patch = image::imageops::crop_imm(rgb, l, t, u - l, d - t).to_image();
-    let fill = processing::dominant(&patch);
-    let paper = processing::luma(fill);
+    let fill = crate::pixel_ops::dominant(&patch);
+    let paper = crate::pixel_ops::luma(fill);
     // A stacked controller can have white ink on dark gray. Reject
     // mixed polarity and colored symbols before attempting an inverse read.
     let inverse = (112..=152).contains(&paper)
         && patch.pixels().all(|p| {
-            processing::px_sat(p.0) <= 12 && processing::luma(p.0) >= paper.saturating_sub(6)
+            crate::pixel_ops::px_sat(p.0) <= 12
+                && crate::pixel_ops::luma(p.0) >= paper.saturating_sub(6)
         })
-        && patch.pixels().any(|p| processing::luma(p.0) >= 244);
-    if processing::px_sat(fill) > 12 || !(inverse || (170..=224).contains(&paper)) {
+        && patch.pixels().any(|p| crate::pixel_ops::luma(p.0) >= 244);
+    if crate::pixel_ops::px_sat(fill) > 12 || !(inverse || (170..=224).contains(&paper)) {
         return Ok(None);
     }
     for p in patch.pixels_mut() {
-        let gray = processing::luma(p.0);
+        let gray = crate::pixel_ops::luma(p.0);
         *p = Rgb([if inverse { 255 - gray } else { gray }; 3]);
     }
     let read = |img: &RgbImage| paddle::lines_cancellable(models, img, &[BoxN::default()], cancel);
@@ -83,8 +83,8 @@ fn plaque(
     let score = first.confidence.min(second.confidence);
     let s = first.text.trim();
     if s != second.text.trim()
-        || !matches!(s, "PSD" | "ESD" | "UCP" | "LCP")
-        || (inverse && !matches!(s, "UCP" | "LCP"))
+        || !matches!(s, PSD | ESD | UCP | LCP)
+        || (inverse && !matches!(s, UCP | LCP))
         || score < 0.9
     {
         return Ok(None);
@@ -106,8 +106,7 @@ fn seals(rgb: &RgbImage, rows: &mut Vec<Region>, models: &Path, cancel: &AtomicB
             break;
         }
         let mut seed = v.rect;
-        let stacked =
-            matches!(v.text.trim(), "PSD" | "ESD") && v.confidence.unwrap_or_default() >= 0.9;
+        let stacked = matches!(v.text.trim(), PSD | ESD) && v.confidence.unwrap_or_default() >= 0.9;
         if stacked {
             seed.y -= seed.h * 1.1;
         }
@@ -134,8 +133,8 @@ fn seals(rgb: &RgbImage, rows: &mut Vec<Region>, models: &Path, cancel: &AtomicB
             continue;
         };
         let kind = match (stacked, text.as_str()) {
-            (true, "UCP" | "LCP") => Kind::Status,
-            (false, "PSD" | "ESD") if v.text.trim_matches(['[', ']', '(', ')']) == text => {
+            (true, UCP | LCP) => Kind::Status,
+            (false, PSD | ESD) if v.text.trim_matches(['[', ']', '(', ')']) == text => {
                 Kind::Interlock
             }
             _ => continue,
@@ -340,7 +339,7 @@ fn position_box(rgb: &RgbImage, tag: &Region) -> Option<BoxN> {
     for j in bottom - side / 3..bottom - side / 16 {
         for i in right - side / 2..right - side / 16 {
             let p = rgb.get_pixel(i, j).0;
-            if processing::px_sat(p) > 18 {
+            if crate::pixel_ops::px_sat(p) > 18 {
                 return None;
             }
             if p[0] < 128 {
@@ -415,7 +414,7 @@ fn vertical_position(rgb: &RgbImage, tag: &Region) -> Option<BoxN> {
             if p == [192; 3] {
                 continue;
             }
-            if processing::px_sat(p) != 0 || p[0] > 185 {
+            if crate::pixel_ops::px_sat(p) != 0 || p[0] > 185 {
                 return None;
             }
             a = a.min(i);
@@ -647,7 +646,7 @@ fn compact(rows: &mut [Region], rgb: &RgbImage, models: &Path, cancel: &AtomicBo
             continue;
         }
         let badge = v.kind == Kind::Label
-            && matches!(v.text.as_str(), "MSUO" | "ASUO")
+            && is_suo(v.text.as_str())
             && v.review_choice == Some(ReviewChoice::Pending);
         let range = v.kind == Kind::Value
             && v.numeric_only
@@ -683,7 +682,7 @@ fn compact(rows: &mut [Region], rgb: &RgbImage, models: &Path, cancel: &AtomicBo
             }) || !near().any(|t| {
                 (1.1..3.0).contains(&dx(t))
                     && dy(t).abs() < 0.35
-                    && (t.text == "MOS" || t.text.contains(':'))
+                    && (t.text == MOS || t.text.contains(':'))
             }) || !near().any(|t| {
                 (-2.5..-0.8).contains(&dy(t))
                     && dx(t).abs() < 1.5
@@ -697,7 +696,7 @@ fn compact(rows: &mut [Region], rgb: &RgbImage, models: &Path, cancel: &AtomicBo
             let mut low = u8::MAX;
             let mut high = 0;
             for p in body.pixels_mut() {
-                let value = processing::luma(p.0);
+                let value = crate::pixel_ops::luma(p.0);
                 low = low.min(value);
                 high = high.max(value);
                 *p = Rgb([value; 3]);
@@ -726,7 +725,7 @@ fn compact(rows: &mut [Region], rgb: &RgbImage, models: &Path, cancel: &AtomicBo
                     && (1.5..3.5).contains(&dx(t))
                     && dy(t).abs() < 0.4
             }) || !near()
-                .any(|t| t.text == "MOS" && (3.5..6.0).contains(&dx(t)) && dy(t).abs() < 0.4)
+                .any(|t| t.text == MOS && (3.5..6.0).contains(&dx(t)) && dy(t).abs() < 0.4)
                 || !near().any(|t| {
                     t.kind == Kind::Unit
                         && numeric::is_known_unit(&t.text)
@@ -743,7 +742,7 @@ fn compact(rows: &mut [Region], rgb: &RgbImage, models: &Path, cancel: &AtomicBo
                 || !near().any(|t| {
                     t.kind == Kind::Status
                         && t.independently_confirmed
-                        && matches!(t.text.as_str(), "ASUO" | "MSUO")
+                        && is_suo(t.text.as_str())
                         && (0.6..1.8).contains(&dx(t))
                         && (3.0..4.7).contains(&dy(t))
                 })

@@ -106,6 +106,16 @@ fn translate(language: Language, message: &str, depth: usize) -> String {
         }
     }
     if depth < 4 {
+        // A QA reason can itself be a template ending in {}. Split before a
+        // greedy capture swallows the following reasons. Exact catalog entries
+        // (including prose such as "LOCAL | REMOTE") already matched above.
+        if message.contains(" | ") {
+            return message
+                .split(" | ")
+                .map(|reason| translate(language, reason, depth + 1))
+                .collect::<Vec<_>>()
+                .join(" | ");
+        }
         let (primary, secondary) = match language {
             Language::English => (&cat.pt_patterns, &cat.en_patterns),
             Language::Portuguese => (&cat.en_patterns, &cat.pt_patterns),
@@ -185,6 +195,77 @@ mod tests {
             assert_eq!(pt.matches("{}").count(), en.matches("{}").count(), "{pt}");
         }
     }
+    fn check_both_languages(source: &str, english: &str) {
+        assert_eq!(translate(Language::English, source, 0), english);
+        assert_eq!(translate(Language::Portuguese, english, 0), source);
+    }
+
+    #[test]
+    fn qa_summaries_translate_each_reason_and_keep_the_document_label() {
+        check_both_languages(
+            "QA · Relatório.pdf · Pág. 12 · A leitura numérica permaneceu na imagem final | O estado permaneceu na imagem final | A unidade perdeu traços na imagem final | A unidade desapareceu da imagem final | Limite de busca de sobreposições atingido",
+            "QA · Relatório.pdf · Page 12 · The numeric reading remains in the final image | The status remains in the final image | The unit lost strokes in the final image | The unit is missing from the final image | Overlap search limit reached",
+        );
+        check_both_languages(
+            "QA · Painel.docx · Fig. 3 · Preenchimentos: Máscara de preenchimentos incompatível | Ocorrências aguardando confirmação: 2",
+            "QA · Painel.docx · Fig. 3 · Fills: Incompatible fill mask | Occurrences awaiting confirmation: 2",
+        );
+        check_both_languages(
+            "QA · test.png · pixels magenta residuais: 8 | pixels ciano residuais: 4",
+            "QA · test.png · residual magenta pixels: 8 | residual cyan pixels: 4",
+        );
+        check_both_languages(
+            "Pixels residuais · vermelho 1 · amarelo 2 · ciano 3 · magenta 4",
+            "Residual pixels · red 1 · yellow 2 · cyan 3 · magenta 4",
+        );
+    }
+
+    #[test]
+    fn fill_messages_keep_bounds_counts_and_dynamic_limits() {
+        for (pt, en) in [
+            ("Preenchimento fora do limite.", "Fill exceeds the limit."),
+            (
+                "Preenchimento fora do limite em (7, 8), 120 × 60 px. Revise os componentes localizados (2/3).",
+                "Fill exceeds the limit at (7, 8), 120 × 60 px. Review the detected components (2/3).",
+            ),
+            ("Geometria de preenchimentos incompatível", "Incompatible fill geometry"),
+            ("Máscara de preenchimentos incompatível", "Incompatible fill mask"),
+            (
+                "A imagem excede o limite de propostas de preenchimento (500) em [1, 2, 3, 4]. Revise uma área menor",
+                "The image exceeds the fill proposal limit (500) at [1, 2, 3, 4]. Review a smaller area",
+            ),
+            ("Saída de preenchimentos inválida", "Invalid fill output"),
+            (
+                "A imagem excede o limite de regiões de preenchimento aprovadas (100) em [2, 4, 6, 8]. Revise uma área menor",
+                "The image exceeds the approved fill region limit (100) at [2, 4, 6, 8]. Review a smaller area",
+            ),
+            ("O plano de preenchimentos excede o limite de memória", "The fill plan exceeds the memory limit"),
+        ] {
+            check_both_languages(pt, en);
+        }
+    }
+
+    #[test]
+    fn save_suggestions_and_runtime_errors_are_localized() {
+        for (pt, en) in [
+            ("Documento", "Document"),
+            ("Lote", "Batch"),
+            ("telas", "screens"),
+            ("Meu_projeto.pivision", "My_project.pivision"),
+            ("inventario.csv", "inventory.csv"),
+            (
+                "Membro DOCX excede o limite de 32 MiB: word/document.xml",
+                "DOCX entry exceeds the 32 MiB limit: word/document.xml",
+            ),
+            (
+                "Falha de integridade na biblioteca de OCR onnxruntime.dll",
+                "Integrity check failed for OCR library onnxruntime.dll",
+            ),
+        ] {
+            check_both_languages(pt, en);
+        }
+    }
+
     #[test]
     fn review_location_and_file_names_survive_language_switches() {
         for (source, english) in [

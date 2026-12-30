@@ -75,11 +75,7 @@ impl Draft {
         self.association_changed && self.base == self.value && self.split.is_none()
     }
     fn unchanged_manual(&self) -> bool {
-        !self.dirty()
-            && self.base.manual
-            && self.base.review_choice != Some(ReviewChoice::Pending)
-            && !(crate::safety::proven_active_alarm(&self.value)
-                && !crate::safety::active_alarm(&self.base))
+        !self.dirty() && self.base.manual && self.base.review_choice != Some(ReviewChoice::Pending)
     }
     // The recognition engine knows additional proved states, including valve
     // percentages. They may be inspected without treating a new spelling as
@@ -174,7 +170,6 @@ impl Draft {
             }
             Treatment::Remove => match self.value.kind {
                 Kind::Value => "Remover apenas o valor. A unidade e os contornos ficam na imagem.",
-                Kind::ActiveAlarm => "Remover o alarme ativo e manter os limites fixos.",
                 _ => "Remover o estado dinâmico e manter o texto fixo.",
             },
             Treatment::Keep => match self.value.kind {
@@ -194,23 +189,18 @@ impl Draft {
         }
     }
     /// The button and the saved transaction must describe the same operation.
-    /// An explicit action may restore removal of a proved active alarm that was
-    /// kept earlier. Static alarm limits never acquire that proof by editing.
+    /// Active alarm letters follow the same policy as printed alarm limits.
     pub(super) fn requests_removal(&self) -> bool {
         if self.association_only() || self.pending_compound() {
             return false;
         }
-        (crate::safety::proven_active_alarm(&self.base)
-            && crate::safety::proven_active_alarm(&self.value)
-            && self.value.text == self.base.text
-            && self.value.rect == self.base.rect)
-            || (!crate::safety::preserved_alarm_limit(&self.value)
-                && !crate::safety::preserved_badge(&self.value)
-                && !crate::safety::override_badge(&self.value.text)
-                && crate::safety::semantic_kind(&self.value.text) != Some(Kind::Interlock)
-                && (matches!(self.value.kind, Kind::Value | Kind::Status)
-                    || (self.value.kind == Kind::Alarm
-                        && crate::numeric::is_dynamic_status_text(&self.value.text))))
+        !crate::safety::preserved_alarm_limit(&self.value)
+            && !crate::safety::preserved_badge(&self.value)
+            && !crate::safety::override_badge(&self.value.text)
+            && crate::safety::semantic_kind(&self.value.text) != Some(Kind::Interlock)
+            && (matches!(self.value.kind, Kind::Value | Kind::Status)
+                || (self.value.kind == Kind::Alarm
+                    && crate::numeric::is_dynamic_status_text(&self.value.text)))
     }
     pub(super) fn valid_data(&self) -> bool {
         self.value.rect.valid()
@@ -290,10 +280,26 @@ pub(super) struct Workspace {
     pub problem_cache: Option<super::app_review_problems::ProblemCache>,
 }
 
+impl Workspace {
+    pub(super) fn enter_pane(&mut self, pane: Pane) {
+        self.collapsed = false;
+        self.pane = pane;
+        if matches!(pane, Pane::Queue | Pane::Tags) {
+            self.adjustment = None;
+            self.rule_preview = None;
+        }
+    }
+}
+
 impl App {
     pub(super) fn review_draft_dirty(&self) -> bool {
-        self.workspace.draft.as_ref().is_some_and(Draft::dirty)
+        self.review
+            .workspace
+            .draft
+            .as_ref()
+            .is_some_and(Draft::dirty)
             || self
+                .review
                 .workspace
                 .adjustment
                 .as_ref()
@@ -301,8 +307,8 @@ impl App {
     }
     pub(super) fn guard_review(&mut self, action: Action) -> bool {
         if self.review_draft_dirty() {
-            if self.workspace.pending.is_none() {
-                self.workspace.pending = Some(action);
+            if self.review.workspace.pending.is_none() {
+                self.review.workspace.pending = Some(action);
             }
             true
         } else {
@@ -310,75 +316,81 @@ impl App {
         }
     }
     pub(super) fn draft_changed(&mut self) {
-        self.workspace.serial = self.workspace.serial.wrapping_add(1);
-        if let Some(draft) = &mut self.workspace.draft {
-            draft.serial = self.workspace.serial;
+        self.review.workspace.serial = self.review.workspace.serial.wrapping_add(1);
+        if let Some(draft) = &mut self.review.workspace.draft {
+            draft.serial = self.review.workspace.serial;
         }
         // A pending result must not move the operator to Export while editing.
-        self.validation_request = None;
-        self.workflow_cache.set(None);
+        self.flow.validation_request = None;
+        self.invalidate_paint_checks();
+        self.flow.limit_cache.set(None);
         self.invalidate_preparation_validation();
     }
     pub(super) fn clear_normalized(&mut self) {
-        self.cleaned = None;
-        self.comparison_original = None;
-        self.preview_qa = None;
-        self.preview_filters.clear();
+        self.preview.diagnostics.clear();
+        self.preview.error.clear();
+        self.preview.cleaned = None;
+        self.preview.comparison_original = None;
+        self.preview.qa = None;
+        self.preview.filters.clear();
         self.set_preview_geometry(None);
-        if self.expanded == Some(true) {
-            self.expanded = None;
+        if self.views.expanded == Some(true) {
+            self.views.expanded = None;
         }
     }
     pub(super) fn preview_only(&mut self) {
         self.clear_normalized();
-        self.rev = self.rev.wrapping_add(1);
-        self.preview_due = Some(Instant::now() + Duration::from_millis(120));
+        self.preview.revision = self.preview.revision.wrapping_add(1);
+        self.preview.due = Some(Instant::now() + Duration::from_millis(120));
     }
     pub(super) fn review_committed(&mut self, page: Option<usize>) {
-        if let Some(page) = page.and_then(|id| self.pages.get_mut(id)) {
+        if let Some(page) = page.and_then(|id| self.project.pages.get_mut(id)) {
             page.touch_review();
         }
         if page.is_some() {
             self.bump_content();
         }
-        self.workspace.problem_cache = None;
-        self.preparation.dirty = true;
+        self.review.workspace.problem_cache = None;
+        self.flow.preparation.dirty = true;
         self.preview_only();
-        self.review_validation = None;
-        self.validation_request = None;
-        self.workflow_cache.set(None);
+        self.flow.review_validation = None;
+        self.flow.validation_request = None;
+        self.invalidate_paint_checks();
+        self.flow.limit_cache.set(None);
         self.invalidate_preparation_validation();
-        self.dirty = true;
+        self.project.dirty = true;
     }
     pub(super) fn rule_preview_key(&self, settings: &Settings) -> String {
         let screens: Vec<_> = self
+            .project
             .pages
             .iter()
             .filter(|p| p.selected)
             .map(|p| (p.id, p.review_epoch))
             .collect();
-        serde_json::to_string(&(
-            self.project_generation,
-            screens,
-            export::review_configuration(&self.selected(), settings),
-        ))
-        .expect("valid rule preview identity")
+        format!(
+            "{}:{screens:?}:{}",
+            self.worker.project_generation,
+            export::review_configuration(&self.selected(), settings)
+        )
     }
     pub(super) fn preview_settings(&self) -> Settings {
-        self.workspace
+        self.review
+            .workspace
             .adjustment
             .as_ref()
-            .map_or_else(|| self.settings.clone(), |d| d.value.clone())
+            .map_or_else(|| self.project.settings.clone(), |d| d.value.clone())
     }
     pub(super) fn open_region_draft(&mut self, page: usize, index: usize) {
-        self.workspace.collapsed = false;
-        let Some(p) = self.pages.get(page) else {
+        let Some(p) = self.project.pages.get(page) else {
             return;
         };
         let Some(r) = p.regions.get(index).cloned() else {
             return;
         };
+        self.review.workspace.enter_pane(Pane::Queue);
         if self
+            .review
             .workspace
             .draft
             .as_ref()
@@ -392,11 +404,22 @@ impl App {
         let tag = link.as_ref().and_then(|o| o.tag).map(|i| p.regions[i].uid);
         let role = link.as_ref().map(|o| o.role).unwrap_or_default();
         let unit = link.and_then(|o| o.unit).map(|i| p.regions[i].uid);
+        // A broken UID is distinct from a deliberately blank association. Keep it
+        // only in the baseline, so applying the resolved selection can clear it
+        // without touching the operator's previous pixel decision. Legacy links
+        // matched by rectangle still start with their resolved selection.
+        let initial_link = p
+            .readout_links
+            .iter()
+            .rfind(|raw| r.kind == Kind::Value && raw.value_uid == Some(r.uid))
+            .map_or((tag, unit), |raw| {
+                (tag.or(raw.tag_uid), unit.or(raw.unit_uid))
+            });
         let mut value = r.clone();
         if value.kind == Kind::ActiveAlarm && p.needs_ocr() {
             value.independently_confirmed = false;
         }
-        self.workspace.draft = Some(Draft {
+        self.review.workspace.draft = Some(Draft {
             page,
             source: p.source.clone(),
             version: p.source.version().ok(),
@@ -408,18 +431,16 @@ impl App {
             role,
             initial_role: role,
             association_filter: Default::default(),
-            initial_link: Some((tag, unit)),
-            association_changed: false,
+            initial_link: Some(initial_link),
+            association_changed: initial_link != (tag, unit),
             split: None,
-            serial: self.workspace.serial,
+            serial: self.review.workspace.serial,
         });
-        self.workspace.pane = Pane::Queue;
-        self.workspace.queue_anchor =
-            Some((page, self.workspace.draft.as_ref().unwrap().value.uid));
-        self.workspace.editor_focus = true;
+        self.review.workspace.queue_anchor = Some((page, r.uid));
+        self.review.workspace.editor_focus = true;
     }
     pub(super) fn split_draft(&mut self) -> bool {
-        let Some(draft) = self.workspace.draft.as_ref() else {
+        let Some(draft) = self.review.workspace.draft.as_ref() else {
             return false;
         };
         // Classification is a separate explicit transaction, never a side effect of splitting.
@@ -437,9 +458,18 @@ impl App {
             return false;
         };
         let pixels = self
+            .preview
             .pixels
-            .as_ref()
-            .filter(|_| self.preview_source_version == draft.version);
+            .as_deref()
+            .filter(|_| self.preview.source_version == draft.version);
+        // Imported images are opaque RGB. Other decoded formats are needed
+        // only for an explicit split and are never copied while painting.
+        let converted = pixels
+            .filter(|img| img.as_rgb8().is_none())
+            .map(image::DynamicImage::to_rgb8);
+        let pixels = pixels
+            .and_then(image::DynamicImage::as_rgb8)
+            .or(converted.as_ref());
         let split =
             crate::processing::reading_geometry(pixels, &draft.value, &reading.numeric_text, &unit);
         let Some((number_box, unit_box)) = split else {
@@ -449,7 +479,10 @@ impl App {
             );
             return false;
         };
-        self.workspace.draft.as_mut().unwrap().split = Some(Split {
+        let Some(d) = self.review.workspace.draft.as_mut() else {
+            return false;
+        };
+        d.split = Some(Split {
             number: reading.numeric_text,
             unit,
             number_box,
@@ -462,7 +495,7 @@ impl App {
         self.commit_review_choice(None)
     }
     pub(super) fn commit_review_choice(&mut self, explicit: Option<ReviewChoice>) -> bool {
-        let Some(mut d) = self.workspace.draft.clone() else {
+        let Some(mut d) = self.review.workspace.draft.clone() else {
             return true;
         };
         if d.value.text != d.base.text || d.value.kind != d.base.kind || d.value.rect != d.base.rect
@@ -486,7 +519,7 @@ impl App {
             );
             return false;
         }
-        let Some(p) = self.pages.get(d.page) else {
+        let Some(p) = self.project.pages.get(d.page) else {
             return false;
         };
         if d.value.kind == Kind::ActiveAlarm && p.needs_ocr() {
@@ -547,9 +580,11 @@ impl App {
                 value.apply_operational_policy();
             }
         }
+        let Some(idx) = index else {
+            return false;
+        };
         self.snapshot();
-        let page = &mut self.pages[d.page];
-        let idx = index.expect("existing occurrence checked before transaction");
+        let page = &mut self.project.pages[d.page];
         page.regions[idx] = value.clone();
         let mut unit_id = d.unit;
         if let Some(mut unit) = engineering {
@@ -606,12 +641,12 @@ impl App {
                 }
             }
         }
-        self.selected_region = Some(idx);
-        self.highlighted_bbox = Some(value.rect);
-        self.workspace.draft = None;
-        self.workspace.queue_anchor = Some((d.page, value.uid));
-        self.workspace.last_treatment = Some((d.page, value.uid));
-        self.workspace.focus_queue = true;
+        self.review.selected_region = Some(idx);
+        self.review.highlighted_bbox = Some(value.rect);
+        self.review.workspace.draft = None;
+        self.review.workspace.queue_anchor = Some((d.page, value.uid));
+        self.review.workspace.last_treatment = Some((d.page, value.uid));
+        self.review.workspace.focus_queue = true;
         self.review_committed(Some(d.page));
         let (notice, kind) = if association_only {
             (
@@ -638,28 +673,28 @@ impl App {
         true
     }
     pub(super) fn close_review_editor(&mut self) {
-        self.workspace.pixel_problem = None;
-        self.workspace.problem = None;
-        if let Some(d) = &self.workspace.draft {
-            self.workspace.queue_anchor = Some((d.page, d.value.uid));
+        self.review.workspace.pixel_problem = None;
+        self.review.workspace.problem = None;
+        if let Some(d) = &self.review.workspace.draft {
+            self.review.workspace.queue_anchor = Some((d.page, d.value.uid));
         }
-        self.workspace.draft = None;
-        self.selected_region = None;
-        self.highlighted_bbox = None;
-        self.elements.selected_uid = None;
-        self.workspace.focus_queue = true;
-        self.workspace.restore_scroll = true;
+        self.review.workspace.draft = None;
+        self.review.selected_region = None;
+        self.review.highlighted_bbox = None;
+        self.review.elements.selected_uid = None;
+        self.review.workspace.focus_queue = true;
+        self.review.workspace.restore_scroll = true;
     }
     pub(super) fn discard_review_drafts(&mut self) {
-        let appearance = self.workspace.adjustment.take().is_some();
-        self.workspace.draft = None;
-        self.workspace.serial = self.workspace.serial.wrapping_add(1);
+        let appearance = self.review.workspace.adjustment.take().is_some();
+        self.review.workspace.draft = None;
+        self.review.workspace.serial = self.review.workspace.serial.wrapping_add(1);
         if appearance {
             self.preview_only();
         }
     }
     pub(super) fn apply_adjustment(&mut self) -> bool {
-        let Some(mut d) = self.workspace.adjustment.clone() else {
+        let Some(mut d) = self.review.workspace.adjustment.clone() else {
             return true;
         };
         let rules = match crate::experion_theme::validate_control_rules(&d.rules_text) {
@@ -670,12 +705,13 @@ impl App {
             }
         };
         d.value.interactive_controls = rules;
-        if d.baseline != self.settings {
+        if d.baseline != self.project.settings {
             self.set_notice(tr("Os ajustes confirmados mudaram. Descarte a prévia e abra os ajustes novamente."),NoticeKind::Warning);
             return false;
         }
         if d.value.interactive_controls != d.baseline.interactive_controls
             && self
+                .review
                 .workspace
                 .rule_preview
                 .as_ref()
@@ -687,15 +723,13 @@ impl App {
             );
             return false;
         }
-        if d.value != self.settings {
-            let before = self.settings.clone();
+        if d.value != self.project.settings {
+            let before = self.project.settings.clone();
             self.snapshot_settings_discrete(&before);
-            self.settings = d.value;
+            self.project.settings = d.value;
             self.review_committed(None);
         }
-        self.workspace.adjustment = None;
-        self.workspace.rule_preview = None;
-        self.workspace.pane = Pane::Queue;
+        self.review.workspace.enter_pane(Pane::Queue);
         true
     }
     pub(super) fn perform_review_action(&mut self, action: Action, ctx: &egui::Context) {
@@ -703,6 +737,7 @@ impl App {
             Action::Focus(i) => self.set_focus(i),
             Action::Region(p, uid) => {
                 if let Some(i) = self
+                    .project
                     .pages
                     .get(p)
                     .and_then(|p| p.regions.iter().position(|r| r.uid == uid))
@@ -717,20 +752,13 @@ impl App {
             Action::Undo => self.undo(),
             Action::Redo => self.redo(),
             Action::CloseApp => {
-                if self.dirty || self.busy {
-                    self.confirm_close = true;
+                if self.project.dirty || self.worker.busy {
+                    self.shell.confirm_close = true;
                 } else {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
-            Action::Pane(p) => {
-                self.workspace.pane = p;
-                if matches!(p, Pane::Adjustments | Pane::Rules) {
-                    self.open_adjustment();
-                } else {
-                    self.workspace.adjustment = None;
-                }
-            }
+            Action::Pane(p) => self.open_review_pane(p),
             Action::Return => self.return_to_review_context(),
             Action::Problem(p) => self.focus_problem(&p),
             Action::Import(paths) => self.import(paths),
@@ -740,19 +768,19 @@ impl App {
         ctx.request_repaint();
     }
     pub(super) fn open_adjustment(&mut self) {
-        if self.workspace.adjustment.is_none() {
-            self.workspace.adjustment = Some(Adjustment {
-                baseline: self.settings.clone(),
-                value: self.settings.clone(),
-                rules_text: self.settings.interactive_controls.join("\n"),
+        if self.review.workspace.adjustment.is_none() {
+            self.review.workspace.adjustment = Some(Adjustment {
+                baseline: self.project.settings.clone(),
+                value: self.project.settings.clone(),
+                rules_text: self.project.settings.interactive_controls.join("\n"),
             });
         }
     }
     pub(super) fn recognize_draft(&mut self) {
-        let Some(d) = self.workspace.draft.as_ref() else {
+        let Some(d) = self.review.workspace.draft.as_ref() else {
             return;
         };
-        if self.busy
+        if self.worker.busy
             || d.value.kind != Kind::Value
             || !d.value.text.trim().is_empty()
             || d.value.numeric_only
@@ -760,8 +788,8 @@ impl App {
         {
             return;
         }
-        self.workspace.serial = self.workspace.serial.wrapping_add(1);
-        let request = self.workspace.serial;
+        self.review.workspace.serial = self.review.workspace.serial.wrapping_add(1);
+        let request = self.review.workspace.serial;
         let task = Task::RecognizeDraft {
             request,
             page_id: d.page,
@@ -769,11 +797,11 @@ impl App {
             region_uid: d.value.uid,
             rect: d.value.rect,
         };
-        self.workspace.ocr = Some(DraftOcr {
+        self.review.workspace.ocr = Some(DraftOcr {
             request,
             page: d.page,
             uid: d.value.uid,
-            epoch: self.pages[d.page].review_epoch,
+            epoch: self.project.pages[d.page].review_epoch,
             source: d.source.clone(),
             version: d.version,
             crop: d.crop,
@@ -792,6 +820,7 @@ impl App {
         result: Result<worker::DraftOcrResult, String>,
     ) {
         let Some(job) = self
+            .review
             .workspace
             .ocr
             .as_ref()
@@ -799,7 +828,7 @@ impl App {
         else {
             return;
         };
-        let valid = self.workspace.draft.as_ref().is_some_and(|d| {
+        let valid = self.review.workspace.draft.as_ref().is_some_and(|d| {
             d.page == page
                 && d.value.uid == uid
                 && d.value == job.value
@@ -809,7 +838,7 @@ impl App {
                 && d.crop == job.crop
                 && d.version == version
                 && version == job.version
-                && self.pages.get(page).is_some_and(|p| {
+                && self.project.pages.get(page).is_some_and(|p| {
                     p.review_epoch == job.epoch
                         && p.source == job.source
                         && p.crop == job.crop
@@ -817,15 +846,17 @@ impl App {
                 })
         }) && job.page == page
             && job.uid == uid
-            && !self.cancel.load(Ordering::Relaxed);
-        self.workspace.ocr = None;
-        self.busy = false;
+            && !self.worker.cancel.load(Ordering::Relaxed);
+        self.review.workspace.ocr = None;
+        self.worker.busy = false;
         if !valid {
             return;
         }
         match result {
             Ok(Some((text, number_box, unit))) => {
-                let d = self.workspace.draft.as_mut().unwrap();
+                let Some(d) = self.review.workspace.draft.as_mut() else {
+                    return;
+                };
                 d.value.text = text.clone();
                 d.value.number_bbox = Some(number_box);
                 d.value.numeric_only = true;
@@ -838,9 +869,9 @@ impl App {
                 if let Some(split) = &d.split {
                     d.value.text = format!("{} {}", split.number, split.unit);
                 }
-                if self.focus == Some(page) && self.step == 2 {
-                    self.review_comparison = false;
-                    self.expanded = None;
+                if self.selection.focus == Some(page) && self.flow.step == 2 {
+                    self.views.comparison = false;
+                    self.views.expanded = None;
                 }
                 self.draft_changed();
                 self.set_notice(
@@ -856,7 +887,7 @@ impl App {
         }
     }
     pub(super) fn review_draft_modal(&mut self, ctx: &egui::Context) {
-        let Some(action) = self.workspace.pending.clone() else {
+        let Some(action) = self.review.workspace.pending.clone() else {
             return;
         };
         let mut decision = 0;
@@ -870,12 +901,12 @@ impl App {
             });
         });
         if decision == 3 {
-            self.workspace.pending = None;
-            self.workspace.editor_focus = true;
+            self.review.workspace.pending = None;
+            self.review.workspace.editor_focus = true;
         } else if decision == 2
             || decision == 1 && self.apply_region_draft() && self.apply_adjustment()
         {
-            self.workspace.pending = None;
+            self.review.workspace.pending = None;
             if decision == 2 {
                 self.discard_review_drafts();
             }

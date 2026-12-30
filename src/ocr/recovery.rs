@@ -113,7 +113,7 @@ fn valve_context(rect: BoxN, detections: &[Detection], rgb: &RgbImage, canvas: [
 
 fn confirmed_positions(detections: &[Detection], rgb: &RgbImage) -> Vec<Region> {
     let mut positions: Vec<Region> = Vec::new();
-    let canvas = processing::dominant(rgb);
+    let canvas = crate::pixel_ops::dominant(rgb);
     for d in detections
         .iter()
         .filter(|d| d.engine != Engine::LineRecognition && d.confidence >= 0.90)
@@ -266,7 +266,7 @@ fn percent_windows(detections: &[Detection], rgb: &RgbImage) -> Vec<(BoxN, BoxN,
 }
 
 fn word_candidates(rgb: &RgbImage, detections: &[Detection]) -> Vec<BoxN> {
-    let canvas = processing::dominant(rgb);
+    let canvas = crate::pixel_ops::dominant(rgb);
     // Known tags and safety lettering are not percent readings. Do not spend
     // the bounded recovery budget recognizing them again near each valve.
     let static_text: Vec<_> = detections
@@ -309,7 +309,7 @@ pub(super) fn recover_percent_readings(
     let rgb = &surface;
     let words = word_candidates(rgb, detections);
     let preliminary = paddle::lines_cancellable(models, rgb, &words, cancel)?;
-    let canvas = processing::dominant(rgb);
+    let canvas = crate::pixel_ops::dominant(rgb);
     let mut recovered = Vec::new();
     for mut line in preliminary {
         check_cancel(cancel)?;

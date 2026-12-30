@@ -5,7 +5,6 @@ use crate::model::{DocxTransform, Source, SourceVersion};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::VecDeque,
-    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
@@ -101,11 +100,18 @@ fn layouts() -> &'static SourceCache {
     LAYOUTS.get_or_init(Default::default)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RELEASES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn release() {
+    #[cfg(test)]
+    RELEASES.set(RELEASES.get() + 1);
     layouts().clear();
 }
 
-fn read_layout(archive: &mut zip::ZipArchive<File>) -> Result<Arc<Layout>> {
+fn read_layout(archive: &mut super::DocxArchive) -> Result<Arc<Layout>> {
     let targets = read_docx_relationships(archive)?;
     let xml = member_bytes(archive, "word/document.xml")?;
     let figures = docx::figures(&xml, &targets)?;
@@ -151,7 +157,7 @@ pub(super) fn with_source<T>(
     member: &str,
     occurrence: Option<usize>,
     transform: DocxTransform,
-    read: impl FnOnce(&mut zip::ZipArchive<File>) -> Result<T>,
+    read: impl FnOnce(&mut super::DocxArchive) -> Result<T>,
 ) -> Result<T> {
     with_cache(layouts(), path, member, occurrence, transform, read)
 }
@@ -162,7 +168,7 @@ pub(super) fn with_cache<T>(
     member: &str,
     occurrence: Option<usize>,
     transform: DocxTransform,
-    read: impl FnOnce(&mut zip::ZipArchive<File>) -> Result<T>,
+    read: impl FnOnce(&mut super::DocxArchive) -> Result<T>,
 ) -> Result<T> {
     let generation = cache.lock().generation;
     let source = Source::Image(path.to_owned());

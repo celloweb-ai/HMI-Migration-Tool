@@ -256,7 +256,7 @@ pub(super) fn fit_with_protection(
     } else {
         img
     };
-    let mut resized = resize_exact(source, (w, h));
+    let mut resized = crate::pixel_ops::resize_exact(source, (w, h));
 
     let mask = protected.map(|source| {
         let mut target = image::GrayImage::new(w, h);
@@ -335,26 +335,6 @@ pub(super) fn fit_with_protection(
 #[cfg(test)]
 pub(crate) fn fit(img: &RgbImage, size: (u32, u32), bg: [u8; 3], settings: &Settings) -> RgbImage {
     fit_with_report(img, size, bg, settings).0
-}
-
-pub(super) fn resize_exact(source: &RgbImage, size: (u32, u32)) -> RgbImage {
-    if source.dimensions() == size {
-        return source.clone();
-    }
-    let mut destination = RgbImage::new(size.0, size.1);
-    if source.width() == 0 || source.height() == 0 {
-        return destination;
-    }
-    let options = fast_image_resize::ResizeOptions::new().resize_alg(
-        fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
-    );
-    if fast_image_resize::Resizer::new()
-        .resize(source, &mut destination, &options)
-        .is_err()
-    {
-        destination = imageops::resize(source, size.0, size.1, FilterType::Lanczos3);
-    }
-    destination
 }
 
 #[cfg(test)]

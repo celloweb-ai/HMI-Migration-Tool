@@ -6,7 +6,7 @@ from collections import defaultdict
 from pathlib import Path
 import re
 
-from qa_inventory import CURRENT_PIPELINE, digest, load, save
+from qa_inventory import PAGE_ANALYSIS, SESSION_SCHEMA, digest, load, save
 from qa_reconcile import lookup, matching, tag
 
 
@@ -57,10 +57,10 @@ def duplicates(page, sheet, catalog):
 
 
 def propose(src, sheet, catalog):
-    if src["version"] != CURRENT_PIPELINE or len(src["pages"]) != 1 or src.get("workflow"):
-        raise ValueError(f"Use a sessão individual de inspeção do pipeline {CURRENT_PIPELINE}")
+    if src["version"] != SESSION_SCHEMA or len(src["pages"]) != 1 or src.get("workflow"):
+        raise ValueError(f"Use a sessão individual de inspeção do formato {SESSION_SCHEMA}")
     page = src["pages"][0]
-    if (not page["analyzed"] or page["pipeline_version"] != CURRENT_PIPELINE
+    if (not page["analyzed"] or page["pipeline_version"] != PAGE_ANALYSIS
             or page["source"]["Pdf"]["page"] + 1 != sheet["page"]
             or bytes(page["analysis_source_version"]["sha256"]).hex() != sheet["identity"][0]
             or any(abs(page["crop"][n] - sheet["crop"][n]) > 1e-6 for n in "xywh")
@@ -75,7 +75,7 @@ def propose(src, sheet, catalog):
         return None, []
     # A fresh review is required. Discard any inherited export approval.
     output = dict(page, regions=[r for r in page["regions"] if r["uid"] not in skip])
-    return dict(version=CURRENT_PIPELINE, settings=src["settings"], pages=[output]), changes
+    return dict(version=SESSION_SCHEMA, settings=src["settings"], pages=[output]), changes
 
 
 def main():
@@ -102,7 +102,7 @@ def main():
         if args.lote:
             current = proposal or source
             if batch is None:
-                batch = dict(version=CURRENT_PIPELINE, settings=current["settings"], pages=[])
+                batch = dict(version=SESSION_SCHEMA, settings=current["settings"], pages=[])
             if batch["settings"] != current["settings"]:
                 p.error("Configurações diferentes entre inspeções")
             page = current["pages"][0]

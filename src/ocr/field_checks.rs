@@ -35,7 +35,7 @@ pub(super) fn reread_crop(
 ) -> Result<Option<(String, f32)>> {
     let mut contrast = source.clone();
     for p in contrast.pixels_mut() {
-        let value = i32::from(processing::luma(p.0));
+        let value = i32::from(crate::pixel_ops::luma(p.0));
         p.0 = [((value - 180) * 5 + 127).clamp(0, 255) as u8; 3];
     }
     agreeing_lines(models, source, &contrast, cancel)
@@ -52,7 +52,7 @@ pub(super) fn flow_suffix(
     let enhance = |center: i32, scale: i32| {
         let mut out = image.clone();
         for p in out.pixels_mut() {
-            let v = i32::from(processing::luma(p.0));
+            let v = i32::from(crate::pixel_ops::luma(p.0));
             p.0 = [((v - center) * scale + 127).clamp(0, 255) as u8; 3];
         }
         out
@@ -109,7 +109,7 @@ fn outlined_integer(rgb: &RgbImage, number: BoxN, unit: BoxN, digits: usize) -> 
     let pixel = |xx, yy| rgb.get_pixel(xx, yy).0;
     let rail = |yy| {
         let color = pixel(x, yy);
-        processing::px_sat(color) >= 50
+        crate::pixel_ops::px_sat(color) >= 50
             && (x..end).all(|xx| {
                 pixel(xx, yy)
                     .iter()
@@ -131,7 +131,7 @@ fn outlined_integer(rgb: &RgbImage, number: BoxN, unit: BoxN, digits: usize) -> 
     }
     let ink = |xx| {
         (y + g / 6..b - g / 6)
-            .filter(|&yy| processing::luma(pixel(xx, yy)) < 130)
+            .filter(|&yy| crate::pixel_ops::luma(pixel(xx, yy)) < 130)
             .count()
             >= 2
     };
@@ -172,7 +172,7 @@ fn number_line(rgb: &RgbImage, target: BoxN, unit: BoxN) -> Option<BoxN> {
     if end <= a || end <= x {
         return None;
     }
-    let dark = |i, j| processing::luma(rgb.get_pixel(i, j).0) < 150;
+    let dark = |i, j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 150;
     let cols: Vec<_> = (a..end)
         .filter(|&i| (top..bottom).filter(|&j| dark(i, j)).count() >= 2)
         .collect();
@@ -205,7 +205,7 @@ fn number_line(rgb: &RgbImage, target: BoxN, unit: BoxN) -> Option<BoxN> {
     let bg = (t..bot)
         .filter(|&j| {
             let p = rgb.get_pixel(l.saturating_sub(2), j).0;
-            processing::px_sat(p) < 25 && processing::luma(p) >= 200
+            crate::pixel_ops::px_sat(p) < 25 && crate::pixel_ops::luma(p) >= 200
         })
         .count();
     (bg * 3 >= (bot - t) as usize * 2).then_some(area)
@@ -234,7 +234,7 @@ fn caption_box(rgb: &RgbImage, num: BoxN, unit: BoxN) -> Option<BoxN> {
     let bot = (mid + glyph / 2).min(h);
     let ink = |i, j| {
         let p = rgb.get_pixel(i, j).0;
-        processing::px_sat(p) <= 18 && (90..=178).contains(&processing::luma(p))
+        crate::pixel_ops::px_sat(p) <= 18 && (90..=178).contains(&crate::pixel_ops::luma(p))
     };
     let mut cols = (left + 2..(left + glyph * 2 + 8).min(x)).filter(|&i| {
         let depth = (t..bot).filter(|&j| ink(i, j)).count() as u32;
@@ -278,7 +278,7 @@ fn digit_band(rgb: &RgbImage, row: &Region) -> Option<BoxN> {
     }
     let ink = |y| {
         let count = (l..r)
-            .filter(|&x| processing::luma(rgb.get_pixel(x, y).0) < 148)
+            .filter(|&x| crate::pixel_ops::luma(rgb.get_pixel(x, y).0) < 148)
             .count();
         count >= 2 && count * 10 < (r - l) as usize * 9
     };
@@ -301,7 +301,7 @@ fn digit_band(rgb: &RgbImage, row: &Region) -> Option<BoxN> {
         (l..r)
             .filter(|&x| {
                 let p = rgb.get_pixel(x, y).0;
-                processing::px_sat(p) < 20 && processing::luma(p) >= 180
+                crate::pixel_ops::px_sat(p) < 20 && crate::pixel_ops::luma(p) >= 180
             })
             .count()
             * 10
@@ -319,7 +319,7 @@ pub(super) fn verify(
     regions: &mut Vec<Region>,
     cancel: &AtomicBool,
 ) -> Result<()> {
-    processing::crossed_nan::recover(rgb, regions, |area| {
+    crate::cv::nan_geometry::recover(rgb, regions, |area| {
         let lines = paddle::lines_cancellable(models, rgb, &[area], cancel)?;
         Ok(match lines.as_slice() {
             [line] if line.text == "NaN" => Some(line.confidence),

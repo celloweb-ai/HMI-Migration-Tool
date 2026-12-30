@@ -42,7 +42,7 @@ fn zero_glyph(rgb: &RgbImage, rect: BoxN) -> bool {
         .flat_map(|j| {
             (0..w).map(move |i| {
                 let p = rgb.get_pixel(x + i as u32, y + j as u32).0;
-                processing::px_sat(p) <= 24 && processing::luma(p) < 128
+                crate::pixel_ops::px_sat(p) <= 24 && crate::pixel_ops::luma(p) < 128
             })
         })
         .collect::<Vec<_>>();
@@ -147,7 +147,7 @@ fn twin_stems(rgb: &RgbImage, rect: BoxN) -> bool {
     }
     let ink = |x, y| {
         let p = rgb.get_pixel(x, y).0;
-        processing::px_sat(p) < 12 && processing::luma(p) < 180
+        crate::pixel_ops::px_sat(p) < 12 && crate::pixel_ops::luma(p) < 180
     };
     let mut x = l;
     let limit = r.min(l + height);
@@ -350,7 +350,7 @@ fn clipped_digit(rgb: &RgbImage, fragment: BoxN, number: BoxN) -> bool {
             .filter(|&col| {
                 (row..row + 4).all(|j| {
                     let p = rgb.get_pixel(col, j).0;
-                    processing::px_sat(p) <= 18 && processing::luma(p) < 145
+                    crate::pixel_ops::px_sat(p) <= 18 && crate::pixel_ops::luma(p) < 145
                 })
             })
             .take(2)
@@ -787,7 +787,7 @@ mod tests {
             assert!(
                 (b..d)
                     .flat_map(|y| (a..c).map(move |x| (x, y)))
-                    .all(|(x, y)| processing::luma(after.get_pixel(x, y).0) >= 180),
+                    .all(|(x, y)| crate::pixel_ops::luma(after.get_pixel(x, y).0) >= 180),
                 "{number}"
             );
             for y in t..bottom {

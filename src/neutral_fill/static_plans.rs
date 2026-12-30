@@ -1,7 +1,7 @@
 //! Source-only proof of a framed engineering illustration, never a fill model.
 use super::*;
 use crate::model::{Kind, Page};
-use crate::processing::{luma, px_sat};
+use crate::pixel_ops::{luma, px_sat};
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct FrameProof {
@@ -332,7 +332,7 @@ mod tests {
         let source = image::open(input.join("original-crop.png"))?.to_rgb8();
         let source = image::imageops::crop_imm(&source, cx - ox, cy - oy, w, h).to_image();
         let geometry =
-            crate::processing::ImageGeometry::new((sw, sh), (cx, cy, w, h), 0., (3072, 1806));
+            crate::image_geometry::ImageGeometry::new((sw, sh), (cx, cy, w, h), 0., (3072, 1806));
         page.crop = geometry.source_crop();
         let plans = StaticPlans::capture(&source, &page);
         let expected: usize = std::env::var("HMI_TEST_STATIC_PLAN_COUNT")

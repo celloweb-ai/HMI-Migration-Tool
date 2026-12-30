@@ -1,5 +1,5 @@
-//! Repair a truncated caption only when the existing words and the original
-//! ink corroborate a new reading. The sole removable case is a page index
+//! Repair clipped captions and verify page indices only when the original
+//! ink corroborates a new reading. The sole removable case is a page index
 //! inside a separately verified Station pagination control.
 use super::*;
 
@@ -10,14 +10,17 @@ fn eligible(r: &Region) -> bool {
         && r.review_choice.is_none()
         && !r.remove
         && !r.removal_requested
-        && r.kind == Kind::Label
+        && (r.kind == Kind::Label
+            || (r.kind == Kind::Value
+                && r.numeric_only
+                && matches!(r.text.trim().as_bytes(), [b'0'..=b'9'])))
         && r.rect.valid()
         && !r.independently_confirmed
 }
 
 fn ink(rgb: &RgbImage, x: u32, y: u32) -> bool {
     let p = rgb.get_pixel(x, y).0;
-    processing::luma(p) < 125 && processing::px_sat(p) <= 45
+    crate::pixel_ops::luma(p) < 125 && crate::pixel_ops::px_sat(p) <= 45
 }
 
 /// Reject isolated fragments, unrelated fields and rules separated by a gap.
@@ -117,7 +120,10 @@ fn agrees(role: Role, old: &str, fresh: &str) -> bool {
                 && (fresh.strip_suffix(old).is_some_and(|s| s.ends_with(' '))
                     || fresh.strip_prefix(old).is_some_and(|s| s.starts_with(' ')))
         }
-        Role::Pagination => fresh.len() == 1 && fresh.as_bytes()[0].is_ascii_digit(),
+        Role::Pagination => {
+            matches!(fresh.as_bytes(), [b'0'..=b'9'])
+                && (!matches!(old.as_bytes(), [b'0'..=b'9']) || old == fresh)
+        }
         Role::Mode(_) => matches!(old, "AUT" | "AUTC") && fresh == "AUTO",
     }
 }
@@ -157,7 +163,7 @@ pub(super) fn verify(
             x >= n.number_span.0
                 && end <= n.number_span.1
                 && old.chars().count() == 1
-                && row.confidence.is_some_and(|s| s < 0.80)
+                && (row.kind == Kind::Value || row.confidence.is_some_and(|s| s < 0.80))
         }) {
             let (left, right) = n.number_span;
             let Some(area) = line(rgb, (left, n.top, right, n.bottom), g / 4) else {
@@ -170,7 +176,17 @@ pub(super) fn verify(
             {
                 continue;
             }
+            // A wide numeric detection can include blank space on one side.
+            // Require all actual ink inside it before tightening the OCR crop.
+            if row.kind == Kind::Value
+                && (area.0 < x || area.1 < y || area.2 > end || area.3 > bottom)
+            {
+                continue;
+            }
             (Role::Pagination, area)
+        } else if row.kind == Kind::Value {
+            // No verified page well. Never use caption recovery for values.
+            continue;
         } else if let Some(n) = band.filter(|n| {
             end < n.left && reliable(row) && row.rect.w > 0.1 && old.split_whitespace().count() >= 2
         }) {
@@ -219,7 +235,12 @@ pub(super) fn verify(
             w: width as f32 / w as f32,
             h: (b - t + pad * 2) as f32 / h as f32,
         };
-        if !rect.contains_center(row.rect)
+        let aligned = if row.kind == Kind::Value {
+            row.rect.contains_center(rect)
+        } else {
+            rect.contains_center(row.rect)
+        };
+        if !aligned
             || rows
                 .iter()
                 .enumerate()
@@ -255,6 +276,63 @@ pub(super) fn verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconfirmed_single_digit_needs_a_physical_navigation_well() {
+        let mut row = Region {
+            uid: crate::model::new_region_id(),
+            text: "1".into(),
+            kind: Kind::Value,
+            rect: BoxN {
+                x: 0.90,
+                y: 0.08,
+                w: 0.02,
+                h: 0.04,
+            },
+            confidence: Some(0.999),
+            remove: false,
+            removal_requested: false,
+            manual: false,
+            review_choice: None,
+            independently_confirmed: false,
+            numeric_only: true,
+            number_bbox: None,
+        };
+        row.number_bbox = Some(row.rect);
+        assert!(eligible(&row));
+        let img = RgbImage::from_pixel(1000, 600, image::Rgb([221; 3]));
+        let mut rows = [row.clone()];
+        verify(&img, &mut rows, Path::new(""), &AtomicBool::new(false)).unwrap();
+        assert_eq!(rows[0], row);
+        for text in ["12", "0.1", "-1", "I", "1%"] {
+            assert!(!eligible(&Region {
+                text: text.into(),
+                ..row.clone()
+            }));
+        }
+        for choice in [
+            ReviewChoice::Keep,
+            ReviewChoice::Remove,
+            ReviewChoice::Pending,
+        ] {
+            assert!(!eligible(&Region {
+                review_choice: Some(choice),
+                ..row.clone()
+            }));
+        }
+        assert!(!eligible(&Region {
+            manual: true,
+            ..row.clone()
+        }));
+        assert!(!eligible(&Region {
+            independently_confirmed: true,
+            ..row.clone()
+        }));
+        assert!(!eligible(&Region {
+            numeric_only: false,
+            ..row
+        }));
+    }
 
     #[test]
     fn clipped_mode_requires_extra_ink_a_tag_and_an_exact_reread() {
@@ -365,6 +443,8 @@ mod tests {
             "SEAL SYSTEM",
             "PUMP A RESEAL SYSTEM"
         ));
+        assert!(agrees(Role::Pagination, "1", "1"));
+        assert!(!agrees(Role::Pagination, "1", "7"));
         assert!(!agrees(Role::Pagination, "?", "90"));
         assert!(!agrees(Role::Pagination, "?", "I"));
     }

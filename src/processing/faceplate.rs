@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain_profile::{ASUO, MOS, MSUO};
 
 /// Remove solid dark-gray mode squares (`[M]`, `[M*]`) inside bright faceplates as well as thin
 /// outline boxes around dynamic canvas badges (`SBY`, `DTY`, `[B]`, `SI`) without
@@ -20,12 +21,7 @@ fn px_cleanup_protected(
 /// pixel padding used by cleanup. Source QA can inspect it before any mutation.
 pub(super) fn boxed_footprint(img: &RgbImage, rect: BoxN, text: &str) -> Option<BoxN> {
     let up = text.trim().to_ascii_uppercase();
-    if !rect.valid()
-        || !matches!(
-            up.as_str(),
-            "MOS" | "ASUO" | "MSUO" | "SBY" | "DTY" | "B" | "SI"
-        )
-    {
+    if !rect.valid() || !matches!(up.as_str(), MOS | ASUO | MSUO | "SBY" | "DTY" | "B" | "SI") {
         return None;
     }
     let (w, h) = img.dimensions();

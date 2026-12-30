@@ -11,7 +11,7 @@ impl App {
         if self.review_draft_dirty() {
             return tr("Edição em rascunho. Aplique ou descarte antes de prosseguir.");
         }
-        if self.workspace.validation_job.is_some() {
+        if self.review.workspace.validation_job.is_some() {
             return tr("Validando a revisão vigente do lote.");
         }
         if self.validation_waiting() {
@@ -19,6 +19,7 @@ impl App {
         }
         let problems = self.review_problems(true);
         if self
+            .review
             .workspace
             .problem_cache
             .as_ref()
@@ -35,7 +36,7 @@ impl App {
         if !problems.is_empty() {
             return tr("Há avisos na fila. Você pode exportar após a preparação.");
         }
-        if self.checked_workflow_limit() == 3 {
+        if self.workflow_limit() == 3 {
             tr("Revisão do lote aprovada.")
         } else {
             tr("Imagens preparadas. Confira o sinótico e valide o lote.")
@@ -43,13 +44,14 @@ impl App {
     }
     pub(super) fn queue_contains_rows(&mut self) -> bool {
         let Some(id) = self
+            .selection
             .focus
-            .filter(|&id| self.pages.get(id).is_some_and(|p| p.selected))
+            .filter(|&id| self.project.pages.get(id).is_some_and(|p| p.selected))
         else {
             return false;
         };
-        if self.elements.all {
-            let page = &self.pages[id];
+        if self.review.elements.all {
+            let page = &self.project.pages[id];
             return page
                 .regions
                 .iter()
@@ -59,10 +61,11 @@ impl App {
     }
     fn recent_treatment(&self, id: usize) -> Option<usize> {
         let (_, uid) = self
+            .review
             .workspace
             .last_treatment
             .filter(|(page, _)| *page == id)?;
-        let page = self.pages.get(id)?;
+        let page = self.project.pages.get(id)?;
         page.regions.iter().position(|r| {
             r.uid == uid
                 && r.manual
@@ -72,35 +75,36 @@ impl App {
     }
     fn switch_review_list(&mut self, all: bool) {
         self.close_review_editor();
-        self.elements.all = all;
-        self.workspace.queue_position = 0;
-        self.workspace.queue_anchor = None;
-        self.workspace.list_scroll = 0.;
-        self.workspace.restore_scroll = true;
+        self.review.elements.all = all;
+        self.review.workspace.queue_position = 0;
+        self.review.workspace.queue_anchor = None;
+        self.review.workspace.list_scroll = 0.;
+        self.review.workspace.restore_scroll = true;
     }
     pub(super) fn review_controls(&mut self, ui: &mut egui::Ui) {
         ui.visuals_mut().hyperlink_color = palette().accent;
         let Some(id) = self
+            .selection
             .focus
-            .filter(|&id| self.pages.get(id).is_some_and(|p| p.selected))
+            .filter(|&id| self.project.pages.get(id).is_some_and(|p| p.selected))
         else {
             ui.label(tr("Selecione uma tela para revisar."));
             return;
         };
         self.element_states();
         self.review_header(ui);
-        if self.focus != Some(id) {
+        if self.selection.focus != Some(id) {
             return;
         }
         ui.separator();
-        if self.workspace.pane != Pane::Queue {
+        if self.review.workspace.pane != Pane::Queue {
             self.review_temporary_pane(ui);
             return;
         }
         let local = self.local_review();
         let current = self.review_problem_position(&local.decisions);
-        let editing = self.workspace.draft.is_some();
-        if self.elements.all {
+        let editing = self.review.workspace.draft.is_some();
+        if self.review.elements.all {
             if editing {
                 self.review_region_editor(ui);
                 return;
@@ -142,7 +146,7 @@ impl App {
         });
         self.review_problem_navigation(ui, n, current);
         // Navigation can swap the draft or open an item without an editor.
-        if self.workspace.draft.is_some() {
+        if self.review.workspace.draft.is_some() {
             self.review_region_editor(ui);
             return;
         }
@@ -159,14 +163,18 @@ impl App {
                 return;
             }
         } else if selected.is_some_and(|p| {
-            self.workspace.pixel_problem.as_ref().is_some_and(|active| {
-                p.page == active.page
-                    && p.epoch == active.epoch
-                    && p.rect == active.rect
-                    && p.component.is_some()
-                    && p.component == active.component
-                    && p.message == active.message
-            })
+            self.review
+                .workspace
+                .pixel_problem
+                .as_ref()
+                .is_some_and(|active| {
+                    p.page == active.page
+                        && p.epoch == active.epoch
+                        && p.rect == active.rect
+                        && p.component.is_some()
+                        && p.component == active.component
+                        && p.message == active.message
+                })
         }) {
             ui.label(tr("O resíduo selecionado pisca na imagem original."));
             let remove = ui.soft_button(tr("Remover da imagem")).help_on_hover(tr("Neutraliza somente os pixels coloridos do ponto identificado pela qualidade. Preserva texto, unidades e contornos. A verificação continua obrigatória; Ctrl+Z desfaz."));
@@ -238,13 +246,18 @@ impl App {
     }
     fn review_header(&mut self, ui: &mut egui::Ui) {
         let ids: Vec<_> = self
+            .project
             .pages
             .iter()
             .enumerate()
             .filter(|(_, p)| p.selected)
             .map(|(i, _)| i)
             .collect();
-        let Some(id) = self.focus.filter(|i| *i < self.pages.len()) else {
+        let Some(id) = self
+            .selection
+            .focus
+            .filter(|i| *i < self.project.pages.len())
+        else {
             ui.label(tr("Selecione uma tela para revisar."));
             return;
         };
@@ -266,13 +279,13 @@ impl App {
             if ui.link(tr("Recolher revisão")).help_on_hover(tr(
                 "Amplia a área das imagens. Mostrar revisão reabre este painel sem perder a posição ou as decisões.",
             )).clicked() {
-                self.workspace.collapsed = true;
+                self.review.workspace.collapsed = true;
             }
         });
-        if self.focus != Some(id) {
+        if self.selection.focus != Some(id) {
             return;
         }
-        let page_label = tr(&self.pages[id].label);
+        let page_label = tr(&self.project.pages[id].label);
         ui.add(egui::Label::new(RichText::new(&page_label).strong()).truncate())
             .help_on_hover(page_label);
         if ids.len() > 1 || !self.preparation_ready(id) {
@@ -310,8 +323,16 @@ impl App {
         } else {
             palette().muted
         }));
-        if ids.len() > 1 && self.workspace.pane == Pane::Queue && self.workspace.draft.is_none() {
-            let ready = self.workspace.problem_cache.as_ref().map_or(0, |c| c.ready);
+        if ids.len() > 1
+            && self.review.workspace.pane == Pane::Queue
+            && self.review.workspace.draft.is_none()
+        {
+            let ready = self
+                .review
+                .workspace
+                .problem_cache
+                .as_ref()
+                .map_or(0, |c| c.ready);
             ui.label(
                 RichText::new(tr(format!("Lote · {} de {} preparadas", ready, ids.len())))
                     .small()
@@ -340,7 +361,7 @@ impl App {
                 ));
             }
         }
-        if self.workspace.returning.is_some()
+        if self.review.workspace.returning.is_some()
             && ui
                 .soft_small_button(tr("Retornar ao ponto anterior"))
                 .clicked()
@@ -364,7 +385,7 @@ impl App {
         {
             self.cancel_analysis();
         }
-        if self.workspace.pane == Pane::Queue && self.workspace.draft.is_none() {
+        if self.review.workspace.pane == Pane::Queue && self.review.workspace.draft.is_none() {
             ui.horizontal_wrapped(|ui| {
                 if ui.link(tr("Ver tags")).clicked() {
                     self.open_review_pane(Pane::Tags);
@@ -373,7 +394,7 @@ impl App {
                     self.open_review_pane(Pane::Adjustments);
                 }
             });
-            if !self.settings.legacy_effects().is_empty() {
+            if !self.project.settings.legacy_effects().is_empty() {
                 ui.label(
                     RichText::new(tr("Ajustes legados ativos · consulte Ajustes do lote")).strong(),
                 );
@@ -381,12 +402,12 @@ impl App {
         }
     }
     fn review_queue(&mut self, ui: &mut egui::Ui, local: app_review_problems::LocalReview) {
-        let Some(id) = self.focus else {
+        let Some(id) = self.selection.focus else {
             return;
         };
-        let all = self.elements.all;
+        let all = self.review.elements.all;
         let states = self.element_states();
-        let page = &self.pages[id];
+        let page = &self.project.pages[id];
         let mut rows = Vec::new();
         if all {
             // The secondary list mirrors the crop, without prepending warnings.
@@ -409,30 +430,36 @@ impl App {
             }
         }
         let current = self.review_problem_position(&local.decisions);
-        let anchor = self.workspace.queue_anchor.and_then(|(page_id, uid)| {
-            rows.iter()
-                .position(|(i, _)| page_id == id && i.is_some_and(|i| page.regions[i].uid == uid))
-        });
+        let anchor = self
+            .review
+            .workspace
+            .queue_anchor
+            .and_then(|(page_id, uid)| {
+                rows.iter().position(|(i, _)| {
+                    page_id == id && i.is_some_and(|i| page.regions[i].uid == uid)
+                })
+            });
         let focus_row = anchor.unwrap_or(
-            self.workspace
+            self.review
+                .workspace
                 .queue_position
                 .min(rows.len().saturating_sub(1)),
         );
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("review-queue-body", id, all))
             .auto_shrink([false, false]);
-        if self.workspace.restore_scroll {
-            scroll = scroll.vertical_scroll_offset(self.workspace.list_scroll);
-            self.workspace.restore_scroll = false;
+        if self.review.workspace.restore_scroll {
+            scroll = scroll.vertical_scroll_offset(self.review.workspace.list_scroll);
+            self.review.workspace.restore_scroll = false;
         }
         // Only the long inventory needs fixed-height virtualization. Decision
         // cards can wrap all causes and technical explanations at any width.
         let height = 68.;
-        if all && self.workspace.focus_queue {
+        if all && self.review.workspace.focus_queue {
             let stride = height + ui.spacing().item_spacing.y;
             let start = focus_row as f32 * stride;
-            if start < self.workspace.list_scroll
-                || start + stride > self.workspace.list_scroll + ui.available_height()
+            if start < self.review.workspace.list_scroll
+                || start + stride > self.review.workspace.list_scroll + ui.available_height()
             {
                 scroll = scroll.vertical_scroll_offset(start);
             }
@@ -441,9 +468,9 @@ impl App {
         let path = page.source.path().display().to_string();
         let mut draw_row = |ui: &mut egui::Ui, row: usize| {
             let (index, problem) = rows[row];
-            let region = index.map(|i| &self.pages[id].regions[i]);
+            let region = index.map(|i| &self.project.pages[id].regions[i]);
             let uid = region.map(|r| r.uid);
-            let selected = index.is_some_and(|i| Some(i) == self.selected_region)
+            let selected = index.is_some_and(|i| Some(i) == self.review.selected_region)
                 || !all && current == Some(row);
             let treated = problem.is_none()
                 && region.is_some_and(|r| r.manual)
@@ -458,7 +485,7 @@ impl App {
                             .find(|o| Some(o.value) == index)
                             .and_then(|o| o.tag)
                     })
-                    .and_then(|i| self.pages[id].regions.get(i))
+                    .and_then(|i| self.project.pages[id].regions.get(i))
                     .map(|t| format!("{} ", t.text))
                     .unwrap_or_default();
                 let label = format!("{} · {tag}{}", tr(r.kind.name()), r.text);
@@ -526,29 +553,29 @@ impl App {
             response
                 .clone()
                 .help_on_hover(format!("{title}\n{}", tr(help)));
-            if self.workspace.focus_queue && row == focus_row {
+            if self.review.workspace.focus_queue && row == focus_row {
                 response.request_focus();
                 response.scroll_to_me(None);
-                self.workspace.queue_focus = Some(response.id);
-                self.workspace.focus_queue = false;
+                self.review.workspace.queue_focus = Some(response.id);
+                self.review.workspace.focus_queue = false;
             }
             if response.has_focus() {
-                self.workspace.queue_focus = Some(response.id);
-                self.elements.keyboard = true;
+                self.review.workspace.queue_focus = Some(response.id);
+                self.review.elements.keyboard = true;
             }
             if response.clicked()
                 || response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
-                self.workspace.queue_position = row;
+                self.review.workspace.queue_position = row;
                 if let Some(problem) = problem {
                     self.focus_problem(problem);
                 } else if let Some(i) = index {
                     self.select_element(id, i);
-                    self.review_comparison = false;
+                    self.views.comparison = false;
                 }
-                self.elements.keyboard = true;
+                self.review.elements.keyboard = true;
             }
-            self.workspace.draft.is_some()
+            self.review.workspace.draft.is_some()
         };
         let mut retry = false;
         let area = if all {
@@ -585,7 +612,7 @@ impl App {
                 }
             })
         };
-        self.workspace.list_scroll = area.state.offset.y;
+        self.review.workspace.list_scroll = area.state.offset.y;
         if retry {
             self.retry_preparation(id);
         }
@@ -594,24 +621,21 @@ impl App {
         if self.guard_review(Action::Pane(pane)) {
             return;
         }
-        self.workspace.pane = pane;
+        self.review.workspace.enter_pane(pane);
         if matches!(pane, Pane::Adjustments | Pane::Rules) {
             self.open_adjustment();
         }
     }
     fn review_temporary_pane(&mut self, ui: &mut egui::Ui) {
-        if ui.soft_button(tr("Voltar à revisão")).clicked()
-            && !self.guard_review(Action::Pane(Pane::Queue))
-        {
-            self.workspace.adjustment = None;
-            self.workspace.pane = Pane::Queue;
+        if ui.soft_button(tr("Voltar à revisão")).clicked() {
+            self.open_review_pane(Pane::Queue);
         }
-        let pane = self.workspace.pane;
+        let pane = self.review.workspace.pane;
         let adjustment = matches!(pane, Pane::Adjustments | Pane::Rules);
         if adjustment {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 self.review_adjustment_actions(ui);
-                if self.workspace.pane == pane {
+                if self.review.workspace.pane == pane {
                     let size = ui.available_size();
                     ui.allocate_ui_with_layout(
                         size,
@@ -640,13 +664,11 @@ impl App {
         // Separate measured rows keep the actions inside a narrow sidebar,
         // including in a bottom-up layout and at higher UI scaling.
         if ui.soft_button(tr("Descartar prévia")).clicked() {
-            self.workspace.adjustment = None;
-            self.workspace.rule_preview = None;
-            self.workspace.pane = Pane::Queue;
+            self.review.workspace.enter_pane(Pane::Queue);
             self.preview_only();
         }
         let apply = ui.soft_add_enabled(
-            !self.busy,
+            !self.worker.busy,
             egui::Button::new(tr(format!("Aplicar ao lote ({})", self.count()))),
         );
         if self.review_draft_dirty() {
@@ -662,7 +684,9 @@ impl App {
     }
     fn review_appearance(&mut self, ui: &mut egui::Ui) {
         self.open_adjustment();
-        let d = self.workspace.adjustment.as_mut().unwrap();
+        let Some(d) = self.review.workspace.adjustment.as_mut() else {
+            return;
+        };
         let before = d.value.clone();
         ui.heading(tr("Ajustes do lote"));
         ui.soft_checkbox(&mut d.value.png_only, tr("Omitir a cópia JPG com perdas"));
@@ -694,7 +718,7 @@ impl App {
             d.value.contrast = Settings::default().contrast;
         }
         if let Some(color) = &mut d.value.background {
-            let mut gray = crate::processing::luma(*color);
+            let mut gray = crate::pixel_ops::luma(*color);
             ui.add(egui::Slider::new(&mut gray,0..=255).text(tr("Tom de cinza"))).help_on_hover(tr(
                 "A saída aceita apenas branco, preto e tons de cinza. Confira textos e contornos na prévia antes de aplicar ao lote.",
             ));
@@ -720,7 +744,9 @@ impl App {
         self.open_adjustment();
         ui.heading(tr("Regras da estação"));
         ui.label(tr("Configuração deste projeto. Uma regra por linha: texto exato ou prefixo com asterisco final. Máximo de 64 regras e 4.096 caracteres."));
-        let d = self.workspace.adjustment.as_mut().unwrap();
+        let Some(d) = self.review.workspace.adjustment.as_mut() else {
+            return;
+        };
         let changed=ui.soft_input_enabled(true,egui::TextEdit::multiline(&mut d.rules_text).desired_rows(5).desired_width(f32::INFINITY)).help_on_hover(tr("As regras só alcançam controles elegíveis na área da estação. Tags, áreas protegidas e marcações manuais preservadas ficam excluídas. Nenhuma lista é truncada silenciosamente.")).changed();
         let parsed = crate::experion_theme::validate_control_rules(&d.rules_text);
         if let Err(e) = &parsed {
@@ -729,7 +755,7 @@ impl App {
         if let Ok(rules) = parsed {
             if changed {
                 d.value.interactive_controls = rules;
-                self.workspace.rule_preview = None;
+                self.review.workspace.rule_preview = None;
                 self.preview_only();
                 self.draft_changed();
             }
@@ -737,12 +763,14 @@ impl App {
         ui.label(tr("Confira os candidatos reais antes de aplicar. Um identificador classificado como rótulo pode exigir correção da classificação."));
         if ui
             .soft_add_enabled(
-                !self.busy,
+                !self.worker.busy,
                 egui::Button::new(tr("Verificar candidatos no lote")),
             )
             .clicked()
         {
-            let d = self.workspace.adjustment.as_ref().unwrap();
+            let Some(d) = self.review.workspace.adjustment.as_ref() else {
+                return;
+            };
             if crate::experion_theme::validate_control_rules(&d.rules_text).is_ok() {
                 let settings = d.value.clone();
                 let pages = self.selected();
@@ -750,16 +778,22 @@ impl App {
                 self.dispatch(Task::ControlCandidates(pages, settings, key));
             }
         }
-        if let Some((key, rows)) = self.workspace.rule_preview.clone() {
-            if key == self.rule_preview_key(&self.workspace.adjustment.as_ref().unwrap().value) {
+        if let Some((key, rows)) = self.review.workspace.rule_preview.clone() {
+            let Some(d) = self.review.workspace.adjustment.as_ref() else {
+                return;
+            };
+            if self.paint_rule_preview_matches(&d.value, &key) {
                 for (page, uids) in rows {
+                    if page >= self.project.pages.len() {
+                        continue;
+                    }
                     ui.label(tr(format!(
                         "{} · {} candidatos",
-                        self.pages[page].label,
+                        self.project.pages[page].label,
                         uids.len()
                     )));
                     for uid in uids {
-                        if let Some((i, r)) = self.pages[page]
+                        if let Some((i, r)) = self.project.pages[page]
                             .regions
                             .iter()
                             .enumerate()
@@ -773,23 +807,26 @@ impl App {
             }
         }
         if ui.soft_button(tr("Restaurar regras da estação")).clicked() {
-            let d = self.workspace.adjustment.as_mut().unwrap();
+            let Some(d) = self.review.workspace.adjustment.as_mut() else {
+                return;
+            };
             d.rules_text = Settings::default().interactive_controls.join("\n");
             d.value.interactive_controls = Settings::default().interactive_controls;
-            self.workspace.rule_preview = None;
+            self.review.workspace.rule_preview = None;
             self.preview_only();
             self.draft_changed();
         }
     }
     fn review_tags(&mut self, ui: &mut egui::Ui) {
-        let Some(id) = self.focus else {
+        let Some(id) = self.selection.focus else {
             return;
         };
         let recognized = self.tag_count(id);
         let rows = self.tag_rows(id);
         let exported = self
-            .preview_geometry
-            .map(|geometry| export::output_tags(&self.pages[id], &geometry).len());
+            .preview
+            .geometry
+            .map(|geometry| export::output_tags(&self.project.pages[id], &geometry).len());
         ui.heading(tr("Tags desta tela"));
         ui.label(tr(format!(
             "{} identificadores reconhecidos pela normalização",
@@ -819,14 +856,17 @@ impl App {
     }
     pub(super) fn review_diagnostics(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Diagnóstico"));
-        if !self.preview_error.is_empty() {
-            ui.label(tr(&self.preview_error));
+        if !self.preview.error.is_empty() {
+            ui.label(tr(&self.preview.error));
+        }
+        if !self.preview.diagnostics.is_empty() {
+            ui.label(tr(&self.preview.diagnostics));
         }
         ui.label(format!(
             "RAM {:.0} MiB",
             crate::metrics::memory() as f64 / 1048576.
         ));
-        for filter in &self.preview_filters {
+        for filter in &self.preview.filters {
             // Legacy projects may still apply this filter to the rendered preview.
             ui.label(if filter.starts_with("Denoise Bilateral (") {
                 tr("Filtro bilateral aplicado")
@@ -834,10 +874,10 @@ impl App {
                 tr(filter)
             });
         }
-        if let Some(qa) = self.preview_qa.as_ref() {
+        if let Some(qa) = self.preview.qa.as_ref() {
             ui.label(tr(format!(
-                "Pixels residuais · vermelho {} · amarelo {} · ciano {}",
-                qa.red_pixels, qa.yellow_pixels, qa.cyan_pixels
+                "Pixels residuais · vermelho {} · amarelo {} · ciano {} · magenta {}",
+                qa.red_pixels, qa.yellow_pixels, qa.cyan_pixels, qa.magenta_pixels
             )));
             ui.label(tr("Contagens excluem regiões protegidas e cores intencionais do fundo. A reprovação depende dos critérios da auditoria, não apenas de haver pixels coloridos."));
             ui.label(tr(format!(

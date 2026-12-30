@@ -1,6 +1,7 @@
 //! Resolve short automatic proposals only when a separate part of the drawing
 //! identifies their role. These checks run before any user decisions are merged.
 use super::*;
+use crate::domain_profile::{is_sdv_tag, PSD};
 use crate::model::ReviewChoice;
 
 pub(super) mod controls;
@@ -207,14 +208,14 @@ pub(super) fn resolve(rows: &mut [Region], rgb: &RgbImage) {
             }
             "B" if nearby().any(|r| {
                 r.kind == Kind::Tag
-                    && r.text.starts_with("SDV-")
+                    && is_sdv_tag(&r.text)
                     && normalize_tag(&r.text).is_some()
                     && (2.0..3.4).contains(&dy(r))
                     && (-8.0..-4.0).contains(&dx(r))
                     && end(r).abs() < 1.0
             }) && nearby().any(|r| {
                 r.kind == Kind::Interlock
-                    && r.text.trim() == "PSD"
+                    && r.text.trim() == PSD
                     && (3.5..4.5).contains(&dy(r))
                     && (-5.0..-3.0).contains(&dx(r))
             }) && dotted_leader(rgb, b)
@@ -340,7 +341,7 @@ pub(super) fn override_body(rgb: &RgbImage, b: BoxN, rows: &[Region]) -> Option<
     }
     let mut body = image::imageops::crop_imm(rgb, l, t, r - l, d - t).to_image();
     for p in body.pixels_mut() {
-        let lum = i32::from(processing::luma(p.0));
+        let lum = i32::from(crate::pixel_ops::luma(p.0));
         let contrast = if fill == 192 {
             (lum - 192) * 6
         } else {
@@ -374,13 +375,13 @@ pub(crate) fn badge_interior(rgb: &RgbImage, b: BoxN) -> Option<(Bounds, u8)> {
             let mut dark = false;
             for j in top..bottom {
                 let p = rgb.get_pixel(i, j).0;
-                if fill == 192 && (processing::px_sat(p) > 0 || !(95..=192).contains(&p[0])) {
+                if fill == 192 && (crate::pixel_ops::px_sat(p) > 0 || !(95..=192).contains(&p[0])) {
                     return None;
                 }
-                if fill == 128 && processing::luma(p) < 95 {
+                if fill == 128 && crate::pixel_ops::luma(p) < 95 {
                     return None;
                 }
-                dark |= processing::luma(p) < ink;
+                dark |= crate::pixel_ops::luma(p) < ink;
                 surface += u32::from(p == [fill; 3]);
             }
             if dark {

@@ -14,7 +14,7 @@ pub struct PreparedPage {
     pub configuration: String,
     pub qa: Option<crate::experion_theme::QaGateReport>,
     pub effective: String,
-    pub images: Option<Box<PreviewImages>>,
+    pub images: Option<Box<UiPreview>>,
     pub cancelled: bool,
 }
 pub fn preparation_key(page: &Page, settings: &Settings) -> anyhow::Result<Vec<u8>> {
@@ -109,6 +109,7 @@ pub(super) fn prepare_with_progress(
         preparation_key(&job.page, &job.settings)? == job.input,
         "A entrada de preparação mudou"
     );
+    crate::ocr::fresh_recognition_identity();
     let needs_ocr = job.page.needs_ocr();
     ensure_ocr(&mut job.page, analysis, &job.cancel, &mut report)?;
     // Return the raw recognition too: decisions may have changed in the UI while
@@ -152,7 +153,7 @@ pub(super) fn prepare_with_progress(
         page: job.page,
         ocr_regions,
         effective: "OCR concluído · comparação pronta".into(),
-        images: job.focused.then(|| Box::new(images)),
+        images: job.focused.then(|| images.into_ui()),
         cancelled: false,
     })
 }
@@ -436,7 +437,7 @@ fn preparation_reuses_ocr_for_preview_and_png_export() {
     );
     assert_eq!(ocr::TEST_ANALYSES.load(Ordering::Relaxed) - before_ocr, 1);
     let images = prepared.images.unwrap();
-    let expected = images.normalized.unwrap().to_rgb8();
+    let expected = images.normalized.unwrap();
     let keep = Settings {
         remove_values: false,
         ..settings.clone()
@@ -449,12 +450,13 @@ fn preparation_reuses_ocr_for_preview_and_png_export() {
     )
     .unwrap();
     let zip_path = root.join("images.zip");
-    let report = export::export(
+    let report = export::export_reviewed(
         vec![*prepared.page.clone()],
         settings.clone(),
         &zip_path,
         Arc::new(AtomicBool::new(false)),
         |_, _, _| {},
+        &prepared.configuration,
     )
     .unwrap();
     assert_eq!(report.exported, 1);
@@ -469,7 +471,16 @@ fn preparation_reuses_ocr_for_preview_and_png_export() {
     let mut png = archive.by_name(&png_name).unwrap();
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut png, &mut bytes).unwrap();
-    assert_eq!(image::load_from_memory(&bytes).unwrap().to_rgb8(), expected);
+    let png_pixels = image::load_from_memory(&bytes).unwrap().to_rgb8();
+    assert_eq!(
+        expected.size,
+        [png_pixels.width() as usize, png_pixels.height() as usize]
+    );
+    assert!(expected
+        .pixels
+        .iter()
+        .zip(png_pixels.pixels())
+        .all(|(display, pixel)| display.to_array() == [pixel[0], pixel[1], pixel[2], 255]));
     assert_eq!(
         ocr::TEST_ANALYSES.load(Ordering::Relaxed) - before_ocr,
         1,

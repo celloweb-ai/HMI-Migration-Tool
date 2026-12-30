@@ -1,58 +1,13 @@
 //! Lighten source-proved neutral surfaces without replacing gray ink globally.
 use super::*;
+pub(super) use crate::pixel_ops::light_surface;
+use crate::pixel_ops::ring;
 use std::collections::VecDeque;
 
 const MAX_COMPONENT: usize = 256_000;
 
 fn close(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
     a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= tolerance)
-}
-
-fn ring(source: &RgbImage, (a, b, c, d): (u32, u32, u32, u32)) -> Vec<[u8; 3]> {
-    let gap = ((c - a).min(d - b) / 4).clamp(4, 12);
-    let pad = gap * 2 + 4;
-    let mut samples = Vec::new();
-    for y in b.saturating_sub(pad)..(d + pad).min(source.height()) {
-        for x in a.saturating_sub(pad)..(c + pad).min(source.width()) {
-            // The near edge may be a bright bevel or thick rail. Read the
-            // surrounding surface beyond that edge, not the contour itself.
-            if (a.saturating_sub(gap)..c + gap).contains(&x)
-                && (b.saturating_sub(gap)..d + gap).contains(&y)
-            {
-                continue;
-            }
-            let p = source.get_pixel(x, y).0;
-            if px_sat(p) <= 18 {
-                samples.push(p);
-            }
-        }
-    }
-    samples
-}
-
-/// Use a real nearby light surface; a dark/tinted canvas cannot turn a cleared
-/// chamber back into a dark fill. This changes surfaces only, never the canvas.
-pub(crate) fn light_surface(
-    source: &RgbImage,
-    bounds: (u32, u32, u32, u32),
-    fallback: [u8; 3],
-) -> [u8; 3] {
-    let surrounding = ring(source, bounds);
-    let samples: Vec<_> = surrounding
-        .iter()
-        .copied()
-        .filter(|&p| luma(p) >= 180)
-        .collect();
-    let fallback = if px_sat(fallback) <= 18 && luma(fallback) >= 180 {
-        fallback
-    } else {
-        [192; 3]
-    };
-    if samples.len() >= 8 && samples.len() * 2 >= surrounding.len() {
-        median_rgb_of(&samples, fallback)
-    } else {
-        fallback
-    }
 }
 
 struct Component {

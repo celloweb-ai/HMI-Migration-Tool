@@ -1,6 +1,6 @@
 # Como medir a cobertura do OCR
 
-O pipeline 36 aplica as mesmas regras gerais de reconhecimento e normalização às telas, com base nas evidências da imagem. O processamento funciona sem inventário e sem referências por página.
+O pipeline 38 aplica as mesmas regras gerais de reconhecimento e normalização às telas, com base nas evidências da imagem. O processamento funciona sem inventário e sem referências por página.
 
 Uma tela pode parecer limpa e ainda conter um valor esquecido. Para aferir a cobertura, pode-se comparar o resultado a uma lista externa de ocorrências esperadas. Essa conferência complementar acontece depois da análise. A lista não fornece palavras ao reconhecedor, não define as remoções e não altera a imagem. A medição cobre apenas as ocorrências anotadas.
 

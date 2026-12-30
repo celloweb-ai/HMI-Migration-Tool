@@ -1,5 +1,6 @@
 //! Cleanup of a complete source-proved status frame, rather than a text box.
 use super::*;
+use crate::domain_profile::is_suo;
 mod dashed_timer;
 
 /// These spellings are values only in an independently located readout.
@@ -228,9 +229,7 @@ impl Reference {
         }
         // Existing full-frame targets include their thin outline. A separately
         // proved inner target may erase only the interior next to a signal.
-        if matches!(text, "MSUO" | "ASUO")
-            && crate::ocr::canvas_override_frame(source, rect, text).is_none()
-        {
+        if is_suo(text) && crate::ocr::canvas_override_frame(source, rect, text).is_none() {
             if let Some((bounds, fill)) = crate::ocr::badge_interior(source, rect) {
                 let (l, t, r, b) = bounds;
                 let (x, y, u, d) = rect.to_pixel_rect(source.width(), source.height());

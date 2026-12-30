@@ -49,6 +49,102 @@ pub(super) fn expand(det: &Detection, rgb: &RgbImage) -> Option<Vec<Candidate>> 
     Some(parts)
 }
 
+// A detector can assign the last digit of a decimal to the first letter of
+// the unit. Correct only a witnessed split, leaving approval and IDs intact.
+pub(super) fn align_unit_boundaries(rgb: &RgbImage, rows: &mut [Region]) {
+    let (w, h) = rgb.dimensions();
+    for i in 0..rows.len() {
+        let value = &rows[i];
+        let number = value.text.trim();
+        if value.kind != Kind::Value
+            || value.manual
+            || value.confidence.unwrap_or(0.) < 0.9
+            || !(3..=12).contains(&number.len())
+            || !number
+                .bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b','))
+            || number.replace(',', ".").parse::<f64>().is_err()
+        {
+            continue;
+        }
+        let Some(point) = number.find(['.', ',']) else {
+            continue;
+        };
+        if point == 0 || point + 1 >= number.len() {
+            continue;
+        }
+        let (l, t, r, b) = value.rect.to_pixel_rect(w, h);
+        let size = b - t;
+        if !(16..=160).contains(&size)
+            || !rows.iter().any(|p| {
+                if p.kind != Kind::Label
+                    || p.manual
+                    || !p
+                        .text
+                        .split_whitespace()
+                        .collect::<String>()
+                        .eq_ignore_ascii_case("SET@")
+                {
+                    return false;
+                }
+                let (_, y, x, d) = p.rect.to_pixel_rect(w, h);
+                x.abs_diff(l) < size / 3 && (y + d).abs_diff(t + b) < size / 2
+            })
+        {
+            continue;
+        }
+        let Some((j, unit)) = rows.iter().enumerate().find(|(_, u)| {
+            if u.kind != Kind::Unit
+                || u.manual
+                || u.remove
+                || !crate::numeric::is_known_unit(u.text.trim())
+            {
+                return false;
+            }
+            let (x, y, _, d) = u.rect.to_pixel_rect(w, h);
+            x.abs_diff(r) <= 2 && y.abs_diff(t) <= 2 && d.abs_diff(b) <= 2
+        }) else {
+            continue;
+        };
+        let (_, _, end, _) = unit.rect.to_pixel_rect(w, h);
+        if end <= r || end - l > size * 12 {
+            continue;
+        }
+        let mut runs = Vec::new();
+        let mut start = None;
+        for x in l..=end {
+            if x < end && (t..b).any(|y| rgb.get_pixel(x, y).0.iter().all(|&v| v < 115)) {
+                start.get_or_insert(x);
+            } else if let Some(a) = start.take() {
+                runs.push((a, x));
+            }
+        }
+        let n = number.len();
+        if runs.len() != n + unit.text.trim().chars().count()
+            || runs[point].1 - runs[point].0 > size / 5
+            || runs[n - 1].0.abs_diff(r) > size / 5
+            || runs[n - 1].1 <= r + 1
+            || runs[n].0 < runs[n - 1].1 + 3
+            || runs[..n].iter().enumerate().any(|(idx, &(a, z))| {
+                idx != point && (!(size / 9..=size * 3 / 4).contains(&(z - a)))
+            })
+        {
+            continue;
+        }
+        let cut = (runs[n - 1].1 + runs[n].0) as f32 / (2. * w as f32);
+        let right = unit.rect.x + unit.rect.w;
+        if cut <= value.rect.x || cut >= right {
+            continue;
+        }
+        rows[i].rect.w = cut - rows[i].rect.x;
+        if rows[i].numeric_only {
+            rows[i].number_bbox = Some(rows[i].rect);
+        }
+        rows[j].rect.x = cut;
+        rows[j].rect.w = right - cut;
+    }
+}
+
 pub(super) fn confirmation_rect(det: &Detection, rgb: &RgbImage) -> Option<BoxN> {
     let parts = expand(det, rgb)?;
     let spans: Vec<_> = parts
@@ -104,7 +200,7 @@ fn pair_layout(rgb: &RgbImage, rows: &[Region], index: usize) -> Option<[BoxN; 4
     }
     // Resampling may join glyphs at their outer fringe. The dark core of
     // every character must remain separate, including the decimal points.
-    let ink = |i, j| processing::luma(rgb.get_pixel(i, j).0) < 90;
+    let ink = |i, j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 90;
     let mut spans = Vec::new();
     let mut start = None;
     for i in x..=end {
@@ -254,6 +350,50 @@ mod tests {
                 engine: Engine::Paddle,
             },
         )
+    }
+
+    #[test]
+    fn a_decimal_must_end_before_the_unit_even_when_ocr_split_before_the_last_digit() {
+        let mut src = RgbImage::from_pixel(512, 128, image::Rgb([192; 3]));
+        let make = |kind: &str, text: &str, l: u32, r: u32| -> Region {
+            serde_json::from_value(serde_json::json!({
+                "kind":kind,"text":text,"confidence":0.99,"remove":false,
+                "rect":{"x":l as f32/512.0,"y":0.25,"w":(r-l) as f32/512.0,"h":0.375}
+            }))
+            .unwrap()
+        };
+        let mut rows = vec![
+            make("Label", "SET @", 30, 127),
+            make("Value", "11.8", 128, 182),
+            make("Unit", "barg", 182, 288),
+        ];
+        for (l, r) in [
+            (128, 140),
+            (150, 160),
+            (170, 175),
+            (182, 199),
+            (206, 224),
+            (228, 246),
+            (250, 260),
+            (265, 281),
+        ] {
+            for y in 42..74 {
+                for x in l..r {
+                    if l != 170 || y > 68 {
+                        src.put_pixel(x, y, image::Rgb([0; 3]));
+                    }
+                }
+            }
+        }
+        rows[2].manual = true;
+        align_unit_boundaries(&src, &mut rows);
+        assert_eq!(rows[2].rect.x * 512., 182.);
+        rows[2].manual = false;
+        align_unit_boundaries(&src, &mut rows);
+        assert_eq!(rows[2].rect.x * 512., 202.5);
+        assert_eq!(rows[1].rect.x + rows[1].rect.w, rows[2].rect.x);
+        assert_eq!((rows[2].rect.x + rows[2].rect.w) * 512., 288.);
+        assert!(!rows[1].remove && !rows[2].remove);
     }
 
     #[test]

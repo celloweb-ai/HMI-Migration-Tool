@@ -2,8 +2,8 @@
 //! occurrence, including its original text and geometry, remains in the session.
 use super::*;
 use crate::experion_theme::{OccurrenceCheck, OccurrenceResult};
+use crate::model::spatial::Spatial;
 use crate::model::Region;
-use crate::review::Spatial;
 use std::borrow::Cow;
 use std::collections::HashMap;
 

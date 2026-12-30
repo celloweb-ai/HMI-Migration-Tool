@@ -24,7 +24,7 @@ fn export_model_comparison_baseline() -> Result<()> {
         if destination.join("complete.json").is_file() {
             let cached: serde_json::Value =
                 serde_json::from_slice(&fs::read(destination.join("complete.json"))?)?;
-            anyhow::ensure!(cached["pipeline"] == crate::model::PIPELINE_VERSION && cached["rgb_sha256"] == sample["rgb_sha256"] && cached["version"]==env!("CARGO_PKG_VERSION") && cached["model_identity"]==serde_json::json!(crate::neutral_fill::identity()),
+            anyhow::ensure!(cached["pipeline"] == crate::versions::RENDER_PIPELINE && cached["rgb_sha256"] == sample["rgb_sha256"] && cached["version"]==env!("CARGO_PKG_VERSION") && cached["model_identity"]==serde_json::json!(crate::neutral_fill::identity()),
                 "Baseline from another render version: use a new dataset directory; immutable prior evidence was preserved");
             continue;
         }
@@ -73,7 +73,7 @@ fn export_model_comparison_baseline() -> Result<()> {
             destination.join("complete.json"),
             serde_json::to_vec_pretty(&serde_json::json!({
                 "sample": sid, "rgb_sha256": sample["rgb_sha256"],
-                "pipeline": crate::model::PIPELINE_VERSION, "version": env!("CARGO_PKG_VERSION"),
+                "pipeline": crate::versions::RENDER_PIPELINE, "version": env!("CARGO_PKG_VERSION"),
                 "model_identity":crate::neutral_fill::identity(),
                 "geometry": geometry, "regions": page.regions, "settings": settings,
                 "qa": preview.qa_gate, "ocr_timing": crate::ocr::last_timing_report(),

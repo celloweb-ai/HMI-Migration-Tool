@@ -2,14 +2,15 @@
 //! crops off the I. Only a full reread of the source can restore the word.
 //! A caption is static. Never change the neighboring count or a MOS badge.
 use super::*;
+use crate::domain_profile::MOS;
 
 fn candidate(d: &Detection) -> bool {
     static CAPTION: OnceLock<Regex> = OnceLock::new();
     d.engine == Engine::Paddle
         && d.confidence >= 0.8
         && CAPTION
-            .get_or_init(|| Regex::new(r"^MOS\s+ACT[A-Z]{1,4}E\s+COUNT\s*:?$").unwrap())
-            .is_match(d.text.trim())
+            .get_or_init(|| Regex::new(r"^\s+ACT[A-Z]{1,4}E\s+COUNT\s*:?$").unwrap())
+            .is_match(d.text.trim().strip_prefix(MOS).unwrap_or_default())
 }
 
 fn consensus<'a>(a: &'a [Detection], b: &[Detection]) -> Option<&'a Detection> {
@@ -20,8 +21,8 @@ fn consensus<'a>(a: &'a [Detection], b: &[Detection]) -> Option<&'a Detection> {
         && scaled.confidence >= 0.95
         && raw.text.trim() == scaled.text.trim()
         && matches!(
-            raw.text.trim(),
-            "MOS ACTIVE COUNT :" | "MOS ACTIVE COUNT:" | "MOS ACTIVE COUNT"
+            raw.text.trim().strip_prefix(MOS),
+            Some(" ACTIVE COUNT :" | " ACTIVE COUNT:" | " ACTIVE COUNT")
         ))
     .then_some(raw)
 }
@@ -61,7 +62,7 @@ pub(super) fn verify(
             image::imageops::FilterType::CatmullRom,
         );
         for p in high.pixels_mut() {
-            p.0 = if processing::luma(p.0) < 120 {
+            p.0 = if crate::pixel_ops::luma(p.0) < 120 {
                 [0; 3]
             } else {
                 [255; 3]

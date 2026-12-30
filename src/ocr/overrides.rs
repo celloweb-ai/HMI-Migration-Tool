@@ -2,6 +2,7 @@
 //! instrument-adjacent frame schedules recognition; two agreeing canonical
 //! readings establish the occurrence and its rim, independently of removal.
 use super::*;
+use crate::domain_profile::{is_suo, PumpContext, ASUO, LCP, MOS, MSUO, UCP};
 
 const LIMIT: usize = 16;
 const CANDIDATE_LIMIT: usize = 64;
@@ -17,11 +18,7 @@ struct Window {
 
 fn canonical(text: &str) -> Option<String> {
     let text = text.trim().to_ascii_uppercase();
-    matches!(
-        text.as_str(),
-        "MOS" | "UCP" | "LCP" | "ASUO" | "MSUO" | "SBY" | "DTY"
-    )
-    .then_some(text)
+    matches!(text.as_str(), MOS | UCP | LCP | ASUO | MSUO | "SBY" | "DTY").then_some(text)
 }
 
 fn context(rect: BoxN, detections: &[Detection], (w, h): (u32, u32)) -> bool {
@@ -54,9 +51,7 @@ fn context(rect: BoxN, detections: &[Detection], (w, h): (u32, u32)) -> bool {
     });
     let pump_state = detections.iter().any(|d| {
         d.confidence >= 0.9
-            && ["PBE-", "PBA-", "PBT-", "PBC-", "PBP-"]
-                .iter()
-                .any(|prefix| d.text.trim().starts_with(prefix))
+            && PumpContext::Override.matches(d.text.trim())
             && d.rect.y < rect.y
             && (d.rect.x + d.rect.w * 0.5 - rect.x - rect.w * 0.5).abs() * w as f32 <= glyph * 7.
             && (d.rect.y + d.rect.h * 0.5 - rect.y - rect.h * 0.5).abs() * h as f32 <= glyph * 7.
@@ -82,7 +77,7 @@ fn context(rect: BoxN, detections: &[Detection], (w, h): (u32, u32)) -> bool {
     });
     let mos = detections
         .iter()
-        .any(|d| same_row(d) && d.rect.x > rect.x + rect.w && d.text.trim() == "MOS");
+        .any(|d| same_row(d) && d.rect.x > rect.x + rect.w && d.text.trim() == MOS);
     limit
         && mos
         && detections.iter().any(|d| {
@@ -108,14 +103,14 @@ fn source_frame(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, [u8; 3])> {
         (d + pad).min(h),
     );
     let patch = image::imageops::crop_imm(rgb, x0, y0, x1 - x0, y1 - y0).to_image();
-    let background = processing::dominant(&patch);
-    if processing::px_sat(background) > 18 || processing::luma(background) < 160 {
+    let background = crate::pixel_ops::dominant(&patch);
+    if crate::pixel_ops::px_sat(background) > 18 || crate::pixel_ops::luma(background) < 160 {
         return None;
     }
     let (sw, sh) = (patch.width() as usize, patch.height() as usize);
     let ink = |x: usize, y: usize| {
         let p = patch.get_pixel(x as u32, y as u32).0;
-        processing::px_sat(p) <= 18
+        crate::pixel_ops::px_sat(p) <= 18
             && p.iter()
                 .zip(background)
                 .map(|(&a, b)| f32::from(a.abs_diff(b)).powi(2))
@@ -233,11 +228,12 @@ pub(super) fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage,
     // before component localization so it cannot be read as another letter.
     let (a, b, c, d) = body.to_pixel_rect(surface.width(), surface.height());
     let interior = image::imageops::crop_imm(&surface, a, b, c - a, d - b).to_image();
-    let fill = processing::dominant(&interior);
-    let luminance = processing::luma(fill) as f32;
-    let inverted = luminance < f32::from(processing::luma(background)) - 24.
+    let fill = crate::pixel_ops::dominant(&interior);
+    let luminance = crate::pixel_ops::luma(fill) as f32;
+    let inverted = luminance < f32::from(crate::pixel_ops::luma(background)) - 24.
         && interior.pixels().any(|p| {
-            processing::px_sat(p.0) <= 18 && f32::from(processing::luma(p.0)) > luminance + 32.
+            crate::pixel_ops::px_sat(p.0) <= 18
+                && f32::from(crate::pixel_ops::luma(p.0)) > luminance + 32.
         });
     // Filled state plates do not necessarily have a bevel. Their white D/T
     // caps can touch the first inner pixel; the normal inset cut them into U/I.
@@ -262,7 +258,7 @@ pub(super) fn framed_word(rgb: &RgbImage, seed: BoxN) -> Option<(BoxN, RgbImage,
             } else {
                 6.
             };
-            let delta = (processing::luma(p.0) as f32 - luminance) * gain;
+            let delta = (crate::pixel_ops::luma(p.0) as f32 - luminance) * gain;
             (235. + delta).clamp(0., 255.) as u8
         } else {
             235
@@ -303,7 +299,7 @@ fn unread_frames(
     cancel: &AtomicBool,
 ) -> Result<Vec<BoxN>> {
     let (w, h) = rgb.dimensions();
-    let canvas = processing::dominant(rgb);
+    let canvas = crate::pixel_ops::dominant(rgb);
     let mut frames: Vec<BoxN> = Vec::new();
     let mut flood = crate::cv::components::FloodFill::default();
     let mut remaining = SEARCH_BUDGET;
@@ -336,7 +332,8 @@ fn unread_frames(
             .context("Limite de área da revisão de inibições atingido")?;
         let ink = |x: usize, y: usize| {
             let p = rgb.get_pixel(x0 + x as u32, y0 + y as u32).0;
-            processing::px_sat(p) <= 18 && p.iter().zip(canvas).any(|(a, b)| a.abs_diff(b) >= 18)
+            crate::pixel_ops::px_sat(p) <= 18
+                && p.iter().zip(canvas).any(|(a, b)| a.abs_diff(b) >= 18)
         };
         let mut seen = vec![false; sw * sh];
         for y in 0..sh {
@@ -502,7 +499,7 @@ pub(super) fn recover(
                 proofs
                     .iter()
                     .all(|p| p.confidence < 0.9 || !content.contains_center(p.rect))
-                    && matches!(line.text.trim(), "ASUO" | "MSUO")
+                    && is_suo(line.text.trim())
             }) {
                 let reduced = image::imageops::resize(
                     patch,
@@ -880,7 +877,7 @@ mod tests {
             let frame = agenda[0].frame;
             let (_, surface, _) = framed_word(&rgb, frame).unwrap();
             assert!(
-                surface.pixels().any(|p| processing::luma(p.0) < 80),
+                surface.pixels().any(|p| crate::pixel_ops::luma(p.0) < 80),
                 "Recognition lost low-contrast or white letters"
             );
             let mut regions = vec![Region {

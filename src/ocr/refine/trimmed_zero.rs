@@ -29,7 +29,7 @@ fn boundary(rgb: &RgbImage, rows: &[Region], number: &Region, next: &Region) -> 
         return None;
     }
     let (top, bottom) = (t + g / 6, b - g / 6);
-    let ink = |i, j| processing::luma(rgb.get_pixel(i, j).0) <= 140;
+    let ink = |i, j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) <= 140;
     let active = |i| (top..bottom).any(|j| ink(i, j));
     // The split has to cross the two caps of a closed zero, leaving a clear
     // gap before the next letter. An isolated trailing mark is insufficient.
@@ -51,7 +51,7 @@ fn boundary(rgb: &RgbImage, rows: &[Region], number: &Region, next: &Region) -> 
     // several columns of antialiasing before its first strong stroke.
     let first = (stop..end).find(|&i| {
         if tag {
-            (top..bottom).any(|j| processing::luma(rgb.get_pixel(i, j).0) < 175)
+            (top..bottom).any(|j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 175)
         } else {
             active(i)
         }
@@ -62,7 +62,7 @@ fn boundary(rgb: &RgbImage, rows: &[Region], number: &Region, next: &Region) -> 
         || (tag && (stop > r || first < r + g / 2))
         || (!tag && (stop <= r || x.abs_diff(r) > 2))
         || (stop + 2..first.saturating_sub(2))
-            .any(|i| (top..bottom).any(|j| processing::luma(rgb.get_pixel(i, j).0) < 175))
+            .any(|i| (top..bottom).any(|j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 175))
         || rows.iter().any(|a| {
             !std::ptr::eq(a, number)
                 && !std::ptr::eq(a, next)

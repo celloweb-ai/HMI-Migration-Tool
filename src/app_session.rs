@@ -11,20 +11,20 @@ pub(super) enum ReplaceDecision {
 impl App {
     pub fn configure_start(&mut self, step: Option<usize>, session: Option<PathBuf>) {
         if let Some(path) = session {
-            if self.busy {
-                self.cancel.store(true, Ordering::Relaxed);
-                self.busy = false;
+            if self.worker.busy {
+                self.worker.cancel.store(true, Ordering::Relaxed);
+                self.worker.busy = false;
             }
             match load_validated_session(&path) {
                 Ok(s) => {
                     let workflow = s.workflow;
-                    self.pages = s.pages;
-                    self.settings = s.settings;
+                    self.project.pages = s.pages;
+                    self.project.settings = s.settings;
                     self.reset_project_state();
-                    self.session_path = Some(path);
-                    self.range = range_text(&self.pages);
+                    self.project.session_path = Some(path);
+                    self.selection.range = range_text(&self.project.pages);
                     self.mark_saved();
-                    if !self.pages.is_empty() {
+                    if !self.project.pages.is_empty() {
                         self.set_focus(0);
                     }
                     self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
@@ -39,67 +39,51 @@ impl App {
             let target = step.min(3);
             if target == 0 {
                 self.go(0);
-            } else if !self.pages.is_empty() && self.count() > 0 {
+            } else if !self.project.pages.is_empty() && self.count() > 0 {
                 self.go(target);
             }
         }
     }
 
-    /// Clears every piece of per-project UI/worker state so nothing from a previous document
-    /// (textures, search hits, selections, in-flight results) can leak into the next one.
-    pub(super) fn reset_project_state(&mut self) {
-        self.workspace = Default::default();
-        self.elements = Default::default();
-        self.preparation = Default::default();
-        self.project_generation = self.project_generation.wrapping_add(1);
-        self.pending_import = None;
-        self.validation_request = None;
-        self.review_validation = None;
-        self.workflow_reached = 0;
-        self.step = 0;
-        self.preview_inflight = false;
-        self.undo_coalescing.reset();
-        self.thumbs.clear();
-        self.thumbnail_revisions.clear();
-        self.lru.clear();
-        self.visible_thumbs.clear();
+    /// Switching documents and restoring history both retire jobs sent under
+    /// the previous generation. Keep the project data and undo/redo stacks.
+    fn begin_project_revision(&mut self) {
+        self.worker.project_generation = self.worker.project_generation.wrapping_add(1);
+        self.worker.pending_import = None;
+        self.history.coalescing.reset();
+        self.history.text_edit_session = None;
+        self.review = Default::default();
+        self.preview = PreviewState {
+            revision: self.preview.revision.wrapping_add(1),
+            ..Default::default()
+        };
+        self.views.expanded = None;
+        self.crop = CropState {
+            in_pixels: self.crop.in_pixels,
+            ..Default::default()
+        };
+        self.selection.focus = None;
+        self.selection.range_error.clear();
+        self.selection.range = range_text(&self.project.pages);
+    }
+
+    fn release_document_views(&mut self) {
+        crate::ingest::release_shared_layouts();
+        self.thumbnails = Default::default();
+        self.cache = Default::default();
+        self.search.discard_results();
+        self.selection.scroll_to_page = None;
         let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
         let _ = self.send_task(Task::ReleaseDocuments);
-        self.focus = None;
-        self.thumb_zoom = None;
-        self.thumb_zoom_tex = None;
-        self.thumb_zoom_loading = None;
-        self.pending_zoom = None;
-        self.expanded = None;
-        self.search_rev = self.search_rev.wrapping_add(1);
-        self.search_matches.clear();
-        self.search_last_query.clear();
-        self.search_pos = 0;
-        self.search_busy = false;
-        self.scroll_to_page = None;
-        self.original = None;
-        self.comparison_original = None;
-        self.cleaned = None;
-        self.preview_geometry = None;
-        self.pixels = None;
-        self.preview_qa = None;
-        self.preview_filters.clear();
-        self.preview_error.clear();
-        self.selected_region = None;
-        self.highlighted_bbox = None;
-        self.drag = None;
-        self.crop_drag = None;
+    }
 
-        self.report = None;
-        self.range_error.clear();
-        self.source_exists_cache.clear();
-        self.rev += 1;
-        self.preview_due = None;
+    pub(super) fn reset_project_state(&mut self) {
+        self.worker.failures = 0;
+        self.flow = Default::default();
+        self.export = Default::default();
+        self.begin_project_revision();
+        self.release_document_views();
         self.bump_content();
-        self.range = range_text(&self.pages);
-        if self.count() == 0 {
-            self.step = 0;
-        }
     }
 
     // Only persisted project data participates, not selection, viewport,
@@ -109,177 +93,172 @@ impl App {
         let mut digest = Sha256::new();
         serde_json::to_writer(
             &mut digest,
-            &(&self.session_path, &self.pages, &self.settings),
+            &(
+                &self.project.session_path,
+                &self.project.pages,
+                &self.project.settings,
+            ),
         )
         .ok()?;
         Some(digest.finalize().into())
     }
     pub(super) fn mark_saved(&mut self) {
-        self.saved_content = self.project_digest();
-        self.dirty = false;
-        self.undo_coalescing.reset();
+        self.project.saved_content = self.project_digest();
+        self.project.dirty = false;
+        self.history.coalescing.reset();
     }
 
     pub(super) fn snapshot(&mut self) {
-        self.undo_coalescing.reset();
-        self.push_snapshot(self.settings.clone());
+        self.history.coalescing.reset();
+        self.push_snapshot(self.project.settings.clone());
     }
 
     pub(super) fn snapshot_settings_discrete(&mut self, before: &Settings) {
-        self.undo_coalescing.reset();
+        self.history.coalescing.reset();
         self.push_snapshot(before.clone());
     }
 
     pub(super) fn push_snapshot(&mut self, settings: Settings) {
-        self.redo_history = crate::history::History::default();
-        self.text_edit_session = None;
-        self.history.push_back(Session {
-            version: PIPELINE_VERSION,
-            pages: self.pages.clone(),
+        self.history.redo = crate::history::History::default();
+        self.history.text_edit_session = None;
+        self.history.undo.push_back(Session {
+            version: crate::versions::SESSION_SCHEMA,
+            pages: self.project.pages.clone(),
             settings,
-            workflow: Some(self.workflow()),
-            session_path: self.session_path.clone(),
+            workflow: Some(self.history_workflow()),
+            session_path: self.project.session_path.clone(),
         });
-        self.dirty = true;
+        self.project.dirty = true;
         self.bump_content();
     }
 
     /// Like [`Self::snapshot`] but collapses a continuous gesture (slider/DragValue drags that
     /// edit every frame) into a single undo step instead of flooding the 20-slot history.
     pub(super) fn snapshot_coalesced(&mut self, control: u64) {
-        if !self.undo_coalescing.should_snapshot(control) {
-            self.dirty = true;
+        if !self.history.coalescing.should_snapshot(control) {
+            self.project.dirty = true;
             self.bump_content();
         } else {
-            self.push_snapshot(self.settings.clone());
+            self.push_snapshot(self.project.settings.clone());
         }
     }
 
     fn current_history_state(&self) -> Session {
         Session {
-            version: PIPELINE_VERSION,
-            pages: self.pages.clone(),
-            settings: self.settings.clone(),
-            workflow: Some(self.workflow()),
-            session_path: self.session_path.clone(),
+            version: crate::versions::SESSION_SCHEMA,
+            pages: self.project.pages.clone(),
+            settings: self.project.settings.clone(),
+            workflow: Some(self.history_workflow()),
+            session_path: self.project.session_path.clone(),
         }
     }
     pub(super) fn undo(&mut self) {
+        self.cancel_crop_gesture();
         if self.guard_review(app_review_workspace::Action::Undo) {
             return;
         }
-        self.workspace.draft = None;
-        if let Some(session) = self.history.pop_back() {
-            self.redo_history.push_back(self.current_history_state());
+        self.review.workspace.draft = None;
+        if let Some(session) = self.history.undo.pop_back() {
+            self.history.redo.push_back(self.current_history_state());
             self.restore_history(session);
             self.set_notice(tr("Última alteração desfeita."), NoticeKind::Info);
         }
     }
     pub(super) fn redo(&mut self) {
+        self.cancel_crop_gesture();
         if self.guard_review(app_review_workspace::Action::Redo) {
             return;
         }
-        self.workspace.draft = None;
-        if let Some(session) = self.redo_history.pop_back() {
-            self.history.push_back(self.current_history_state());
+        self.review.workspace.draft = None;
+        if let Some(session) = self.history.redo.pop_back() {
+            self.history.undo.push_back(self.current_history_state());
             self.restore_history(session);
             self.set_notice(tr("Última alteração refeita."), NoticeKind::Info);
         }
     }
     fn restore_history(&mut self, s: Session) {
         self.interrupt_preparation();
-        self.undo_coalescing.reset();
         let prev_focus = self
+            .selection
             .focus
-            .and_then(|i| self.pages.get(i).map(|p| (i, p.source.clone())));
-        let same_sources = s.pages.len() == self.pages.len()
+            .and_then(|i| self.project.pages.get(i).map(|p| (i, p.source.clone())));
+        let same_sources = s.pages.len() == self.project.pages.len()
             && s.pages
                 .iter()
-                .zip(&self.pages)
+                .zip(&self.project.pages)
                 .all(|(a, b)| a.source == b.source);
-        self.project_generation = self.project_generation.wrapping_add(1);
-        self.pending_import = None;
-        self.preview_inflight = false;
-        self.pages = s.pages;
-        self.settings = s.settings;
-        self.session_path = s.session_path;
-        self.restore_workflow(s.workflow);
-        self.text_edit_session = None;
-        if !same_sources {
-            self.thumbs.clear();
-            self.thumbnail_revisions.clear();
-            self.lru.clear();
-            self.visible_thumbs.clear();
-            let _ = self.send_task(Task::Thumbnails(vec![], vec![]));
-            let _ = self.send_task(Task::ReleaseDocuments);
-            self.thumb_zoom = None;
-            self.thumb_zoom_tex = None;
-            self.thumb_zoom_loading = None;
-            self.pending_zoom = None;
-            self.search_rev = self.search_rev.wrapping_add(1);
-            self.search_matches.clear();
-            self.search_last_query.clear();
-            self.search_pos = 0;
-            self.search_busy = false;
-            self.scroll_to_page = None;
+        self.project.pages = s.pages;
+        self.project.settings = s.settings;
+        self.project.session_path = s.session_path;
+        self.begin_project_revision();
+        self.flow.review_validation = None;
+        self.flow.validation_request = None;
+        if same_sources {
+            // Completed images and search results still apply. In-flight
+            // messages will be discarded by the generation check in receive.
+            self.thumbnails.discard_requests();
+            if self.search.busy {
+                self.search.discard_results();
+            }
+        } else {
+            self.flow.preparation = Default::default();
+            self.release_document_views();
         }
-        self.expanded = None;
-        self.original = None;
-        self.comparison_original = None;
-        self.cleaned = None;
-        self.preview_geometry = None;
-        self.pixels = None;
-        self.preview_qa = None;
-        self.preview_filters.clear();
-        self.preview_error.clear();
-        self.selected_region = None;
-        self.highlighted_bbox = None;
-        self.drag = None;
-        self.crop_drag = None;
-
-        self.range_error.clear();
-        self.range = range_text(&self.pages);
-        self.focus = None;
-        if !self.pages.is_empty() {
+        if !self.project.pages.is_empty() {
             let target_focus = prev_focus
                 .and_then(|(old_idx, old_src)| {
-                    self.pages
+                    self.project
+                        .pages
                         .get(old_idx)
                         .filter(|p| p.source == old_src)
                         .map(|_| old_idx)
-                        .or_else(|| self.pages.iter().position(|p| p.source == old_src))
-                        .or_else(|| Some(old_idx.min(self.pages.len() - 1)))
+                        .or_else(|| self.project.pages.iter().position(|p| p.source == old_src))
+                        .or_else(|| Some(old_idx.min(self.project.pages.len() - 1)))
                 })
                 .unwrap_or(0);
             self.set_focus(target_focus);
         }
-        if self.count() == 0 {
-            self.step = 0;
+        // restore_workflow can enqueue OCR immediately. Its first ticket must
+        // use the restored focus and the final content revision.
+        self.invalidate_view();
+        if same_sources {
+            if let Some(approval) = s.workflow.as_ref().and_then(|w| w.approval.as_deref()) {
+                self.flow.review_validation = self.revalidate_history(approval);
+            }
         }
-        self.bump_content();
-        self.invalidate();
-        self.dirty = self.saved_content.is_none() || self.project_digest() != self.saved_content;
+        self.restore_workflow(s.workflow);
+        let blank = self.project.pages.is_empty()
+            && self.project.session_path.is_none()
+            && self.project.settings == Settings::default();
+        self.project.dirty = !blank
+            && (self.project.saved_content.is_none()
+                || self.project_digest() != self.project.saved_content);
     }
 
     pub(super) fn save(&mut self) {
+        self.cancel_crop_gesture();
+        if self.project.pages.is_empty() {
+            self.set_notice(tr("Adicione os arquivos para começar."), NoticeKind::Info);
+            return;
+        }
         if self.guard_review(app_review_workspace::Action::Save) {
             return;
         }
-        let path = self.session_path.clone().or_else(|| {
+        let path = self.project.session_path.clone().or_else(|| {
             rfd::FileDialog::new()
                 .add_filter(tr("Sessão PI Vision"), &["pivision"])
-                .set_file_name("Meu_projeto.pivision")
+                .set_file_name(tr("Meu_projeto.pivision"))
                 .save_file()
         });
         if let Some(path) = path {
             match write_session_with_workflow(
                 &path,
-                &self.pages,
-                &self.settings,
+                &self.project.pages,
+                &self.project.settings,
                 Some(self.workflow()),
             ) {
                 Ok(()) => {
-                    self.session_path = Some(path);
+                    self.project.session_path = Some(path);
                     self.mark_saved();
                     self.set_notice(
                         tr("Sessão salva. Os arquivos de origem permanecem nos caminhos originais."),
@@ -292,7 +271,7 @@ impl App {
     }
 
     fn replacement_decision(&self) -> ReplaceDecision {
-        if !self.dirty {
+        if !self.project.dirty {
             return ReplaceDecision::Discard;
         }
         let save = tr("Salvar");
@@ -319,9 +298,9 @@ impl App {
         if decision == ReplaceDecision::Cancel {
             return false;
         }
-        if decision == ReplaceDecision::Save && self.dirty {
+        if decision == ReplaceDecision::Save && self.project.dirty {
             self.save();
-            return !self.dirty;
+            return !self.project.dirty;
         }
         true
     }
@@ -342,13 +321,13 @@ impl App {
         let session = load_validated_session(&path)?;
         self.snapshot();
         let workflow = session.workflow;
-        self.pages = session.pages;
-        self.settings = session.settings;
+        self.project.pages = session.pages;
+        self.project.settings = session.settings;
         self.reset_project_state();
-        if !self.pages.is_empty() {
+        if !self.project.pages.is_empty() {
             self.set_focus(0);
         }
-        self.session_path = Some(path);
+        self.project.session_path = Some(path);
         self.mark_saved();
         self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
         self.restore_workflow(workflow);
@@ -360,9 +339,9 @@ impl App {
         }
         if self.allow_project_replacement() {
             self.snapshot();
-            self.pages.clear();
-            self.settings = Settings::default();
-            self.session_path = None;
+            self.project.pages.clear();
+            self.project.settings = Settings::default();
+            self.project.session_path = None;
             self.reset_project_state();
             self.mark_saved();
         }
@@ -380,5 +359,170 @@ impl App {
                 self.error(tr(format!("Erro ao abrir: {error:#}")));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_change_retires_document_state_without_erasing_history_or_view_preferences() {
+        let (mut app, _out, _work) = regression::app(&egui::Context::default());
+        app.snapshot();
+        app.views.synced = false;
+        app.crop.in_pixels = false;
+        app.review.scroll_to_region_editor = true;
+        app.history.text_edit_session = Some((0, 1));
+        app.preview.inflight = true;
+        app.preview.revision = 20;
+        app.search.revision = 12;
+        app.search.matches.push(0);
+        app.cache.tag_rows = Some((0, 0, Arc::new(Vec::new())));
+        app.export.cached_current = Some(([0; 32], true));
+        let generation = app.worker.project_generation;
+
+        app.reset_project_state();
+
+        assert_ne!(generation, app.worker.project_generation);
+        assert_eq!(app.search.revision, 13);
+        assert!(app.search.matches.is_empty());
+        assert_eq!(app.preview.revision, 21);
+        assert!(!app.preview.inflight && app.preview.due.is_none());
+        assert!(!app.review.scroll_to_region_editor);
+        assert!(app.cache.tag_rows.is_none() && app.export.cached_current.is_none());
+        assert!(app.history.text_edit_session.is_none());
+        assert_eq!(app.history.undo.len(), 1);
+        assert!(!app.views.synced && !app.crop.in_pixels);
+    }
+
+    #[test]
+    fn undo_on_same_sources_releases_pending_search_and_rejects_its_late_reply() {
+        let ctx = egui::Context::default();
+        let (mut app, out, work) = regression::app(&ctx);
+        let source = regression::source("undo-search");
+        app.project
+            .pages
+            .push(Page::new(0, "screen".into(), source.clone()));
+        app.snapshot();
+        app.thumbnails.images.insert(0, None);
+        app.thumbnails.visible.push(0);
+        app.search.query = "sample".into();
+        app.run_search();
+        let (generation, Task::SearchText(_, query, revision)) = work.try_recv().unwrap() else {
+            panic!("expected the original search");
+        };
+        assert!(app.search.busy);
+        app.undo();
+        assert!(app.thumbnails.visible.is_empty());
+        assert!(matches!(app.thumbnails.images.get(&0), Some(None)));
+        assert!(!app.search.busy);
+        assert_eq!(app.search.query, query);
+        app.run_search();
+        assert!(app.search.busy);
+        out.send((generation, Message::SearchResults(query, vec![0], revision)))
+            .unwrap();
+        app.receive(&ctx);
+        assert!(app.search.busy && app.search.matches.is_empty());
+        out.send((
+            app.worker.project_generation,
+            Message::SearchResults(app.search.query.clone(), vec![0], app.search.revision),
+        ))
+        .unwrap();
+        app.receive(&ctx);
+        assert!(!app.search.busy);
+        assert_eq!(app.search.matches, [0]);
+        std::fs::remove_file(source.path()).unwrap();
+    }
+
+    #[test]
+    fn history_discards_transient_review_and_prioritizes_the_restored_focus() {
+        let (mut app, _out, work) = regression::app(&egui::Context::default());
+        let sources = [
+            regression::source("history-left"),
+            regression::source("history-right"),
+        ];
+        for (id, source) in sources.iter().enumerate() {
+            let mut page = Page::new(id, format!("screen {id}"), source.clone());
+            page.selected = true;
+            assert!(page.confirm_crop());
+            app.project.pages.push(page);
+        }
+        app.flow.step = 2;
+        app.flow.reached = 2;
+        app.snapshot();
+        app.project.pages.remove(0);
+        app.project.pages[0].id = 0;
+        app.selection.focus = Some(0);
+        app.flow.step = 0;
+        app.review.workspace.pane = app_review_workspace::Pane::Adjustments;
+        app.review.workspace.adjustment = Some(app_review_workspace::Adjustment {
+            baseline: app.project.settings.clone(),
+            value: app.project.settings.clone(),
+            rules_text: app.project.settings.interactive_controls.join("\n"),
+        });
+        app.review.workspace.rule_preview = Some(("old".into(), Vec::new()));
+        app.review.workspace.problem = Some((0, None, "old".into()));
+        app.review.workspace.validation_job = Some(42);
+        app.flow.validation_request = Some(42);
+        app.flow.review_validation = Some(worker::ValidatedReview {
+            pages: app.selected(),
+            issues: vec![],
+            configuration: export::review_configuration(&app.selected(), &app.project.settings),
+        });
+        app.review.elements.all = true;
+        app.cache
+            .source_exists
+            .insert(sources[1].path().clone(), (false, Instant::now()));
+        let revision = app.project.content_rev;
+        app.undo();
+        assert_eq!(app.flow.step, 2);
+        assert_eq!(app.selection.focus, Some(1));
+        assert_ne!(app.project.content_rev, revision);
+        assert!(app.review.workspace.pane == app_review_workspace::Pane::Queue);
+        assert!(
+            app.review.workspace.adjustment.is_none()
+                && app.review.workspace.rule_preview.is_none()
+        );
+        assert!(
+            app.review.workspace.problem.is_none() && app.review.workspace.validation_job.is_none()
+        );
+        assert!(app.flow.review_validation.is_none() && app.flow.validation_request.is_none());
+        assert!(!app.review.elements.all && app.cache.source_exists.is_empty());
+        let first = work.try_iter().find_map(|(_, task)| match task {
+            Task::PreparePage(job) => Some((job.page.id, job.focused)),
+            _ => None,
+        });
+        assert_eq!(first, Some((1, true)));
+        app.redo();
+        assert_eq!(app.flow.step, 0);
+        assert_eq!(app.selection.focus, Some(0));
+        assert_eq!(app.preparation_label(0), tr("Aguardando preparação"));
+        for source in sources {
+            std::fs::remove_file(source.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn undo_to_initial_project_is_clean_and_empty_save_cannot_overwrite_a_file() {
+        let (mut app, _out, _work) = regression::app(&egui::Context::default());
+        app.snapshot();
+        app.project.pages.push(Page::new(
+            0,
+            "screen".into(),
+            Source::Image("unused.png".into()),
+        ));
+        app.undo();
+        assert!(app.project.pages.is_empty() && !app.project.dirty);
+        app.redo();
+        assert!(!app.project.pages.is_empty() && app.project.dirty);
+        app.undo();
+        let target =
+            crate::preferences::unique_temp_path(&std::env::temp_dir().join("empty-save.pivision"));
+        std::fs::write(&target, b"previous").unwrap();
+        app.project.session_path = Some(target.clone());
+        app.save();
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous");
+        std::fs::remove_file(target).unwrap();
     }
 }

@@ -27,16 +27,16 @@ fn left_paper(rgb: &RgbImage, first: u32, start: u32, stop: u32) -> Option<(u32,
         let x = first.checked_sub(pad)?;
         if (start..stop).any(|y| {
             let p = rgb.get_pixel(x, y).0;
-            processing::px_sat(p) > 18 || processing::luma(p) < 146
+            crate::pixel_ops::px_sat(p) > 18 || crate::pixel_ops::luma(p) < 146
         }) {
             return None;
         }
         let sample = *rgb.get_pixel(x, start + (stop - start) / 2);
-        if processing::luma(sample.0) >= 205
+        if crate::pixel_ops::luma(sample.0) >= 205
             && (start..stop).all(|y| {
                 let p = rgb.get_pixel(x, y).0;
-                processing::px_sat(p) <= 18
-                    && processing::luma(p).abs_diff(processing::luma(sample.0)) <= 4
+                crate::pixel_ops::px_sat(p) <= 18
+                    && crate::pixel_ops::luma(p).abs_diff(crate::pixel_ops::luma(sample.0)) <= 4
             })
         {
             return Some((pad - 1, sample));
@@ -257,7 +257,7 @@ fn candidate(rgb: &RgbImage, rows: &[Region], i: usize) -> Option<Candidate> {
         if subpixel_ring {
             p[0].min(p[1]).min(p[2]) < 185
         } else {
-            processing::px_sat(p) <= 20 && processing::luma(p) < 146
+            crate::pixel_ops::px_sat(p) <= 20 && crate::pixel_ops::luma(p) < 146
         }
     };
     let mut top = (b + d) / 2;
@@ -339,7 +339,7 @@ fn candidate(rgb: &RgbImage, rows: &[Region], i: usize) -> Option<Candidate> {
             }
             let (px, py) = (gh.div_ceil(5), gh / 4);
             let paper = *rgb.get_pixel(cut, start + g / 2);
-            if processing::px_sat(paper.0) > 18 || processing::luma(paper.0) < 205 {
+            if crate::pixel_ops::px_sat(paper.0) > 18 || crate::pixel_ops::luma(paper.0) < 205 {
                 return None;
             }
             let mut patch = RgbImage::from_pixel(right - separator + 2 * px, gh + 2 * py, paper);

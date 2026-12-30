@@ -19,7 +19,7 @@ fn word_box(img: &RgbImage, field: BoxN) -> Option<BoxN> {
     let (mut left, mut top, mut right, mut bottom) = (b, d, a, t);
     for y in t + 2..d - 2 {
         for x in a + 2 * g..b - 2 {
-            if processing::luma(img.get_pixel(x, y).0) < 170 {
+            if crate::pixel_ops::luma(img.get_pixel(x, y).0) < 170 {
                 left = left.min(x);
                 top = top.min(y);
                 right = right.max(x + 1);

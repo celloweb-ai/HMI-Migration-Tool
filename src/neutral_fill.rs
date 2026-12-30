@@ -69,7 +69,7 @@ pub(crate) fn apply(
     current: &mut RgbImage,
     protected: &GrayImage,
     page: &crate::model::Page,
-    geometry: &crate::processing::ImageGeometry,
+    geometry: &crate::image_geometry::ImageGeometry,
 ) -> Result<Report> {
     ensure!(
         source.dimensions() == current.dimensions(),

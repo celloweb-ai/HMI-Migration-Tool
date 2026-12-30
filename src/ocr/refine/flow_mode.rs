@@ -157,10 +157,10 @@ fn repeated_decimal(src: &RgbImage, upper: BoxN, lower: BoxN, paper: u8) -> Opti
     for j in a..z {
         for i in left..right {
             let pixel = src.get_pixel(i, j).0;
-            if processing::px_sat(pixel) > 14 {
+            if crate::pixel_ops::px_sat(pixel) > 14 {
                 return None;
             }
-            dark += usize::from(processing::luma(pixel) < 150);
+            dark += usize::from(crate::pixel_ops::luma(pixel) < 150);
             errors += usize::from(ink(i, j) != ink(i, j - a + p));
         }
     }

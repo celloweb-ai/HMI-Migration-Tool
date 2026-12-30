@@ -1,6 +1,7 @@
 //! Evidence for mandatory analysis not selected for erasure. Discovery never
 //! authorizes cleanup; the final native raster must prove these glyphs absent.
 use super::*;
+use crate::domain_profile::MOS;
 mod fixed_limits;
 
 #[derive(Default)]
@@ -45,7 +46,7 @@ fn context(source: &RgbImage, page: &Page, r: &crate::model::Region) -> bool {
             (name
                 .split_whitespace()
                 .any(|s| s.trim_end_matches(':') == "COUNT")
-                || name.trim_end_matches(':').trim() == "MOS")
+                || name.trim_end_matches(':').trim() == MOS)
                 && (row <= rect.h.max(b.h) * 0.8 && (-glyph..=glyph * 10.).contains(&gap)
                     || b.y < rect.y
                         && row <= rect.h.max(b.h) * 3.

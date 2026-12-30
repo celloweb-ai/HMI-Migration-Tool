@@ -57,14 +57,16 @@ fn wide_chamber(rgb: &RgbImage, end: u32, x: u32, y: u32, b: u32) -> bool {
     let pale = (end..x - 2 * g / 3).all(|i| {
         band.clone().all(|j| {
             let p = rgb.get_pixel(i, j).0;
-            processing::px_sat(p) <= 12 && (205..=240).contains(&processing::luma(p))
+            crate::pixel_ops::px_sat(p) <= 12 && (205..=240).contains(&crate::pixel_ops::luma(p))
         })
     });
-    pale && (x - g / 2..x).any(|i| (y..b).all(|j| processing::px_sat(rgb.get_pixel(i, j).0) >= 100))
+    pale && (x - g / 2..x)
+        .any(|i| (y..b).all(|j| crate::pixel_ops::px_sat(rgb.get_pixel(i, j).0) >= 100))
         && (x - 2 * g / 3..x - g / 2).all(|i| {
             band.clone().all(|j| {
                 let p = rgb.get_pixel(i, j).0;
-                processing::px_sat(p) <= 12 && (145..=240).contains(&processing::luma(p))
+                crate::pixel_ops::px_sat(p) <= 12
+                    && (145..=240).contains(&crate::pixel_ops::luma(p))
             })
         })
 }

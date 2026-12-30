@@ -1,5 +1,5 @@
 //! Shared, bounded session I/O for the GUI and headless inspection.
-use crate::model::{Page, Settings, SourceVersion, PIPELINE_VERSION};
+use crate::model::{Page, Settings, SourceVersion};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -32,7 +32,7 @@ pub(crate) struct Session {
 pub(crate) const MAX_PAGES: usize = 10_000;
 const MAX_SESSION: u64 = 128 * 1024 * 1024;
 fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
-    (1..=PIPELINE_VERSION).contains(&version)
+    (1..=crate::versions::SESSION_SCHEMA).contains(&version)
         && settings.unsharp_radius.is_finite()
         && pages.len() <= MAX_PAGES
         && pages.iter().all(|page| {
@@ -56,7 +56,7 @@ fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
                         && link.tag.is_none_or(|r| r.valid())
                         && link.unit.is_none_or(|r| r.valid())
                 })
-                && page.pipeline_version <= PIPELINE_VERSION
+                && page.pipeline_version <= crate::versions::PAGE_ANALYSIS
                 && page.regions.len() <= 50000
                 && page
                     .regions
@@ -92,6 +92,18 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
     ensure!(bytes.len() as u64 <= MAX_SESSION, "Sessão excede 128 MiB");
     let mut session: Session = serde_json::from_slice(&bytes)?;
     ensure!(session_is_valid(&session), "Sessão inválida/incompatível");
+    // Validate the entire project, including deselected pages, before
+    // source.version(), thumbnails or the workflow can touch any source.
+    ensure!(
+        session.pages.iter().all(|page| {
+            page.source.session_path_allowed()
+                && page
+                    .pixel_cleanups
+                    .iter()
+                    .all(|cleanup| cleanup.source.session_path_allowed())
+        }),
+        "A sessão contém uma origem de rede ou dispositivo. Use arquivos locais."
+    );
     session.settings = session.settings.operational();
     if let Some(workflow) = &mut session.workflow {
         workflow.step = workflow.step.min(3);
@@ -106,13 +118,14 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
             .or_insert_with(|| page.source.version().ok());
         if current.is_none() {
             page.analyzed = false;
-            page.warnings.push(
-                "Arquivo de origem indisponível. Restaure a origem e refaça a análise.".into(),
+            page.source_warning_once(
+                "Arquivo de origem indisponível. Restaure a origem e refaça a análise.",
             );
         } else if page.analyzed && *current != page.analysis_source_version {
             page.analyzed = false;
-            page.warnings
-                .push("Arquivo de origem alterado: execute o OCR e confira a revisão.".into());
+            page.source_warning_once(
+                "Arquivo de origem alterado: execute o OCR e confira a revisão.",
+            );
         }
     }
     Ok(session)
@@ -131,11 +144,20 @@ pub(crate) fn write_session_with_workflow(
     let mut normalized = pages.to_vec();
     for page in &mut normalized {
         page.apply_operational_policy();
+        // Earlier sessions stored the OCR settings, including local paths.
+        // Do not copy those bytes or certify old analysis with a new digest.
+        if page
+            .analysis_recognition
+            .as_ref()
+            .is_some_and(|id| id.len() != 32)
+        {
+            page.analysis_recognition = None;
+        }
     }
     let pages = normalized.as_slice();
     let settings = &settings;
     ensure!(
-        data_is_valid(PIPELINE_VERSION, pages, settings),
+        data_is_valid(crate::versions::SESSION_SCHEMA, pages, settings),
         "Sessão inválida ou excede os limites de páginas/regiões"
     );
     #[derive(Serialize)]
@@ -147,29 +169,39 @@ pub(crate) fn write_session_with_workflow(
         workflow: Option<Workflow>,
     }
     let temporary = crate::preferences::unique_temp_path(path);
+    publish_session(
+        path,
+        &temporary,
+        &SavedSession {
+            version: crate::versions::SESSION_SCHEMA,
+            pages,
+            settings,
+            workflow,
+        },
+    )
+}
+
+fn publish_session(path: &Path, temporary: &Path, data: &impl Serialize) -> Result<()> {
+    // A create_new collision belongs to someone else. Only clean up a file
+    // this invocation actually created, including after a failed rename.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)?;
     let result = (|| -> Result<()> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
         let mut output = BufWriter::new(file);
         serde_json::to_writer_pretty(
             crate::bounded_io::LimitedWriter::new(&mut output, MAX_SESSION),
-            &SavedSession {
-                version: PIPELINE_VERSION,
-                pages,
-                settings,
-                workflow,
-            },
+            data,
         )?;
         output.flush()?;
         output.get_ref().sync_all()?;
         drop(output);
-        fs::rename(&temporary, path)?;
+        fs::rename(temporary, path)?;
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+        let _ = fs::remove_file(temporary);
     }
     result
 }
@@ -178,6 +210,88 @@ pub(crate) fn write_session_with_workflow(
 mod tests {
     use super::*;
     use crate::model::{BoxN, Kind, Region, Source};
+
+    #[test]
+    fn session_creation_collision_preserves_the_unowned_temporary() {
+        let target = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("session-collision.pivision"),
+        );
+        let temporary = crate::preferences::unique_temp_path(&target);
+        File::create_new(&temporary)
+            .unwrap()
+            .write_all(b"other")
+            .unwrap();
+        assert!(publish_session(&target, &temporary, &()).is_err());
+        assert_eq!(fs::read(&temporary).unwrap(), b"other");
+        assert!(!target.exists());
+        fs::remove_file(temporary).unwrap();
+    }
+
+    #[test]
+    fn session_rejects_unsafe_pages_before_checking_any_source_version() {
+        let path = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("source-preflight.pivision"),
+        );
+        let mut first = Page::new(0, "first".into(), Source::Image("unused.png".into()));
+        // A valid local file would be read if the loader checked pages one by one.
+        first.source = Source::Image(path.clone());
+        first.selected = true;
+        let mut second = first.clone();
+        second.id = 1;
+        second.selected = false;
+        second.source = Source::Pdf {
+            path: r"\\.\NUL".into(),
+            page: 0,
+        };
+        write_session_file(&path, &[first, second], &Settings::default()).unwrap();
+        let before = crate::model::source_revision::read_bytes();
+        let result = load_validated_session(&path);
+        fs::remove_file(path).unwrap();
+        assert_eq!(crate::model::source_revision::read_bytes(), before);
+        assert!(result.is_err_and(|err| err.to_string().contains("origem de rede ou dispositivo")));
+    }
+
+    #[test]
+    fn session_checks_embedded_cleanup_sources_too() {
+        let path = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("cleanup-preflight.pivision"),
+        );
+        let mut page = Page::new(0, "page".into(), Source::Image("unused.png".into()));
+        page.pixel_cleanups.push(crate::model::PixelCleanup {
+            component: None,
+            keep: true,
+            rect: page.crop,
+            reason: "pixels ciano residuais".into(),
+            source: Source::Image(r"\\server\share\image.png".into()),
+            version: serde_json::from_value(serde_json::json!({"length":1})).unwrap(),
+            crop: page.crop,
+        });
+        write_session_file(&path, &[page], &Settings::default()).unwrap();
+        let result = load_validated_session(&path);
+        fs::remove_file(path).unwrap();
+        assert!(result.is_err_and(|err| err.to_string().contains("origem de rede ou dispositivo")));
+    }
+
+    #[test]
+    fn resaving_session_discards_legacy_recognition_paths_and_retains_digests() {
+        let path = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("recognition.pivision"),
+        );
+        let mut legacy = Page::new(0, "legacy".into(), Source::Image("unused.png".into()));
+        legacy.analysis_recognition =
+            Some(br#"{"models":"private-models","options":"local-settings"}"#.to_vec());
+        let mut current = legacy.clone();
+        current.id = 1;
+        current.analysis_recognition = Some(vec![7; 32]);
+        write_session_file(&path, &[legacy, current], &Settings::default()).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(saved["pages"][0].get("analysis_recognition").is_none());
+        assert_eq!(
+            saved["pages"][1]["analysis_recognition"],
+            serde_json::json!(vec![7; 32])
+        );
+    }
 
     #[test]
     fn saving_rejects_unloadable_sessions_and_preserves_the_previous_file() {
@@ -249,16 +363,16 @@ mod tests {
             review_choice: None,
         });
         let mut session = Session {
-            version: PIPELINE_VERSION,
+            version: crate::versions::SESSION_SCHEMA,
             pages: vec![page],
             settings: Settings::default(),
             workflow: None,
             session_path: None,
         };
         assert!(session_is_valid(&session));
-        session.version = PIPELINE_VERSION + 1;
+        session.version = crate::versions::SESSION_SCHEMA + 1;
         assert!(!session_is_valid(&session));
-        session.version = PIPELINE_VERSION;
+        session.version = crate::versions::SESSION_SCHEMA;
         session.pages[0].regions[0].confidence = Some(1.5);
         assert!(!session_is_valid(&session));
         session.pages[0].regions[0].confidence = None;
@@ -267,6 +381,40 @@ mod tests {
             ..BoxN::default()
         });
         assert!(!session_is_valid(&session));
+    }
+
+    #[test]
+    fn reopening_a_session_never_duplicates_source_warnings() {
+        let path = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("warning-cycle.pivision"),
+        );
+        let file = crate::preferences::unique_temp_path(&path);
+        std::fs::write(&file, b"old").unwrap();
+        let mut changed = Page::new(0, "changed".into(), Source::Image(file.clone()));
+        changed.analyzed = true;
+        let changed_warning = "Arquivo de origem alterado: execute o OCR e confira a revisão.";
+        changed.warnings = vec![changed_warning.into(); 2];
+        std::fs::write(&file, b"new source").unwrap();
+        let mut missing = Page::new(
+            1,
+            "missing".into(),
+            Source::Image(crate::preferences::unique_temp_path(&path)),
+        );
+        missing.analyzed = true;
+        let unknown =
+            "Sessão sem identificação da origem analisada: o OCR será validado novamente.";
+        let unavailable = "Arquivo de origem indisponível. Restaure a origem e refaça a análise.";
+        missing.warnings = vec![unknown.into(), unavailable.into(), "other".into()];
+        let mut pages = vec![changed, missing];
+        for _ in 0..2 {
+            write_session_file(&path, &pages, &Settings::default()).unwrap();
+            pages = load_validated_session(&path).unwrap().pages;
+            assert_eq!(pages[0].warnings, [changed_warning]);
+            assert_eq!(pages[1].warnings, [unknown, unavailable, "other"]);
+            assert!(!pages[0].analyzed && !pages[1].analyzed);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

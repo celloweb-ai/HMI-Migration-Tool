@@ -87,6 +87,28 @@ class InstallerTest(unittest.TestCase):
             self.assertFalse(tree.findall('.//w:CustomAction', ns))
             ET.tostring(tree)  # Names/paths are valid XML even in paths with spaces.
 
+    def test_setup_trims_trailing_separators_and_preserves_drive_roots_before_msiexec(self):
+        root = Path('portable package')
+        setup = generate_nsis('4.1.1', root/'Setup.exe', root/'App with spaces.msi', root)
+        # Match the actual runtime checks; INSTDIR is chosen after the script is generated.
+        expected = r"""  StrCpy $1 "$INSTDIR"
+trim_install_folder:
+  StrCpy $2 $1 1 -1
+  StrCmp $2 '\' 0 install_folder_ready
+  StrCpy $2 $1 1 -2
+  StrCmp $2 ':' install_drive_root
+  StrCpy $1 $1 -1
+  Goto trim_install_folder
+install_drive_root:
+  StrCpy $1 "$1."
+install_folder_ready:
+  ClearErrors
+  ExecWait """
+        self.assertIn(expected, setup)
+        command, = (line for line in setup.splitlines() if 'ExecWait ' in line)
+        self.assertIn(r'/i "$PLUGINSDIR\App with spaces.msi" /qn /norestart INSTALLFOLDER="$1" /L*v "', command)
+        self.assertNotIn('INSTALLFOLDER="$INSTDIR"', setup)
+
     def test_unhashed_or_modified_payload_and_wrong_versions_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.fixture(directory)

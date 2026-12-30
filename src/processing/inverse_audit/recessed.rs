@@ -78,6 +78,22 @@ pub(super) fn restore_empty(
         }
 }
 
+// Rasterization rounds the two bevels independently. The bottom rail can
+// differ from the top by one row. Infer its full height from the adjacent
+// shoulders, never from the possibly damaged interior of the readout.
+fn bottom_edge(image: &RgbImage, y: u32, left: u32, right: u32, edge: u32) -> Option<u32> {
+    if edge == 0 || y + edge + 1 > image.height() {
+        return None;
+    }
+    let depth = |x| {
+        (y..(y + edge + 2).min(image.height()))
+            .take_while(|&j| image.get_pixel(x, j).0 == [150; 3])
+            .count() as u32
+    };
+    let n = depth(left);
+    (n > 0 && n.abs_diff(edge) <= 1 && depth(right) == n).then_some(n)
+}
+
 /// A completed bevel must match both shoulders and the bottom rail. Check
 /// every pixel, including the former digit counters and the restored seam.
 pub(super) fn intact(image: &RgbImage, (l, t, u, d): Bounds) -> bool {
@@ -94,7 +110,8 @@ pub(super) fn intact(image: &RgbImage, (l, t, u, d): Bounds) -> bool {
     let edge = (t..d).take_while(|&j| row(j, 150)).count() as u32;
     (1..=h / 8).contains(&edge)
         && (t + edge..d + edge).all(|j| (l..u).all(|i| image.get_pixel(i, j).0 == [221; 3]))
-        && (d + edge..d + 2 * edge).all(|j| row(j, 150))
+        && bottom_edge(image, d + edge, l - 1, u, edge)
+            .is_some_and(|depth| (d + edge..d + edge + depth).all(|j| row(j, 150)))
 }
 
 pub(super) fn has_bevel(src: &RgbImage, bounds @ (l, t, _, d): Bounds) -> bool {
@@ -120,10 +137,11 @@ fn bevel_at(src: &RgbImage, (l, t, u, d): Bounds, shoulder: u32) -> bool {
         .take_while(|&j| pixel(shoulder, j) == rail && pixel(u, j) == rail)
         .count() as u32;
     (1..=h / 8).contains(&edge)
-        && d + 2 * edge <= src.height()
+        && bottom_edge(src, d + edge, shoulder, u, edge).is_some_and(|depth| {
+            (d + edge..d + edge + depth).all(|j| (l..u).all(|x| pixel(x, j) == rail))
+        })
         && (t + edge..d + edge).all(|j| pixel(shoulder, j) == face)
-        && (d + edge..d + 2 * edge).all(|j| pixel(shoulder, j) == rail)
-        && (l..u).all(|i| pixel(i, d) == face && pixel(i, d + edge) == rail)
+        && (l..u).all(|i| pixel(i, d) == face)
         && (t..t + edge).all(|j| pixel(shoulder + 1, j) == rail && pixel(u + 1, j) == rail)
 }
 
@@ -201,6 +219,29 @@ fn restore_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rail_depth_is_measured_at_both_shoulders() {
+        let bounds = (48, 10, 248, 69);
+        for (upper, lower) in [(4, 3), (3, 4), (3, 3)] {
+            let mut field = RgbImage::from_pixel(320, 96, Rgb([192; 3]));
+            for y in 10..69 + upper + lower {
+                let tone = if (10 + upper..69 + upper).contains(&y) {
+                    221
+                } else {
+                    150
+                };
+                for x in 23..286 {
+                    field.put_pixel(x, y, Rgb([tone; 3]));
+                }
+            }
+            assert!(has_bevel(&field, bounds));
+            assert!(intact(&field, bounds));
+            field.put_pixel(100, 69 + upper + lower - 1, Rgb([192; 3]));
+            assert!(!intact(&field, bounds));
+            assert!(!has_bevel(&field, bounds));
+        }
+    }
+
     #[test]
     fn short_left_shoulder_restores_only_a_proven_empty_digit_plate() {
         let mut src = RgbImage::from_pixel(512, 256, Rgb([192; 3]));

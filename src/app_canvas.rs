@@ -9,13 +9,13 @@ impl App {
                 ui.heading(tr("Original e normalizada"));
             }
             ui.horizontal_wrapped(|ui| {
-                if self.workspace.collapsed {
+                if self.review.workspace.collapsed {
                     let show = ui.soft_button(tr("Mostrar revisão"))
                         .help_on_hover(tr("Abre o estado da tela, as pendências e os detalhes da análise."));
                     if !self.review_problems(false).is_empty() {
                         ui_kit::prompt_action(ui, &show);
                     }
-                    if show.clicked() { self.workspace.collapsed = false; }
+                    if show.clicked() { self.review.workspace.collapsed = false; }
                 }
                 if !narrow {
                     ui.heading(tr("Original e normalizada"));
@@ -26,17 +26,17 @@ impl App {
                         .small()
                         .color(palette().muted),
                 );
-                ui.soft_selectable_value(&mut self.review_comparison, false, tr("Dois painéis"))
+                ui.soft_selectable_value(&mut self.views.comparison, false, tr("Dois painéis"))
                     .help_on_hover(tr("Mostra ORIGINAL e NORMALIZADA lado a lado"));
-                ui.soft_selectable_value(&mut self.review_comparison, true, tr("Comparação"))
+                ui.soft_selectable_value(&mut self.views.comparison, true, tr("Comparação"))
                     .help_on_hover(tr(
                         "Sobrepõe ORIGINAL e NORMALIZADA com divisória arrastável",
                     ));
-                if !self.review_comparison {
+                if !self.views.comparison {
                     ui.separator();
-                    sync_activated = ui.soft_checkbox(&mut self.sync_views, tr("Sincronizar zoom"))
+                    sync_activated = ui.soft_checkbox(&mut self.views.synced, tr("Sincronizar zoom"))
                         .help_on_hover(tr("Alinha a mesma região do processo nos dois painéis. Use os controles de qualquer imagem para ampliar ou mover as duas; os percentuais podem diferir conforme as dimensões."))
-                        .changed() && self.sync_views;
+                        .changed() && self.views.synced;
                     ui_kit::help_tip(
                         ui,
                         "Alinha a mesma região do processo nos dois painéis. Os percentuais podem ser diferentes porque a origem e a saída têm dimensões distintas. Use os controles de qualquer imagem para ampliar ou mover as duas.",
@@ -54,7 +54,7 @@ impl App {
                 );
             });
         }
-        if self.preview_inflight {
+        if self.preview.inflight {
             ui.label(
                 RichText::new(tr(if review && self.ocr_activity().is_some() {
                     "Reconhecendo valores e tags para aplicar a remoção…"
@@ -65,48 +65,52 @@ impl App {
                 .color(palette().muted),
             );
         }
-        if !self.preview_error.is_empty() && (!review || self.original.is_none()) {
-            ui.colored_label(palette().warning, tr(&self.preview_error));
+        if !self.preview.error.is_empty() && (!review || self.preview.original.is_none()) {
+            ui.colored_label(palette().warning, tr(&self.preview.error));
         }
-        let Some(original) = self.original.clone() else {
+        let Some(original) = self.preview.original.clone() else {
             ui.centered_and_justified(|ui| {
                 ui.label(tr("A prévia aparecerá aqui."));
             });
             return;
         };
         if review {
-            let Some(normalized) = self.cleaned.clone() else {
+            let Some(normalized) = self.preview.cleaned.clone() else {
                 ui.label(tr(
-                    if self.focus.is_some_and(|id| self.preparation_pending(id)) {
+                    if self
+                        .selection
+                        .focus
+                        .is_some_and(|id| self.preparation_pending(id))
+                    {
                         "Atualizando comparação da revisão atual…"
                     } else {
                         "Normalização indisponível. Confira a análise."
                     },
                 ));
-                if !self.preview_error.is_empty() {
-                    ui.colored_label(palette().warning, tr(&self.preview_error));
+                if !self.preview.error.is_empty() {
+                    ui.colored_label(palette().warning, tr(&self.preview.error));
                 }
                 let view = crate::viewer::show(
                     ui,
                     "preparing-original",
                     &tr("ORIGINAL"),
                     &original,
-                    &mut self.original_view,
+                    &mut self.views.original,
                     true,
                     false,
                 );
                 self.original_interaction(ui, &view, true);
                 return;
             };
-            if self.review_comparison {
-                let before = self.comparison_original.clone().unwrap_or(original);
+            if self.views.comparison {
+                let before = self.preview.comparison_original.clone().unwrap_or(original);
                 ui.label(RichText::new(tr("Arraste a divisória para comparar · Arraste a imagem para mover · Ctrl+roda: zoom")).small().color(palette().muted));
                 crate::viewer::comparison(
                     ui,
                     &before,
                     &normalized,
-                    &mut self.comparison_view,
-                    &mut self.comparison_split,
+                    &mut self.views.comparison_view,
+                    &mut self.views.split,
                 );
                 return;
             }
@@ -116,21 +120,21 @@ impl App {
                     "original-view",
                     &tr("ORIGINAL"),
                     &original,
-                    &mut self.original_view,
+                    &mut self.views.original,
                     true,
                     false,
                 );
                 self.original_interaction(&columns[0], &orig_view, review);
                 if orig_view.expand {
-                    self.expanded = Some(false);
-                    self.expanded_view.fit();
+                    self.views.expanded = Some(false);
+                    self.views.expanded_view.fit();
                 }
-                if self.sync_views
-                    && (sync_activated || orig_view.changed || !self.normalized_view.initialized())
+                if self.views.synced
+                    && (sync_activated || orig_view.changed || !self.views.normalized.initialized())
                 {
-                    self.normalized_view.sync_geometry(
-                        &self.original_view,
-                        self.preview_geometry.as_ref(),
+                    self.views.normalized.sync_geometry(
+                        &self.views.original,
+                        self.preview.geometry.as_ref(),
                         true,
                     );
                 }
@@ -139,18 +143,18 @@ impl App {
                     "normalized-view",
                     &tr("NORMALIZADA"),
                     &normalized,
-                    &mut self.normalized_view,
+                    &mut self.views.normalized,
                     true,
                     false,
                 );
                 if norm_view.expand {
-                    self.expanded = Some(true);
-                    self.expanded_view.fit();
+                    self.views.expanded = Some(true);
+                    self.views.expanded_view.fit();
                 }
-                if self.sync_views && norm_view.changed && !orig_view.changed {
-                    self.original_view.sync_geometry(
-                        &self.normalized_view,
-                        self.preview_geometry.as_ref(),
+                if self.views.synced && norm_view.changed && !orig_view.changed {
+                    self.views.original.sync_geometry(
+                        &self.views.normalized,
+                        self.preview.geometry.as_ref(),
                         false,
                     );
                     columns[1].ctx().request_repaint();
@@ -162,31 +166,31 @@ impl App {
                 "crop-view",
                 &tr("ORIGINAL"),
                 &original,
-                &mut self.original_view,
+                &mut self.views.original,
                 true,
                 true,
             );
             self.original_interaction(ui, &image, review);
             if image.expand {
-                self.expanded = Some(false);
-                self.expanded_view.fit();
+                self.views.expanded = Some(false);
+                self.views.expanded_view.fit();
             }
         }
     }
 
     pub(super) fn expanded_image(&mut self, ctx: &egui::Context) {
-        if self.confirm_close || self.show_about || self.show_help {
+        if self.shell.confirm_close || self.shell.show_about || self.shell.show_help {
             return;
         }
-        let Some(normalized) = self.expanded else {
+        let Some(normalized) = self.views.expanded else {
             return;
         };
         let Some(texture) = (if normalized {
-            self.cleaned.clone()
+            self.preview.cleaned.clone()
         } else {
-            self.original.clone()
+            self.preview.original.clone()
         }) else {
-            self.expanded = None;
+            self.views.expanded = None;
             return;
         };
         egui::Modal::new(egui::Id::new("expanded-image")).show(ctx, |ui| {
@@ -204,7 +208,7 @@ impl App {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.soft_button(tr("Fechar")).clicked() {
-                        self.expanded = None;
+                        self.views.expanded = None;
                     }
                 });
             });
@@ -217,21 +221,26 @@ impl App {
                     "ORIGINAL"
                 }),
                 &texture,
-                &mut self.expanded_view,
+                &mut self.views.expanded_view,
                 false,
-                !normalized && self.step != 2,
+                !normalized && self.flow.step != 2,
             );
             if !normalized {
-                self.original_interaction(ui, &image, self.step == 2);
+                self.original_interaction(ui, &image, self.flow.step == 2);
             }
         });
     }
 
     pub(super) fn cancel_crop_gesture(&mut self) -> bool {
-        let dragged = self.drag.take().is_some();
-        let resizing = self.crop_drag.take();
+        let dragged = self.crop.drag.take().is_some();
+        let resizing = self.crop.resize.take();
         if let Some((_, crop)) = resizing {
-            if let Some(page) = self.focus.and_then(|id| self.pages.get_mut(id)) {
+            self.invalidate_paint_checks();
+            if let Some(page) = self
+                .selection
+                .focus
+                .and_then(|id| self.project.pages.get_mut(id))
+            {
                 page.crop = crop;
             }
         }
@@ -245,10 +254,10 @@ impl App {
         review: bool,
     ) {
         let (rect, response) = (image.rect, &image.response);
-        let Some(i) = self.focus else {
+        let Some(i) = self.selection.focus else {
             return;
         };
-        let page_crop = self.pages[i].crop;
+        let page_crop = self.project.pages[i].crop;
         let painter = ui.painter().with_clip_rect(image.clip.intersect(rect));
         let crop = box_rect(page_crop, rect);
         if page_crop != BoxN::default() {
@@ -312,7 +321,7 @@ impl App {
             }
         }
         if review {
-            if let Some(target) = self.highlighted_bbox {
+            if let Some(target) = self.review.highlighted_bbox {
                 let bounds = box_rect(target, rect);
                 if bounds.intersects(image.clip) {
                     let visible = Rect::from_center_size(
@@ -346,7 +355,7 @@ impl App {
                     .copied()
             });
         for (handle, point, _) in handles {
-            let active = self.crop_drag.is_some_and(|(h, _)| h == handle)
+            let active = self.crop.resize.is_some_and(|(h, _)| h == handle)
                 || hovered.is_some_and(|(h, _, _)| h == handle);
             let grip = Rect::from_center_size(point, Vec2::splat(if active { 10. } else { 8. }));
             let p = ui.painter().with_clip_rect(image.clip);
@@ -359,26 +368,26 @@ impl App {
             );
         }
         if image.panning {
-            self.drag = None;
-            if let Some((_, initial)) = self.crop_drag.take() {
-                self.pages[i].crop = initial;
+            self.crop.drag = None;
+            if let Some((_, initial)) = self.crop.resize.take() {
+                self.project.pages[i].crop = initial;
             }
             return;
         }
-        if response.hovered() && !self.busy {
+        if response.hovered() && !self.worker.busy {
             ui.ctx()
                 .set_cursor_icon(hovered.map_or(egui::CursorIcon::Crosshair, |(_, _, icon)| icon));
         }
-        if response.drag_started() && !self.busy {
+        if response.drag_started() && !self.worker.busy {
             if let Some(pos) = response
                 .interact_pointer_pos()
                 .filter(|p| image.clip.contains(*p))
             {
                 if let Some((handle, _, _)) = hovered {
-                    self.crop_drag = Some((handle, page_crop));
-                    self.drag = None;
+                    self.crop.resize = Some((handle, page_crop));
+                    self.crop.drag = None;
                 } else {
-                    self.drag = Some(pos);
+                    self.crop.drag = Some(pos);
                 }
             }
         }
@@ -386,43 +395,43 @@ impl App {
             && !response.drag_stopped()
             && !ui.input(|i| i.pointer.primary_down());
         if released {
-            if let Some((_, initial)) = self.crop_drag.take() {
-                self.pages[i].crop = initial;
+            if let Some((_, initial)) = self.crop.resize.take() {
+                self.project.pages[i].crop = initial;
             }
-            self.drag = None;
+            self.crop.drag = None;
         }
-        if let Some((handle, initial)) = self.crop_drag {
+        if let Some((handle, initial)) = self.crop.resize {
             if let Some(pos) = response.interact_pointer_pos() {
                 let nx = ((pos.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.);
                 let ny = ((pos.y - rect.top()) / rect.height().max(1.)).clamp(0., 1.);
                 let next = apply_crop_handle(initial, handle, nx, ny);
-                if response.dragged() && !self.busy && next.valid() {
-                    self.pages[i].crop = next;
-                    if let Some(original) = &self.original {
+                if response.dragged() && !self.worker.busy && next.valid() {
+                    self.project.pages[i].crop = next;
+                    if let Some(original) = &self.preview.original {
                         paint_crop_loupe(ui, image.clip, rect, original, pos, next);
                     }
                 } else if response.drag_stopped() {
-                    self.crop_drag = None;
-                    self.pages[i].crop = initial;
-                    if !self.busy && next.valid() && next != initial {
+                    self.crop.resize = None;
+                    self.project.pages[i].crop = initial;
+                    if !self.worker.busy && next.valid() && next != initial {
                         self.snapshot();
-                        self.pages[i].set_crop(next);
-                        self.selected_region = None;
-                        self.highlighted_bbox = None;
+                        self.project.pages[i].set_crop(next);
+                        self.review.selected_region = None;
+                        self.review.highlighted_bbox = None;
                         self.invalidate();
                     }
                 }
             } else if response.drag_stopped() {
-                self.crop_drag = None;
-                self.pages[i].crop = initial;
+                self.crop.resize = None;
+                self.project.pages[i].crop = initial;
             }
             return;
         }
-        if let (Some(start), Some(end)) = (self.drag, response.interact_pointer_pos()) {
+        if let (Some(start), Some(end)) = (self.crop.drag, response.interact_pointer_pos()) {
             let preview = Rect::from_two_pos(start, end)
                 .intersect(rect)
                 .intersect(image.clip);
-            if response.dragged() && !self.busy {
+            if response.dragged() && !self.worker.busy {
                 painter.rect_filled(preview, 0., palette().accent.gamma_multiply(0.12));
                 painter.rect_stroke(
                     preview,
@@ -436,23 +445,23 @@ impl App {
                     w: preview.width() / rect.width().max(1.),
                     h: preview.height() / rect.height().max(1.),
                 };
-                if let Some(original) = &self.original {
+                if let Some(original) = &self.preview.original {
                     paint_crop_loupe(ui, image.clip, rect, original, end, bounds);
                 }
             }
             if response.drag_stopped() {
-                self.drag = None;
+                self.crop.drag = None;
                 let bounds = BoxN {
                     x: (preview.left() - rect.left()) / rect.width().max(1.),
                     y: (preview.top() - rect.top()) / rect.height().max(1.),
                     w: preview.width() / rect.width().max(1.),
                     h: preview.height() / rect.height().max(1.),
                 };
-                if !self.busy && start.distance(end) > 6. && bounds.valid() {
+                if !self.worker.busy && start.distance(end) > 6. && bounds.valid() {
                     self.snapshot();
-                    self.pages[i].set_crop(bounds);
-                    self.selected_region = None;
-                    self.highlighted_bbox = None;
+                    self.project.pages[i].set_crop(bounds);
+                    self.review.selected_region = None;
+                    self.review.highlighted_bbox = None;
                     self.invalidate();
                 }
             }

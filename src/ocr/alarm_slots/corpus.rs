@@ -84,7 +84,7 @@ fn diagnostic(src: &RgbImage, rows: &[Region], i: usize) -> serde_json::Value {
 }
 
 #[test]
-#[ignore]
+#[ignore = "Requires HMI_TEST_ALARM_CASES and HMI_TEST_ALARM_REFERENCES"]
 fn external_active_alarm_annotations_and_preserved_regions() {
     let cases =
         PathBuf::from(std::env::var_os("HMI_TEST_ALARM_CASES").expect("Private inspection cases"));
@@ -148,7 +148,7 @@ fn external_active_alarm_annotations_and_preserved_regions() {
         for expected in &preserved {
             assert!(
                 rows.iter().any(|r| r == expected)
-                    || rows.iter().any(|r| crate::safety::active_alarm(r)
+                    || rows.iter().any(|r| crate::safety::proven_active_alarm(r)
                         && weak_glyph_shadow(&image, expected, r.rect)),
                 "Preserved region changed in {key}: {}",
                 expected.text
@@ -183,7 +183,9 @@ fn external_active_alarm_annotations_and_preserved_regions() {
             let found = rows
                 .iter()
                 .filter(|r| {
-                    crate::safety::active_alarm(r) && r.text == text && r.rect.iou(area) >= 0.25
+                    crate::safety::proven_active_alarm(r)
+                        && r.text == text
+                        && r.rect.iou(area) >= 0.25
                 })
                 .count()
                 == 1;
@@ -208,7 +210,7 @@ fn external_active_alarm_annotations_and_preserved_regions() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "Requires HMI_TEST_ALARM_IMAGE, HMI_TEST_ALARM_REPORT and local OCR assets"]
 fn real_alarm_ocr_cold_and_warm_are_semantically_and_pixel_identical() {
     let input =
         PathBuf::from(std::env::var_os("HMI_TEST_ALARM_IMAGE").expect("Private readout fixture"));
@@ -242,7 +244,7 @@ fn real_alarm_ocr_cold_and_warm_are_semantically_and_pixel_identical() {
     };
     let cold_active = cold
         .iter()
-        .filter(|r| crate::safety::active_alarm(r))
+        .filter(|r| crate::safety::proven_active_alarm(r))
         .count();
     let settings = crate::model::Settings {
         trim_system_chrome: false,
@@ -262,7 +264,7 @@ fn real_alarm_ocr_cold_and_warm_are_semantically_and_pixel_identical() {
     let b = render(warm.clone());
     let result = serde_json::json!({
         "cold_cache_hit":cold_timing.cache_hit,"warm_cache_hit":warm_timing.cache_hit,
-        "cold_active_alarms":cold_active,"warm_active_alarms":warm.iter().filter(|r|crate::safety::active_alarm(r)).count(),
+        "cold_active_alarms":cold_active,"warm_active_alarms":warm.iter().filter(|r|crate::safety::proven_active_alarm(r)).count(),
         "semantic_match":canonical(&cold)==canonical(&warm),"pixel_match":a.image==b.image,
         "cold_ocr_ms":cold_timing.elapsed_ms,"warm_ocr_ms":warm_timing.elapsed_ms,
         "png_rgb_sha256":format!("{:x}",Sha256::digest(a.image.as_raw())),

@@ -1,7 +1,7 @@
 //! Shared component bounds for OCR geometry, pixel cleanup and reference QA.
 use crate::{
     model::BoxN,
-    processing::{luma, px_sat},
+    pixel_ops::{luma, px_sat},
 };
 use image::RgbImage;
 

@@ -1,5 +1,6 @@
 //! Editable suggestion for the export dialog. Only the path accepted by the
 //! native Save As dialog is passed to the exporter.
+use crate::localization::tr;
 use crate::model::{Page, Source};
 use regex::Regex;
 use std::{
@@ -26,12 +27,16 @@ fn document(path: &Path) -> String {
         }
     }
     let token = out.trim_matches(['-', '_']);
-    if token.is_empty() { "Documento" } else { token }.to_owned()
+    if token.is_empty() {
+        tr("Documento")
+    } else {
+        token.to_owned()
+    }
 }
 
 fn selection<'a>(mut sources: impl Iterator<Item = &'a Source>) -> String {
     let Some(first) = sources.next() else {
-        return "Lote".into();
+        return tr("Lote");
     };
     let mut count = 1;
     let mut same_document = true;
@@ -40,11 +45,11 @@ fn selection<'a>(mut sources: impl Iterator<Item = &'a Source>) -> String {
         same_document &= source.path() == first.path();
     }
     if !same_document {
-        return format!("Lote_{count}-telas");
+        return format!("{}_{count}-{}", tr("Lote"), tr("telas"));
     }
     let name = document(first.path());
     if count > 1 {
-        return format!("{name}_{count}-telas");
+        return format!("{name}_{count}-{}", tr("telas"));
     }
     let index = match first {
         Source::Pdf { page, .. } => usize::from(*page),
@@ -130,6 +135,40 @@ mod tests {
             recent.filename(key, "20261228-204906"),
             "HMI_9000-99-9999-T00-0001-001_p0603_20261228-204906.zip"
         );
+    }
+
+    #[test]
+    fn suggested_names_follow_the_dialog_language_without_translating_source_names() {
+        use crate::localization::{language, set_language, Language};
+        let before = language();
+        let sources = [pdf("Lote.pdf", 0), pdf("Lote.pdf", 1), pdf("Other.pdf", 2)];
+        for (lang, document_name, batch, screens, project, inventory) in [
+            (
+                Language::Portuguese,
+                "Documento",
+                "Lote",
+                "telas",
+                "Meu_projeto.pivision",
+                "inventario.csv",
+            ),
+            (
+                Language::English,
+                "Document",
+                "Batch",
+                "screens",
+                "My_project.pivision",
+                "inventory.csv",
+            ),
+        ] {
+            set_language(lang);
+            assert_eq!(document(Path::new("...pdf")), document_name);
+            assert_eq!(selection(sources[..0].iter()), batch);
+            assert_eq!(selection(sources[..2].iter()), format!("Lote_2-{screens}"));
+            assert_eq!(selection(sources.iter()), format!("{batch}_3-{screens}"));
+            assert_eq!(tr("Meu_projeto.pivision"), project);
+            assert_eq!(tr("inventario.csv"), inventory);
+        }
+        set_language(before);
     }
 
     #[test]

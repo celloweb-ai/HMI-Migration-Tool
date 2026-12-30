@@ -12,7 +12,7 @@ use image::DynamicImage;
 pub(crate) use preparation::prepare as prepare_for_review;
 pub use preparation::{preparation_key, PreparationJob, PreparedPage};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -81,10 +81,20 @@ pub enum Message {
         Result<(SourceVersion, Option<BoxN>), String>,
     ),
     Imported(Vec<Page>, Vec<String>),
-    Thumbnail(usize, Source, ImageRevision, Result<DynamicImage, String>),
-    ZoomLoaded(usize, Source, ImageRevision, Result<DynamicImage, String>),
+    Thumbnail(
+        usize,
+        Source,
+        ImageRevision,
+        Result<egui::ColorImage, String>,
+    ),
+    ZoomLoaded(
+        usize,
+        Source,
+        ImageRevision,
+        Result<egui::ColorImage, String>,
+    ),
     SearchResults(String, Vec<usize>, u64),
-    Preview(u64, Result<Box<PreviewImages>, String>),
+    Preview(u64, Result<Box<UiPreview>, String>),
     DraftRecognized {
         request: u64,
         page_id: usize,
@@ -94,7 +104,7 @@ pub enum Message {
         result: Result<DraftOcrResult, String>,
     },
     ControlCandidates(String, Result<Vec<(usize, Vec<u64>)>, String>),
-    Updated(Box<Page>),
+    Updated(usize, Source, BoxN),
     Prepared(u64, usize, Vec<u8>, Result<Box<PreparedPage>, String>),
     PreparationStarted(u64, usize),
     PreparationPhase(u64, usize, AnalysisPhase),
@@ -281,16 +291,55 @@ pub(crate) fn validate_review(
         configuration,
     })
 }
-pub struct PreviewImages {
+// Raster results are kept for diagnostics and pixel comparisons. Convert only
+// frames crossing the UI channel, never off-screen preparation results.
+pub struct PreviewImages<T = DynamicImage, O = Arc<DynamicImage>> {
     pub geometry: Option<processing::ImageGeometry>,
     pub analyzed_page: Option<Box<Page>>,
-    pub original: Arc<DynamicImage>,
+    pub original: O,
     pub source_version: Option<SourceVersion>,
-    pub normalized: Option<DynamicImage>,
-    pub comparison_original: Option<DynamicImage>,
+    pub normalized: Option<T>,
+    pub comparison_original: Option<T>,
     pub warning: String,
     pub qa_gate: Option<crate::experion_theme::QaGateReport>,
     pub filters_applied: Vec<String>,
+}
+
+pub struct OriginalTexture {
+    pub pixels: Arc<DynamicImage>,
+    pub image: egui::ColorImage,
+}
+
+pub type UiPreview = PreviewImages<egui::ColorImage, OriginalTexture>;
+
+pub(super) fn color_image(img: &DynamicImage) -> egui::ColorImage {
+    let size = [img.width() as usize, img.height() as usize];
+    if let Some(rgb) = img.as_rgb8() {
+        egui::ColorImage::from_rgb(size, rgb.as_raw())
+    } else if let Some(rgba) = img.as_rgba8() {
+        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+    } else {
+        egui::ColorImage::from_rgba_unmultiplied(size, img.to_rgba8().as_raw())
+    }
+}
+
+impl PreviewImages {
+    pub(super) fn into_ui(self) -> Box<UiPreview> {
+        Box::new(PreviewImages {
+            geometry: self.geometry,
+            analyzed_page: self.analyzed_page,
+            normalized: self.normalized.map(|i| color_image(&i)),
+            comparison_original: self.comparison_original.map(|i| color_image(&i)),
+            original: OriginalTexture {
+                image: color_image(&self.original),
+                pixels: self.original,
+            },
+            source_version: self.source_version,
+            warning: self.warning,
+            qa_gate: self.qa_gate,
+            filters_applied: self.filters_applied,
+        })
+    }
 }
 
 /// Keep source pixels through crop and cleaning. A low-resolution proxy cannot be used for
@@ -324,8 +373,23 @@ pub(crate) fn render_preview(
     let before = page.regions.clone();
     page = processing::operational_page(&original, &page);
     let policy_changed = before != page.regions;
-    let settings = settings.operational();
-    let (processed, comparison) = processing::render_for_preview(&original, &page, &settings);
+    preview_from_operational(
+        page,
+        original,
+        settings,
+        source_version,
+        needs_ocr || policy_changed,
+    )
+}
+
+pub(crate) fn preview_from_operational(
+    mut page: Page,
+    original: Arc<DynamicImage>,
+    settings: &Settings,
+    source_version: Option<SourceVersion>,
+    return_page: bool,
+) -> anyhow::Result<PreviewImages> {
+    let (processed, comparison) = processing::render_operational(&original, &page, settings);
     // A failed fill remains visible in QA. Keep the rolled-back image
     // and its diagnostic available to the reviewer and to --inspect.
     for record in &processed.safety_records {
@@ -345,7 +409,7 @@ pub(crate) fn render_preview(
     Ok(PreviewImages {
         geometry: Some(processed.geometry),
         warning: page.warnings.join(" · "),
-        analyzed_page: (needs_ocr || policy_changed).then(|| Box::new(page)),
+        analyzed_page: return_page.then(|| Box::new(page)),
         original,
         source_version,
         normalized: Some(DynamicImage::ImageRgb8(clean)),
@@ -363,9 +427,9 @@ fn analysis_key(page: &Page) -> anyhow::Result<Vec<u8>> {
         &page.source,
         page.source.version()?,
         page.crop,
-        crate::model::PIPELINE_VERSION,
+        crate::versions::PAGE_ANALYSIS,
         crate::privacy::generation(),
-        ocr::recognition_identity(),
+        ocr::fresh_recognition_identity(),
         ocr::recognition_content_identity(),
     ))?)
 }
@@ -437,6 +501,27 @@ pub(crate) fn compute_auto_crop(source: &Source, img: &DynamicImage) -> BoxN {
     }
 }
 
+type TextKey = (PathBuf, SourceVersion);
+
+// A failed document remains ineligible only for this search and source revision.
+// Retrying it for each page would multiply the XML/PDF parsing budget.
+fn search_text_once<T>(
+    failed: &mut HashSet<TextKey>,
+    key: &TextKey,
+    read: impl FnOnce(&std::path::Path) -> anyhow::Result<T>,
+) -> Option<T> {
+    if failed.contains(key) {
+        return None;
+    }
+    match read(&key.0) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            failed.insert(key.clone());
+            None
+        }
+    }
+}
+
 pub type TaskSender = Sender<(u64, Task)>;
 pub type MessageReceiver = Receiver<(u64, Message)>;
 pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, MessageReceiver) {
@@ -444,7 +529,6 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
     let (out, input) = mpsc::channel();
     std::thread::spawn(move || {
         let mut thumbnails = ThumbnailCache::local();
-        type TextKey = (PathBuf, SourceVersion);
         const TEXT_CACHE_CAP: usize = 16;
         let mut pdf_text_cache: HashMap<TextKey, Vec<String>> = HashMap::new();
         let mut pdf_text_order: VecDeque<TextKey> = VecDeque::new();
@@ -482,7 +566,9 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                             page.id,
                             page.source.clone(),
                             revision,
-                            result.map_err(|e| format!("{e:#}")),
+                            result
+                                .map(|i| color_image(&i))
+                                .map_err(|e| format!("{e:#}")),
                         ));
                     }
                     if let Some(warning) = thumbnails.warning.take() {
@@ -524,10 +610,16 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                 Task::LoadZoom(id, source) => {
                     let revision = image_revision(&source);
                     let result = ingest::load_native(&source).map_err(|e| format!("{e:#}"));
-                    send(Message::ZoomLoaded(id, source, revision, result));
+                    send(Message::ZoomLoaded(
+                        id,
+                        source,
+                        revision,
+                        result.map(|i| color_image(&i)),
+                    ));
                 }
                 Task::SearchText(pages, query, search_rev) => {
                     let needle = query.trim().to_lowercase();
+                    let mut failed = HashSet::new();
                     let mut matches = Vec::new();
                     if !needle.is_empty() {
                         // The batch-cancel flag is deliberately ignored here: a stale `true`
@@ -544,9 +636,11 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                                         if let Ok(version) = page.source.version() {
                                             let key = (path.clone(), version);
                                             if !pdf_text_cache.contains_key(&key) {
-                                                if let Ok(texts) =
-                                                    ingest::extract_pdf_page_texts(path)
-                                                {
+                                                if let Some(texts) = search_text_once(
+                                                    &mut failed,
+                                                    &key,
+                                                    ingest::extract_pdf_page_texts,
+                                                ) {
                                                     if pdf_text_cache.len() >= TEXT_CACHE_CAP {
                                                         if let Some(evict) =
                                                             pdf_text_order.pop_front()
@@ -579,9 +673,11 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                                         if let Ok(version) = page.source.version() {
                                             let key = (path.clone(), version);
                                             if !docx_text_cache.contains_key(&key) {
-                                                if let Ok(map) =
-                                                    ingest::extract_docx_figure_texts(path)
-                                                {
+                                                if let Some(map) = search_text_once(
+                                                    &mut failed,
+                                                    &key,
+                                                    ingest::extract_docx_figure_texts,
+                                                ) {
                                                     if docx_text_cache.len() >= TEXT_CACHE_CAP {
                                                         if let Some(evict) =
                                                             docx_text_order.pop_front()
@@ -682,7 +778,9 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                     })();
                     send(Message::Preview(
                         rev,
-                        result.map(Box::new).map_err(|e| format!("{e:#}")),
+                        result
+                            .map(PreviewImages::into_ui)
+                            .map_err(|e| format!("{e:#}")),
                     ));
                 }
                 Task::ControlCandidates(pages, settings, configuration) => {
@@ -774,7 +872,14 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         .version()
                         .map_err(|e| e.to_string())
                         .and_then(|version| {
-                            ingest::suggest_pdf_figure_crop(&source)
+                            let suggestion = match &source {
+                                Source::Pdf { .. } => ingest::suggest_pdf_figure_crop(&source),
+                                _ => ingest::load(&source, 1600).map(|img| {
+                                    let rect = compute_auto_crop(&source, &img);
+                                    (rect != BoxN::default()).then_some(rect)
+                                }),
+                            };
+                            suggestion
                                 .map(|rect| (version, rect))
                                 .map_err(|e| e.to_string())
                         });
@@ -782,7 +887,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                 }
                 Task::AutoCrop(pages) => {
                     let total = pages.len();
-                    for (i, mut p) in pages.into_iter().enumerate() {
+                    for (i, p) in pages.into_iter().enumerate() {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
@@ -794,17 +899,7 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                         match ingest::load(&p.source, 1600) {
                             Ok(img) => {
                                 let b = compute_auto_crop(&p.source, &img);
-                                p.set_crop(b);
-                                let low_conf =
-                                    "Moldura não identificada com confiança. Ajuste o recorte manualmente.";
-                                if b == BoxN::default() {
-                                    if !p.warnings.iter().any(|w| w == low_conf) {
-                                        p.warnings.push(low_conf.into());
-                                    }
-                                } else {
-                                    p.warnings.retain(|w| w != low_conf);
-                                }
-                                send(Message::Updated(Box::new(p)));
+                                send(Message::Updated(p.id, p.source, b));
                             }
                             Err(e) => send(Message::Error(format!("{}: {e:#}", p.label))),
                         }
@@ -972,6 +1067,24 @@ fn advisory_qa_missing_preparation_is_a_technical_error() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_text_extraction_is_not_retried_per_page_or_cached_across_queries() {
+        let key = (
+            PathBuf::from("sample.docx"),
+            serde_json::from_str(r#"{"length":1,"modified":null}"#).unwrap(),
+        );
+        let mut failed = HashSet::new();
+        assert_eq!(
+            search_text_once::<u8>(&mut failed, &key, |_| anyhow::bail!("limit")),
+            None
+        );
+        assert_eq!(search_text_once(&mut failed, &key, |_| Ok(1)), None);
+        assert_eq!(
+            search_text_once(&mut HashSet::new(), &key, |_| Ok(1)),
+            Some(1)
+        );
+    }
     #[test]
     fn pending_numeric_qa_requires_the_same_location_and_cause_to_be_a_duplicate() {
         let mut p = page(1);
@@ -1494,5 +1607,22 @@ mod tests {
             Some(Work::Thumbnail(p, false)) if p.id == 101
         ));
         assert!(queue.empty());
+    }
+}
+
+#[test]
+fn worker_colors_match_the_previous_rgba_upload_for_opaque_and_transparent_pixels() {
+    let rgb = image::RgbImage::from_fn(29, 23, |x, y| image::Rgb([x as u8, y as u8, 127]));
+    let alpha =
+        image::RgbaImage::from_fn(29, 23, |x, y| image::Rgba([5, x as u8, 21, (y * 10) as u8]));
+    for img in [
+        DynamicImage::ImageRgb8(rgb),
+        DynamicImage::ImageRgba8(alpha),
+        DynamicImage::new_luma8(29, 23),
+    ] {
+        let old = egui::ColorImage::from_rgba_unmultiplied([29, 23], img.to_rgba8().as_raw());
+        let new = color_image(&img);
+        assert_eq!(new.size, old.size);
+        assert_eq!(new.pixels, old.pixels);
     }
 }

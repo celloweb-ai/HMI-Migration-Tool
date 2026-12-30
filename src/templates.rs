@@ -2,7 +2,7 @@
 fn templates_deserialize_through_the_application_schemas() {
     let session: crate::session::Session =
         serde_json::from_str(include_str!("../templates/session.example.pivision")).unwrap();
-    assert_eq!(session.version, crate::model::PIPELINE_VERSION);
+    assert_eq!(session.version, crate::versions::SESSION_SCHEMA);
     assert_eq!(
         session.settings.resolution,
         crate::model::OutputResolution::PiVision3072x1806

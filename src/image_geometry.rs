@@ -3,6 +3,11 @@ use crate::model::BoxN;
 use image::{DynamicImage, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 
+pub fn crop(img: &DynamicImage, b: BoxN) -> DynamicImage {
+    let (x, y, w, h) = crop_pixels((img.width(), img.height()), b);
+    img.crop_imm(x, y, w, h)
+}
+
 pub fn crop_pixels(size: (u32, u32), rect: BoxN) -> (u32, u32, u32, u32) {
     let (w, h) = size;
     if w == 0 || h == 0 {
@@ -344,11 +349,11 @@ impl ImageGeometry {
         let (x, y, w, h) = self.crop;
         let cropped = source.crop_imm(x, y, w, h).to_rgb8();
         let rotated = if self.rotation.abs() >= 0.001 {
-            super::rotate(&cropped, self.rotation, bg)
+            crate::pixel_ops::rotate(&cropped, self.rotation, bg)
         } else {
             cropped
         };
-        let fitted = super::filters::resize_exact(&rotated, (self.fitted.2, self.fitted.3));
+        let fitted = crate::pixel_ops::resize_exact(&rotated, (self.fitted.2, self.fitted.3));
         let mut canvas = RgbImage::from_pixel(self.output_size.0, self.output_size.1, Rgb(bg));
         image::imageops::replace(
             &mut canvas,

@@ -1,6 +1,7 @@
 //! The lower trip threshold can exist without an upper one. Prove the
 //! complete lower row, readout and rim before rereading its isolated ink.
 use super::*;
+use crate::domain_profile::is_suo;
 
 pub(super) fn candidate(rgb: &RgbImage, rows: &[Region], value: &Region) -> Option<BoxN> {
     if value.kind != Kind::Value
@@ -46,7 +47,7 @@ pub(super) fn candidate(rgb: &RgbImage, rows: &[Region], value: &Region) -> Opti
         let (left, _, _, _) = a.rect.to_pixel_rect(w, h);
         a.independently_confirmed
             && !a.remove
-            && matches!(a.text.as_str(), "ASUO" | "MSUO")
+            && is_suo(a.text.as_str())
             && dy.abs() < 0.4
             && (r..=r + g / 2).contains(&left)
     })?;
@@ -83,7 +84,7 @@ pub(super) fn candidate(rgb: &RgbImage, rows: &[Region], value: &Region) -> Opti
     // channel must separate it from a single run of neutral ink on gray.
     let rim = (y - g / 2..y + g / 4).rev().find(|&j| {
         (x..r)
-            .filter(|&i| processing::px_sat(rgb.get_pixel(i, j).0) >= 100)
+            .filter(|&i| crate::pixel_ops::px_sat(rgb.get_pixel(i, j).0) >= 100)
             .count()
             * 2
             >= (r - x) as usize

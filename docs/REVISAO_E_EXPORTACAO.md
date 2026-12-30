@@ -1,6 +1,6 @@
 # Revisar e exportar um projeto
 
-Estas instruções se aplicam ao pipeline 36. A normalização usa regras gerais sobre as evidências visuais e textuais da tela. Funciona sem inventário e sem referências por página. Listas externas de ocorrências esperadas servem apenas para uma aferição complementar depois da análise. Veja [Cobertura do OCR](COBERTURA_OCR.md).
+Estas instruções se aplicam ao pipeline 38. A normalização usa regras gerais sobre as evidências visuais e textuais da tela. Funciona sem inventário e sem referências por página. Listas externas de ocorrências esperadas servem apenas para uma aferição complementar depois da análise. Veja [Cobertura do OCR](COBERTURA_OCR.md).
 
 ## Conferir a origem
 

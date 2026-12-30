@@ -5,6 +5,28 @@ use std::{fs, path::Path, sync::Arc};
 
 mod coverage;
 
+// Resolve approval against the complete batch before the inspected page
+// is renumbered. A stale session or an unselected page must be prepared anew.
+fn approved_selection(session: &crate::session::Session, index: usize) -> bool {
+    let Some(expected) = session
+        .workflow
+        .as_ref()
+        .filter(|w| w.step == 3)
+        .and_then(|w| w.approval.as_deref())
+    else {
+        return false;
+    };
+    if session.version != crate::versions::SESSION_SCHEMA
+        || !session.pages.get(index).is_some_and(|p| p.selected)
+    {
+        return false;
+    }
+    let pages = selected_pages(&session.pages);
+    export::review_configuration(&pages, &session.settings) == expected
+        && pages.iter().all(|p| !p.needs_ocr() && p.crop_confirmed())
+        && export::validate_for_export(&pages, &session.settings).is_empty()
+}
+
 pub fn inspect(
     source: &Path,
     number: u16,
@@ -26,14 +48,15 @@ pub fn inspect(
     let saved = source
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pivision"));
-    let (mut page, settings): (Page, Settings) = if saved {
+    let (mut page, settings, approved) = if saved {
         let session = crate::session::load_validated_session(source)?;
+        let approved = approved_selection(&session, usize::from(number - 1));
         let page = session
             .pages
             .into_iter()
             .nth(usize::from(number - 1))
             .context("Página fora do intervalo da sessão")?;
-        (page, session.settings)
+        (page, session.settings, approved)
     } else {
         (
             ingest::import(source, 0)?
@@ -41,6 +64,7 @@ pub fn inspect(
                 .nth(usize::from(number - 1))
                 .context("Página fora do intervalo do documento")?,
             Settings::default(),
+            false,
         )
     };
     page.id = 0;
@@ -52,7 +76,22 @@ pub fn inspect(
     }
     let crop = processing::crop(&original, page.crop).into_rgb8();
     crop.save(directory.join("original-crop.png"))?;
-    let preview = worker::render_preview(&page, original.clone(), &settings, false)?;
+    let preview = if approved {
+        let version = page.source.version()?;
+        ensure!(
+            Some(version) == page.analysis_source_version,
+            "O arquivo de origem mudou. Refaça a revisão."
+        );
+        worker::preview_from_operational(
+            page.clone(),
+            original.clone(),
+            &settings,
+            Some(version),
+            false,
+        )?
+    } else {
+        worker::render_preview(&page, original.clone(), &settings, false)?
+    };
     let page = preview.analyzed_page.unwrap_or_else(|| Box::new(page));
     ensure!(page.analyzed, "OCR não concluído");
     let source_page = match &page.source {
@@ -135,7 +174,7 @@ pub fn inspect(
         directory.join("quality.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": crate::branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"),
-            "pipeline_version": PIPELINE_VERSION, "inspection_passed": passed,
+            "pipeline_version": crate::versions::RENDER_PIPELINE, "inspection_passed": passed,
             "source_dimensions": [original.width(), original.height()], "source_crop": page.crop,
             "pdf_render":pdf_details,
             "neutral_fill_trace": fill_report,
@@ -143,6 +182,7 @@ pub fn inspect(
             "ocr_timing": crate::ocr::last_timing_report(),
             "ocr_coverage":coverage, "normalization_verified": passed && coverage.full_coverage,
             "source_page":source_page, "preview_dimensions": on.dimensions(),
+            "display_stem": export::display_stem(&page, 0),
             "tags": export::tags(&page).len(), "numeric_candidates": values,
             "selected_numeric_values": selected, "pixels_changed_by_value_control": changed,
             "warnings": page.warnings, "regions": page.regions, "qa_gate": preview.qa_gate,
@@ -175,6 +215,43 @@ pub fn inspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspection_reuses_only_approved_members_of_the_unchanged_batch() {
+        let path =
+            crate::preferences::unique_temp_path(&std::env::temp_dir().join("inspect-input"));
+        crate::preferences::write_new(&path, b"first").unwrap();
+        let mut page = Page::new(1, "Display".into(), Source::Image(path.clone()));
+        page.analyzed = true;
+        page.selected = true;
+        page.analysis_source_version = page.source.version().ok();
+        page.analysis_recognition = Some(crate::ocr::fresh_recognition_identity());
+        assert!(page.confirm_crop());
+        let mut other = page.clone();
+        other.id = 0;
+        other.selected = false;
+        let settings = Settings::default();
+        let approval = Some(export::review_configuration(
+            std::slice::from_ref(&page),
+            &settings,
+        ));
+        let session = crate::session::Session {
+            pages: vec![other, page],
+            settings,
+            version: crate::versions::SESSION_SCHEMA,
+            workflow: Some(crate::session::Workflow {
+                step: 3,
+                reached: 3,
+                approval,
+            }),
+            session_path: None,
+        };
+        assert!(!approved_selection(&session, 0));
+        assert!(approved_selection(&session, 1));
+        fs::write(&path, b"second").unwrap();
+        assert!(!approved_selection(&session, 1));
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn inspect_rejects_zero_page_and_invalid_pivision_session() {

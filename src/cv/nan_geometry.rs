@@ -1,16 +1,23 @@
 //! An outlined actuator can touch the first N of a NaN percentage. A
 //! black staircase joins two edges, while the two N stems and a are on
 //! the same baseline. Keep the former in the static pixel audit.
-use super::*;
-use crate::cv::components::FloodFill;
-pub(crate) mod crossed_nan;
+use crate::{
+    cv::components::FloodFill,
+    model::{BoxN, Kind, Page},
+    pixel_ops::px_sat,
+};
+#[cfg(test)]
+use image::Rgb;
+use image::RgbImage;
+mod crossed_nan;
+pub(crate) use crossed_nan::recover;
 
-pub(super) struct Split {
+pub(crate) struct Split {
     pub contour: Vec<(u32, u32)>,
     pub glyphs: Vec<(u32, u32)>,
 }
 
-pub(super) fn split(image: &RgbImage, page: &Page, r: &crate::model::Region) -> Option<Split> {
+pub(crate) fn split(image: &RgbImage, page: &Page, r: &crate::model::Region) -> Option<Split> {
     if r.manual
         || !r.independently_confirmed
         || !r.authorized_for_removal()

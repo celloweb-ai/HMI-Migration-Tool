@@ -2,9 +2,8 @@
 //! neighboring faceplate border must not be analyzed as part of the reading.
 use super::*;
 
-mod diagonal;
+use crate::cv::nan_geometry;
 mod integer_signal;
-pub(crate) use diagonal::crossed_nan;
 mod repeated_digit;
 mod valve_wedge;
 
@@ -220,7 +219,7 @@ pub(super) fn canvas_contours(
 ) -> Vec<(u32, u32)> {
     let digits = region.text.trim();
     if digits.eq_ignore_ascii_case("NaN") {
-        return diagonal::split(image, page, region).map_or_else(Vec::new, |s| s.contour);
+        return nan_geometry::split(image, page, region).map_or_else(Vec::new, |s| s.contour);
     }
     if let Some(split) = integer_signal::split(image, page, region) {
         return split.wire;
@@ -642,7 +641,7 @@ pub(super) fn side_glyphs(
     region: &crate::model::Region,
 ) -> Vec<(u32, u32)> {
     if region.text.trim().eq_ignore_ascii_case("NaN") {
-        return diagonal::split(image, page, region).map_or_else(Vec::new, |s| s.glyphs);
+        return nan_geometry::split(image, page, region).map_or_else(Vec::new, |s| s.glyphs);
     }
     if let Some(split) = integer_signal::split(image, page, region) {
         return split.ink;

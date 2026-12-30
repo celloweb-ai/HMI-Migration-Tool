@@ -9,9 +9,7 @@ import os
 import re
 import subprocess
 
-from qa_inventory import CURRENT_PIPELINE, digest, load, save
-
-VERSION = CURRENT_PIPELINE
+from qa_inventory import PAGE_ANALYSIS, RENDER_PIPELINE, SESSION_SCHEMA, digest, load, save
 
 
 def input_session(package):
@@ -31,9 +29,9 @@ def session(template, item, pdf):
         raise ValueError("A sessão de entrada deve estar em branco")
     page = dict(id=0, label=f"{item['documento'].title()} {item['fisica']}",
                 source={"Pdf": dict(path=str(pdf), page=item["fisica"]-1)}, selected=True,
-                crop=item["crop"], regions=[], analyzed=False, pipeline_version=VERSION,
+                crop=item["crop"], regions=[], analyzed=False, pipeline_version=PAGE_ANALYSIS,
                 angle=0.0, warnings=[])
-    return dict(version=VERSION, settings=template["settings"], pages=[page])
+    return dict(version=SESSION_SCHEMA, settings=template["settings"], pages=[page])
 
 
 def inspect(job):
@@ -60,7 +58,7 @@ def inspect(job):
     if result.returncode not in (0, 1) or not qfile.exists():
         raise ValueError("Inspeção interrompida. Consulte o arquivo stderr.")
     q = load(qfile)
-    if (q["pipeline_version"] != VERSION or
+    if (q["pipeline_version"] != RENDER_PIPELINE or
             q["source_page"] != payload["pages"][0]["source"]["Pdf"]["page"]+1 or
             bool(q["inspection_passed"]) != (result.returncode == 0)):
         raise ValueError("Resultado incompatível com a execução")

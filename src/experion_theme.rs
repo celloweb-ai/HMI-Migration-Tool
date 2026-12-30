@@ -1,6 +1,6 @@
 use crate::{
     model::{BoxN, Kind, Page, Settings},
-    processing::{luma, median_rgb_of, px_sat as sat},
+    pixel_ops::{luma, median_rgb_of, px_sat as sat},
 };
 mod borders;
 mod gauges;
@@ -17,6 +17,7 @@ pub(crate) use station_controls::navigation_name;
 mod title_pagination;
 mod title_toolbar;
 pub(crate) mod triangle_text;
+#[cfg(test)]
 pub use borders::remove_colored_borders;
 pub(crate) use borders::Reference as BorderReference;
 use image::{Rgb, RgbImage};
@@ -112,7 +113,7 @@ pub fn clean_popup_chrome(img: &mut RgbImage, page: &Page) {
 fn system_banner_bounds(img: &RgbImage) -> (u32, u32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let scale = crate::cv::Scale::for_viewport(w, h);
-    let canvas_lum = luma(crate::processing::dominant(img));
+    let canvas_lum = luma(crate::pixel_ops::dominant(img));
     if w < 100 || h < 120 {
         return (0, img.height());
     }
@@ -177,7 +178,7 @@ pub fn detect_experion_chrome_top(img: &RgbImage) -> usize {
 fn station_canvas(img: &RgbImage) -> [u8; 3] {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w < 32 || h < 32 {
-        return crate::processing::dominant(img);
+        return crate::pixel_ops::dominant(img);
     }
     let scale = crate::cv::Scale::for_viewport(w, h);
     let inset = scale.pixels(2.).max(2).min(w / 8);
@@ -199,7 +200,7 @@ fn station_canvas(img: &RgbImage) -> [u8; 3] {
     }
     let bin = bins.iter().max_by_key(|bin| bin[3]).unwrap();
     if bin[3] < 8 {
-        return crate::processing::dominant(img);
+        return crate::pixel_ops::dominant(img);
     }
     [0, 1, 2].map(|channel| ((bin[channel] + bin[3] / 2) / bin[3]) as u8)
 }
@@ -1048,7 +1049,7 @@ pub fn clean_vessel_level_gauges(img: &mut RgbImage, page: &Page) {
         let light_gauge = if sat(gauge_bg) <= 18 && luma(gauge_bg) >= 180 {
             gauge_bg
         } else {
-            crate::processing::light_surface(
+            crate::pixel_ops::light_surface(
                 &src,
                 (gx0 as u32, gy0 as u32, gx1 as u32 + 1, gy1 as u32 + 1),
                 gauge_bg,
@@ -1405,6 +1406,7 @@ pub struct QaGateReport {
     pub red_pixels: usize,
     pub yellow_pixels: usize,
     pub cyan_pixels: usize,
+    pub magenta_pixels: usize,
     pub experion_chrome_detected: bool,
     pub residual_toolbar_pixels: usize,
     pub static_edge_pixels_checked: usize,
@@ -1422,7 +1424,11 @@ pub struct QaGateReport {
     pub pixel_findings: Vec<PixelFinding>,
 }
 
-/// Validate normalized output dimensions, residual saturated pixels (red/yellow/cyan), and
+pub(crate) fn is_residual_magenta([r, g, b]: [u8; 3]) -> bool {
+    r > 135 && b > 135 && g.saturating_add(55) < r.min(b)
+}
+
+/// Validate normalized output dimensions, residual saturated pixels, and
 /// absence of Experion Station top chrome.
 #[cfg(test)]
 pub fn run_qa_gate(img: &RgbImage, expected_size: (u32, u32), title_height: u32) -> QaGateReport {
@@ -1436,7 +1442,7 @@ pub(crate) fn run_qa_gate_for_page(
     expected_size: (u32, u32),
     title_height: u32,
 ) -> QaGateReport {
-    let geometry = crate::processing::ImageGeometry::new(
+    let geometry = crate::image_geometry::ImageGeometry::new(
         expected_size,
         (0, 0, expected_size.0, expected_size.1),
         0.,
@@ -1449,7 +1455,7 @@ pub(crate) fn run_qa_gate_for_page(
 pub(crate) fn run_qa_gate_for_geometry(
     img: &RgbImage,
     page: &Page,
-    geometry: &crate::processing::ImageGeometry,
+    geometry: &crate::image_geometry::ImageGeometry,
     title_height: u32,
 ) -> QaGateReport {
     let protect: Vec<_> = page
@@ -1464,10 +1470,11 @@ pub(crate) fn run_qa_gate_for_geometry(
 pub(crate) fn run_qa_gate_for_settings(
     img: &RgbImage,
     page: &Page,
-    geometry: &crate::processing::ImageGeometry,
+    geometry: &crate::image_geometry::ImageGeometry,
     title_height: u32,
     settings: &Settings,
     semantic_mask: Option<&image::GrayImage>,
+    source_controls: &[u64],
 ) -> QaGateReport {
     let protect: Vec<_> = page
         .regions
@@ -1484,7 +1491,7 @@ pub(crate) fn run_qa_gate_for_settings(
         Some(
             settings
                 .background
-                .unwrap_or_else(|| crate::processing::dominant(img)),
+                .unwrap_or_else(|| crate::pixel_ops::dominant(img)),
         ),
     );
     report.pixel_findings = qa_locations::locate(
@@ -1496,7 +1503,7 @@ pub(crate) fn run_qa_gate_for_settings(
         title_height,
         settings
             .background
-            .unwrap_or_else(|| crate::processing::dominant(img)),
+            .unwrap_or_else(|| crate::pixel_ops::dominant(img)),
     );
     if settings.clean_experion_controls {
         let mut mapped = page.clone();
@@ -1514,7 +1521,12 @@ pub(crate) fn run_qa_gate_for_settings(
                 Some(region)
             })
             .collect();
-        let residuals = station_controls::evidence(img, &mapped, &settings.interactive_controls);
+        let residuals = station_controls::evidence(
+            img,
+            &mapped,
+            &settings.interactive_controls,
+            source_controls,
+        );
         if !residuals.is_empty() {
             let reason = "controles da estação ainda detectados";
             report.experion_chrome_detected = true;
@@ -1558,7 +1570,7 @@ pub(crate) fn run_qa_gate_for_settings(
     if !report.passed && report.red_pixels + report.yellow_pixels + report.cyan_pixels > 0 {
         let bg = settings
             .background
-            .unwrap_or_else(|| crate::processing::dominant(img));
+            .unwrap_or_else(|| crate::pixel_ops::dominant(img));
         for (index, region) in page.regions.iter().enumerate().filter(|(_, r)| {
             !crate::safety::is_safety(r) && r.kind != Kind::Protect && r.kind != Kind::Tag
         }) {
@@ -1628,6 +1640,7 @@ fn run_qa_gate_with_mask(
     let mut red_pixels = 0usize;
     let mut yellow_pixels = 0usize;
     let mut cyan_pixels = 0usize;
+    let mut magenta_pixels = 0usize;
 
     for (idx, px) in img.pixels().enumerate() {
         let (x, y) = (idx % w.max(1), idx / w.max(1));
@@ -1655,6 +1668,10 @@ fn run_qa_gate_with_mask(
             yellow_pixels += 1;
         } else if g > 100 && b > 100 && r < 90 && g > r.saturating_add(25) {
             cyan_pixels += 1;
+        } else if is_residual_magenta(px.0) {
+            // Blocking depends on the pre-palette component audit, not on a
+            // new threshold for isolated or intentionally preserved pixels.
+            magenta_pixels += 1;
         }
     }
 
@@ -1704,6 +1721,7 @@ fn run_qa_gate_with_mask(
         red_pixels,
         yellow_pixels,
         cyan_pixels,
+        magenta_pixels,
         experion_chrome_detected,
         residual_toolbar_pixels,
         static_edge_pixels_checked: 0,
@@ -2190,7 +2208,8 @@ pub(crate) fn station_control_candidates(
                 && !r.manual
                 && r.review_choice != Some(crate::model::ReviewChoice::Keep)
                 && raster_rows.iter().any(|row| {
-                    row.owns_label(&page.regions[row.prefix_index], r, lr, (w as u32, h as u32))
+                    row.owns_label(&page.regions[row.prefix_index], r, lr, img.dimensions())
+                        || row.duplicate_label(page, r, lr, img.dimensions())
                 });
             // LOCAL and REMOTE also appear inside process readouts and as
             // adjacent row labels. A keyword in the top-right quadrant is
@@ -2780,11 +2799,11 @@ mod tests {
                 after.put_pixel(x, y, Rgb([192; 3]));
             }
         }
-        assert!(station_controls::evidence(&after, &merged, &[])
+        assert!(station_controls::evidence(&after, &merged, &[], &[])
             .iter()
             .any(|r| r.0 == 1));
         apply_station_candidates(&mut after, &merged, &pair);
-        assert!(station_controls::evidence(&after, &merged, &[]).is_empty());
+        assert!(station_controls::evidence(&after, &merged, &[], &[]).is_empty());
         merged.regions[1].manual = true;
         assert!(station_control_candidates(&source, &merged, &[]).is_empty());
         // The duplicated CTRL may precede its peer while the compound and partial
@@ -3487,7 +3506,7 @@ mod tests {
             kind: Kind::Protect,
             rect,
         });
-        let geometry = crate::processing::ImageGeometry::new(
+        let geometry = crate::image_geometry::ImageGeometry::new(
             (1200, 800),
             (200, 100, 800, 600),
             3.,
@@ -4235,7 +4254,7 @@ mod tests {
                 image.put_pixel(x, y, Rgb([if y < 24 { 210 } else { 221 }; 3]));
             }
         }
-        assert_eq!(crate::processing::dominant(&image), [210; 3]);
+        assert_eq!(crate::pixel_ops::dominant(&image), [210; 3]);
         assert_eq!(station_canvas(&image), [192; 3]);
         assert_eq!(detect_experion_chrome_top(&image), 60);
         assert!(!run_qa_gate(&image, image.dimensions(), 0).passed);
@@ -4264,7 +4283,7 @@ mod tests {
             navigation_label_for_audit("SITE", [905, 64, 60, 18], size),
             navigation_label_for_audit("CTRL:", [760, 64, 50, 18], size),
         ];
-        assert_eq!(crate::processing::dominant(&source), [210; 3]);
+        assert_eq!(crate::pixel_ops::dominant(&source), [210; 3]);
         let mut cleaned = source.clone();
         clean_experion_top_right_controls(&mut cleaned, &page, &[]);
         for (x, y, before) in source.enumerate_pixels() {
@@ -4564,6 +4583,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn magenta_count_excludes_title_semantic_protection_and_canvas() {
+        let mut image = RgbImage::from_pixel(100, 100, Rgb([192; 3]));
+        for (x, y) in [(10, 5), (20, 20), (30, 30), (40, 40)] {
+            image.put_pixel(x, y, Rgb([240, 0, 240]));
+        }
+        image.put_pixel(50, 50, Rgb([160, 20, 160]));
+        let mut mask = image::GrayImage::new(100, 100);
+        mask.put_pixel(20, 20, image::Luma([255]));
+        let protected = [BoxN {
+            x: 0.25,
+            y: 0.25,
+            w: 0.1,
+            h: 0.1,
+        }];
+        let qa = run_qa_gate_with_mask(
+            &image,
+            &protected,
+            image.dimensions(),
+            10,
+            Some(&mask),
+            Some([160, 20, 160]),
+        );
+        assert_eq!(qa.magenta_pixels, 1);
+        assert_eq!(qa.red_pixels + qa.yellow_pixels + qa.cyan_pixels, 0);
     }
 
     #[test]

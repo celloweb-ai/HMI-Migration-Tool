@@ -27,6 +27,7 @@ impl Evidence {
         qa.red_pixels = qa.red_pixels.max(self.counts[0]);
         qa.yellow_pixels = qa.yellow_pixels.max(self.counts[1]);
         qa.cyan_pixels = qa.cyan_pixels.max(self.counts[2]);
+        qa.magenta_pixels = qa.magenta_pixels.max(self.counts[3]);
         for (reason, count) in NAMES.into_iter().zip(self.counts) {
             if count > 0 && !qa.reasons.iter().any(|r| r.starts_with(reason)) {
                 qa.reasons.push(format!("{reason}: {count}"));
@@ -49,7 +50,7 @@ impl Evidence {
 }
 
 fn color([r, g, b]: [u8; 3]) -> Option<usize> {
-    if r > 135 && b > 135 && g.saturating_add(55) < r.min(b) {
+    if crate::experion_theme::is_residual_magenta([r, g, b]) {
         Some(3)
     } else if crate::cv::is_red([r, g, b]) {
         Some(0)
@@ -102,7 +103,7 @@ pub(super) fn audit(
         .map(|r| r.to_pixel_rect(w, h))
         .collect();
     let mut identity = Sha256::new();
-    identity.update(crate::model::PIPELINE_VERSION.to_le_bytes());
+    identity.update(crate::versions::RENDER_PIPELINE.to_le_bytes());
     identity.update(serde_json::to_vec(geometry).expect("validated geometry"));
     let mut word = 0;
     let mut component = Vec::new();
@@ -213,6 +214,36 @@ pub(super) fn audit(
 mod tests {
     use super::*;
     use crate::model::Region;
+    #[test]
+    fn magenta_component_count_survives_grayscale_without_duplicate_evidence() {
+        let (w, h) = (80, 60);
+        let mut image = RgbImage::from_pixel(w, h, Rgb([192; 3]));
+        let page = Page::new(0, "QA".into(), crate::model::Source::Image("sample".into()));
+        let mask = image::GrayImage::new(w, h);
+        let geometry = ImageGeometry::new((w, h), (0, 0, w, h), 0., (w, h));
+        let mut qa = crate::experion_theme::run_qa_gate(&image, (w, h), 0);
+        assert!(qa.passed);
+        for x in 18..23 {
+            image.put_pixel(x, 30, Rgb([230, 10, 215]));
+        }
+        let cleanup = validation::Report {
+            colors: audit(&mut image, &page, &[], &mask, &geometry),
+            ..Default::default()
+        };
+        validation::apply(&mut qa, &cleanup);
+        assert!(!qa.passed);
+        assert_eq!(qa.magenta_pixels, 5);
+        assert_eq!(qa.pixel_findings.len(), 1);
+        assert_eq!(qa.pixel_findings[0].pixels, 5);
+        assert_eq!(qa.reasons, ["pixels magenta residuais: 5"]);
+        assert_eq!(serde_json::to_value(&qa).unwrap()["magenta_pixels"], 5);
+        let mut raw = crate::experion_theme::run_qa_gate(&image, (w, h), 0);
+        assert_eq!(raw.magenta_pixels, 5);
+        validation::apply(&mut raw, &cleanup);
+        assert_eq!(raw.magenta_pixels, 5);
+        assert_eq!(raw.reasons, qa.reasons);
+    }
+
     #[test]
     fn dense_components_reach_the_last_pixel_without_joining_adjacent_colours() {
         let (w, h) = (960, 480);

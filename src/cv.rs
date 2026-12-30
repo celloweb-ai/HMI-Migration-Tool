@@ -78,10 +78,10 @@ impl Tone {
                         continue;
                     }
                     let p = image.get_pixel(x, y).0;
-                    if crate::processing::px_sat(p) > 24 {
+                    if crate::pixel_ops::px_sat(p) > 24 {
                         continue;
                     }
-                    let bin = &mut bins[(crate::processing::luma(p) / 8) as usize];
+                    let bin = &mut bins[(crate::pixel_ops::luma(p) / 8) as usize];
                     for (sum, value) in bin.iter_mut().zip(p) {
                         *sum += u64::from(value);
                     }
@@ -98,20 +98,20 @@ impl Tone {
             || Self::new(image),
             |canvas| Self {
                 canvas,
-                dark: crate::processing::luma(canvas) < 96,
+                dark: crate::pixel_ops::luma(canvas) < 96,
             },
         )
     }
     pub fn new(image: &image::RgbImage) -> Self {
-        let canvas = crate::processing::dominant(image);
+        let canvas = crate::pixel_ops::dominant(image);
         Self {
             canvas,
-            dark: crate::processing::luma(canvas) < 96,
+            dark: crate::pixel_ops::luma(canvas) < 96,
         }
     }
     pub fn luma(self, pixel: [u8; 3]) -> u8 {
-        let value = crate::processing::luma(pixel);
-        if self.dark && crate::processing::px_sat(pixel) <= 24 {
+        let value = crate::pixel_ops::luma(pixel);
+        if self.dark && crate::pixel_ops::px_sat(pixel) <= 24 {
             255 - value
         } else {
             value
@@ -171,3 +171,6 @@ mod tests {
         }
     }
 }
+
+pub(crate) mod ink;
+pub(crate) mod nan_geometry;

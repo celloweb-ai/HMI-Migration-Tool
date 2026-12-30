@@ -30,15 +30,55 @@ impl ThemeProfile {
     }
 }
 
+/// The inclusive edges use exactly the same f32 sample points as BoxN::contains.
+/// Row events keep the cost linear in raster size even for many overlapping boxes.
+fn protection_mask(w: usize, h: usize, boxes: &[BoxN]) -> Vec<bool> {
+    if boxes.is_empty() || w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let centers = |size: usize| {
+        (0..size)
+            .map(|i| (i as f32 + 0.5) / size as f32)
+            .collect::<Vec<_>>()
+    };
+    let (xs, ys) = (centers(w), centers(h));
+    let mut events = vec![Vec::new(); h + 1];
+    for rect in boxes {
+        let left = xs.partition_point(|&x| x < rect.x);
+        let right = xs.partition_point(|&x| x <= rect.x + rect.w);
+        let top = ys.partition_point(|&y| y < rect.y);
+        let bottom = ys.partition_point(|&y| y <= rect.y + rect.h);
+        if left < right && top < bottom {
+            events[top].push((left, right, 1isize));
+            events[bottom].push((left, right, -1isize));
+        }
+    }
+    let mut mask = vec![false; w * h];
+    let mut edges = vec![0isize; w + 1];
+    for (row, changes) in mask.chunks_exact_mut(w).zip(events) {
+        for (left, right, delta) in changes {
+            edges[left] += delta;
+            edges[right] -= delta;
+        }
+        let mut depth = 0isize;
+        for (pixel, delta) in row.iter_mut().zip(&edges) {
+            depth += delta;
+            *pixel = depth > 0;
+        }
+    }
+    mask
+}
+
 /// Convert colored/bluish HMI screens to the clean Honeywell Experion PKS / ISA-101 monochrome grayscale palette.
 pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, settings: &Settings) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     if w == 0 || h == 0 {
         return;
     }
-    let protect_boxes = collect_protect_boxes(page);
+    let mask = protection_mask(w, h, &collect_protect_boxes(page));
+    let protected = |x: usize, y: usize| !mask.is_empty() && mask[y * w + x];
 
-    let dom_rgb = crate::processing::dominant(img);
+    let dom_rgb = crate::pixel_ops::dominant(img);
     let canvas = settings.background.unwrap_or([luma(dom_rgb); 3]);
     let profile = ThemeProfile::new(canvas);
     let dom_dist = |p: [u8; 3]| -> i32 {
@@ -52,7 +92,7 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, settings: &Set
     let src = img.clone();
     for yy in 0..h {
         for xx in 0..w {
-            if is_protected_pixel(xx, yy, w, h, &protect_boxes) {
+            if protected(xx, yy) {
                 continue;
             }
             let p = src.get_pixel(xx as u32, yy as u32).0;
@@ -177,7 +217,7 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, settings: &Set
         let y0 = yy.saturating_sub(4);
         let y1 = (yy + 5).min(h);
         for xx in 1..w.saturating_sub(1) {
-            if is_protected_pixel(xx, yy, w, h, &protect_boxes) {
+            if protected(xx, yy) {
                 continue;
             }
             let p = src.get_pixel(xx as u32, yy as u32).0;
@@ -195,8 +235,7 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, settings: &Set
     }
     for yy in 0..h {
         for xx in 0..w {
-            if white_on_saturated[yy * w + xx] && !is_protected_pixel(xx, yy, w, h, &protect_boxes)
-            {
+            if white_on_saturated[yy * w + xx] && !protected(xx, yy) {
                 let lum = luma(src.get_pixel(xx as u32, yy as u32).0) as f32;
                 let shade = ((255.0 - lum) * 1.4).clamp(18.0, 90.0) as u8;
                 img.put_pixel(
@@ -209,6 +248,60 @@ pub fn apply_experion_monochrome(img: &mut RgbImage, page: &Page, settings: &Set
                     }),
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_mask_matches_pixel_centers_for_overlaps_and_inclusive_edges() {
+        for (w, h) in [(1, 1), (35, 23), (64, 32), (301, 179)] {
+            let mut boxes = vec![
+                BoxN {
+                    x: 0.5 / w as f32,
+                    y: 0.5 / h as f32,
+                    w: 0.,
+                    h: 0.,
+                },
+                BoxN {
+                    x: 0.25,
+                    y: 0.25,
+                    w: 0.5,
+                    h: 0.5,
+                },
+                BoxN {
+                    x: -0.2,
+                    y: 0.63,
+                    w: 0.45,
+                    h: 1.,
+                },
+                BoxN {
+                    x: 0.5,
+                    y: 0.5,
+                    w: -0.5,
+                    h: 1.,
+                },
+                BoxN {
+                    x: 0.71,
+                    y: 0.61,
+                    w: 0.6,
+                    h: 0.79,
+                },
+            ];
+            boxes.extend(std::iter::repeat_n(boxes[1], 300));
+            let mask = protection_mask(w, h, &boxes);
+            assert_eq!(mask.len(), w * h);
+            for (i, &covered) in mask.iter().enumerate() {
+                assert_eq!(
+                    covered,
+                    is_protected_pixel(i % w, i / w, w, h, &boxes),
+                    "pixel {i} at {w}x{h}"
+                );
+            }
+            assert!(protection_mask(w, h, &[]).is_empty());
         }
     }
 }

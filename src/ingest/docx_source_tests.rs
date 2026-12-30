@@ -254,7 +254,7 @@ fn docx_changed_during_media_loading_is_not_returned_or_cached() {
 }
 
 #[test]
-fn release_documents_globally_invalidates_inflight_docx_metadata() {
+fn only_explicit_shared_release_invalidates_inflight_docx_metadata() {
     use std::{sync::mpsc::channel, time::Duration};
     let path = path("cross-thread-release");
     document(&path, &figure("a", ""), 0);
@@ -276,12 +276,72 @@ fn release_documents_globally_invalidates_inflight_docx_metadata() {
         )
     });
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let before = docx_source::RELEASES.get();
     release_thread_documents();
+    assert_eq!(docx_source::RELEASES.get(), before);
+    release_shared_layouts();
+    assert_eq!(docx_source::RELEASES.get(), before + 1);
     resume.send(()).unwrap();
     worker.join().unwrap().unwrap();
     assert!(
         !docx_source::cached(&path),
         "An older read in another worker must not repopulate the released cache"
     );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn docx_limits_the_opened_handle_and_each_xml_part() {
+    use std::io::Write;
+    let path = path("member-limits");
+    let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, cap) in [
+        ("word/document.xml", MAX_DOCX_XML_BYTES),
+        ("word/_rels/document.xml.rels", MAX_DOCX_RELS_BYTES),
+    ] {
+        zip.start_file(name, options).unwrap();
+        std::io::copy(&mut std::io::repeat(b'a').take(cap + 1), &mut zip).unwrap();
+        zip.flush().unwrap();
+    }
+    zip.finish().unwrap();
+    assert!(open_docx_file(File::open(&path).unwrap(), 1).is_err());
+    let mut ar = open_docx_archive(&path).unwrap();
+    assert!(member_bytes(&mut ar, "word/document.xml").is_err());
+    assert!(read_docx_relationships(&mut ar).is_err());
+    assert_eq!(ar.expanded, 0);
+    drop(ar);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn repeated_docx_occurrences_decode_once_and_keep_distinct_transforms() {
+    let path = path("single-decode");
+    let body = figure("a", "")
+        + &figure("b", "")
+        + &figure("a", "<xfrm flipH=\"1\"/>")
+        + &figure("a", "<srcRect l=\"100000\"/>")
+        + &figure("a", "");
+    document(&path, &body, 0);
+    let mut ar = open_docx_archive(&path).unwrap();
+    let targets = read_docx_relationships(&mut ar).unwrap();
+    let xml = member_bytes(&mut ar, "word/document.xml").unwrap();
+    let figures = docx::figures(&xml, &targets).unwrap();
+    let bytes = ["word/media/a.png", "word/media/b.png"]
+        .iter()
+        .map(|name| ar.zip.by_name(name).unwrap().size())
+        .sum::<u64>();
+    ar.expanded = MAX_SOURCE_BYTES - bytes;
+    let checks = docx::validate_media(&mut ar, &figures).unwrap();
+    assert_eq!(ar.expanded, MAX_SOURCE_BYTES);
+    assert_eq!(
+        checks.iter().map(Result::is_ok).collect::<Vec<_>>(),
+        [true, true, true, false, true]
+    );
+    ar.expanded = MAX_SOURCE_BYTES - bytes + 1;
+    assert!(docx::validate_media(&mut ar, &figures).is_err());
+    drop(ar);
+    assert_eq!(import(&path, 0).unwrap().len(), 4);
     std::fs::remove_file(path).unwrap();
 }

@@ -29,6 +29,7 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
     let mut pictures = Vec::new();
     let mut metadata_bytes = 0usize;
     let mut current: Option<Figure> = None;
+    let mut target = None;
     let mut paragraphs = Vec::new();
     let mut next_paragraph = 0;
     let mut structure = XmlStructure::default();
@@ -61,7 +62,7 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
                     })
                 }
                 b"blip" => {
-                    if let Some(figure) = &mut current {
+                    if current.is_some() {
                         if let Some(member) = blip_embed_target(&e, reader.decoder(), targets)? {
                             anyhow::ensure!(
                                 metadata_bytes
@@ -70,7 +71,8 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
                                     .is_some_and(|total| total <= MAX_DOCX_LAYOUT_BYTES),
                                 "Metadados de figuras DOCX excedem 8 MiB"
                             );
-                            figure.member = member.clone();
+                            // Keep borrowing until the picture closes, even for repeated blips.
+                            target = Some(member);
                         }
                     }
                 }
@@ -115,7 +117,10 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
                 paragraphs.pop();
             }
             Event::End(e) if e.local_name().as_ref() == b"pic" => {
-                if let Some(figure) = current.take() {
+                if let Some(mut figure) = current.take() {
+                    if let Some(member) = target.take() {
+                        figure.member = member.clone();
+                    }
                     include_figure(&mut pictures, &mut metadata_bytes, figure)?;
                 }
             }
@@ -130,10 +135,74 @@ pub(super) fn figures(xml: &[u8], targets: &HashMap<String, String>) -> Result<V
     Ok(pictures)
 }
 
+type MediaCheck = Result<Option<String>, String>;
+
+/// Validate once per member, keeping at most one decoded source live. A shared
+/// source may still have distinct crops, transparency and rotation warnings.
+pub(super) fn validate_media(
+    archive: &mut DocxArchive,
+    figures: &[Figure],
+) -> Result<Vec<MediaCheck>> {
+    let mut groups = HashMap::<&str, Vec<usize>>::new();
+    for (index, figure) in figures.iter().enumerate() {
+        groups.entry(&figure.member).or_default().push(index);
+    }
+    let mut checks = vec![Ok(None); figures.len()];
+    for (member, indices) in groups {
+        let image = (|| -> Result<DynamicImage> {
+            let ext = member.rsplit('.').next().unwrap_or_default();
+            anyhow::ensure!(
+                ["png", "jpg", "jpeg", "bmp", "tif", "tiff"]
+                    .iter()
+                    .any(|e| ext.eq_ignore_ascii_case(e)),
+                "formato ou vínculo não suportado"
+            );
+            let bytes = member_bytes(archive, member)?;
+            decode(ImageReader::new(Cursor::new(bytes)).with_guessed_format()?)
+        })();
+        anyhow::ensure!(
+            archive.expanded <= MAX_SOURCE_BYTES,
+            "DOCX descomprimido excede 512 MiB"
+        );
+        let image = match image {
+            Ok(image) => image,
+            Err(error) => {
+                let message: String = format!("{error:#}").chars().take(512).collect();
+                for index in indices {
+                    checks[index] = Err(message.clone());
+                }
+                continue;
+            }
+        };
+        let mut transforms = HashMap::new();
+        for index in indices {
+            let t = figures[index].transform;
+            let key = (t.crop, t.rotation, t.flip_horizontal, t.flip_vertical);
+            checks[index] = transforms
+                .entry(key)
+                .or_insert_with(|| {
+                    if t == DocxTransform::default() {
+                        Ok(alpha_warning(&image))
+                    } else {
+                        transformed(&image, t)
+                            .map(|frame| alpha_warning(&frame))
+                            .map_err(|e| format!("{e:#}"))
+                    }
+                })
+                .clone();
+        }
+    }
+    Ok(checks)
+}
+
 pub(super) fn apply(image: DynamicImage, transform: DocxTransform) -> Result<DynamicImage> {
     if transform == DocxTransform::default() {
         return Ok(image);
     }
+    transformed(&image, transform)
+}
+
+fn transformed(image: &DynamicImage, transform: DocxTransform) -> Result<DynamicImage> {
     let [left, top, right, bottom] = transform.crop;
     anyhow::ensure!(
         transform
@@ -182,7 +251,7 @@ pub(super) fn apply(image: DynamicImage, transform: DocxTransform) -> Result<Dyn
                 nw <= 16000 && nh <= 16000 && nw * nh <= MAX_PIXELS,
                 "Rotação DOCX excede os limites de imagem"
             );
-            DynamicImage::ImageRgb8(crate::processing::rotate(
+            DynamicImage::ImageRgb8(crate::pixel_ops::rotate(
                 &super::opaque(&image, [255; 3]),
                 angle,
                 [255; 3],

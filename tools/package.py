@@ -28,6 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 UNBLOCK_SCRIPTS = ("Desbloquear.ps1", "Desbloquear.cmd")
 
 
+def package_version():
+    return tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+
+
 def copy_unblock_scripts(destination):
     """Ship the destination-side MOTW helpers before hashing and archiving."""
     for filename in UNBLOCK_SCRIPTS:
@@ -84,11 +88,8 @@ def copy_user_documents(directory):
         last = text.index(end, first) if end else len(text)
         return text[first:last].strip() + "\n"
 
-    for name in ("GUIA_DE_USO.md", "REVISAO_E_EXPORTACAO.md", "COBERTURA_OCR.md"):
+    for name in ("GUIA_DE_USO.md", "USER_GUIDE.md", "REVISAO_E_EXPORTACAO.md", "COBERTURA_OCR.md"):
         shutil.copy2(ROOT / "docs" / name, docs / name)
-    guide = section("docs/USER_GUIDE.md").replace(
-        "## Review and export in pipeline 29", "## Review and export")
-    (docs / "USER_GUIDE.md").write_text(guide, encoding="utf-8")
     (directory / "README.md").write_text(
         "# HMI Migration Tool\n\n"
         "- [User guide](docs/USER_GUIDE.md)\n"
@@ -105,13 +106,19 @@ def copy_user_documents(directory):
         "# Instalação no Windows 10 e 11 x64\n\n"
         + section("docs/INSTALADORES_WINDOWS.md", "## Usar um pacote", "## Gerar a partir do checkout"),
         encoding="utf-8")
-    criteria = "docs/QA_PIPELINE_33.md"
-    (docs / "QA_PIPELINE_33.md").write_text(
-        "# Critérios de normalização\n\n"
-        + section(criteria, "### Regras comuns a todas as páginas", "## Indicações")
-        .replace("### Regras", "## Regras", 1)
-        + "\n" + section(criteria, "## O que o aplicativo verifica", "## Conferência e exportação")
-        + "\nConsulte [Cobertura do OCR](COBERTURA_OCR.md) para conferir as ocorrências.\n",
+    version = package_version()
+    criteria = Path("docs") / f"QA_{version}.md"
+    general = section(criteria, end="## Inspeção local")
+    if (general.splitlines()[0] != f"# Verificação da versão {version}"
+            or f"]({criteria.name})" not in (docs / "GUIA_DE_USO.md").read_text(encoding="utf-8")):
+        raise ValueError(f"User guide and QA criteria must match version {version}")
+    # Keep the portable inspection and export steps, excluding the development
+    # environment instructions and the internal release procedure.
+    (docs / criteria.name).write_text(
+        general + "\n## Inspeção local\n\n"
+        + section(criteria, "Para inspecionar uma página", "## Exportação e distribuição")
+        + "\n## Exportação\n\n"
+        + section(criteria, "Exporte duas vezes", "Para verificar o portátil e os instaladores"),
         encoding="utf-8")
     model = ROOT / "assets/models/neutral_fill_v12.onnx"
     digest = hashlib.sha256(model.read_bytes()).hexdigest()
@@ -291,7 +298,7 @@ def built_executable(report):
 
 def main():
     CARGO_HOME = Path(os.environ.get("CARGO_HOME", ROOT / ".dev/cargo-home" if (ROOT / ".dev/cargo-home").is_dir() else Path.home() / ".cargo"))
-    VERSION=tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+    VERSION = package_version()
     with tempfile.TemporaryDirectory() as tmp:
         artifact = Path(tmp) / "build.json"
         subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "tools/build.ps1"),
@@ -473,7 +480,7 @@ if __name__ == "__main__":
     parser.add_argument("--check-portable", type=Path, help="Check the existing portable folder and ZIP without rebuilding")
     args = parser.parse_args()
     if args.check_portable:
-        current = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+        current = package_version()
         check_document_links(args.check_portable)
         check_portable(args.check_portable, current)
         print("Verified portable self-test, documentation and both unblock helpers in the directory and ZIP")

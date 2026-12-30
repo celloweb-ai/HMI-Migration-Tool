@@ -55,7 +55,7 @@ impl ThumbnailCache {
         let version = source.version()?;
         let mut hash = DefaultHasher::new();
         "thumbnail-v5-rgb-260".hash(&mut hash);
-        crate::model::PIPELINE_VERSION.hash(&mut hash);
+        crate::versions::THUMBNAIL_CACHE.hash(&mut hash);
         crate::privacy::generation().hash(&mut hash);
         serde_json::to_string(source)?.hash(&mut hash);
         version.hash(&mut hash);
@@ -108,8 +108,9 @@ impl ThumbnailCache {
         fs::create_dir_all(&self.root)?;
         let old_size = path.metadata().ok().map(|m| m.len());
         let temporary = crate::preferences::unique_temp_path(path);
+        let file = create_thumbnail_file(&temporary)?;
         let result = (|| -> Result<()> {
-            let mut output = BufWriter::new(File::create(&temporary)?);
+            let mut output = BufWriter::new(file);
             image.write_to(&mut output, ImageFormat::Png)?;
             output.flush()?;
             drop(output);
@@ -189,11 +190,19 @@ pub(crate) fn owned_thumbnail(path: &Path) -> bool {
             .and_then(|s| s.strip_prefix("hmi-thumb-"))
             .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
 }
+fn create_thumbnail_file(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
 fn read_thumbnail(path: &Path) -> Result<DynamicImage> {
-    if path.metadata()?.len() > 8 * 1024 * 1024 {
-        anyhow::bail!("Miniatura inválida");
-    }
-    let mut reader = ImageReader::open(path)?;
+    use std::io::{Cursor, Read};
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let file = File::open(path)?;
+    anyhow::ensure!(file.metadata()?.len() <= LIMIT, "Miniatura inválida");
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= LIMIT, "Miniatura inválida");
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(THUMB_WIDTH);
     limits.max_image_height = Some(6500);
@@ -205,6 +214,20 @@ fn read_thumbnail(path: &Path) -> Result<DynamicImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thumbnail_write_does_not_truncate_an_existing_temp_file() {
+        let path =
+            crate::preferences::unique_temp_path(&std::env::temp_dir().join("thumbnail-test"));
+        crate::preferences::write_new(&path, b"preserved").unwrap();
+        assert_eq!(
+            create_thumbnail_file(&path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"preserved");
+        fs::remove_file(path).unwrap();
+    }
+
     use image::{Rgb, RgbImage};
     fn fixture(name: &str) -> (PathBuf, Source) {
         let root =

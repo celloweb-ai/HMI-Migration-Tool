@@ -2,11 +2,11 @@ use super::*;
 impl App {
     pub(super) fn cache_controls(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(tr("Armazenamento local"), |ui| {
-            if ui.soft_checkbox(&mut self.preferences.ram_only_cache, tr("Desativar cache em disco (somente RAM)"))
+            if ui.soft_checkbox(&mut self.shell.preferences.ram_only_cache, tr("Desativar cache em disco (somente RAM)"))
                 .help_on_hover(tr("Mantém os resultados temporários apenas na memória. Ao encerrar o app, eles são perdidos e o OCR pode precisar ser executado novamente. Sessões e exportações são salvas normalmente."))
                 .changed() {
-                crate::privacy::configure(self.preferences.ram_only_cache);
-                if self.preferences.ram_only_cache {
+                crate::privacy::configure(self.shell.preferences.ram_only_cache);
+                if self.shell.preferences.ram_only_cache {
                     if let Err(error) = crate::privacy::clear_automatic() { self.error(tr(format!("Não foi possível limpar todos os caches anteriores: {error:#}"))); }
                 }
             }

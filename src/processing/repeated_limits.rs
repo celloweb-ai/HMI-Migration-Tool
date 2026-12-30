@@ -2,6 +2,7 @@
 //! independent decimal in the same column, the same isolated silhouettes
 //! on the native canvas and no conflicting labels, units, lines or guards.
 use super::*;
+use crate::domain_profile::{is_suo, MSUO};
 use crate::model::{Region, ReviewChoice};
 
 type Rect = (u32, u32, u32, u32);
@@ -161,7 +162,7 @@ pub(super) fn erase(
             let Some((n, s)) = text.split_once(' ') else {
                 continue;
             };
-            if !matches!(s, "MSU" | "MSUO") || !decimal(n) {
+            if !matches!(s, "MSU" | MSUO) || !decimal(n) {
                 continue;
             }
             n
@@ -255,7 +256,7 @@ pub(super) fn erase(
             q.kind == Kind::Status
                 && !q.manual
                 && q.independently_confirmed
-                && matches!(q.text.trim(), "MSUO" | "ASUO")
+                && is_suo(q.text.trim())
                 && local(q).is_some_and(|(x, y, _, d)| {
                     x.abs_diff(r) < height / 2 && (y + d).abs_diff(t + b) < height
                 })
@@ -274,7 +275,7 @@ pub(super) fn erase(
                     && d > t - 2
                     && !(!q.manual
                         && q.kind == Kind::Status
-                        && matches!(q.text.trim(), "MSUO" | "ASUO")
+                        && is_suo(q.text.trim())
                         && q.independently_confirmed
                         && x + height / 5 >= r
                         && (r..r + 3).all(|i| (t..b).all(|j| luma(src.get_pixel(i, j).0) >= 130)))

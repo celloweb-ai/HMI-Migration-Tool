@@ -1,7 +1,7 @@
-//! Semantic safety policy shared by OCR, pixel cleanup and final rendering.
+//! Capture and restoration of safety indicators under the shared model policy.
 use crate::model::{BoxN, Kind, Page, Region, Settings};
 use image::{Rgb, RgbImage};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 pub(crate) mod compressed_plate;
 mod mos_corner;
@@ -9,112 +9,16 @@ mod red_seal;
 mod valve_plate;
 pub(crate) use valve_plate::align_ambiguous_seals;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SealPolicy {
-    #[default]
-    Preserve,
-    Neutralize,
-}
-
-pub fn semantic_kind(text: &str) -> Option<Kind> {
-    match text
-        .trim()
-        .trim_matches(['[', ']', '(', ')'])
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "PSD" | "HIPPS" | "ESD" => Some(Kind::Interlock),
-        "L" | "LL" | "H" | "HH" => Some(Kind::Alarm),
-        _ => None,
-    }
-}
-
-/// Source evidence is independent of a later keep/remove decision. Choosing an
-/// action marks the region manual; it must not discard unchanged slot evidence.
-pub(crate) fn proven_active_alarm(region: &Region) -> bool {
-    region.kind == Kind::ActiveAlarm
-        && region.independently_confirmed
-        && region.rect.valid()
-        && matches!(region.text.as_str(), "L" | "LL" | "H" | "HH")
-}
-
-pub fn active_alarm(region: &Region) -> bool {
-    proven_active_alarm(region)
-        && region.remove
-        && region.removal_requested
-        && !matches!(
-            region.review_choice,
-            Some(crate::model::ReviewChoice::Keep | crate::model::ReviewChoice::Pending)
-        )
-}
-
-pub fn is_safety(region: &Region) -> bool {
-    if active_alarm(region) {
-        return false;
-    }
-    matches!(region.kind, Kind::Interlock | Kind::Alarm)
-        || preserved_badge(region)
-        || (region.kind != Kind::Unit && semantic_kind(&region.text).is_some())
-}
-
-pub fn confirmed(region: &Region) -> bool {
-    region.manual || region.independently_confirmed || region.confidence.unwrap_or(0.) >= 0.85
-}
-
-/// Alarm limit annotations remain part of the source background. A liter
-/// engineering unit spelled "L" is governed by the unit policy separately.
-pub fn preserved_alarm_limit(region: &Region) -> bool {
-    !active_alarm(region)
-        && region.kind != Kind::Unit
-        && semantic_kind(&region.text) == Some(Kind::Alarm)
-}
-
-/// Integrated override identifiers are retained even when an old session
-/// asked to erase them. Never infer an identifier from an embedded word.
-pub(crate) fn override_badge(text: &str) -> bool {
-    matches!(
-        text.trim().to_ascii_uppercase().as_str(),
-        "MOS" | "MSUO" | "ASUO"
-    )
-}
-
-/// Override and controller identifiers retain dark lettering on a light plate.
-pub fn preserved_badge(region: &Region) -> bool {
-    !matches!(region.kind, Kind::Unit | Kind::Protect) && {
-        let text = region.text.trim().to_ascii_uppercase();
-        matches!(text.as_str(), "MOS" | "UCP" | "LCP")
-            || (matches!(text.as_str(), "MSUO" | "ASUO")
-                && region.review_choice != Some(crate::model::ReviewChoice::Pending))
-            || text
-                .strip_prefix("UCP-")
-                .or_else(|| text.strip_prefix("LCP-"))
-                .is_some_and(|tail| {
-                    !tail.is_empty()
-                        && tail.len() <= 32
-                        && tail.chars().all(|c| c.is_ascii_alphanumeric())
-                        && tail.chars().any(|c| c.is_ascii_digit())
-                })
-    }
-}
+pub(crate) use crate::domain_profile::override_badge;
+use crate::domain_profile::{controller_suffix, LCP, MOS, PSD, UCP};
+pub(crate) use crate::model::seals::proven_active_alarm;
+pub use crate::model::seals::{
+    confirmed, is_safety, preserved_alarm_limit, preserved_badge, removable, semantic_kind,
+    SealPolicy,
+};
 
 fn uniform_plate(region: &Region) -> bool {
     preserved_badge(region) || semantic_kind(&region.text) == Some(Kind::Interlock)
-}
-
-pub fn removable(region: &Region, settings: &Settings) -> bool {
-    // A seal identifier is never erased, including under explicit color neutralization.
-    if region.kind == Kind::Interlock
-        || semantic_kind(&region.text) == Some(Kind::Interlock)
-        || preserved_alarm_limit(region)
-        || preserved_badge(region)
-    {
-        return false;
-    }
-    !settings.preserve_static_labels
-        && (settings.remove_dynamic_status
-            || region.review_choice == Some(crate::model::ReviewChoice::Remove))
-        && region.remove
-        && confirmed(region)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -153,12 +57,12 @@ fn should_neutralize(snapshot: &Snapshot, settings: &Settings, badge: &InactiveB
                 && (confirmed(region) || region.confidence.unwrap_or(0.) >= 0.72)
                 && ((uniform_plate(region) && badge.framed)
                     || badge.fill.is_some_and(|p| {
-                        crate::processing::px_sat(p) <= 18
+                        crate::pixel_ops::px_sat(p) <= 18
                             || (region
                                 .text
                                 .trim()
                                 .trim_matches(['[', ']', '(', ')'])
-                                .eq_ignore_ascii_case("PSD")
+                                .eq_ignore_ascii_case(PSD)
                                 && p[0] > p[1].saturating_add(40)
                                 && p[0] > p[2].saturating_add(40))
                     }))))
@@ -183,10 +87,7 @@ fn inactive_control_cells(
     bounds: (u32, u32, u32, u32),
 ) -> Vec<(u32, u32, u32, u32)> {
     let name = snapshot.region.text.trim().to_ascii_uppercase();
-    if !["UCP-", "LCP-"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-    {
+    if controller_suffix(&name).is_none() {
         return Vec::new();
     }
     let (a, b, c, d) = bounds;
@@ -230,7 +131,7 @@ fn inactive_control_cells(
             let ink = (t + 1..bot)
                 .flat_map(|yy| (l + 1..r).map(move |xx| (xx, yy)))
                 .filter(|&(xx, yy)| {
-                    crate::processing::luma(snapshot.pixels.get_pixel(xx as u32, yy as u32).0) < 60
+                    crate::pixel_ops::luma(snapshot.pixels.get_pixel(xx as u32, yy as u32).0) < 60
                 })
                 .take(3)
                 .count();
@@ -262,7 +163,7 @@ fn shared_mos_frame(
     core: (u32, u32, u32, u32),
     canvas: [u8; 3],
 ) -> Option<(u32, u32, u32, u32)> {
-    use crate::processing::{luma, px_sat};
+    use crate::pixel_ops::{luma, px_sat};
     let (w, h) = pixels.dimensions();
     let (x0, y0, x1, y1) = core;
     let glyph = y1 - y0;
@@ -352,13 +253,13 @@ fn gray_mos_bands(s: &Snapshot) -> Option<(u32, u32, u32, u32)> {
                 } else {
                     3
                 }
-        || crate::processing::luma(s.canvas) < 180
+        || crate::pixel_ops::luma(s.canvas) < 180
     {
         return None;
     }
     let dark = |xx, yy| {
         let p = s.pixels.get_pixel(xx, yy).0;
-        crate::processing::px_sat(p) <= 20 && (75..=170).contains(&crate::processing::luma(p))
+        crate::pixel_ops::px_sat(p) <= 20 && (75..=170).contains(&crate::pixel_ops::luma(p))
     };
     let pad = size / 4;
     let span = |i: u32| {
@@ -409,7 +310,7 @@ fn gray_mos_bands(s: &Snapshot) -> Option<(u32, u32, u32, u32)> {
         .flat_map(|i| (left + 2..right - 1).map(move |j| (j, i)))
         .filter(|&(j, i)| {
             let p = s.pixels.get_pixel(j, i).0;
-            crate::processing::px_sat(p) <= 22 && crate::processing::luma(p) >= 211
+            crate::pixel_ops::px_sat(p) <= 22 && crate::pixel_ops::luma(p) >= 211
         })
         .count();
     (light * 25 >= ((right + 1 - left) * (bottom + 1 - top)) as usize).then_some((
@@ -554,7 +455,7 @@ impl InactiveBadge {
         let name = s.region.text.trim().to_ascii_uppercase();
         if !self.framed
             || !preserved_badge(&s.region)
-            || !(name.starts_with("UCP-") || name.starts_with("LCP-"))
+            || controller_suffix(&name).is_none()
             || s.region.manual
             // Policy assigns Keep to the identifier itself. A user choice
             // sets manual, and only a confirmed automatic tag owns its rim.
@@ -602,21 +503,21 @@ impl InactiveBadge {
 
     fn from_snapshot(snapshot: &Snapshot) -> Self {
         let (x0, y0, x1, y1) = snapshot.core;
-        let dark = crate::processing::luma(snapshot.canvas) < 96;
+        let dark = crate::pixel_ops::luma(snapshot.canvas) < 96;
         let mut colors = Vec::new();
         let mut gray_fill = Vec::new();
         let mut surroundings = Vec::new();
         for (x, y, p) in snapshot.pixels.enumerate_pixels() {
             let inside = x >= x0 && x < x1 && y >= y0 && y < y1;
-            if inside && crate::processing::px_sat(p.0) > 24 {
+            if inside && crate::pixel_ops::px_sat(p.0) > 24 {
                 colors.push(p.0);
             } else if !inside
-                && crate::processing::px_sat(p.0) <= 18
+                && crate::pixel_ops::px_sat(p.0) <= 18
                 && if dark {
-                    crate::processing::luma(p.0)
-                        <= crate::processing::luma(snapshot.canvas).saturating_add(80)
+                    crate::pixel_ops::luma(p.0)
+                        <= crate::pixel_ops::luma(snapshot.canvas).saturating_add(80)
                 } else {
-                    crate::processing::luma(p.0) >= 140
+                    crate::pixel_ops::luma(p.0) >= 140
                 }
             {
                 surroundings.push(p.0);
@@ -637,8 +538,8 @@ impl InactiveBadge {
                 && x < x1
                 && y >= y0
                 && y < y1
-                && crate::processing::px_sat(p.0) <= 18
-                && crate::processing::luma(p.0) < 180
+                && crate::pixel_ops::px_sat(p.0) <= 18
+                && crate::pixel_ops::luma(p.0) < 180
                 && p.0.iter().zip(surface).any(|(a, b)| a.abs_diff(b) >= 16)
             {
                 gray_fill.push(p.0);
@@ -649,9 +550,9 @@ impl InactiveBadge {
                 && x < x1
                 && y >= y0
                 && y < y1
-                && crate::processing::px_sat(p.0) <= 24
-                && crate::processing::luma(p.0)
-                    > crate::processing::luma(surface).saturating_add(15).max(180)
+                && crate::pixel_ops::px_sat(p.0) <= 24
+                && crate::pixel_ops::luma(p.0)
+                    > crate::pixel_ops::luma(surface).saturating_add(15).max(180)
         });
         let filled = light_glyphs && colors.len() * 4 >= ((x1 - x0) * (y1 - y0)) as usize;
         let gray_majority = gray_fill.len() * 2 >= ((x1 - x0) * (y1 - y0)) as usize;
@@ -680,8 +581,8 @@ impl InactiveBadge {
                         .flatten()
                 })
         });
-        let surface = if fill.is_some_and(|p| crate::processing::px_sat(p) <= 18)
-            && crate::processing::luma(surface) < 180
+        let surface = if fill.is_some_and(|p| crate::pixel_ops::px_sat(p) <= 18)
+            && crate::pixel_ops::luma(surface) < 180
         {
             [192; 3]
         } else {
@@ -689,7 +590,7 @@ impl InactiveBadge {
         };
         let bounds = frame.unwrap_or(snapshot.core);
         let badge_background = if neutral_badge {
-            crate::processing::luma(crate::processing::dominant(
+            crate::pixel_ops::luma(crate::pixel_ops::dominant(
                 &image::imageops::crop_imm(
                     &snapshot.pixels,
                     bounds.0,
@@ -700,7 +601,7 @@ impl InactiveBadge {
                 .to_image(),
             ))
         } else {
-            crate::processing::luma(surface)
+            crate::pixel_ops::luma(surface)
         };
         let inset = ((bounds.3 - bounds.1) / 5).max(2);
         let inactive_cells = inactive_control_cells(snapshot, bounds);
@@ -716,9 +617,9 @@ impl InactiveBadge {
                         && !inactive_cells
                             .iter()
                             .any(|&(a, b, c, d)| *x >= a && *x < c && *y >= b && *y < d)
-                        && crate::processing::px_sat(p.0) <= 18
+                        && crate::pixel_ops::px_sat(p.0) <= 18
                 })
-                .map(|(_, _, p)| crate::processing::luma(p.0))
+                .map(|(_, _, p)| crate::pixel_ops::luma(p.0))
                 .fold((255u8, 0u8), |(low, high), value| {
                     (low.min(value), high.max(value))
                 });
@@ -739,9 +640,9 @@ impl InactiveBadge {
             && override_badge(&snapshot.region.text)
             && (164..=185).contains(&badge_background)
             && badge_background.abs_diff(badge_ink) < 40
-            && (188..=200).contains(&crate::processing::luma(surface))
+            && (188..=200).contains(&crate::pixel_ops::luma(surface))
         {
-            let background = crate::processing::luma(surface);
+            let background = crate::pixel_ops::luma(surface);
             (background, background - 30)
         } else {
             (badge_background, badge_ink)
@@ -769,8 +670,8 @@ impl InactiveBadge {
             };
         // The frame and thick glyphs can be the majority of a small valve plate.
         // Confirm light paper inside the frame, not in the outer OCR padding.
-        let paper = crate::processing::luma(surface);
-        let controller = matches!(snapshot.region.text.trim(), "UCP" | "LCP");
+        let paper = crate::pixel_ops::luma(surface);
+        let controller = matches!(snapshot.region.text.trim(), UCP | LCP);
         let dark_on_gray = frame.is_some()
             && (controller || semantic_kind(&snapshot.region.text) == Some(Kind::Interlock))
             && colors.is_empty()
@@ -804,7 +705,7 @@ impl InactiveBadge {
             .and_then(|rect| suo_tones(&snapshot.pixels, rect));
         let (fill, badge_background, badge_ink) = match tones {
             Some((paper, ink)) => (None, paper, ink),
-            None if dark_on_red => (None, crate::processing::luma([255, 0, 0]), 0),
+            None if dark_on_red => (None, crate::pixel_ops::luma([255, 0, 0]), 0),
             None if dark_on_gray => (None, paper, 0),
             None => (fill, badge_background, badge_ink),
         };
@@ -859,13 +760,13 @@ impl InactiveBadge {
     }
 
     fn pixel(&self, p: [u8; 3], inside: bool) -> [u8; 3] {
-        let colored = crate::processing::px_sat(p) > 24;
+        let colored = crate::pixel_ops::px_sat(p) > 24;
         if let Some(fill) = self.fill {
-            let gray = crate::processing::px_sat(fill) <= 18;
+            let gray = crate::pixel_ops::px_sat(fill) <= 18;
             if gray
                 && inside
                 && !colored
-                && crate::processing::luma(p) < crate::processing::luma(fill)
+                && crate::pixel_ops::luma(p) < crate::pixel_ops::luma(fill)
             {
                 // Black lettering has coverage against the old gray surface;
                 // keep that coverage when its surface becomes light as well.
@@ -878,10 +779,9 @@ impl InactiveBadge {
             if colored
                 || (inside
                     && if gray {
-                        crate::processing::luma(p)
-                            >= crate::processing::luma(fill).saturating_sub(8)
+                        crate::pixel_ops::luma(p) >= crate::pixel_ops::luma(fill).saturating_sub(8)
                     } else {
-                        crate::processing::luma(p) >= 180
+                        crate::pixel_ops::luma(p) >= 180
                     })
             {
                 // The two low channels distinguish white glyph coverage from the
@@ -899,7 +799,7 @@ impl InactiveBadge {
                     .clamp(0., 1.);
                 let ink = if gray || self.neutral_badge {
                     0.
-                } else if crate::processing::luma(self.surface) < 96 {
+                } else if crate::pixel_ops::luma(self.surface) < 96 {
                     235.
                 } else {
                     32.
@@ -910,10 +810,10 @@ impl InactiveBadge {
             }
         } else if colored {
             // Colored letters without a filled badge remain letters.
-            return [if crate::processing::luma(self.surface) < 96 {
+            return [if crate::pixel_ops::luma(self.surface) < 96 {
                 235
             } else {
-                crate::processing::luma(p).min(80)
+                crate::pixel_ops::luma(p).min(80)
             }; 3];
         }
         p
@@ -942,17 +842,17 @@ impl InactiveBadge {
             if p[0] > p[1].saturating_add(4) && p[0] > p[2].saturating_add(4) {
                 return [221; 3];
             }
-            if crate::processing::luma(p) > 225 {
+            if crate::pixel_ops::luma(p) > 225 {
                 return [32; 3];
             }
         }
         if self
             .fill
-            .is_some_and(|p| crate::processing::px_sat(p) > 18 || crate::processing::luma(p) < 180)
+            .is_some_and(|p| crate::pixel_ops::px_sat(p) > 18 || crate::pixel_ops::luma(p) < 180)
         {
             return self.pixel(p, true);
         }
-        let value = crate::processing::luma(p);
+        let value = crate::pixel_ops::luma(p);
         let coverage = if self.badge_ink > self.badge_background {
             f32::from(value.saturating_sub(self.badge_background))
                 / f32::from(self.badge_ink.saturating_sub(self.badge_background).max(1))
@@ -1021,7 +921,7 @@ fn faint_mos_rim(
     if !(28..=85).contains(&size)
         || width * 2 < size * 3
         || width > size * 3
-        || !(188..=200).contains(&crate::processing::luma(canvas))
+        || !(188..=200).contains(&crate::pixel_ops::luma(canvas))
     {
         return None;
     }
@@ -1029,10 +929,10 @@ fn faint_mos_rim(
         let p = pixels.get_pixel(i, j).0;
         // Small chroma differences at antialiased text boundaries can
         // survive JPEG compression. Saturated alarm ink still vetoes.
-        if crate::processing::px_sat(p) > 32 {
+        if crate::pixel_ops::px_sat(p) > 32 {
             255
         } else {
-            u32::from(crate::processing::luma(p))
+            u32::from(crate::pixel_ops::luma(p))
         }
     };
     let pad = size / 3;
@@ -1108,7 +1008,7 @@ fn suo_frame(
     pixels: &RgbImage,
     (x, y, r, b): (u32, u32, u32, u32),
 ) -> Option<(u32, u32, u32, u32)> {
-    use crate::processing::luma;
+    use crate::pixel_ops::luma;
     let (w, h) = (r - x, b - y);
     if !(24..=160).contains(&h) || w < 2 * h - 4 || w > 4 * h {
         return None;
@@ -1200,7 +1100,7 @@ fn suo_tones(
     let mut n = 0;
     for j in top + inset..base - inset {
         for i in left + inset..right - inset {
-            hist[crate::processing::luma(pixels.get_pixel(i, j).0) as usize] += 1;
+            hist[crate::pixel_ops::luma(pixels.get_pixel(i, j).0) as usize] += 1;
             n += 1;
         }
     }
@@ -1271,7 +1171,7 @@ fn capture_region(
                     .flatten()
             })
             .or_else(|| {
-                if region.manual || !identified || !region.text.trim().eq_ignore_ascii_case("MOS") {
+                if region.manual || !identified || !region.text.trim().eq_ignore_ascii_case(MOS) {
                     return None;
                 }
                 let bounds @ (l, t, r, b) = mos_corner::frame(&pixels, core)?;
@@ -1304,7 +1204,7 @@ fn capture_region(
             .text
             .trim()
             .trim_matches(['[', ']', '(', ')'])
-            .eq_ignore_ascii_case("PSD")
+            .eq_ignore_ascii_case(PSD)
         && (confirmed(region) || region.confidence.unwrap_or_default() >= 0.72)
     {
         red_seal::RedSeal::read(&pixels, &mask, core).filter(|seal| {
@@ -1336,8 +1236,8 @@ fn capture_region(
 }
 
 pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
-    let canvas = crate::processing::dominant(image);
-    let command_letters = crate::processing::mode_letter_ids(image, page);
+    let canvas = crate::pixel_ops::dominant(image);
+    let command_letters = crate::pump_modes::mode_letter_ids(image, page);
     page.regions
         .iter()
         .filter(|r| is_safety(r) && !command_letters.contains(&r.uid))
@@ -1356,8 +1256,8 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                     .flat_map(|y| (a..c).map(move |x| (x, y)))
                     .filter(|&(x, y)| {
                         let p = initial.pixels.get_pixel(x, y).0;
-                        crate::processing::px_sat(p) <= 18
-                            && (32..180).contains(&crate::processing::luma(p))
+                        crate::pixel_ops::px_sat(p) <= 18
+                            && (32..180).contains(&crate::pixel_ops::luma(p))
                     })
                     .count();
                 gray * 2 >= ((c - a) * (d - b)) as usize
@@ -1396,7 +1296,7 @@ pub fn capture(image: &RgbImage, page: &Page) -> Vec<Snapshot> {
                         || (gray_dense
                             && expanded_badge
                                 .fill
-                                .is_some_and(|p| crate::processing::px_sat(p) <= 18)))
+                                .is_some_and(|p| crate::pixel_ops::px_sat(p) <= 18)))
                 {
                     expanded
                 } else {
@@ -1546,15 +1446,15 @@ pub fn restore(
             if !inside
                 && !region.manual
                 && preserved_alarm_limit(region)
-                && crate::processing::px_sat(p) > 24
-                && crate::processing::px_sat(image.get_pixel(snapshot.x + x, snapshot.y + y).0) < 12
+                && crate::pixel_ops::px_sat(p) > 24
+                && crate::pixel_ops::px_sat(image.get_pixel(snapshot.x + x, snapshot.y + y).0) < 12
             {
                 // The source signal can connect HH or LL to the rim of an
                 // adjacent instrument. Never reinstate a removed color
                 // outside the actual alarm text or its own badge.
                 continue;
             }
-            if neutralize && crate::processing::px_sat(p) > 24 && !badge.contains(x, y) {
+            if neutralize && crate::pixel_ops::px_sat(p) > 24 && !badge.contains(x, y) {
                 continue;
             }
             if neutralize {
@@ -1760,15 +1660,16 @@ mod tests {
                 r.choose(choice);
                 r.apply_operational_policy();
                 assert!(r.manual && proven_active_alarm(&r));
-                assert_eq!(active_alarm(&r), choice == ReviewChoice::Remove);
-                assert_eq!(preserved_alarm_limit(&r), choice != ReviewChoice::Remove);
-                assert_eq!(r.review_choice, Some(choice));
+                assert!(preserved_alarm_limit(&r) && !r.remove);
+                let expected = match choice {
+                    ReviewChoice::Pending => ReviewChoice::Pending,
+                    _ => ReviewChoice::Keep,
+                };
+                assert_eq!(r.review_choice, Some(expected));
                 r.choose(ReviewChoice::Remove);
                 r.apply_operational_policy();
-                assert!(
-                    active_alarm(&r),
-                    "Explicit removal retains the unchanged proof: {word}"
-                );
+                assert!(proven_active_alarm(&r) && preserved_alarm_limit(&r));
+                assert!(!r.remove && !r.removal_requested);
             }
             for kind in [Kind::ActiveAlarm, Kind::Alarm, Kind::Unit] {
                 let mut unproved = original.clone();
@@ -1778,7 +1679,7 @@ mod tests {
                 }
                 unproved.choose(ReviewChoice::Remove);
                 unproved.apply_operational_policy();
-                assert!(!active_alarm(&unproved));
+                assert!(!proven_active_alarm(&unproved));
                 let mut page = Page::new(
                     0,
                     "static control".into(),
@@ -1795,7 +1696,6 @@ mod tests {
                 other.text = text.into();
                 other.choose(ReviewChoice::Remove);
                 assert!(!proven_active_alarm(&other));
-                assert!(!active_alarm(&other));
             }
         }
     }
@@ -1880,7 +1780,7 @@ mod tests {
             let records = restore(&mut out, &capture(&original, &p), &Settings::default());
             assert_eq!(out.get_pixel(110, 90).0, [221; 3], "fill={fill}");
             assert!(
-                crate::processing::luma(out.get_pixel(145, 90).0) < 40,
+                crate::pixel_ops::luma(out.get_pixel(145, 90).0) < 40,
                 "MOS lettering lost on {fill}"
             );
             assert_eq!(out.get_pixel(100, 90).0, [128; 3]);
@@ -2043,7 +1943,7 @@ mod tests {
         settings.safety_seals = SealPolicy::Neutralize;
         let records = restore(&mut cleaned, &snapshots, &settings);
         assert_eq!(cleaned.get_pixel(25, 25).0, [221; 3]);
-        assert!(crate::processing::luma(cleaned.get_pixel(35, 25).0) < 45);
+        assert!(crate::pixel_ops::luma(cleaned.get_pixel(35, 25).0) < 45);
         assert_eq!(records[0].text, "PSD");
         assert_eq!(records[0].action, "color_neutralized");
         assert_eq!(
@@ -2303,7 +2203,7 @@ mod regression {
         assert_eq!((l + s.x, t + s.y, r + s.x, b + s.y), (60, 15, 167, 69));
         let mut out = RgbImage::from_pixel(200, 100, Rgb([192; 3]));
         restore(&mut out, &snapshots, &settings());
-        assert!(out.pixels().all(|p| crate::processing::px_sat(p.0) == 0));
+        assert!(out.pixels().all(|p| crate::pixel_ops::px_sat(p.0) == 0));
         assert_eq!(out.get_pixel(60, 68).0, [128; 3]);
         assert_eq!(out.get_pixel(59, 68).0, [192; 3]);
         assert_eq!(out.get_pixel(60, 69).0, [192; 3]);
@@ -2405,7 +2305,7 @@ mod regression {
             }
             assert_eq!(out.get_pixel(75, 44).0, [0; 3]);
             assert_eq!(out.get_pixel(80, 44).0, [221; 3]);
-            assert!(out.pixels().all(|p| crate::processing::px_sat(p.0) == 0));
+            assert!(out.pixels().all(|p| crate::pixel_ops::px_sat(p.0) == 0));
         }
     }
 
@@ -2855,9 +2755,9 @@ mod regression {
                 assert!(badge.framed, "{name}, canvas{canvas}, white{white}");
                 let mut cleaned = original.clone();
                 let records = restore(&mut cleaned, &snapshots, &Settings::default());
-                assert!(crate::processing::luma(cleaned.get_pixel(40, 40).0) >= 180);
+                assert!(crate::pixel_ops::luma(cleaned.get_pixel(40, 40).0) >= 180);
                 assert_eq!(cleaned.get_pixel(48, 40).0, [0; 3]);
-                let edge = crate::processing::luma(cleaned.get_pixel(49, 40).0);
+                let edge = crate::pixel_ops::luma(cleaned.get_pixel(49, 40).0);
                 assert!(
                     (80..=120).contains(&edge),
                     "Antialiased seal letter lost its coverage: {edge}"

@@ -10,6 +10,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// Shared upper bound for files read to fingerprint or import a source.
+pub(crate) const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub(crate) struct Stamp {
     length: u64,
@@ -115,7 +118,7 @@ pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
     }
 
     let metadata = file.metadata()?;
-    if metadata.len() > crate::ingest::MAX_SOURCE_BYTES {
+    if metadata.len() > MAX_SOURCE_BYTES {
         return Err(io::Error::other("Arquivo excede 512 MiB"));
     }
     let mut hash = Sha256::new();
@@ -129,7 +132,7 @@ pub(super) fn read(path: &Path) -> io::Result<SourceVersion> {
         total += count as u64;
         #[cfg(test)]
         READ_BYTES.with(|n| n.set(n.get() + count as u64));
-        if total > crate::ingest::MAX_SOURCE_BYTES {
+        if total > MAX_SOURCE_BYTES {
             return Err(io::Error::other("Arquivo excede 512 MiB"));
         }
         hash.update(&buffer[..count]);

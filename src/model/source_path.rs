@@ -2,6 +2,75 @@
 use serde::{Serialize, Serializer};
 use std::path::{Path, PathBuf};
 
+// Win32 also recognizes DOS devices inside ordinary-looking paths and before
+// an extension, e.g. "folder\NUL.png". Check before any filesystem probe.
+fn dos_device(component: &str) -> bool {
+    let stem = component
+        .split(['.', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if ["NUL", "CON", "PRN", "AUX", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+        (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+    })
+}
+
+fn local_session_path(path: &Path) -> bool {
+    let Some(name) = path.to_str() else {
+        return false;
+    };
+    let local = if let Some(drive) = name.strip_prefix(r"\\?\") {
+        // Allow only the verbatim drive form. UNC, volumes, pipes and other
+        // device namespaces must not be resolved by the session loader.
+        if !matches!(
+            drive.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]
+        ) {
+            return false;
+        }
+        drive
+    } else {
+        if matches!(
+            name.as_bytes(),
+            [b'\\' | b'/', b'\\' | b'/', ..] | [b'\\' | b'/', b'?', b'?', b'\\' | b'/', ..]
+        ) {
+            return false;
+        }
+        name
+    };
+    let tail = match local.as_bytes() {
+        [b'a'..=b'z' | b'A'..=b'Z', b':', ..] => &local[2..],
+        _ => local,
+    };
+    !tail.split(['/', '\\']).any(dos_device)
+}
+
+impl super::Source {
+    pub(crate) fn session_path_allowed(&self) -> bool {
+        let path = self.path();
+        if !local_session_path(path) {
+            return false;
+        }
+        // A relative path can inherit a UNC working directory. Resolve it
+        // lexically, never with canonicalize(), which probes the filesystem.
+        #[cfg(windows)]
+        if !path.is_absolute() {
+            return std::path::absolute(path).is_ok_and(|full| local_session_path(&full));
+        }
+        true
+    }
+}
+
 fn portable(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
@@ -31,9 +100,41 @@ pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::
     portable(path).serialize(serializer)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_paths_reject_unc_and_devices_but_allow_local_drive_and_relative_files() {
+        for name in [
+            r"\\server\share\screen.png",
+            r"//server/share/screen.png",
+            r"\/server\share\screen.pdf",
+            r"\\?\UNC\server\share\screen.docx",
+            r"\\.\pipe\input",
+            r"\\?\Volume{abc}\file.pdf",
+            r"\??\UNC\server\share\file.pdf",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\file.pdf",
+            r"CON",
+            r"C:NUL.txt",
+            r"C:\input\prn .png",
+            r"input\Com1.dat",
+            r"input\lpt²",
+        ] {
+            assert!(!local_session_path(Path::new(name)), "{name}");
+        }
+        for name in [
+            r"C:\Ação\pressão.png",
+            r"\\?\C:\Ação\pressão.png",
+            r"d:/input/CONSOLE.docx",
+            r"..\input\Com10.png",
+            r"figures/screen.png",
+        ] {
+            assert!(local_session_path(Path::new(name)), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn drive_and_unc_paths_preserve_unicode_and_device_paths_remain_untouched() {
         for (source, expected) in [

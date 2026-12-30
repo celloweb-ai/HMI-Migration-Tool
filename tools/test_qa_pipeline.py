@@ -49,7 +49,7 @@ class Checks(unittest.TestCase):
         def native(args, **_):
             d = Path(args[2])
             d.mkdir()
-            save(d/"quality.json", dict(source_page=20, pipeline_version=qa_batch.VERSION,
+            save(d/"quality.json", dict(source_page=20, pipeline_version=qa_batch.RENDER_PIPELINE,
                  qa_gate=dict(passed=False, reasons=["review"]), regional_issues=[],
                  inspection_passed=False, normalization_verified=False))
             return subprocess.CompletedProcess(args, 1, stderr=b"review")
@@ -73,19 +73,22 @@ class Checks(unittest.TestCase):
             return dict(uid=uid, text=key, kind="Tag", remove=False, manual=False,
                         confidence=.99, rect=dict(x=x, y=.10, w=w, h=.10))
         box = dict(x=0, y=0, w=1, h=1)
-        page = dict(source=dict(Pdf=dict(page=1)), analyzed=True, pipeline_version=qa_batch.VERSION,
+        page = dict(source=dict(Pdf=dict(page=1)), analyzed=True, pipeline_version=qa_batch.PAGE_ANALYSIS,
                     analysis_source_version=dict(sha256=[1]*32), analysis_crop=box, crop=box,
                     regions=[row(11, "FT-1200-7", .2, .18), row(12, "FT-1200-72", .2, .2),
                              row(20, "FT-1200-72", .6, .2)])
         sheet = dict(page=2, identity=["01"*32], crop=box, dimensions=[100, 100],
                      words=[dict(text="FT-1200-72", score=98, box=[20, 10, 40, 20])])
         catalog = {"FT-1200-72": {("Instrumento", "A", 1, 2), ("Instrumento", "B", 3, 4)}}
-        return dict(version=qa_batch.VERSION, pages=[page], settings={}), sheet, catalog
+        return dict(version=qa_batch.SESSION_SCHEMA, pages=[page], settings={}), sheet, catalog
 
     def test_prior_analysis_generation_cannot_be_reused_as_current_evidence(self):
         src, sheet, cat = self.duplicate_fixture()
-        src["version"] = qa_batch.VERSION - 1
-        src["pages"][0]["pipeline_version"] = qa_batch.VERSION - 1
+        src["version"] = qa_batch.SESSION_SCHEMA - 1
+        with self.assertRaises(ValueError):
+            propose(src, sheet, cat)
+        src["version"] = qa_batch.SESSION_SCHEMA
+        src["pages"][0]["pipeline_version"] = qa_batch.PAGE_ANALYSIS - 1
         with self.assertRaises(ValueError):
             propose(src, sheet, cat)
 
@@ -93,7 +96,7 @@ class Checks(unittest.TestCase):
             destination = Path(args[2])
             destination.mkdir()
             save(destination/"quality.json", dict(
-                source_page=20, pipeline_version=qa_batch.VERSION - 1,
+                source_page=20, pipeline_version=qa_batch.RENDER_PIPELINE - 1,
                 qa_gate=dict(passed=True, reasons=[]), regional_issues=[],
                 inspection_passed=True, normalization_verified=True))
             return subprocess.CompletedProcess(args, 0, stderr=b"")

@@ -20,7 +20,7 @@ pub(super) fn signal_label(rgb: &RgbImage, rect: BoxN) -> bool {
     }
     let level = |x, y| {
         let p = rgb.get_pixel(x, y).0;
-        (processing::px_sat(p) <= 12).then(|| processing::luma(p))
+        (crate::pixel_ops::px_sat(p) <= 12).then(|| crate::pixel_ops::luma(p))
     };
     let Some(bg @ 160..=207) = level(l - g / 4, t) else {
         return false;
@@ -80,8 +80,10 @@ pub(super) fn wired_motor(rgb: &RgbImage, rect: BoxN) -> bool {
     let cx = ((left + right) / 2) as i32;
     let cy = ((top + bottom) / 2) as i32;
     let pixel = |x: i32, y: i32| rgb.get_pixel_checked(x as u32, y as u32).map(|p| p.0);
-    let dark =
-        |x, y| pixel(x, y).is_some_and(|p| processing::px_sat(p) <= 24 && processing::luma(p) < 85);
+    let dark = |x, y| {
+        pixel(x, y)
+            .is_some_and(|p| crate::pixel_ops::px_sat(p) <= 24 && crate::pixel_ops::luma(p) < 85)
+    };
     // Sample outside the letter, on both sides of each possible connection.
     // Opposite rims must be parallel or lie on one ellipse.
     let band = (g / 16).clamp(1, 4);
@@ -121,8 +123,9 @@ pub(super) fn wired_motor(rgb: &RgbImage, rect: BoxN) -> bool {
             (0..len)
                 .filter(|i| {
                     let (u, v) = point(dx, dy, a + band + 2 + i, off);
-                    pixel(u, v)
-                        .is_some_and(|p| processing::px_sat(p) <= 18 && processing::luma(p) <= 117)
+                    pixel(u, v).is_some_and(|p| {
+                        crate::pixel_ops::px_sat(p) <= 18 && crate::pixel_ops::luma(p) <= 117
+                    })
                 })
                 .count() as i32
                 * 4
@@ -187,7 +190,7 @@ pub(super) fn wired_motor(rgb: &RgbImage, rect: BoxN) -> bool {
             y + (ry as f32 * sin * scale).round() as i32,
         );
         if p.is_some_and(|p| {
-            processing::px_sat(p) <= 18 && (158..=218).contains(&processing::luma(p))
+            crate::pixel_ops::px_sat(p) <= 18 && (158..=218).contains(&crate::pixel_ops::luma(p))
         }) {
             neutral += 1;
         }

@@ -26,14 +26,14 @@ A especificação HMI G18, revisão AB1, orienta a conferência visual. As pági
 
 ## Indicações L, LL, H e HH
 
-O G18 distingue o tipo de alarme do seu símbolo de prioridade. Veja a disposição nas páginas 132, 137 e 187. O tipo do alarme pode aparecer com diferentes cores de prioridade. A retirada exige evidência conjunta.
+O G18 distingue o tipo de alarme do seu símbolo de prioridade. Veja a disposição nas páginas 132, 137 e 187. O tipo do alarme pode aparecer com diferentes cores de prioridade. A regra vigente preserva as letras da origem inclusive nas indicações ativas e substitui a diretriz anterior de apagá-las.
 
 | Marca | Indicação no campo de alarme | Ação no fundo |
 |---|---|---|
-| L | Baixo | Retirar a indicação ativa |
-| LL | Muito baixo | Retirar as duas letras juntas |
-| H | Alto | Retirar a indicação ativa |
-| HH | Muito alto | Retirar as duas letras juntas |
+| L | Baixo | Preservar L |
+| LL | Muito baixo | Preservar LL |
+| H | Alto | Preservar H |
+| HH | Muito alto | Preservar HH |
 
 O detector procura uma tag de medição, uma leitura identificada dentro do visor, a moldura e o símbolo de prioridade. Nas indicações secundárias previstas no G18, pp. 105–106, também pode conferir um texto de alarme já reconhecido junto a um visor rebaixado, a tag, a unidade, o valor ou modo e a forma dos traços. No espaço ao lado do visor confere o traçado, a posição e a quantidade de letras. Uma pequena interrupção na moldura é aceita quando a própria fonte mostra uma linha de sinal passando por ela. A limpeza trabalha só na caixa da indicação. A classificação `ActiveAlarm` permite distinguir essas ocorrências no relatório. A verificação geométrica também pode encontrar uma indicação que passou despercebida pelo reconhecedor de texto.
 

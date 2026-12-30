@@ -141,7 +141,7 @@ pub(crate) fn alarm_end(src: &RgbImage, (l, t, u, d): Bounds) -> Option<u32> {
         let mut count = 0;
         for x in l..u {
             let p @ [red, green, blue] = src.get_pixel(x, y).0;
-            if processing::px_sat(p) <= 15 {
+            if crate::pixel_ops::px_sat(p) <= 15 {
                 continue;
             }
             if red < 180 || !(125..=215).contains(&green) || green >= red || blue > 75 || x >= l + g
@@ -171,7 +171,7 @@ pub(crate) fn alarm_end(src: &RgbImage, (l, t, u, d): Bounds) -> Option<u32> {
         || !(t..d).all(|y| (edge..edge + 2).all(|x| src.get_pixel(x, y).0 == [0; 3]))
         || !(edge + 2..u).any(|x| {
             (t..d)
-                .filter(|&y| processing::luma(src.get_pixel(x, y).0) >= 96)
+                .filter(|&y| crate::pixel_ops::luma(src.get_pixel(x, y).0) >= 96)
                 .count()
                 >= (g / 4) as usize
         })
@@ -202,10 +202,10 @@ fn percent_bounds(src: &RgbImage, bounds: Bounds, text: &str) -> Option<Bounds> 
         let mut bottom = t;
         for y in t..d {
             let p = src.get_pixel(x, y).0;
-            if processing::px_sat(p) > 15 {
+            if crate::pixel_ops::px_sat(p) > 15 {
                 return None;
             }
-            if processing::luma(p) > 12 {
+            if crate::pixel_ops::luma(p) > 12 {
                 top = top.min(y);
                 bottom = bottom.max(y + 1);
             }
@@ -292,10 +292,11 @@ pub(super) fn refine_numeric_plates(
                 || c <= u + g / 3
                 || (b + e).abs_diff(t + d) > g / 2
                 || r.abs_diff(a) > g / 4
-                || !(t..d).all(|y| processing::luma(rgb.get_pixel(u, y).0) >= 128)
-                || !(t + g / 5..d - g / 5).all(|y| processing::luma(rgb.get_pixel(u, y).0) >= 180)
+                || !(t..d).all(|y| crate::pixel_ops::luma(rgb.get_pixel(u, y).0) >= 128)
+                || !(t + g / 5..d - g / 5)
+                    .all(|y| crate::pixel_ops::luma(rgb.get_pixel(u, y).0) >= 180)
                 || !(u + 1..c)
-                    .any(|xx| (t..d).any(|yy| processing::luma(rgb.get_pixel(xx, yy).0) < 80))
+                    .any(|xx| (t..d).any(|yy| crate::pixel_ops::luma(rgb.get_pixel(xx, yy).0) < 80))
             {
                 continue;
             }
@@ -321,7 +322,7 @@ pub(super) fn refine_numeric_plates(
             // Never edit a value based solely on the icon's shape.
             let mut patch = image::imageops::crop_imm(rgb, start, t, u - start, d - t).to_image();
             for p in patch.pixels_mut() {
-                p.0 = [255u8.saturating_sub(processing::luma(p.0)); 3];
+                p.0 = [255u8.saturating_sub(crate::pixel_ops::luma(p.0)); 3];
             }
             let Some((word, score)) =
                 field_checks::reread(models, &patch, BoxN::default(), cancel)?
@@ -501,7 +502,7 @@ fn recover_cards(
         }
         let mut patch = image::imageops::crop_imm(rgb, l, t, u - l, d - t).to_image();
         for p in patch.pixels_mut() {
-            p.0 = [255u8.saturating_sub(processing::luma(p.0)); 3];
+            p.0 = [255u8.saturating_sub(crate::pixel_ops::luma(p.0)); 3];
         }
         let Some((word, score)) = read(&patch, BoxN::default())? else {
             continue;
@@ -567,10 +568,10 @@ pub(crate) fn normal_cell(rgb: &RgbImage, area: BoxN) -> Option<Bounds> {
     for y in t..d {
         for x in l..u {
             let p = rgb.get_pixel(x, y).0;
-            if processing::px_sat(p) > 15 {
+            if crate::pixel_ops::px_sat(p) > 15 {
                 return None;
             }
-            if processing::luma(p) > 12 {
+            if crate::pixel_ops::luma(p) > 12 {
                 // A right-aligned final letter can extend a few pixels past
                 // the detector box. Both rails and the reread of the entire
                 // interior must still prove the same single word.
@@ -640,7 +641,7 @@ fn confirm_normal(
         budget -= 1;
         let mut patch = image::imageops::crop_imm(rgb, l, t, u - l, d - t).to_image();
         for p in patch.pixels_mut() {
-            p.0 = [255u8.saturating_sub(processing::luma(p.0)); 3];
+            p.0 = [255u8.saturating_sub(crate::pixel_ops::luma(p.0)); 3];
         }
         if read(&patch)?.is_some_and(|(word, _)| word == "NORMAL") {
             rows[i].kind = Kind::Status;
@@ -695,7 +696,7 @@ impl Plan {
             ($($arg:tt)*) => { #[cfg(test)] if std::env::var_os("HMI_DEBUG_INVERSE_FIELDS").is_some() { eprintln!($($arg)*); } };
         }
         let (w, h) = source.dimensions();
-        let canvas = processing::dominant(source);
+        let canvas = crate::pixel_ops::dominant(source);
         let mut result = Self::default();
         let mut bounds_seen = std::collections::HashSet::new();
         let mut pixels = 0usize;
@@ -755,12 +756,13 @@ impl Plan {
             }
             let black = |x: usize, y: usize| {
                 let p = source.get_pixel((left + x) as u32, (top + y) as u32).0;
-                processing::px_sat(p) <= 24 && processing::luma(p) <= 60
+                crate::pixel_ops::px_sat(p) <= 24 && crate::pixel_ops::luma(p) <= 60
             };
             let surface = |x: usize, y: usize| {
                 black(x, y)
-                    || processing::px_sat(source.get_pixel((left + x) as u32, (top + y) as u32).0)
-                        > 24
+                    || crate::pixel_ops::px_sat(
+                        source.get_pixel((left + x) as u32, (top + y) as u32).0,
+                    ) > 24
             };
             let mut seen = vec![false; sw * sh];
             let mut flood = crate::cv::components::FloodFill::default();
@@ -868,7 +870,10 @@ impl Plan {
                         image::imageops::crop_imm(source, gx, gy, bw as u32, bh as u32).to_image();
                     let bright = patch
                         .pixels()
-                        .filter(|p| processing::px_sat(p.0) <= 24 && processing::luma(p.0) >= 180)
+                        .filter(|p| {
+                            crate::pixel_ops::px_sat(p.0) <= 24
+                                && crate::pixel_ops::luma(p.0) >= 180
+                        })
                         .count();
                     if bright < 8 || bright * 2 > bw * bh {
                         continue;
@@ -884,7 +889,8 @@ impl Plan {
                     for yy in 0..bh {
                         for xx in 0..bw {
                             if color_seen[yy * bw + xx]
-                                || processing::px_sat(patch.get_pixel(xx as u32, yy as u32).0) <= 24
+                                || crate::pixel_ops::px_sat(patch.get_pixel(xx as u32, yy as u32).0)
+                                    <= 24
                             {
                                 continue;
                             }
@@ -894,7 +900,9 @@ impl Plan {
                                 &mut color_seen,
                                 1,
                                 |xx, yy, _, _| {
-                                    processing::px_sat(patch.get_pixel(xx as u32, yy as u32).0) > 24
+                                    crate::pixel_ops::px_sat(
+                                        patch.get_pixel(xx as u32, yy as u32).0,
+                                    ) > 24
                                 },
                             );
                             if cc.points.len() >= 3 {
@@ -921,15 +929,16 @@ impl Plan {
                             || (y as usize) < core.1
                             || (y as usize) > core.3
                         {
-                            if processing::px_sat(p) <= 24 && processing::luma(p) <= 60 {
+                            if crate::pixel_ops::px_sat(p) <= 24 && crate::pixel_ops::luma(p) <= 60
+                            {
                                 image::Rgb([221; 3])
                             } else {
                                 image::Rgb(p)
                             }
                         } else {
                             image::Rgb(
-                                [((255. - f32::from(processing::luma(p))) / 255. * 221.).round()
-                                    as u8; 3],
+                                [((255. - f32::from(crate::pixel_ops::luma(p))) / 255. * 221.)
+                                    .round() as u8; 3],
                             )
                         }
                     });

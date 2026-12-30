@@ -9,8 +9,8 @@ pub(super) struct Table {
     left: u32,
     top: u32,
     width: usize,
-    // One byte per pixel is lossless here because proof requires R=G=B.
-    pixels: Vec<u8>,
+    // Low byte is source luma. Bit 8 marks a separately proved numeric slot.
+    pixels: Vec<u16>,
 }
 
 fn elevation(text: &str, name: &str) -> Option<u32> {
@@ -121,6 +121,12 @@ impl Table {
             previous = level;
         }
         let mut pixels = Vec::with_capacity(area);
+        // A verified number column can be neutralized. Keep a lossless
+        // reference to all remaining pixels, including the two m glyphs.
+        let numeric: Vec<_> = rows[2..]
+            .iter()
+            .filter_map(|(r, _, _)| crate::processing::limits::level_bounds(source, page, r))
+            .collect();
         for y in first..bottom {
             for x in left..right {
                 let [v, green, blue] = source.get_pixel(x, y).0;
@@ -135,7 +141,14 @@ impl Table {
                 {
                     return None;
                 }
-                pixels.push(v);
+                let planned = numeric
+                    .iter()
+                    .any(|&(a, b, c, d)| a <= x && x < c && b <= y && y < d);
+                pixels.push(if planned {
+                    u16::from(v) | 0x100
+                } else {
+                    u16::from(v)
+                });
             }
         }
         Some(Self {
@@ -154,7 +167,8 @@ impl Table {
             .filter(|&(index, value)| {
                 let x = self.left + (index % self.width) as u32;
                 let y = self.top + (index / self.width) as u32;
-                image.get_pixel(x, y).0 != [*value; 3]
+                let actual = image.get_pixel(x, y).0;
+                actual != [*value as u8; 3] && !(*value > 255 && actual == [192; 3])
             })
             .count();
         (self.pixels.len(), changed)

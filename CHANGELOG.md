@@ -2,6 +2,14 @@
 
 Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a distribuição.
 
+## 4.1.11 — limpeza de campos e verificação de contornos
+
+- O pipeline 38 separa leituras de suas unidades em campos comuns e invertidos. A remoção de valores preserva o percentual das válvulas e as unidades junto às indicações de ajuste.
+- A verificação distingue estados variáveis de legendas permanentes, confere alarmes e votações e verifica a continuidade dos contornos junto a comandos e botões da estação.
+- A sugestão de recorte e o título das telas foram revistos. O histórico das decisões acompanha a versão de processamento.
+
+Consulte as [notas da versão](docs/RELEASE_4.1.11.md) e os [critérios de verificação](docs/QA_4.1.11.md).
+
 ## 4.1.10 — revisão dos elementos e proteção das unidades
 
 - A revisão destaca o elemento na imagem original e reúne as decisões da tela atual. **Manter na imagem** e **Remover da imagem** indicam o efeito de cada escolha.

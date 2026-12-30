@@ -41,12 +41,12 @@ fn automatic_mos_and_alarm_policy_is_persisted_with_units_and_identifiers_preser
             review_choice: None,
         });
     }
-    a.pages = vec![p];
-    a.focus = Some(0);
-    for region in &mut a.pages[0].regions[..5] {
+    a.project.pages = vec![p];
+    a.selection.focus = Some(0);
+    for region in &mut a.project.pages[0].regions[..5] {
         region.choose(ReviewChoice::Keep);
     }
-    a.settings.remove_dynamic_status = false;
+    a.project.settings.remove_dynamic_status = false;
     let states = a.element_states();
     assert_eq!(states[0], ReviewChoice::Keep);
     assert!(states[1..5]
@@ -55,7 +55,7 @@ fn automatic_mos_and_alarm_policy_is_persisted_with_units_and_identifiers_preser
     assert_eq!(states[5], ReviewChoice::Keep);
     assert_eq!(states[6], ReviewChoice::Keep);
     let path = session("automatic-indicators");
-    crate::session::write_session_file(&path, &a.pages, &a.settings).unwrap();
+    crate::session::write_session_file(&path, &a.project.pages, &a.project.settings).unwrap();
     let saved = crate::session::load_validated_session(&path).unwrap();
     assert!(saved.settings.remove_dynamic_status && !saved.settings.remove_units);
     assert!(!saved.pages[0].regions[0].remove);
@@ -95,15 +95,15 @@ fn a04_selection_does_not_move_to_an_equal_bounds_protection_after_deletion() {
             kind,
         });
     }
-    a.pages = vec![p];
+    a.project.pages = vec![p];
     a.set_focus(0);
     a.select_element(0, 0);
     a.element_states();
-    a.pages[0].regions.remove(0);
+    a.project.pages[0].regions.remove(0);
     a.invalidate();
     a.element_states();
-    assert!(a.elements.selected_uid.is_none());
-    assert!(a.selected_region.is_none());
+    assert!(a.review.elements.selected_uid.is_none());
+    assert!(a.review.selected_region.is_none());
     std::fs::remove_file(src.path()).unwrap();
 }
 pub(super) fn app(ctx: &egui::Context) -> Harness {
@@ -163,8 +163,8 @@ fn language_buttons_translate_the_open_interface_and_persist_both_directions() {
         crate::preferences::unique_temp_path(&std::env::temp_dir().join("hmi-language.json"));
     let ctx = egui::Context::default();
     let (mut a, _out, _work) = app(&ctx);
-    a.preferences.apply(&ctx);
-    a.preferences_path = Some(path.clone());
+    a.shell.preferences.apply(&ctx);
+    a.shell.preferences_path = Some(path.clone());
     let frame = |app: &mut App, events| {
         ctx.run(
             egui::RawInput {
@@ -206,13 +206,13 @@ fn language_buttons_translate_the_open_interface_and_persist_both_directions() {
     ] {
         click(&mut a, menu);
         click(&mut a, button);
-        assert_eq!(a.preferences.language, language);
+        assert_eq!(a.shell.preferences.language, language);
         assert_eq!(crate::localization::language(), language);
-        assert_eq!(Preferences::load(&path).unwrap(), a.preferences);
+        assert_eq!(Preferences::load(&path).unwrap(), a.shell.preferences);
         let updated = frame(&mut a, vec![]);
         assert!(!ux_text_centers(&updated, help).is_empty(), "{help}");
         assert!(!ux_text_centers(&updated, step).is_empty(), "{step}");
-        assert_eq!(a.step, 0);
+        assert_eq!(a.flow.step, 0);
         egui::Popup::close_all(&ctx);
     }
     std::fs::remove_file(path).unwrap();
@@ -238,23 +238,23 @@ fn canvas_ux_fixture(ctx: &egui::Context) -> App {
         (3072, 1806),
     );
     page.crop = geometry.source_crop();
-    app.pages = vec![page];
-    app.focus = Some(0);
-    app.step = 2;
-    app.review_comparison = false;
-    app.preview_geometry = Some(geometry);
-    app.original = Some(ctx.load_texture(
+    app.project.pages = vec![page];
+    app.selection.focus = Some(0);
+    app.flow.step = 2;
+    app.views.comparison = false;
+    app.preview.geometry = Some(geometry);
+    app.preview.original = Some(ctx.load_texture(
         "canvas-ux-original",
         egui::ColorImage::filled([2400, 1800], Color32::GRAY),
         Default::default(),
     ));
-    app.cleaned = Some(ctx.load_texture(
+    app.preview.cleaned = Some(ctx.load_texture(
         "canvas-ux-normalized",
         egui::ColorImage::filled([3072, 1806], Color32::LIGHT_GRAY),
         Default::default(),
     ));
-    app.original_view.scale = Some(0.8);
-    app.normalized_view.scale = Some(0.3);
+    app.views.original.scale = Some(0.8);
+    app.views.normalized.scale = Some(0.3);
     app
 }
 
@@ -326,9 +326,9 @@ fn canvas_ux_image_scale(shapes: &[egui::epaint::ClippedShape], texture: &Textur
 }
 
 fn canvas_ux_assert_synced(app: &App, shapes: &[egui::epaint::ClippedShape]) {
-    let original = canvas_ux_image_scale(shapes, app.original.as_ref().unwrap());
-    let normalized = canvas_ux_image_scale(shapes, app.cleaned.as_ref().unwrap());
-    let geometry = app.preview_geometry.unwrap();
+    let original = canvas_ux_image_scale(shapes, app.preview.original.as_ref().unwrap());
+    let normalized = canvas_ux_image_scale(shapes, app.preview.cleaned.as_ref().unwrap());
+    let geometry = app.preview.geometry.unwrap();
     let factor = geometry.fitted.2 as f32 / geometry.rotated_size.0 as f32;
     assert!(
         (normalized - (original / factor).clamp(0.01, 8.)).abs() < 0.0001,
@@ -347,19 +347,22 @@ fn canvas_right_fit_survives_idle_and_resynchronizes_after_resize() {
     assert_eq!(fit.len(), 2);
     canvas_ux_click(&ctx, &mut app, large, fit[1]);
     assert!(
-        app.normalized_view.scale.is_none(),
+        app.views.normalized.scale.is_none(),
         "The right Fit button was not activated"
     );
     let shapes = canvas_ux_settle(&ctx, &mut app, large);
     assert!(
-        app.normalized_view.scale.is_none(),
+        app.views.normalized.scale.is_none(),
         "Idle must not replace right Fit with a fixed scale"
     );
     canvas_ux_assert_synced(&app, &shapes);
-    let before = canvas_ux_image_scale(&shapes, app.original.as_ref().unwrap());
+    let before = canvas_ux_image_scale(&shapes, app.preview.original.as_ref().unwrap());
     let shapes = canvas_ux_settle(&ctx, &mut app, small);
-    assert!(app.normalized_view.scale.is_none());
-    assert!((canvas_ux_image_scale(&shapes, app.original.as_ref().unwrap()) - before).abs() > 0.01);
+    assert!(app.views.normalized.scale.is_none());
+    assert!(
+        (canvas_ux_image_scale(&shapes, app.preview.original.as_ref().unwrap()) - before).abs()
+            > 0.01
+    );
     canvas_ux_assert_synced(&app, &shapes);
 }
 
@@ -374,18 +377,18 @@ fn canvas_left_fit_resynchronizes_after_resize_without_clamping_bounce() {
     assert_eq!(fit.len(), 2);
     canvas_ux_click(&ctx, &mut app, large, fit[0]);
     assert!(
-        app.original_view.scale.is_none(),
+        app.views.original.scale.is_none(),
         "The left Fit button was not activated"
     );
     let shapes = canvas_ux_settle(&ctx, &mut app, large);
     canvas_ux_assert_synced(&app, &shapes);
-    let before = app.normalized_view.scale.unwrap();
+    let before = app.views.normalized.scale.unwrap();
     let shapes = canvas_ux_settle(&ctx, &mut app, small);
     assert!(
-        app.original_view.scale.is_none(),
+        app.views.original.scale.is_none(),
         "Follower clamping must not replace source Fit"
     );
-    assert!((app.normalized_view.scale.unwrap() - before).abs() > 0.01);
+    assert!((app.views.normalized.scale.unwrap() - before).abs() > 0.01);
     canvas_ux_assert_synced(&app, &shapes);
 }
 
@@ -394,20 +397,20 @@ fn canvas_sync_checkbox_aligns_existing_views_and_does_not_bounce_at_the_zoom_li
     for source_scale in [0.6, 0.01] {
         let ctx = egui::Context::default();
         let mut app = canvas_ux_fixture(&ctx);
-        app.sync_views = false;
-        app.original_view.scale = Some(source_scale);
-        app.normalized_view.scale = Some(0.8);
+        app.views.synced = false;
+        app.views.original.scale = Some(source_scale);
+        app.views.normalized.scale = Some(0.8);
         let size = Vec2::new(1360., 900.);
         let shapes = canvas_ux_settle(&ctx, &mut app, size);
         let toggle = ux_text_centers(&shapes, "Sincronizar zoom");
         assert_eq!(toggle.len(), 1);
         canvas_ux_click(&ctx, &mut app, size, toggle[0]);
         assert!(
-            app.sync_views,
+            app.views.synced,
             "The synchronization checkbox was not activated"
         );
         let shapes = canvas_ux_settle(&ctx, &mut app, size);
-        assert_eq!(app.original_view.scale, Some(source_scale));
+        assert_eq!(app.views.original.scale, Some(source_scale));
         canvas_ux_assert_synced(&app, &shapes);
     }
 }
@@ -435,17 +438,17 @@ fn automatic_analysis_marks_the_loaded_project_as_unsaved() {
     let (mut app, out, _work) = app(&ctx);
     let src = source("automatic");
     let page = Page::new(0, "saved".into(), src.clone());
-    app.pages = vec![page.clone()];
-    app.focus = Some(0);
-    app.step = 2;
-    app.rev = 7;
+    app.project.pages = vec![page.clone()];
+    app.selection.focus = Some(0);
+    app.flow.step = 2;
+    app.preview.revision = 7;
     let mut analyzed = page;
     analyzed.analyzed = true;
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::Preview(
             7,
-            Ok(Box::new(worker::PreviewImages {
+            Ok(worker::PreviewImages {
                 geometry: None,
                 analyzed_page: Some(Box::new(analyzed)),
                 original: Arc::new(crate::ingest::load_native(&src).unwrap()),
@@ -455,12 +458,80 @@ fn automatic_analysis_marks_the_loaded_project_as_unsaved() {
                 warning: String::new(),
                 qa_gate: None,
                 filters_applied: vec![],
-            })),
+            }
+            .into_ui()),
         ),
     ))
     .unwrap();
     app.receive(&ctx);
-    assert!(app.pages[0].analyzed && app.dirty);
+    assert!(app.project.pages[0].analyzed && app.project.dirty);
+    std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
+fn preview_diagnostics_expire_with_the_decision_and_real_errors_remain_visible() {
+    let ctx = egui::Context::default();
+    let (mut app, out, _work) = app(&ctx);
+    let src = source("preview-diagnostic");
+    app.project.pages = vec![Page::new(0, "screen".into(), src.clone())];
+    app.selection.focus = Some(0);
+    app.flow.step = 2;
+    let note = "Selo PSD: cor neutralizada";
+    let failure = "Preview failed";
+    let render = |app: &mut App, diagnostics| {
+        ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if diagnostics {
+                    app.review_diagnostics(ui)
+                } else {
+                    app.canvas(ui, true)
+                }
+            });
+        })
+    };
+    let reply = |app: &mut App, result| {
+        out.send((
+            app.worker.project_generation,
+            Message::Preview(app.preview.revision, result),
+        ))
+        .unwrap();
+        app.receive(&ctx);
+    };
+    reply(&mut app, Err(failure.into()));
+    assert_eq!(
+        ux_text_centers(&render(&mut app, false).shapes, failure).len(),
+        1
+    );
+    reply(
+        &mut app,
+        Ok(worker::PreviewImages {
+            geometry: None,
+            analyzed_page: None,
+            original: Arc::new(crate::ingest::load_native(&src).unwrap()),
+            source_version: src.version().ok(),
+            normalized: Some(crate::ingest::load_native(&src).unwrap()),
+            comparison_original: None,
+            warning: note.into(),
+            qa_gate: None,
+            filters_applied: vec![],
+        }
+        .into_ui()),
+    );
+    assert!(app.preview.error.is_empty());
+    assert_eq!(
+        ux_text_centers(&render(&mut app, true).shapes, note).len(),
+        1
+    );
+    app.review_committed(Some(0));
+    assert!(app.preview.cleaned.is_none() && app.preview.original.is_some());
+    for diagnostics in [false, true] {
+        assert!(ux_text_centers(&render(&mut app, diagnostics).shapes, note).is_empty());
+    }
+    reply(&mut app, Err(failure.into()));
+    assert_eq!(
+        ux_text_centers(&render(&mut app, false).shapes, failure).len(),
+        1
+    );
     std::fs::remove_file(src.path()).unwrap();
 }
 
@@ -490,7 +561,7 @@ fn a19_background_page_completion_reuses_focused_associations_but_focused_edits_
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
     let src = source("focused-review-cache");
-    app.pages = (0..2)
+    app.project.pages = (0..2)
         .map(|id| Page::new(id, format!("page{id}"), src.clone()))
         .collect();
     let mut r = identity_fixture_region();
@@ -498,13 +569,13 @@ fn a19_background_page_completion_reuses_focused_associations_but_focused_edits_
     r.numeric_only = true;
     r.number_bbox = Some(r.rect);
     r.choose(ReviewChoice::Remove);
-    app.pages[0].regions = vec![r];
-    app.focus = Some(0);
+    app.project.pages[0].regions = vec![r];
+    app.selection.focus = Some(0);
     let states = app.element_states();
-    app.pages[1].apply_ocr_result(vec![], 0., src.version().unwrap());
+    app.project.pages[1].apply_ocr_result(vec![], 0., src.version().unwrap());
     app.bump_content();
     assert!(Arc::ptr_eq(&states, &app.element_states()));
-    app.pages[0].regions[0].choose(ReviewChoice::Keep);
+    app.project.pages[0].regions[0].choose(ReviewChoice::Keep);
     app.invalidate();
     let changed = app.element_states();
     assert!(!Arc::ptr_eq(&states, &changed));
@@ -523,18 +594,18 @@ fn a_previous_project_cannot_receive_imported_pages_after_loading_a_session() {
         &Settings::default(),
     )
     .unwrap();
-    app.busy = true;
-    app.pending_import = Some((true, None));
+    app.worker.busy = true;
+    app.worker.pending_import = Some((true, None));
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::Imported(vec![Page::new(0, "OLD IMPORT".into(), src.clone())], vec![]),
     ))
     .unwrap();
     app.configure_start(None, Some(file.clone()));
     app.receive(&ctx);
-    assert_eq!(app.pages.len(), 1);
-    assert_eq!(app.pages[0].label, "SESSION");
-    assert!(!app.dirty);
+    assert_eq!(app.project.pages.len(), 1);
+    assert_eq!(app.project.pages[0].label, "SESSION");
+    assert!(!app.project.dirty);
     std::fs::remove_file(file).unwrap();
     std::fs::remove_file(src.path()).unwrap();
 }
@@ -544,20 +615,20 @@ fn a_failed_replacement_import_keeps_the_project_and_its_save_state() {
     let (mut app, out, _work) = app(&ctx);
     let src = source("import");
     let previous = session("import");
-    app.pages = vec![Page::new(0, "CURRENT".into(), src.clone())];
-    app.session_path = Some(previous.clone());
+    app.project.pages = vec![Page::new(0, "CURRENT".into(), src.clone())];
+    app.project.session_path = Some(previous.clone());
     app.import(vec!["missing-document.pdf".into()]);
-    assert_eq!(app.pages[0].label, "CURRENT");
+    assert_eq!(app.project.pages[0].label, "CURRENT");
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::Imported(vec![], vec!["Invalid document".into()]),
     ))
     .unwrap();
     app.receive(&ctx);
-    assert_eq!(app.pages[0].label, "CURRENT");
-    assert_eq!(app.session_path, Some(previous));
-    assert!(!app.dirty);
-    assert!(app.history.is_empty());
+    assert_eq!(app.project.pages[0].label, "CURRENT");
+    assert_eq!(app.project.session_path, Some(previous));
+    assert!(!app.project.dirty);
+    assert!(app.history.undo.is_empty());
     std::fs::remove_file(src.path()).unwrap();
 }
 #[test]
@@ -567,18 +638,18 @@ fn reopening_current_session_after_save_reads_the_new_revision() {
     let (mut app, _out, _work) = app(&ctx);
     let src = source("reopen-after-save");
     let path = session("reopen-after-save");
-    app.pages = vec![Page::new(0, "A".into(), src.clone())];
-    app.session_path = Some(path.clone());
-    crate::session::write_session_file(&path, &app.pages, &app.settings).unwrap();
-    app.pages[0].label = "A edited".into();
-    app.dirty = true;
+    app.project.pages = vec![Page::new(0, "A".into(), src.clone())];
+    app.project.session_path = Some(path.clone());
+    crate::session::write_session_file(&path, &app.project.pages, &app.project.settings).unwrap();
+    app.project.pages[0].label = "A edited".into();
+    app.project.dirty = true;
 
     assert!(app
         .open_session(path.clone(), ReplaceDecision::Save)
         .unwrap());
-    assert_eq!(app.pages[0].label, "A edited");
-    assert_eq!(app.session_path.as_ref(), Some(&path));
-    assert!(!app.dirty);
+    assert_eq!(app.project.pages[0].label, "A edited");
+    assert_eq!(app.project.session_path.as_ref(), Some(&path));
+    assert!(!app.project.dirty);
 
     // A second save must never restore the original, stale revision.
     app.save();
@@ -598,31 +669,35 @@ fn session_replacement_honors_cancel_save_and_discard() {
     let src = source("replace");
     let a = session("replace-a");
     let b = session("replace-b");
-    app.pages = vec![Page::new(0, "A".into(), src.clone())];
-    app.session_path = Some(a.clone());
-    crate::session::write_session_file(&a, &app.pages, &app.settings).unwrap();
-    crate::session::write_session_file(&b, &[Page::new(0, "B".into(), src.clone())], &app.settings)
-        .unwrap();
-    app.pages[0].label = "A edited".into();
-    app.dirty = true;
+    app.project.pages = vec![Page::new(0, "A".into(), src.clone())];
+    app.project.session_path = Some(a.clone());
+    crate::session::write_session_file(&a, &app.project.pages, &app.project.settings).unwrap();
+    crate::session::write_session_file(
+        &b,
+        &[Page::new(0, "B".into(), src.clone())],
+        &app.project.settings,
+    )
+    .unwrap();
+    app.project.pages[0].label = "A edited".into();
+    app.project.dirty = true;
     assert!(!app
         .open_session(b.clone(), ReplaceDecision::Cancel)
         .unwrap());
-    assert!(app.dirty);
-    assert_eq!(app.pages[0].label, "A edited");
+    assert!(app.project.dirty);
+    assert_eq!(app.project.pages[0].label, "A edited");
     assert!(app.open_session(b.clone(), ReplaceDecision::Save).unwrap());
-    assert!(!app.dirty);
-    assert_eq!(app.pages[0].label, "B");
+    assert!(!app.project.dirty);
+    assert_eq!(app.project.pages[0].label, "B");
     assert_eq!(
         crate::session::load_validated_session(&a).unwrap().pages[0].label,
         "A edited"
     );
-    app.pages[0].label = "B edited".into();
-    app.dirty = true;
+    app.project.pages[0].label = "B edited".into();
+    app.project.dirty = true;
     assert!(app
         .open_session(a.clone(), ReplaceDecision::Discard)
         .unwrap());
-    assert_eq!(app.pages[0].label, "A edited");
+    assert_eq!(app.project.pages[0].label, "A edited");
     assert_eq!(
         crate::session::load_validated_session(&b).unwrap().pages[0].label,
         "B"
@@ -635,7 +710,7 @@ fn session_replacement_honors_cancel_save_and_discard() {
 fn completed_export_survives_navigation_and_edits_as_a_historical_result() {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
-    app.report = Some(ExportReport {
+    app.export.report = Some(ExportReport {
         qa_warning_screens: 0,
         occurrences: 0,
         path: "previous.zip".into(),
@@ -651,11 +726,11 @@ fn completed_export_survives_navigation_and_edits_as_a_historical_result() {
         bytes: 10,
     });
     app.go(1);
-    assert!(app.report.is_some());
-    assert!(!app.dirty);
+    assert!(app.export.report.is_some());
+    assert!(!app.project.dirty);
     app.invalidate();
-    assert!(app.report.is_some());
-    assert!(app.dirty);
+    assert!(app.export.report.is_some());
+    assert!(app.project.dirty);
 }
 
 #[test]
@@ -682,24 +757,24 @@ fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached()
         removal_requested: false,
         review_choice: None,
     });
-    app.pages.push(page);
+    app.project.pages.push(page);
     app.set_focus(0);
-    app.preview_geometry = Some(crate::processing::ImageGeometry::new(
+    app.preview.geometry = Some(crate::processing::ImageGeometry::new(
         (2000, 400),
         (0, 0, 2000, 400),
         0.,
         (3072, 1806),
     ));
     app.focus_region(0, 0);
-    let center = app.normalized_view.requested_center().unwrap();
+    let center = app.views.normalized.requested_center().unwrap();
     assert!((center.y - (596. + 0.125 * 614.) / 1806.).abs() < 0.00001);
-    assert_eq!(app.comparison_view.requested_center(), Some(center));
+    assert_eq!(app.views.comparison_view.requested_center(), Some(center));
     assert_eq!(app.tag_count(0), 1);
-    assert!(app.cached_tag_rows.is_none());
+    assert!(app.cache.tag_rows.is_none());
     let first = app.tag_rows(0);
     let second = app.tag_rows(0);
     assert!(Arc::ptr_eq(&first, &second));
-    app.pages[0].regions[0].text = "PT-200".into();
+    app.project.pages[0].regions[0].text = "PT-200".into();
     app.invalidate();
     let changed = app.tag_rows(0);
     assert!(!Arc::ptr_eq(&first, &changed));
@@ -732,10 +807,10 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
         removal_requested: false,
         review_choice: None,
     });
-    app.pages = vec![page.clone()];
-    app.session_path = Some("saved.pivision".into());
-    app.dirty = false;
-    app.report = Some(ExportReport {
+    app.project.pages = vec![page.clone()];
+    app.project.session_path = Some("saved.pivision".into());
+    app.project.dirty = false;
+    app.export.report = Some(ExportReport {
         qa_warning_screens: 0,
         occurrences: 0,
         path: "previous.zip".into(),
@@ -755,30 +830,37 @@ fn rejected_and_unchanged_inventory_imports_preserve_state_and_a_valid_edit_has_
             app.selected(),
             "inventory.csv".into(),
         ));
-        out.send((app.project_generation, Message::InventoryImported(result)))
-            .unwrap();
+        out.send((
+            app.worker.project_generation,
+            Message::InventoryImported(result),
+        ))
+        .unwrap();
         app.receive(&ctx);
-        assert_eq!(app.pages[0].regions, page.regions);
-        assert_eq!(app.session_path, Some(PathBuf::from("saved.pivision")));
-        assert!(!app.dirty && app.history.is_empty() && !app.busy);
-        assert_eq!(app.report.as_ref().unwrap().bytes, 123);
+        assert_eq!(app.project.pages[0].regions, page.regions);
+        assert_eq!(
+            app.project.session_path,
+            Some(PathBuf::from("saved.pivision"))
+        );
+        assert!(!app.project.dirty && app.history.undo.is_empty() && !app.worker.busy);
+        assert_eq!(app.export.report.as_ref().unwrap().bytes, 123);
     }
     let mut changed = page.clone();
     changed.regions[0].text = "12.5".into();
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::InventoryImported(Ok(vec![crate::inventory::Edit {
             before: page.clone(),
             regions: changed.regions,
+            readout_links: changed.readout_links,
         }])),
     ))
     .unwrap();
     app.receive(&ctx);
-    assert!(app.dirty);
-    assert_eq!(app.history.len(), 1);
-    assert_eq!(app.pages[0].regions[0].text, "12.5");
+    assert!(app.project.dirty);
+    assert_eq!(app.history.undo.len(), 1);
+    assert_eq!(app.project.pages[0].regions[0].text, "12.5");
     app.undo();
-    assert_eq!(app.pages[0].regions, page.regions);
+    assert_eq!(app.project.pages[0].regions, page.regions);
     std::fs::remove_file(src.path()).unwrap();
 }
 
@@ -799,11 +881,11 @@ fn inventory_import_keeps_another_pages_completed_preparation_and_checks_all_edi
     );
     let mut pending = Page::new(1, "B".into(), src.clone());
     pending.selected = true;
-    app.pages = vec![page.clone(), pending];
+    app.project.pages = vec![page.clone(), pending];
     let cancel = AtomicBool::new(false);
     let mut rows = crate::inventory::collect(
         std::slice::from_ref(&page),
-        &app.settings,
+        &app.project.settings,
         &cancel,
         |_, _, _| {},
     )
@@ -811,39 +893,44 @@ fn inventory_import_keeps_another_pages_completed_preparation_and_checks_all_edi
     rows[0].text = "PT-200".into();
     let edits = crate::inventory::import_edits(&rows, app.selected(), &cancel).unwrap();
     assert_eq!(edits.len(), 1);
-    app.pages[1].apply_ocr_result(page.regions.clone(), 0., src.version().unwrap());
-    let finished = app.pages[1].regions.clone();
+    app.project.pages[1].apply_ocr_result(page.regions.clone(), 0., src.version().unwrap());
+    let finished = app.project.pages[1].regions.clone();
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::InventoryImported(Ok(edits)),
     ))
     .unwrap();
     app.receive(&ctx);
-    assert_eq!(app.pages[0].regions[0].text, "PT-200");
-    assert!(app.pages[1].analyzed);
-    assert_eq!(app.pages[1].regions, finished);
+    assert_eq!(app.project.pages[0].regions[0].text, "PT-200");
+    assert!(app.project.pages[1].analyzed);
+    assert_eq!(app.project.pages[1].regions, finished);
     app.undo();
-    assert_eq!(app.pages[0].regions, page.regions);
-    assert_eq!(app.pages[1].regions, finished);
+    assert_eq!(app.project.pages[0].regions, page.regions);
+    assert_eq!(app.project.pages[1].regions, finished);
 
     // A conflict on the last edited page must not partially update the first.
-    let mut rows =
-        crate::inventory::collect(&app.pages, &app.settings, &cancel, |_, _, _| {}).unwrap();
+    let mut rows = crate::inventory::collect(
+        &app.project.pages,
+        &app.project.settings,
+        &cancel,
+        |_, _, _| {},
+    )
+    .unwrap();
     for row in &mut rows {
         row.text = "PT-300".into();
     }
     let edits = crate::inventory::import_edits(&rows, app.selected(), &cancel).unwrap();
     assert_eq!(edits.len(), 2);
-    app.pages[1].regions[0].text = "PT-400".into();
+    app.project.pages[1].regions[0].text = "PT-400".into();
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::InventoryImported(Ok(edits)),
     ))
     .unwrap();
     app.receive(&ctx);
-    assert_eq!(app.pages[0].regions, page.regions);
-    assert_eq!(app.pages[1].regions[0].text, "PT-400");
-    assert!(app.history.is_empty());
+    assert_eq!(app.project.pages[0].regions, page.regions);
+    assert_eq!(app.project.pages[1].regions[0].text, "PT-400");
+    assert!(app.history.undo.is_empty());
     std::fs::remove_file(src.path()).unwrap();
 }
 
@@ -853,25 +940,25 @@ fn failed_crop_confirmation_preserves_the_entire_batch() {
     let (mut app, _out, _work) = app(&ctx);
     let src = source("crop-transaction");
     let missing = Source::Image(src.path().with_extension("missing"));
-    app.pages = vec![
+    app.project.pages = vec![
         Page::new(0, "A".into(), src.clone()),
         Page::new(1, "B".into(), src.clone()),
         Page::new(2, "C".into(), missing),
     ];
-    for p in &mut app.pages {
+    for p in &mut app.project.pages {
         p.selected = true;
     }
-    assert!(app.pages[0].confirm_crop());
-    app.step = 1;
-    app.workflow_reached = 1;
+    assert!(app.project.pages[0].confirm_crop());
+    app.flow.step = 1;
+    app.flow.reached = 1;
     app.mark_saved();
     app.advance_workflow();
-    assert_eq!(app.step, 1);
-    assert_eq!(app.focus, Some(2));
-    assert!(app.pages[0].crop_confirmed());
-    assert!(app.pages[1].crop_approval.is_none());
-    assert!(app.pages[2].crop_approval.is_none());
-    assert!(!app.dirty);
+    assert_eq!(app.flow.step, 1);
+    assert_eq!(app.selection.focus, Some(2));
+    assert!(app.project.pages[0].crop_confirmed());
+    assert!(app.project.pages[1].crop_approval.is_none());
+    assert!(app.project.pages[2].crop_approval.is_none());
+    assert!(!app.project.dirty);
     std::fs::remove_file(src.path()).unwrap();
 }
 
@@ -883,22 +970,22 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     let mut page = Page::new(0, "P-102".into(), source.clone());
     page.selected = true;
     page.analyzed = true;
-    app.pages = vec![page];
+    app.project.pages = vec![page];
     app.go(3);
-    assert_eq!(app.step, 0);
+    assert_eq!(app.flow.step, 0);
     app.advance_workflow();
-    assert_eq!(app.step, 1);
-    assert!(app.history.is_empty());
+    assert_eq!(app.flow.step, 1);
+    assert!(app.history.undo.is_empty());
     app.go(3);
-    assert_eq!(app.step, 1);
+    assert_eq!(app.flow.step, 1);
     assert_eq!(
         app.workflow_limit(),
         1,
         "The visible step bar primes eligibility before confirmation"
     );
     app.advance_workflow();
-    assert_eq!(app.step, 2);
-    assert!(app.pages[0].crop_confirmed());
+    assert_eq!(app.flow.step, 2);
+    assert!(app.project.pages[0].crop_confirmed());
     let pending: Vec<_> = work
         .try_iter()
         .filter_map(|(_, task)| {
@@ -914,14 +1001,14 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
         let prepared = worker::prepare_for_review(job, &mut None, &mut None).unwrap();
         app.receive_prepared(&ctx, ticket, id, key, Ok(Box::new(prepared)));
     }
-    let regions = app.pages[0].regions.clone();
-    let history = app.history.len();
+    let regions = app.project.pages[0].regions.clone();
+    let history = app.history.undo.len();
     app.go(1);
     app.go(2);
-    assert_eq!(app.pages[0].regions, regions);
-    assert_eq!(app.history.len(), history);
+    assert_eq!(app.project.pages[0].regions, regions);
+    assert_eq!(app.history.undo.len(), history);
     app.advance_workflow();
-    let revision = app.validation_request.unwrap();
+    let revision = app.flow.validation_request.unwrap();
     app.advance_workflow(); // duplicate dispatch is ignored
     let tasks: Vec<_> = work
         .try_iter()
@@ -929,19 +1016,19 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
         .collect();
     assert_eq!(tasks.len(), 1);
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::ReviewValidated(revision, Err("fixture failure".into())),
     ))
     .unwrap();
     app.receive(&ctx);
-    assert!(!app.busy);
-    assert_eq!(app.step, 2);
+    assert!(!app.worker.busy);
+    assert_eq!(app.flow.step, 2);
     app.advance_workflow();
-    let revision = app.validation_request.unwrap();
+    let revision = app.flow.validation_request.unwrap();
     let pages = app.selected();
-    let configuration = export::review_configuration(&pages, &app.settings);
+    let configuration = export::review_configuration(&pages, &app.project.settings);
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::ReviewValidated(
             revision,
             Ok(worker::ValidatedReview {
@@ -953,10 +1040,10 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     ))
     .unwrap();
     app.receive(&ctx);
-    assert!(!app.busy);
-    assert_eq!(app.step, 3);
+    assert!(!app.worker.busy);
+    assert_eq!(app.flow.step, 3);
     assert!(!work.try_iter().any(|(_, t)| matches!(t, Task::Export(..))));
-    app.settings.output_format = OutputFormat::Jpeg;
+    app.project.settings.output_format = OutputFormat::Jpeg;
     assert_eq!(
         app.workflow_limit(),
         3,
@@ -964,7 +1051,7 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     );
     app.go(1);
     app.snapshot();
-    app.pages[0].set_crop(BoxN {
+    app.project.pages[0].set_crop(BoxN {
         x: 0.1,
         y: 0.1,
         w: 0.8,
@@ -972,22 +1059,22 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     });
     assert_eq!(app.workflow_limit(), 1);
     app.undo();
-    assert!(app.pages[0].crop_confirmed());
+    assert!(app.project.pages[0].crop_confirmed());
     assert_eq!(app.workflow_limit(), 3);
     app.go(2);
-    app.review_validation = None;
-    app.preparation.dirty = true;
+    app.flow.review_validation = None;
+    app.flow.preparation.dirty = true;
     app.advance_workflow();
-    let revision = app.validation_request.unwrap();
+    let revision = app.flow.validation_request.unwrap();
     app.invalidate(); // edits made after the task snapshot
     out.send((
-        app.project_generation,
+        app.worker.project_generation,
         Message::ReviewValidated(revision, Err("stale failure".into())),
     ))
     .unwrap();
     app.receive(&ctx);
-    assert!(!app.busy);
-    assert_eq!(app.step, 2);
+    assert!(!app.worker.busy);
+    assert_eq!(app.flow.step, 2);
     std::fs::remove_file(source.path()).unwrap();
 }
 
@@ -1000,16 +1087,16 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
     page.selected = true;
     page.analyzed = true;
     page.confirm_crop();
-    app.pages = vec![page];
-    app.step = 3;
-    app.workflow_reached = 3;
-    app.review_validation = Some(worker::ValidatedReview {
+    app.project.pages = vec![page];
+    app.flow.step = 3;
+    app.flow.reached = 3;
+    app.flow.review_validation = Some(worker::ValidatedReview {
         pages: app.selected(),
         issues: vec![],
-        configuration: export::review_configuration(&app.selected(), &app.settings),
+        configuration: export::review_configuration(&app.selected(), &app.project.settings),
     });
     for (index, format) in [(0, OutputFormat::Png), (1, OutputFormat::Jpeg)] {
-        app.settings.output_format = format;
+        app.project.settings.output_format = format;
         app.bump_content();
         let destination = std::env::temp_dir().join(format!(
             "hmi-export-snapshot-{}-{index}.zip",
@@ -1031,7 +1118,7 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
         let (pages, settings, path) = tasks.into_iter().next().unwrap();
         assert_eq!(settings.output_format, format);
         if index == 0 {
-            app.settings.output_format = OutputFormat::Jpeg;
+            app.project.settings.output_format = OutputFormat::Jpeg;
         } // perturb live UI state after dispatch
         let report = export::export(
             pages,
@@ -1052,18 +1139,21 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
         assert_eq!((image.width(), image.height()), report.dimensions);
         drop(entry);
         drop(zip);
-        out.send((app.project_generation, Message::Exported(Ok(report))))
+        out.send((app.worker.project_generation, Message::Exported(Ok(report))))
             .unwrap();
         app.receive(&ctx);
-        assert!(!app.busy);
-        assert_eq!(app.report.as_ref().unwrap().format, OutputFormat::Both);
+        assert!(!app.worker.busy);
+        assert_eq!(
+            app.export.report.as_ref().unwrap().format,
+            OutputFormat::Both
+        );
         out.send((
-            app.project_generation,
+            app.worker.project_generation,
             Message::Exported(Err("fixture write failure".into())),
         ))
         .unwrap();
         app.receive(&ctx);
-        assert_eq!(app.report.as_ref().unwrap().path, path);
+        assert_eq!(app.export.report.as_ref().unwrap().path, path);
         std::fs::remove_file(destination).unwrap();
     }
     std::fs::remove_file(source.path()).unwrap();
@@ -1077,25 +1167,25 @@ fn image_adjustments_and_crop_approvals_survive_save_resume_undo_and_redo() {
     let mut page = Page::new(0, "P-103".into(), source.clone());
     page.selected = true;
     page.confirm_crop();
-    app.pages = vec![page];
-    app.workflow_reached = 2;
-    app.step = 2;
-    let original = app.settings.clone();
+    app.project.pages = vec![page];
+    app.flow.reached = 2;
+    app.flow.step = 2;
+    let original = app.project.settings.clone();
     app.snapshot_settings_discrete(&original);
-    app.settings.denoise = true;
+    app.project.settings.denoise = true;
     app.invalidate();
-    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.history.undo.len(), 1);
     app.undo();
-    assert!(!app.settings.denoise);
-    assert!(app.pages[0].crop_confirmed());
+    assert!(!app.project.settings.denoise);
+    assert!(app.project.pages[0].crop_confirmed());
     app.redo();
-    assert!(app.settings.denoise);
-    assert!(app.pages[0].crop_confirmed());
+    assert!(app.project.settings.denoise);
+    assert!(app.project.pages[0].crop_confirmed());
     let path = session("resume-approvals");
     crate::session::write_session_with_workflow(
         &path,
-        &app.pages,
-        &app.settings,
+        &app.project.pages,
+        &app.project.settings,
         Some(app.workflow()),
     )
     .unwrap();
@@ -1104,10 +1194,10 @@ fn image_adjustments_and_crop_approvals_survive_save_resume_undo_and_redo() {
     assert!(loaded.settings.remove_values); // mandatory operational policy
     assert!(loaded.pages[0].crop_confirmed());
     app.configure_start(None, Some(path.clone()));
-    assert_eq!(app.step, 2);
-    assert!(app.pages[0].crop_confirmed());
+    assert_eq!(app.flow.step, 2);
+    assert!(app.project.pages[0].crop_confirmed());
     let legacy = session("legacy-needs-crop");
-    crate::session::write_session_file(&legacy, &app.pages, &app.settings).unwrap();
+    crate::session::write_session_file(&legacy, &app.project.pages, &app.project.settings).unwrap();
     let mut json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&legacy).unwrap()).unwrap();
     json["pages"][0]
@@ -1117,11 +1207,11 @@ fn image_adjustments_and_crop_approvals_survive_save_resume_undo_and_redo() {
     std::fs::write(&legacy, serde_json::to_vec(&json).unwrap()).unwrap();
     app.configure_start(Some(3), Some(legacy.clone()));
     assert_eq!(
-        app.step, 1,
+        app.flow.step, 1,
         "Legacy resume must require crop confirmation instead of jumping to export"
     );
     std::fs::remove_file(source.path()).unwrap();
-    app.workflow_cache.set(None);
+    app.flow.limit_cache.set(None);
     assert_eq!(app.checked_workflow_limit(), 1);
     for file in [path, legacy] {
         std::fs::remove_file(file).unwrap();
@@ -1132,22 +1222,22 @@ fn image_adjustments_and_crop_approvals_survive_save_resume_undo_and_redo() {
 fn restoring_image_adjustments_is_one_reversible_edit_and_keeps_region_decisions() {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = app(&ctx);
-    app.settings.background_snap = true;
-    app.settings.dark_boost = 35;
-    app.settings.sharpness = true;
-    app.settings.experion_monochrome = true;
-    app.settings.safety_seals = crate::safety::SealPolicy::Neutralize;
-    let before = app.settings.clone();
-    app.settings.reset_image_adjustments();
+    app.project.settings.background_snap = true;
+    app.project.settings.dark_boost = 35;
+    app.project.settings.sharpness = true;
+    app.project.settings.experion_monochrome = true;
+    app.project.settings.safety_seals = crate::safety::SealPolicy::Neutralize;
+    let before = app.project.settings.clone();
+    app.project.settings.reset_image_adjustments();
     app.snapshot_settings_discrete(&before);
     app.invalidate();
-    assert!(app.settings.legacy_effects().is_empty());
-    assert_eq!(app.settings.background, None);
-    assert_eq!(app.history.len(), 1);
+    assert!(app.project.settings.legacy_effects().is_empty());
+    assert_eq!(app.project.settings.background, None);
+    assert_eq!(app.history.undo.len(), 1);
     app.undo();
-    assert_eq!(app.settings, before);
+    assert_eq!(app.project.settings, before);
     app.redo();
-    assert!(app.settings.legacy_effects().is_empty());
+    assert!(app.project.settings.legacy_effects().is_empty());
 }
 
 #[test]
@@ -1198,19 +1288,19 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
     unit.rect.x = 0.17;
     unit.choose(ReviewChoice::Keep);
     page.regions = vec![value, unit];
-    app.pages = vec![page];
-    app.focus = Some(0);
-    app.selected_region = Some(0);
+    app.project.pages = vec![page];
+    app.selection.focus = Some(0);
+    app.review.selected_region = Some(0);
     app.open_region_draft(0, 0);
     for _ in 0..3 {
         frame(&ctx, &mut app, vec![]);
     }
     assert_eq!(
-        app.pages[0].regions[0].review_choice,
+        app.project.pages[0].regions[0].review_choice,
         Some(ReviewChoice::Pending)
     );
-    assert!(app.history.is_empty());
-    app.workspace.draft.as_mut().unwrap().value.text = "12.5".into();
+    assert!(app.history.undo.is_empty());
+    app.review.workspace.draft.as_mut().unwrap().value.text = "12.5".into();
     app.draft_changed();
     let mut shapes = Vec::new();
     for _ in 0..3 {
@@ -1220,21 +1310,21 @@ fn an_analysis_exception_requires_a_valid_explicit_confirmation_and_keeps_units(
     frame(&ctx, &mut app, ux_pointer_events(position, true));
     frame(&ctx, &mut app, ux_pointer_events(position, false));
     assert_eq!(
-        app.pages[0].regions[0].review_choice,
+        app.project.pages[0].regions[0].review_choice,
         Some(ReviewChoice::Remove)
     );
-    assert!(app.pages[0].regions[0].numeric_only);
+    assert!(app.project.pages[0].regions[0].numeric_only);
     assert_eq!(
-        app.pages[0].regions[1].review_choice,
+        app.project.pages[0].regions[1].review_choice,
         Some(ReviewChoice::Keep)
     );
-    assert_eq!(app.history.len(), 1);
+    assert_eq!(app.history.undo.len(), 1);
     app.undo();
     assert_eq!(
-        app.pages[0].regions[0].review_choice,
+        app.project.pages[0].regions[0].review_choice,
         Some(ReviewChoice::Pending)
     );
-    assert!(!app.pages[0].regions[1].remove);
+    assert!(!app.project.pages[0].regions[1].remove);
 }
 
 #[test]
@@ -1248,37 +1338,52 @@ fn ocr_progress_shows_completed_work_without_a_circle_or_spinner() {
     }
     crate::localization::set_language(Language::Portuguese);
     let ctx = egui::Context::default();
-    let output = ctx.run(
-        egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 160.))),
-            ..Default::default()
-        },
-        |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui_kit::ocr_activity(
-                    ui,
-                    "Screen",
-                    0,
-                    1,
-                    crate::ocr::progress::Progress {
-                        batch: 1,
-                        stage: "Blocos de texto",
-                        completed: 3,
-                        total: 8,
-                    },
-                )
-            });
-        },
-    );
-    assert!(output.shapes.iter().all(|s| !circular(&s.shape)));
-    assert_eq!(
-        ux_text_centers(&output.shapes, "Blocos de texto · 3 / 8").len(),
-        1
-    );
-    assert_eq!(
-        ux_text_centers(&output.shapes, "0 de 1 telas prontas").len(),
-        1
-    );
+    for completed in [0, 3, 8] {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900., 160.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui_kit::ocr_activity(
+                        ui,
+                        "Screen",
+                        0,
+                        1,
+                        crate::ocr::progress::Progress {
+                            batch: 1,
+                            stage: "Blocos de texto",
+                            completed,
+                            total: 8,
+                        },
+                    )
+                });
+            },
+        );
+        assert!(output.shapes.iter().all(|s| !circular(&s.shape)));
+        let stage = format!("Blocos de texto · {completed} / 8");
+        assert_eq!(ux_text_centers(&output.shapes, &stage).len(), 1);
+        assert_eq!(
+            ux_text_centers(&output.shapes, "0 de 1 tela pronta").len(),
+            1
+        );
+        let fill = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == crate::preferences::palette().danger => Some(r),
+                _ => None,
+            })
+            .expect("OCR progress fill");
+        assert_eq!(fill.rect.width(), 460. * completed as f32 / 8.);
+        assert_eq!(fill.corner_radius, egui::CornerRadius::ZERO);
+        for s in &output.shapes {
+            if let egui::Shape::Text(label) = &s.shape {
+                assert!(label.visual_bounding_rect().bottom() <= fill.rect.top());
+            }
+        }
+    }
 }
 
 #[test]
@@ -1292,10 +1397,10 @@ fn workflow_chrome_leaves_room_for_content_and_the_export_action() {
                 for step in 0..4 {
                     let ctx = egui::Context::default();
                     let (mut app, _, _) = app(&ctx);
-                    app.preferences.language = language;
-                    app.preferences.theme = theme;
-                    app.preferences.apply(&ctx);
-                    app.step = step;
+                    app.shell.preferences.language = language;
+                    app.shell.preferences.theme = theme;
+                    app.shell.preferences.apply(&ctx);
+                    app.flow.step = step;
                     let mut bounds = Rect::NOTHING;
                     let mut output = None;
                     for _ in 0..3 {
@@ -1355,11 +1460,11 @@ fn export_summary_centers_content_stacks_on_narrow_windows_and_has_one_zip_actio
         let ctx = egui::Context::default();
         let (mut app, _, _) = app(&ctx);
         let src = source(&format!("export-layout-{}", new_region_id()));
-        app.demo_temp_paths.push(src.path().to_path_buf());
+        app.shell.demo_temp_paths.push(src.path().to_path_buf());
         let mut page = Page::new(0, "Selected screen".into(), src);
         page.selected = true;
-        app.pages = vec![page];
-        app.step = 3;
+        app.project.pages = vec![page];
+        app.flow.step = 3;
         let mut shapes = Vec::new();
         for _ in 0..3 {
             shapes = ctx
@@ -1403,21 +1508,21 @@ fn export_summary_centers_content_stacks_on_narrow_windows_and_has_one_zip_actio
 fn undo_and_redo_recover_the_saved_project_after_an_intermediate_save() {
     let (mut a, _, _work) = app(&egui::Context::default());
     let src = source("undo-saved");
-    a.pages = vec![Page::new(0, "original".into(), src.clone())];
+    a.project.pages = vec![Page::new(0, "original".into(), src.clone())];
     a.snapshot();
-    a.pages[0].label = "saved".into();
+    a.project.pages[0].label = "saved".into();
     a.mark_saved();
     a.snapshot();
-    a.pages[0].label = "changed".into();
+    a.project.pages[0].label = "changed".into();
     a.undo();
-    assert_eq!(a.pages[0].label, "saved");
-    assert!(!a.dirty);
+    assert_eq!(a.project.pages[0].label, "saved");
+    assert!(!a.project.dirty);
     a.undo();
-    assert!(a.dirty);
+    assert!(a.project.dirty);
     a.redo();
-    assert!(!a.dirty);
+    assert!(!a.project.dirty);
     a.redo();
-    assert!(a.dirty);
+    assert!(a.project.dirty);
     std::fs::remove_file(src.path()).unwrap();
 }
 
@@ -1426,27 +1531,416 @@ fn replaced_source_rejects_old_zoom_and_visible_thumbnail_even_with_same_page_id
     let ctx = egui::Context::default();
     let (mut a, out, work) = app(&ctx);
     let src = source("stale-thumb");
-    a.pages.push(Page::new(0, "revision".into(), src.clone()));
+    a.project
+        .pages
+        .push(Page::new(0, "revision".into(), src.clone()));
     let revision = worker::image_revision(&src);
-    a.visible_thumbs.push(0);
-    a.thumb_zoom = Some(0);
-    a.thumb_zoom_loading = Some(0);
+    a.begin_paint_checks();
+    assert_eq!(a.paint_image_revision(0), revision);
+    a.thumbnails.visible.push(0);
+    a.thumbnails.zoom = Some(0);
+    a.thumbnails.zoom_loading = Some(0);
     std::fs::write(src.path(), b"different length").unwrap();
     let image = image::DynamicImage::new_rgb8(10, 10);
     out.send((
-        a.project_generation,
-        Message::Thumbnail(0, src.clone(), revision.clone(), Ok(image.clone())),
+        a.worker.project_generation,
+        Message::Thumbnail(
+            0,
+            src.clone(),
+            revision.clone(),
+            Ok(worker::color_image(&image)),
+        ),
     ))
     .unwrap();
     out.send((
-        a.project_generation,
-        Message::ZoomLoaded(0, src.clone(), revision, Ok(image)),
+        a.worker.project_generation,
+        Message::ZoomLoaded(0, src.clone(), revision, Ok(worker::color_image(&image))),
     ))
     .unwrap();
     a.receive(&ctx);
-    assert!(a.thumbs.is_empty() && a.thumb_zoom_tex.is_none());
+    assert_eq!(a.paint_image_revision(0), worker::image_revision(&src));
+    assert!(a.thumbnails.images.is_empty() && a.thumbnails.zoom_texture.is_none());
     assert!(work
         .try_iter()
         .any(|(_, t)| matches!(t, Task::LoadZoom(0, _))));
     std::fs::remove_file(src.path()).unwrap();
+}
+
+#[test]
+fn explorer_needs_absolute_root_and_existing_directory() {
+    let dir = std::env::temp_dir();
+    assert!(explorer_command("relative".as_ref(), &dir).is_none());
+    let missing = crate::preferences::unique_temp_path(&dir.join("test-dir"));
+    assert!(explorer_command(&dir, &missing).is_none());
+    let command = explorer_command(&dir, &dir).unwrap();
+    assert_eq!(command.get_program(), dir.join("explorer.exe"));
+    assert_eq!(command.get_args().count(), 1);
+}
+
+#[test]
+fn repeated_worker_disconnect_stops_automatic_retries_and_drop_cancels() {
+    let ctx = egui::Context::default();
+    let (mut a, _, _) = app(&ctx);
+    let token = a.worker.cancel.clone();
+    a.recover_worker(&ctx);
+    assert!(a.preview.due.is_some());
+    a.recover_worker(&ctx);
+    assert!(a.preview.due.is_none() && a.preparation_paused());
+    assert!(!a.worker.busy && !a.preview.inflight);
+    drop(a);
+    assert!(token.load(Ordering::Relaxed));
+}
+
+#[test]
+fn stale_review_focus_cannot_index_a_removed_page() {
+    let (mut a, _, _) = app(&egui::Context::default());
+    a.selection.focus = Some(7);
+    assert!(a.element_states().is_empty());
+    assert!(!a.split_draft());
+}
+
+#[test]
+fn demo_uses_private_temp_files_and_does_not_replace_an_existing_path() {
+    let (mut a, _, _) = app(&egui::Context::default());
+    a.load_demo();
+    a.load_demo();
+    assert_eq!(a.shell.demo_temp_paths.len(), 2);
+    assert_ne!(a.shell.demo_temp_paths[0], a.shell.demo_temp_paths[1]);
+    let paths = a.shell.demo_temp_paths.clone();
+    drop(a);
+    assert!(paths.iter().all(|p| !p.exists()));
+}
+
+#[test]
+fn review_intent_cannot_follow_selection_or_a_late_validation_to_another_step() {
+    let ctx = egui::Context::default();
+    let (mut a, _out, work) = app(&ctx);
+    a.flow.step = 2;
+    a.validate_preparation();
+    assert!(a.validation_waiting());
+    a.go(0);
+    assert!(!a.validation_waiting());
+    a.flow.validation_request = Some(a.project.content_rev);
+    a.review.workspace.validation_job = a.flow.validation_request;
+    a.worker.busy = true;
+    a.receive_validation(a.project.content_rev, Err("stale".into()));
+    assert!(!a.worker.busy && !a.validation_waiting() && a.feedback.errors.is_empty());
+    assert_eq!(a.flow.step, 0);
+    a.flow.step = 2;
+    a.validate_preparation();
+    a.flow.step = 0;
+    a.bump_content();
+    assert!(!a.validation_waiting());
+    assert!(work
+        .try_iter()
+        .all(|(_, t)| !matches!(t, Task::ValidateReview(..))));
+}
+
+#[test]
+fn crop_suggestion_is_primary_and_only_targets_the_focused_screen() {
+    for (language, suggest, batch, copy) in [
+        (
+            Language::Portuguese,
+            "Sugerir recorte",
+            "Detectar molduras do lote",
+            "Copiar recorte para selecionadas",
+        ),
+        (
+            Language::English,
+            "Suggest crop",
+            "Detect display borders in batch",
+            "Copy crop to selected screens",
+        ),
+    ] {
+        let ctx = egui::Context::default();
+        let (mut a, _out, work) = app(&ctx);
+        crate::localization::set_language(language);
+        a.project.pages = (0..2)
+            .map(|id| {
+                let mut p = Page::new(
+                    id,
+                    "drawing".into(),
+                    Source::Pdf {
+                        path: "drawing.pdf".into(),
+                        page: id as _,
+                    },
+                );
+                p.selected = true;
+                p
+            })
+            .collect();
+        a.flow.step = 1;
+        a.selection.focus = Some(1);
+        a.project.pages[1].crop.w = 0.8;
+        let frame = |a: &mut App, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(304., 900.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| a.crop_controls(ui));
+                },
+            )
+            .shapes
+        };
+        let click = |a: &mut App, p: Pos2| {
+            frame(a, vec![egui::Event::PointerMoved(p)]);
+            frame(a, ux_pointer_events(p, true));
+            frame(a, ux_pointer_events(p, false));
+        };
+        for _ in 0..3 {
+            frame(&mut a, vec![]);
+        }
+        let layout = frame(&mut a, vec![]);
+        let primary = ux_text_centers(&layout, suggest);
+        let secondary = ux_text_centers(&layout, batch);
+        assert_eq!(primary.len(), 1, "{suggest}");
+        assert_eq!(secondary.len(), 1, "{batch}");
+        assert_eq!(ux_text_centers(&layout, copy).len(), 1, "{copy}");
+        assert!(primary[0].y < secondary[0].y);
+        assert!(work.try_recv().is_err());
+        click(&mut a, primary[0]);
+        assert!(
+            matches!(work.try_recv(),Ok((_,Task::SuggestFigure(1,src,rect)))
+           if src == a.project.pages[1].source && rect == a.project.pages[1].crop)
+        );
+        click(&mut a, secondary[0]);
+        assert!(
+            work.try_recv().is_err(),
+            "No concurrent batch while suggesting"
+        );
+        a.worker.busy = false;
+        click(&mut a, secondary[0]);
+        assert!(matches!(work.try_recv(),Ok((_,Task::AutoCrop(pages))) if pages.len()==2));
+        a.worker.busy = false;
+        a.project.pages[0].selected = false;
+        let single = frame(&mut a, vec![]);
+        assert_eq!(ux_text_centers(&single, suggest).len(), 1);
+        assert!(ux_text_centers(&single, batch).is_empty());
+        assert!(ux_text_centers(&single, copy).is_empty());
+        assert_eq!(ux_text_centers(&single, &tr("Detectar moldura")).len(), 1);
+        a.project.pages[1].source = Source::Image("drawing.png".into());
+        let image = frame(&mut a, vec![]);
+        assert!(ux_text_centers(&image, &tr("Detectar moldura")).is_empty());
+        click(&mut a, ux_text_centers(&image, suggest)[0]);
+        assert!(matches!(
+            work.try_recv(),
+            Ok((_, Task::SuggestFigure(1, Source::Image(_), _)))
+        ));
+    }
+    crate::localization::set_language(Language::Portuguese);
+}
+
+#[test]
+fn crop_suggestion_keeps_existing_crop_on_ambiguity_and_ignores_late_replies() {
+    let ctx = egui::Context::default();
+    let (mut a, out, _work) = app(&ctx);
+    let src = source("suggestion-guard");
+    a.project.pages = vec![Page::new(0, "sample".into(), src.clone())];
+    a.project.pages[0].selected = true;
+    a.flow.step = 1;
+    a.selection.focus = Some(0);
+    let old = BoxN {
+        w: 0.9,
+        ..Default::default()
+    };
+    let suggested = BoxN {
+        w: 0.65,
+        ..Default::default()
+    };
+    a.project.pages[0].set_crop(old);
+    let reply = |a: &mut App, previous, rect| {
+        out.send((
+            a.worker.project_generation,
+            Message::FigureSuggested(0, src.clone(), previous, Ok((src.version().unwrap(), rect))),
+        ))
+        .unwrap();
+        a.receive(&ctx);
+    };
+    reply(&mut a, old, None);
+    reply(&mut a, BoxN::default(), Some(suggested));
+    assert_eq!(a.project.pages[0].crop, old);
+    assert!(a.history.undo.is_empty());
+    reply(&mut a, old, Some(suggested));
+    assert_eq!(a.project.pages[0].crop, suggested);
+    assert_eq!(a.flow.step, 1);
+    assert!(!a.project.pages[0].crop_confirmed());
+    assert_eq!(a.history.undo.len(), 1);
+    a.undo();
+    assert_eq!(a.project.pages[0].crop, old);
+}
+
+#[test]
+fn crop_resize_is_rolled_back_before_page_or_step_changes() {
+    let (mut a, _out, _work) = app(&egui::Context::default());
+    a.project.pages = (0..2)
+        .map(|i| Page::new(i, "sample".into(), Source::Image("sample.bmp".into())))
+        .collect();
+    a.flow.step = 1;
+    a.selection.focus = Some(0);
+    let before = a.project.pages[0].crop;
+    a.crop.resize = Some((CropHandle::N, before));
+    a.project.pages[0].crop.w = 0.5;
+    a.set_focus(1);
+    assert_eq!(a.project.pages[0].crop, before);
+    a.crop.resize = Some((CropHandle::E, before));
+    a.project.pages[1].crop.w = 0.4;
+    a.go(0);
+    assert_eq!(a.project.pages[1].crop, before);
+    assert!(a.crop.resize.is_none() && a.history.undo.is_empty());
+}
+
+#[test]
+fn autocrop_snapshots_first_real_change_once_and_rescans_offscreen_pages() {
+    let ctx = egui::Context::default();
+    let (mut a, out, _work) = app(&ctx);
+    a.project.pages = (0..2)
+        .map(|i| Page::new(i, "screen".into(), Source::Image("sample.bmp".into())))
+        .collect();
+    a.flow.step = 1;
+    a.selection.focus = Some(0);
+    a.project.pages[1].crop.w = 0.9;
+    a.dispatch(Task::AutoCrop(a.project.pages.clone()));
+    let send = |a: &mut App, page: Page| {
+        out.send((
+            a.worker.project_generation,
+            Message::Updated(page.id, page.source, page.crop),
+        ))
+        .unwrap();
+        a.receive(&ctx);
+    };
+    let original = a.project.pages[1].clone();
+    a.project.pages[1].analyzed = true;
+    a.project.pages[1].warnings.push("OCR".into());
+    send(&mut a, original.clone());
+    assert!(a.project.pages[1].analyzed);
+    assert_eq!(a.project.pages[1].warnings, ["OCR"]);
+    assert!(a.history.undo.is_empty());
+    let mut changed = original.clone();
+    changed.crop.w = 0.75;
+    a.flow.preparation.dirty = false;
+    send(&mut a, changed);
+    assert_eq!(a.project.pages[1].warnings, ["OCR"]);
+    assert!(!a.project.pages[1].analyzed);
+    assert!(a.project.dirty);
+    assert_eq!(a.history.undo.len(), 1);
+    send(&mut a, original);
+    assert_eq!(a.history.undo.len(), 1);
+}
+
+#[test]
+fn dirty_cross_page_navigation_preserves_the_requested_region_uid() {
+    let (mut a, _out, _work) = app(&egui::Context::default());
+    a.flow.step = 2;
+    a.selection.focus = Some(0);
+    a.project.pages.push(Page::new(
+        0,
+        "one".into(),
+        Source::Image("sample.bmp".into()),
+    ));
+    let mut page = Page::new(1, "two".into(), Source::Image("sample.bmp".into()));
+    page.regions.push(Region {
+        text: "PT-100".into(),
+        kind: Kind::Tag,
+        rect: BoxN {
+            x: 0.1,
+            y: 0.1,
+            w: 0.05,
+            h: 0.05,
+        },
+        manual: false,
+        remove: false,
+        numeric_only: false,
+        number_bbox: None,
+        confidence: Some(0.99),
+        independently_confirmed: false,
+        uid: crate::model::new_region_id(),
+        removal_requested: false,
+        review_choice: None,
+    });
+
+    let uid = page.regions[0].uid;
+    a.project.pages.push(page);
+    a.open_adjustment();
+    let d = a.review.workspace.adjustment.as_mut().unwrap();
+    d.value.png_only = !d.value.png_only;
+    a.focus_region(1, 0);
+    assert_eq!(a.selection.focus, Some(0));
+    assert!(
+        matches!(a.review.workspace.pending,Some(app_review_workspace::Action::Region(1,id)) if id==uid)
+    );
+}
+
+#[test]
+fn paint_checks_reuse_metadata_but_navigation_rechecks_the_file() {
+    let ctx = egui::Context::default();
+    let (mut a, _, _) = app(&ctx);
+    let src = source("passive-revision");
+    let mut page = Page::new(0, "Display".into(), src.clone());
+    page.selected = true;
+    assert!(page.confirm_crop());
+    a.project.pages.push(page);
+    a.flow.step = 1;
+    a.flow.reached = 2;
+    a.begin_paint_checks();
+    let key = a.workflow_key().unwrap();
+    let preview = a.rule_preview_key(&a.project.settings);
+    assert!(a.paint_rule_preview_matches(&a.project.settings, &preview));
+    let image = a.paint_image_revision(0);
+    assert_eq!(a.confirmed_count(), 1);
+    assert_eq!(a.workflow_limit(), 2);
+    std::fs::remove_file(src.path()).unwrap();
+    assert_eq!(a.workflow_key(), Some(key));
+    assert!(a.paint_rule_preview_matches(&a.project.settings, &preview));
+    assert_ne!(a.rule_preview_key(&a.project.settings), preview);
+    assert_eq!(a.paint_image_revision(0), image);
+    assert_eq!(a.confirmed_count(), 1);
+    assert_eq!(a.checked_workflow_limit(), 1);
+    a.go(2);
+    assert_eq!(a.flow.step, 1);
+    assert_eq!(a.confirmed_count(), 0);
+    assert_eq!(a.workflow_key(), None);
+    assert_ne!(a.paint_image_revision(0), image);
+}
+
+#[test]
+fn crop_shortcuts_never_commit_a_resize_in_progress() {
+    let (mut a, _out, _work) = app(&egui::Context::default());
+    let src = source("shortcut-resize");
+    let mut p = Page::new(0, "Display".into(), src.clone());
+    p.selected = true;
+    let original = p.crop;
+    a.project.pages.push(p);
+    a.selection.focus = Some(0);
+    a.flow.step = 1;
+    a.flow.reached = 1;
+    let resize = |a: &mut App| {
+        a.crop.resize = Some((CropHandle::E, original));
+        a.project.pages[0].crop.w = 0.5;
+    };
+    let saved = session("shortcut-resize");
+    a.project.session_path = Some(saved.clone());
+    resize(&mut a);
+    a.save();
+    assert_eq!(
+        crate::session::load_validated_session(&saved)
+            .unwrap()
+            .pages[0]
+            .crop,
+        original
+    );
+    a.snapshot();
+    resize(&mut a);
+    a.undo();
+    a.redo();
+    assert_eq!(a.project.pages[0].crop, original);
+    resize(&mut a);
+    a.advance_workflow();
+    assert_eq!(a.project.pages[0].crop, original);
+    assert!(a.project.pages[0].crop_confirmed());
+    assert_eq!(a.flow.step, 2);
+    std::fs::remove_file(src.path()).unwrap();
+    std::fs::remove_file(saved).unwrap();
 }

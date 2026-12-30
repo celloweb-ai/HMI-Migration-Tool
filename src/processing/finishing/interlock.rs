@@ -1,6 +1,7 @@
 //! Retain the two interlock letters beside a shutdown valve. The support
 //! and its seal belong to their own classifiers and are never repainted here.
 use super::*;
+use crate::domain_profile::shutdown_prefix;
 
 fn adjacent_valve(page: &Page, rect: BoxN, w: u32, h: u32) -> bool {
     let (x, y, r, b) = rect.to_pixel_rect(w, h);
@@ -35,7 +36,7 @@ fn adjacent_valve(page: &Page, rect: BoxN, w: u32, h: u32) -> bool {
             && l <= r + g
             && u >= r + g
             && crate::ocr::normalize_tag(&a.text)
-                .is_some_and(|s| matches!(s.split('-').next(), Some("SDV" | "ESDV" | "BDV" | "XV")))
+                .is_some_and(|s| s.split('-').next().is_some_and(shutdown_prefix))
         {
             valve = true;
         }

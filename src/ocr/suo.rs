@@ -2,6 +2,7 @@
 //! trip fields (D1/D5), a live value (D6) and a static tag and unit (S1–3).
 //! Do not infer this role from a number, colour or instrument name alone.
 use super::*;
+use crate::domain_profile::is_suo;
 use crate::model::ReviewChoice;
 mod limits;
 mod nearby;
@@ -73,7 +74,7 @@ pub(super) fn set_prefix(rgb: &RgbImage, rows: &mut [Region]) {
         let bottom = d + g / 3;
         let count = |i| {
             (y..bottom)
-                .filter(|&j| processing::luma(rgb.get_pixel(i, j).0) < 145)
+                .filter(|&j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 145)
                 .count()
         };
         let Some(left) = (x..x + g / 3).find(|&i| count(i) > 0) else {
@@ -140,7 +141,7 @@ fn layout(rgb: &RgbImage, rows: &[Region], index: usize) -> Option<Pair> {
     let lower = select(Kind::Value, x - 8 * g, x - 4 * g, y + 3 * g, y + 6 * g)?;
     let unit = select(Kind::Unit, x, c, y + g, y + 4 * g)?;
     let mode = select(Kind::Status, x - 2 * g, x + g, y + 3 * g, y + 6 * g)?;
-    if !matches!(rows[mode].text.as_str(), "ASUO" | "MSUO")
+    if !is_suo(rows[mode].text.as_str())
         || !numeric::is_known_unit(&rows[unit].text)
         || ![upper, lower].into_iter().all(|i| {
             rows[i].numeric_only
@@ -159,13 +160,13 @@ fn layout(rgb: &RgbImage, rows: &[Region], index: usize) -> Option<Pair> {
     // An active rim surrounds the beveled PV, not the printed tag.
     let line = (end..uy).find(|&j| {
         (l..c)
-            .filter(|&i| processing::px_sat(rgb.get_pixel(i, j).0) >= 100)
+            .filter(|&i| crate::pixel_ops::px_sat(rgb.get_pixel(i, j).0) >= 100)
             .count()
             * 10
             >= (c - l) as usize * 9
     })?;
     let ink = rgb.get_pixel(l + g, line);
-    if processing::px_sat(ink.0) < 100
+    if crate::pixel_ops::px_sat(ink.0) < 100
         || !(c..c + 2 * g).any(|i| (uy..ub).all(|j| rgb.get_pixel(i, j) == ink))
     {
         return None;
@@ -224,7 +225,7 @@ pub(super) fn apply(
         if !(14..=84).contains(&g) || x < g * 6 || y < g || b + g >= h {
             continue;
         }
-        let ink = |i| (y..b).any(|j| processing::luma(rgb.get_pixel(i, j).0) < 115);
+        let ink = |i| (y..b).any(|j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 115);
         let Some(end) = (x - g..x).rev().find(|&i| ink(i)) else {
             continue;
         };
@@ -245,8 +246,9 @@ pub(super) fn apply(
         }
         // The small unit may sit several pixels below the top of the
         // numerals. Reconstruct their vertical span from their own ink.
-        let mut lines = (y - g / 3..b + g / 3)
-            .filter(|&j| (start..=end).any(|i| processing::luma(rgb.get_pixel(i, j).0) < 110));
+        let mut lines = (y - g / 3..b + g / 3).filter(|&j| {
+            (start..=end).any(|i| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 110)
+        });
         let (Some(top), Some(bottom)) = (lines.next(), lines.next_back()) else {
             continue;
         };

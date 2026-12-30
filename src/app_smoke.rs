@@ -4,14 +4,14 @@ use super::*;
 pub(super) struct Diagnostics {
     pub(super) smoke: Option<UiSmoke>,
     pub(super) screenshot: Option<PathBuf>,
-    pub(super) capture_sent: bool,
+    pub(super) capture: FrameCapture,
 }
 impl Diagnostics {
     pub(super) fn new(screenshot: Option<PathBuf>) -> Self {
         Self {
             smoke: None,
             screenshot,
-            capture_sent: false,
+            capture: FrameCapture::default(),
         }
     }
 }
@@ -20,8 +20,76 @@ pub(super) struct UiSmoke {
     pub(super) directory: PathBuf,
     pub(super) stage: usize,
     pub(super) frames: usize,
-    pub(super) capture_sent: bool,
+    capture: FrameCapture,
     pub(super) initial_crop: BoxN,
+}
+
+/// A viewport screenshot is deferred to another frame by eframe. On Windows
+/// the drawable can disappear between request and readback during a resize.
+/// Read at the end of the Glow paint pass using its actual physical dimensions.
+#[derive(Default)]
+pub(super) struct FrameCapture {
+    previous: Option<[u32; 2]>,
+    pending: Option<std::sync::mpsc::Receiver<egui::ColorImage>>,
+}
+
+fn readable_frame(expected: [u32; 2], actual: [u32; 2]) -> bool {
+    let [w, h] = actual;
+    expected == actual
+        && w > 0
+        && h > 0
+        && w.checked_mul(h).and_then(|n| n.checked_mul(4)).is_some()
+}
+
+impl FrameCapture {
+    pub(super) fn poll(&mut self, ctx: &egui::Context, ready: bool) -> Option<egui::ColorImage> {
+        if ctx.will_discard() {
+            ctx.request_repaint();
+            return None;
+        }
+        let viewport = ctx.input(|i| {
+            i.raw.screen_rect.filter(|rect| {
+                ready
+                    && i.viewport().minimized != Some(true)
+                    && rect.is_finite()
+                    && rect.is_positive()
+            })
+        });
+        let Some(rect) = viewport else {
+            *self = Self::default();
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return None;
+        };
+        let px = (rect.size() * ctx.pixels_per_point()).round();
+        let expected = [px.x as u32, px.y as u32];
+        ctx.request_repaint_after(Duration::from_millis(30));
+        if self.previous.replace(expected) != Some(expected) || expected.contains(&0) {
+            self.pending = None;
+            return None;
+        }
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Ok(image) => {
+                    *self = Self::default();
+                    return Some(image);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                // A discarded pass or a resized surface produced no image.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.pending = Some(rx);
+        ctx.debug_painter().add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                if readable_frame(expected, info.screen_size_px) {
+                    let _ = tx.try_send(painter.read_screen_rgba(info.screen_size_px));
+                }
+            })),
+        });
+        None
+    }
 }
 
 pub(super) fn save_rgba_screenshot(
@@ -212,7 +280,7 @@ impl App {
             region.remove = false;
             region.manual = true;
         }
-        self.pages = (0..3)
+        self.project.pages = (0..3)
             .map(|id| {
                 let mut p = page.clone();
                 p.id = id;
@@ -221,15 +289,15 @@ impl App {
                 p
             })
             .collect();
-        let initial_crop = self.pages[0].crop;
-        self.range = range_text(&self.pages);
+        let initial_crop = self.project.pages[0].crop;
+        self.selection.range = range_text(&self.project.pages);
         self.set_focus(0);
-        self.preferences_path = None;
-        self.diagnostics.smoke = Some(UiSmoke {
+        self.shell.preferences_path = None;
+        self.shell.diagnostics.smoke = Some(UiSmoke {
             directory,
             stage: 0,
             frames: 0,
-            capture_sent: false,
+            capture: FrameCapture::default(),
             initial_crop,
         });
         self.configure_smoke_stage(ctx);
@@ -238,44 +306,45 @@ impl App {
 
     pub(super) fn configure_smoke_stage(&mut self, ctx: &egui::Context) {
         let (stage, initial_crop) = {
-            let smoke = self.diagnostics.smoke.as_ref().unwrap();
+            let smoke = self.shell.diagnostics.smoke.as_ref().unwrap();
             (smoke.stage, smoke.initial_crop)
         };
         let (_, language, theme, about, step) = SMOKE_STAGES[stage];
-        self.preferences = Preferences {
+        self.shell.preferences = Preferences {
             language,
             theme,
-            ..self.preferences.clone()
+            ..self.shell.preferences.clone()
         };
-        self.preferences.apply(ctx);
-        self.show_about = about;
-        self.show_help = stage == 19;
-        self.show_errors = false;
-        self.confirm_close = false;
-        self.thumb_zoom = None;
-        self.report = None;
-        self.errors.clear();
-        self.notice = "Processamento concluído. Confira os resultados e eventuais avisos.".into();
-        self.notice_kind = NoticeKind::Info;
-        self.workspace = app_review_workspace::Workspace::default();
+        self.shell.preferences.apply(ctx);
+        self.shell.show_about = about;
+        self.shell.show_help = stage == 19;
+        self.feedback.show_errors = false;
+        self.shell.confirm_close = false;
+        self.thumbnails.zoom = None;
+        self.export.report = None;
+        self.feedback.errors.clear();
+        self.feedback.notice =
+            "Processamento concluído. Confira os resultados e eventuais avisos.".into();
+        self.feedback.notice_kind = NoticeKind::Info;
+        self.review.workspace = app_review_workspace::Workspace::default();
         if stage == 9 {
-            self.workspace.pane = app_review_workspace::Pane::Adjustments;
+            self.review.workspace.pane = app_review_workspace::Pane::Adjustments;
             self.open_adjustment();
         }
-        self.settings = Settings::default();
-        self.normalized_view.fit();
-        self.comparison_view.fit();
-        self.expanded_view.fit();
-        self.expanded = if stage == 11 { Some(true) } else { None };
+        self.project.settings = Settings::default();
+        self.views.normalized.fit();
+        self.views.comparison_view.fit();
+        self.views.expanded_view.fit();
+        self.views.expanded = if stage == 11 { Some(true) } else { None };
         if stage == 10 {
-            self.normalized_view.scale = Some(1.);
+            self.views.normalized.scale = Some(1.);
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(if stage == 12 {
             Vec2::new(1120., 740.)
         } else {
             Vec2::new(1360., 860.)
         }));
-        self.review_comparison = (13..=16).contains(&stage);
+        self.views.comparison = (13..=16).contains(&stage);
         let desired_crop = if stage == 13 {
             BoxN {
                 x: 0.08,
@@ -286,11 +355,11 @@ impl App {
         } else {
             initial_crop
         };
-        if self.pages[0].crop != desired_crop {
-            self.pages[0].set_crop(desired_crop);
+        if self.project.pages[0].crop != desired_crop {
+            self.project.pages[0].set_crop(desired_crop);
             self.invalidate();
         }
-        self.comparison_split = if stage == 15 {
+        self.views.split = if stage == 15 {
             1.0
         } else if stage == 16 {
             0.0
@@ -298,10 +367,10 @@ impl App {
             0.5
         };
         if stage == 14 {
-            self.comparison_view.scale = Some(0.8);
+            self.views.comparison_view.scale = Some(0.8);
         }
         if stage == 18 {
-            self.report = Some(ExportReport {
+            self.export.report = Some(ExportReport {
                 qa_warning_screens: 0,
                 occurrences: 0,
                 path: PathBuf::from("Fixture_Partial.zip"),
@@ -325,32 +394,36 @@ impl App {
                 bytes: 100000,
             });
         }
-        if self.step > step {
+        if self.flow.step > step {
             self.go(step);
         }
         self.drive_smoke_workflow();
-        self.dirty = false;
+        self.project.dirty = false;
     }
 
     fn drive_smoke_workflow(&mut self) {
-        let Some(smoke) = &self.diagnostics.smoke else {
+        let Some(smoke) = &self.shell.diagnostics.smoke else {
             return;
         };
         let Some(stage) = SMOKE_STAGES.get(smoke.stage) else {
             return;
         };
         let target = stage.4;
-        if self.busy {
+        if self.worker.busy {
             return;
         }
         if target >= 2
-            && self.pages.iter().any(|p| p.selected && !p.crop_confirmed())
-            && self.step > 1
+            && self
+                .project
+                .pages
+                .iter()
+                .any(|p| p.selected && !p.crop_confirmed())
+            && self.flow.step > 1
         {
             self.go(1);
         }
         for _ in 0..3 {
-            if self.busy || self.step >= target {
+            if self.worker.busy || self.flow.step >= target {
                 break;
             }
             // Exercise the same validation and advisory QA flow as the primary action.
@@ -361,15 +434,16 @@ impl App {
     pub(super) fn capture_ui_smoke(&mut self, ctx: &egui::Context) {
         self.drive_smoke_workflow();
         if self
+            .shell
             .diagnostics
             .smoke
             .as_ref()
             .is_some_and(|s| s.stage == 22)
-            && self.step == 2
-            && self.workspace.draft.is_none()
+            && self.flow.step == 2
+            && self.review.workspace.draft.is_none()
         {
-            if let Some((page, index)) = self.focus.and_then(|p| {
-                self.pages[p]
+            if let Some((page, index)) = self.selection.focus.and_then(|p| {
+                self.project.pages[p]
                     .regions
                     .iter()
                     .position(|r| r.kind == Kind::Value)
@@ -378,8 +452,12 @@ impl App {
                 self.focus_region(page, index);
             }
         }
-        let review_ready = self.step != 2 || self.focus.is_none_or(|id| self.preparation_ready(id));
-        let Some(smoke) = self.diagnostics.smoke.as_mut() else {
+        let review_ready = self.flow.step != 2
+            || self
+                .selection
+                .focus
+                .is_none_or(|id| self.preparation_ready(id));
+        let Some(smoke) = self.shell.diagnostics.smoke.as_mut() else {
             return;
         };
         if smoke.stage >= SMOKE_STAGES.len() {
@@ -387,44 +465,102 @@ impl App {
         }
         smoke.frames += 1;
         ctx.request_repaint_after(Duration::from_millis(30));
-        if smoke.capture_sent {
-            for event in ctx.input(|i| i.events.clone()) {
-                if let egui::Event::Screenshot { image, .. } = event {
-                    let path = smoke
-                        .directory
-                        .join(format!("{}.png", SMOKE_STAGES[smoke.stage].0));
-                    save_rgba_screenshot(&path, &image).expect("Save UI screenshot");
-                    smoke.stage += 1;
-                    smoke.frames = 0;
-                    smoke.capture_sent = false;
-                    if smoke.stage == SMOKE_STAGES.len() {
-                        let report = serde_json::json!({
-                            "version": env!("CARGO_PKG_VERSION"),
-                            "screenshots": SMOKE_STAGES.iter().map(|s| s.0).collect::<Vec<_>>(),
-                            "errors": self.errors,
-                            "preferences_written": false
-                        });
-                        std::fs::write(
-                            smoke.directory.join("ui-smoke.json"),
-                            serde_json::to_vec_pretty(&report).unwrap(),
-                        )
-                        .unwrap();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else {
-                        self.configure_smoke_stage(ctx);
-                    }
-                    return;
-                }
+        let ready = smoke.frames >= (if smoke.stage == 9 { 12 } else { 5 })
+            && self.flow.step == SMOKE_STAGES[smoke.stage].4
+            && !self.worker.busy
+            && !self.preview.inflight
+            && self.preview.due.is_none()
+            && review_ready;
+        if let Some(image) = smoke.capture.poll(ctx, ready) {
+            let path = smoke
+                .directory
+                .join(format!("{}.png", SMOKE_STAGES[smoke.stage].0));
+            save_rgba_screenshot(&path, &image).expect("Save UI screenshot");
+            smoke.stage += 1;
+            smoke.frames = 0;
+            if smoke.stage == SMOKE_STAGES.len() {
+                let report = serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "screenshots": SMOKE_STAGES.iter().map(|s| s.0).collect::<Vec<_>>(),
+                    "errors": self.feedback.errors,
+                    "preferences_written": false
+                });
+                std::fs::write(
+                    smoke.directory.join("ui-smoke.json"),
+                    serde_json::to_vec_pretty(&report).unwrap(),
+                )
+                .unwrap();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.configure_smoke_stage(ctx);
             }
-        } else if smoke.frames >= (if smoke.stage == 9 { 12 } else { 5 })
-            && self.step == SMOKE_STAGES[smoke.stage].4
-            && !self.busy
-            && !self.preview_inflight
-            && self.preview_due.is_none()
-            && review_ready
-        {
-            smoke.capture_sent = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_checks_the_drawable_at_readback_including_minimum_window_transition() {
+        let small = [1120, 740];
+        let normal = [1360, 860];
+        assert!(readable_frame(small, small));
+        assert!(readable_frame(normal, normal));
+        assert!(!readable_frame(small, normal));
+        assert!(!readable_frame(normal, small));
+        for invalid in [[0, 740], [1360, 0], [0, 0], [u32::MAX, 860], [65536, 16384]] {
+            assert!(!readable_frame(normal, invalid));
+            assert!(!readable_frame(invalid, invalid));
+        }
+    }
+
+    #[test]
+    fn capture_retries_discarded_frames_and_rejects_stale_pixels_after_resize() {
+        let ctx = egui::Context::default();
+        let mut capture = FrameCapture::default();
+        let frame = |capture: &mut FrameCapture, size: Vec2, minimized: bool| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .minimized = Some(minimized);
+            let mut image = None;
+            let _ = ctx.run(raw, |ctx| image = capture.poll(ctx, true));
+            image
+        };
+        let small = Vec2::new(1120., 740.);
+        let normal = Vec2::new(1360., 860.);
+        assert!(frame(&mut capture, small, false).is_none());
+        assert!(capture.pending.is_none());
+        // Dropping the output without painting simulates a discarded pass.
+        for _ in 0..2 {
+            assert!(frame(&mut capture, small, false).is_none());
+            assert!(capture.pending.is_some());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(egui::ColorImage::filled([1120, 740], Color32::BLACK))
+            .unwrap();
+        capture.pending = Some(rx);
+        assert!(frame(&mut capture, normal, false).is_none());
+        assert!(capture.pending.is_none());
+        assert!(frame(&mut capture, normal, true).is_none());
+        assert!(capture.previous.is_none());
+        assert!(frame(&mut capture, normal, false).is_none());
+        assert!(frame(&mut capture, normal, false).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(egui::ColorImage::filled([1360, 860], Color32::WHITE))
+            .unwrap();
+        capture.pending = Some(rx);
+        assert_eq!(
+            frame(&mut capture, normal, false).unwrap().size,
+            [1360, 860]
+        );
+        assert!(capture.pending.is_none());
+        assert!(frame(&mut capture, normal, false).is_none());
     }
 }

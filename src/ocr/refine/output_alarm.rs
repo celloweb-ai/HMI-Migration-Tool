@@ -27,7 +27,7 @@ fn slot(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
 
     // A vertical divider can touch the OCR rectangle. Isolate the actual
     // letters, requiring a light closed ring apart from that divider.
-    let ink = |i, j| processing::luma(rgb.get_pixel(i, j).0) < 125;
+    let ink = |i, j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 125;
     let inset = (u - x) / 25;
     let columns = x + inset..u - inset;
     let column = |&i: &u32| (y..v).any(|j| ink(i, j));
@@ -49,9 +49,9 @@ fn slot(rgb: &RgbImage, rect: BoxN) -> Option<BoxN> {
     for j in t - 3..b + 3 {
         for i in l - 3..r + 3 {
             let p = rgb.get_pixel(i, j).0;
-            if processing::px_sat(p) > 20
+            if crate::pixel_ops::px_sat(p) > 20
                 || ((i == l - 3 || j == t - 3 || i == r + 2 || j == b + 2)
-                    && !(155..=215).contains(&processing::luma(p)))
+                    && !(155..=215).contains(&crate::pixel_ops::luma(p)))
             {
                 return None;
             }

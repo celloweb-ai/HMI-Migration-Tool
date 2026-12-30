@@ -77,40 +77,109 @@ pub(super) enum CropHandle {
 const STEPS: [&str; 4] = ["Selecionar telas", "Delimitar", "Revisar", "Exportar"];
 
 pub struct App {
+    shell: ShellState,
+    project: ProjectState,
+    flow: WorkflowState,
+    selection: PageSelection,
+    search: PageSearch,
+    thumbnails: Thumbnails,
+    worker: WorkerState,
+    preview: PreviewState,
+    views: DisplayViews,
+    crop: CropState,
+    review: ReviewState,
+    history: EditHistory,
+    feedback: Feedback,
+    export: ExportState,
+    cache: ProjectCache,
+}
+
+struct ShellState {
     show_help: bool,
     help: help_ui::HelpState,
-    highlighted_bbox: Option<BoxN>,
     preferences: Preferences,
     preferences_path: Option<PathBuf>,
     show_about: bool,
     app_icon: TextureHandle,
     diagnostics: app_smoke::Diagnostics,
+    confirm_close: bool,
+    demo_temp_paths: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct ProjectState {
     pages: Vec<Page>,
     settings: Settings,
+    session_path: Option<PathBuf>,
+    dirty: bool,
+    saved_content: Option<[u8; 32]>,
+    content_rev: u64,
+}
+
+#[derive(Default)]
+struct WorkflowState {
     step: usize,
-    workflow_reached: usize,
-    workflow_cache: std::cell::Cell<Option<([u8; 32], usize)>>,
+    reached: usize,
+    paint_checks: std::cell::RefCell<Option<app_workflow::PaintChecks>>,
+    limit_cache: std::cell::Cell<Option<([u8; 32], usize)>>,
     review_validation: Option<worker::ValidatedReview>,
     validation_request: Option<u64>,
     preparation: app_preparation::Preparation,
+}
+
+#[derive(Default)]
+struct PageSelection {
     focus: Option<usize>,
     range: String,
     range_error: String,
     filter: String,
-    search_query: String,
-    search_last_query: String,
-    search_matches: Vec<usize>,
-    search_pos: usize,
-    search_busy: bool,
-    search_rev: u64,
-    pending_zoom: Option<(usize, Instant)>,
-    undo_coalescing: crate::history::Coalescer,
     scroll_to_page: Option<usize>,
-    thumb_zoom: Option<usize>,
-    thumb_zoom_tex: Option<(usize, worker::ImageRevision, TextureHandle)>,
-    thumbnail_revisions: HashMap<usize, worker::ImageRevision>,
-    thumb_zoom_loading: Option<usize>,
-    thumb_zoom_view: crate::viewer::ViewState,
+}
+
+#[derive(Default)]
+struct PageSearch {
+    query: String,
+    last_query: String,
+    matches: Vec<usize>,
+    position: usize,
+    busy: bool,
+    revision: u64,
+}
+
+impl PageSearch {
+    /// Keep what the operator typed, but reject results for the previous request.
+    fn discard_results(&mut self) {
+        *self = Self {
+            query: std::mem::take(&mut self.query),
+            revision: self.revision.wrapping_add(1),
+            ..Self::default()
+        };
+    }
+}
+
+#[derive(Default)]
+struct Thumbnails {
+    images: HashMap<usize, Option<TextureHandle>>,
+    revisions: HashMap<usize, worker::ImageRevision>,
+    lru: VecDeque<usize>,
+    visible: Vec<usize>,
+    pending_zoom: Option<(usize, Instant)>,
+    zoom: Option<usize>,
+    zoom_texture: Option<(usize, worker::ImageRevision, TextureHandle)>,
+    zoom_loading: Option<usize>,
+    zoom_view: crate::viewer::ViewState,
+}
+
+impl Thumbnails {
+    fn discard_requests(&mut self) {
+        self.pending_zoom = None;
+        self.zoom_loading = None;
+        // Only missing keys need new requests. A cached None is a completed error.
+        self.visible.clear();
+    }
+}
+
+struct WorkerState {
     tx: worker::TaskSender,
     rx: worker::MessageReceiver,
     project_generation: u64,
@@ -120,56 +189,128 @@ pub struct App {
     foreground_ocr: bool,
     foreground_ocr_progress: crate::ocr::progress::Progress,
     progress: (usize, usize, String),
-    thumbs: HashMap<usize, Option<TextureHandle>>,
-    lru: VecDeque<usize>,
-    visible_thumbs: Vec<usize>,
+    failures: u8,
+}
+
+#[derive(Default)]
+struct PreviewState {
     original: Option<TextureHandle>,
-    preview_source_version: Option<SourceVersion>,
-    preview_geometry: Option<crate::processing::ImageGeometry>,
+    source_version: Option<SourceVersion>,
+    geometry: Option<crate::processing::ImageGeometry>,
     cleaned: Option<TextureHandle>,
     comparison_original: Option<TextureHandle>,
-    review_comparison: bool,
-    sync_views: bool,
-    comparison_split: f32,
-    comparison_view: crate::viewer::ViewState,
-    preview_error: String,
-    preview_qa: Option<crate::experion_theme::QaGateReport>,
-    preview_filters: Vec<String>,
-    rev: u64,
-    preview_inflight: bool,
-    preview_due: Option<Instant>,
-    original_view: crate::viewer::ViewState,
-    normalized_view: crate::viewer::ViewState,
+    error: String,
+    diagnostics: String,
+    qa: Option<crate::experion_theme::QaGateReport>,
+    filters: Vec<String>,
+    pixels: Option<Arc<image::DynamicImage>>,
+    revision: u64,
+    inflight: bool,
+    due: Option<Instant>,
+}
+
+impl PreviewState {
+    // A successful render can include technical notes for the diagnostics panel.
+    // They are not errors and never describe a subsequent revision.
+    fn rendered(&mut self, diagnostics: String) {
+        self.error.clear();
+        self.diagnostics = diagnostics;
+    }
+    /// A focus change invalidates the images and their source as a unit. The
+    /// worker may still be finishing the previous preview on the same channel.
+    fn clear_images(&mut self) {
+        *self = Self {
+            revision: self.revision,
+            due: self.due,
+            inflight: self.inflight,
+            ..Self::default()
+        };
+    }
+}
+
+struct DisplayViews {
+    original: crate::viewer::ViewState,
+    normalized: crate::viewer::ViewState,
     expanded_view: crate::viewer::ViewState,
     expanded: Option<bool>,
+    comparison: bool,
+    synced: bool,
+    split: f32,
+    comparison_view: crate::viewer::ViewState,
+}
+
+struct CropState {
     drag: Option<Pos2>,
-    crop_drag: Option<(CropHandle, BoxN)>,
-    crop_in_pixels: bool,
+    resize: Option<(CropHandle, BoxN)>,
+    in_pixels: bool,
+    snapshot_pending: bool,
+}
+
+#[derive(Default)]
+struct ReviewState {
     selected_region: Option<usize>,
+    highlighted_bbox: Option<BoxN>,
     elements: app_elements::ElementReview,
-    workspace: app_review_workspace::Workspace,
     scroll_to_region_editor: bool,
-    history: crate::history::History,
-    redo_history: crate::history::History,
+    workspace: app_review_workspace::Workspace,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo: crate::history::History,
+    redo: crate::history::History,
+    coalescing: crate::history::Coalescer,
+    text_edit_session: Option<(usize, usize)>,
+}
+
+#[derive(Default)]
+struct Feedback {
     notice: String,
     notice_kind: NoticeKind,
     errors: Vec<String>,
     show_errors: bool,
-    report: Option<ExportReport>,
-    cached_export_current: Option<([u8; 32], bool)>,
-    pixels: Option<image::RgbImage>,
-    session_path: Option<PathBuf>,
-    dirty: bool,
-    saved_content: Option<[u8; 32]>,
-    confirm_close: bool,
-    content_rev: u64,
-    cached_has_inventory: Option<(u64, bool)>,
-    cached_tag_count: Option<(u64, usize, usize)>,
-    cached_tag_rows: Option<(u64, usize, Arc<Vec<export::TagRow>>)>,
-    source_exists_cache: HashMap<PathBuf, (bool, Instant)>,
-    text_edit_session: Option<(usize, usize)>,
-    demo_temp_paths: Vec<PathBuf>,
 }
+
+#[derive(Default)]
+struct ExportState {
+    report: Option<ExportReport>,
+    cached_current: Option<([u8; 32], bool)>,
+}
+
+#[derive(Default)]
+struct ProjectCache {
+    has_inventory: Option<(u64, bool)>,
+    tag_count: Option<(u64, usize, usize)>,
+    tag_rows: Option<(u64, usize, Arc<Vec<export::TagRow>>)>,
+    source_exists: HashMap<PathBuf, (bool, Instant)>,
+}
+
+impl Default for DisplayViews {
+    fn default() -> Self {
+        Self {
+            original: Default::default(),
+            normalized: Default::default(),
+            expanded_view: Default::default(),
+            expanded: None,
+            comparison: false,
+            synced: true,
+            split: 0.5,
+            comparison_view: Default::default(),
+        }
+    }
+}
+
+impl Default for CropState {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            resize: None,
+            in_pixels: true,
+            snapshot_pending: false,
+        }
+    }
+}
+
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -206,7 +347,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = worker::start(ctx.clone(), cancel.clone());
         let mut app = Self::with_worker(ctx, preferences, screenshot, tx, rx, cancel);
-        app.preferences_path = Some(preferences_path);
+        app.shell.preferences_path = Some(preferences_path);
         if !paths.is_empty() {
             app.import(paths);
         }
@@ -233,102 +374,49 @@ impl App {
             egui::TextureOptions::LINEAR,
         );
         Self {
-            preferences,
-            preferences_path: None,
-            show_about: false,
-            app_icon,
-            diagnostics: app_smoke::Diagnostics::new(screenshot),
-            pages: vec![],
-            settings: Settings::default(),
-            show_help: false,
-            help: help_ui::HelpState::default(),
-            highlighted_bbox: None,
-            step: 0,
-            workflow_reached: 0,
-            workflow_cache: Default::default(),
-            review_validation: None,
-            validation_request: None,
-            preparation: Default::default(),
-            focus: None,
-            range: String::new(),
-            range_error: String::new(),
-            filter: String::new(),
-            search_query: String::new(),
-            search_last_query: String::new(),
-            search_matches: Vec::new(),
-            search_pos: 0,
-            search_busy: false,
-            search_rev: 0,
-            pending_zoom: None,
-            undo_coalescing: crate::history::Coalescer::default(),
-            scroll_to_page: None,
-            thumb_zoom: None,
-            thumb_zoom_tex: None,
-            thumbnail_revisions: HashMap::new(),
-            thumb_zoom_loading: None,
-            thumb_zoom_view: Default::default(),
-            tx,
-            rx,
-            project_generation: 0,
-            pending_import: None,
-            cancel,
-            busy: false,
-            foreground_ocr: false,
-            foreground_ocr_progress: Default::default(),
-            progress: (0, 0, String::new()),
-            thumbs: HashMap::new(),
-            lru: VecDeque::new(),
-            visible_thumbs: Vec::new(),
-            original: None,
-            preview_source_version: None,
-            preview_geometry: None,
-            cleaned: None,
-            comparison_original: None,
-            review_comparison: false,
-            sync_views: true,
-            comparison_split: 0.5,
-            comparison_view: Default::default(),
-            preview_error: String::new(),
-            preview_qa: None,
-            preview_filters: vec![],
-            rev: 0,
-            preview_inflight: false,
-            preview_due: None,
-            original_view: Default::default(),
-            normalized_view: Default::default(),
-            expanded_view: Default::default(),
-            expanded: None,
-            drag: None,
-            crop_drag: None,
-            crop_in_pixels: true,
-            selected_region: None,
-            elements: Default::default(),
-            workspace: Default::default(),
-            scroll_to_region_editor: false,
-            history: crate::history::History::default(),
-            redo_history: crate::history::History::default(),
-            notice: tr("Adicione documentos ou arraste os arquivos para esta janela."),
-            notice_kind: NoticeKind::Info,
-            errors: vec![],
-            show_errors: false,
-            report: None,
-            cached_export_current: None,
-            pixels: None,
-            session_path: None,
-            dirty: false,
-            saved_content: None,
-            confirm_close: false,
-            content_rev: 0,
-            cached_has_inventory: None,
-            cached_tag_count: None,
-            cached_tag_rows: None,
-            source_exists_cache: HashMap::new(),
-            text_edit_session: None,
-            demo_temp_paths: Vec::new(),
+            shell: ShellState {
+                preferences,
+                preferences_path: None,
+                show_about: false,
+                app_icon,
+                diagnostics: app_smoke::Diagnostics::new(screenshot),
+                show_help: false,
+                help: Default::default(),
+                confirm_close: false,
+                demo_temp_paths: Vec::new(),
+            },
+            project: Default::default(),
+            flow: Default::default(),
+            selection: Default::default(),
+            search: Default::default(),
+            thumbnails: Default::default(),
+            worker: WorkerState {
+                tx,
+                rx,
+                cancel,
+                project_generation: 0,
+                pending_import: None,
+                busy: false,
+                foreground_ocr: false,
+                foreground_ocr_progress: Default::default(),
+                progress: Default::default(),
+                failures: 0,
+            },
+            preview: Default::default(),
+            views: Default::default(),
+            crop: Default::default(),
+            review: Default::default(),
+            history: Default::default(),
+            feedback: Feedback {
+                notice: tr("Adicione documentos ou arraste os arquivos para esta janela."),
+                ..Default::default()
+            },
+            export: Default::default(),
+            cache: Default::default(),
         }
     }
     fn preferences_controls(&mut self, ui: &mut egui::Ui) {
-        let before = self.preferences.clone();
+        let before = self.shell.preferences.clone();
         ui.horizontal(|ui| {
             ui.label(tr("Idioma"));
             // The preferences menu already owns the popup. A nested combo
@@ -337,31 +425,31 @@ impl App {
                 (Language::Portuguese, "Português (Brasil)"),
                 (Language::English, "English (US)"),
             ] {
-                ui.soft_selectable_value(&mut self.preferences.language, language, label)
+                ui.soft_selectable_value(&mut self.shell.preferences.language, language, label)
                     .help_on_hover(tr("Alterar idioma da interface (pt-BR / en-US)"));
             }
         });
         ui.horizontal(|ui| {
             ui.label(tr("Tema"));
-            ui.soft_selectable_value(&mut self.preferences.theme, Theme::Light, tr("Claro"))
+            ui.soft_selectable_value(&mut self.shell.preferences.theme, Theme::Light, tr("Claro"))
                 .help_on_hover(tr("Alternar para o tema claro"));
-            ui.soft_selectable_value(&mut self.preferences.theme, Theme::Dark, tr("Escuro"))
+            ui.soft_selectable_value(&mut self.shell.preferences.theme, Theme::Dark, tr("Escuro"))
                 .help_on_hover(tr("Alternar para o tema escuro"));
         });
         self.cache_controls(ui);
-        if before != self.preferences {
-            self.preferences.apply(ui.ctx());
+        if before != self.shell.preferences {
+            self.shell.preferences.apply(ui.ctx());
             // The header was painted before the selection in this frame.
             ui.ctx().request_repaint();
-            if let Some(path) = &self.preferences_path {
-                if let Err(error) = self.preferences.save(path) {
+            if let Some(path) = &self.shell.preferences_path {
+                if let Err(error) = self.shell.preferences.save(path) {
                     self.error(format!("Não foi possível salvar as preferências: {error}"));
                 }
             }
         }
     }
     fn about(&mut self, ctx: &egui::Context) {
-        if !self.show_about || self.confirm_close {
+        if !self.shell.show_about || self.shell.confirm_close {
             return;
         }
         egui::Modal::new(egui::Id::new("startup-about"))
@@ -375,7 +463,9 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(620.);
                 ui.horizontal(|ui| {
-                    ui.add(egui::Image::new(&self.app_icon).fit_to_exact_size(Vec2::splat(88.)));
+                    ui.add(
+                        egui::Image::new(&self.shell.app_icon).fit_to_exact_size(Vec2::splat(88.)),
+                    );
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(crate::branding::APP_NAME)
@@ -455,35 +545,33 @@ impl App {
                     )
                     .clicked()
                 {
-                    self.show_about = false;
+                    self.shell.show_about = false;
                 }
             });
     }
     fn selected(&self) -> Vec<Page> {
-        selected_pages(&self.pages)
+        selected_pages(&self.project.pages)
     }
     fn count(&self) -> usize {
-        self.pages.iter().filter(|p| p.selected).count()
+        self.project.pages.iter().filter(|p| p.selected).count()
     }
     fn focus_region(&mut self, page_idx: usize, reg_idx: usize) {
         if let Some((rect, uid)) = self
+            .project
             .pages
             .get(page_idx)
             .and_then(|p| p.regions.get(reg_idx))
             .map(|r| (r.rect, r.uid))
         {
-            if self.focus != Some(page_idx) {
-                self.set_focus(page_idx);
-            }
-            if self.focus != Some(page_idx) {
-                return;
-            }
-            if (self
-                .workspace
-                .adjustment
-                .as_ref()
-                .is_some_and(|d| d.dirty())
+            if (self.selection.focus != Some(page_idx)
                 || self
+                    .review
+                    .workspace
+                    .adjustment
+                    .as_ref()
+                    .is_some_and(|d| d.dirty())
+                || self
+                    .review
                     .workspace
                     .draft
                     .as_ref()
@@ -492,50 +580,59 @@ impl App {
             {
                 return;
             }
-            self.selected_region = Some(reg_idx);
-            self.elements.selected_uid = Some(uid);
-            self.highlighted_bbox = Some(rect);
-            self.scroll_to_region_editor = true;
+            if self.selection.focus != Some(page_idx) {
+                self.set_focus(page_idx);
+            }
+            if self.selection.focus != Some(page_idx) {
+                return;
+            }
+            self.review.selected_region = Some(reg_idx);
+            self.review.elements.selected_uid = Some(uid);
+            self.review.highlighted_bbox = Some(rect);
+            self.review.scroll_to_region_editor = true;
             self.open_region_draft(page_idx, reg_idx);
             self.align_region_views(rect);
-            if self.preview_geometry.is_none() {
-                self.elements.pending_focus = Some(uid);
+            if self.preview.geometry.is_none() {
+                self.review.elements.pending_focus = Some(uid);
             }
         }
     }
     fn align_region_views(&mut self, rect: BoxN) {
-        self.original_view
+        self.views
+            .original
             .focus_on(Vec2::new(rect.x + rect.w / 2., rect.y + rect.h / 2.));
         if let Some(mapped) = self
-            .preview_geometry
+            .preview
+            .geometry
             .and_then(|geometry| geometry.map_rect(rect))
         {
             let center = Vec2::new(mapped.x + mapped.w / 2., mapped.y + mapped.h / 2.);
-            self.normalized_view.focus_on(center);
-            self.comparison_view.focus_on(center);
+            self.views.normalized.focus_on(center);
+            self.views.comparison_view.focus_on(center);
         }
     }
     fn set_preview_geometry(&mut self, geometry: Option<crate::processing::ImageGeometry>) {
-        if self.preview_geometry != geometry {
-            self.normalized_view.invalidate_alignment();
+        if self.preview.geometry != geometry {
+            self.views.normalized.invalidate_alignment();
         }
-        self.preview_geometry = geometry;
+        self.preview.geometry = geometry;
     }
     fn align_pending_region(&mut self) {
-        if self.preview_geometry.is_none() {
+        if self.preview.geometry.is_none() {
             return;
         }
-        if let Some((page, rect)) = self.elements.pending_bounds.take() {
-            if self.focus == Some(page) {
+        if let Some((page, rect)) = self.review.elements.pending_bounds.take() {
+            if self.selection.focus == Some(page) {
                 self.align_region_views(rect);
             }
         }
-        let Some(uid) = self.elements.pending_focus.take() else {
+        let Some(uid) = self.review.elements.pending_focus.take() else {
             return;
         };
         if let Some(rect) = self
+            .selection
             .focus
-            .and_then(|p| self.pages.get(p))
+            .and_then(|p| self.project.pages.get(p))
             .and_then(|p| p.regions.iter().find(|r| r.uid == uid))
             .map(|r| r.rect)
         {
@@ -544,141 +641,161 @@ impl App {
     }
     fn invalidate(&mut self) {
         self.invalidate_view();
-        self.dirty = true;
+        self.project.dirty = true;
     }
     fn invalidate_view(&mut self) {
-        if let Some(page) = self.focus.and_then(|id| self.pages.get_mut(id)) {
+        if let Some(page) = self
+            .selection
+            .focus
+            .and_then(|id| self.project.pages.get_mut(id))
+        {
             page.touch_review();
         }
-        self.preparation.dirty = true;
+        self.flow.preparation.dirty = true;
         self.preview_only();
         self.bump_content();
     }
     fn bump_content(&mut self) {
-        self.workspace.problem_cache = None;
-        self.content_rev = self.content_rev.wrapping_add(1);
+        self.invalidate_paint_checks();
+        if self.flow.step == 0 {
+            // All selection paths (range, grid and zoom) commit via bump_content.
+            self.invalidate_preparation_validation();
+            self.flow.validation_request = None;
+            self.flow.preparation.dirty = true;
+        }
+        self.review.workspace.problem_cache = None;
+        self.project.content_rev = self.project.content_rev.wrapping_add(1);
     }
     fn tag_count(&mut self, index: usize) -> usize {
         if self
-            .cached_tag_count
+            .cache
+            .tag_count
             .as_ref()
-            .is_none_or(|(rev, i, _)| *rev != self.content_rev || *i != index)
+            .is_none_or(|(rev, i, _)| *rev != self.project.content_rev || *i != index)
         {
-            self.cached_tag_count = Some((
-                self.content_rev,
+            self.cache.tag_count = Some((
+                self.project.content_rev,
                 index,
-                export::tag_names(&self.pages[index]).count(),
+                export::tag_names(&self.project.pages[index]).count(),
             ));
         }
-        self.cached_tag_count
+        self.cache
+            .tag_count
             .as_ref()
             .map_or(0, |(_, _, count)| *count)
     }
     fn tag_rows(&mut self, index: usize) -> Arc<Vec<export::TagRow>> {
         if self
-            .cached_tag_rows
+            .cache
+            .tag_rows
             .as_ref()
-            .is_none_or(|(rev, i, _)| *rev != self.content_rev || *i != index)
+            .is_none_or(|(rev, i, _)| *rev != self.project.content_rev || *i != index)
         {
-            self.cached_tag_rows = Some((
-                self.content_rev,
+            self.cache.tag_rows = Some((
+                self.project.content_rev,
                 index,
-                Arc::new(export::tags(&self.pages[index])),
+                Arc::new(export::tags(&self.project.pages[index])),
             ));
         }
         Arc::clone(
             &self
-                .cached_tag_rows
+                .cache
+                .tag_rows
                 .as_ref()
                 .expect("Tag rows were initialized")
                 .2,
         )
     }
     fn has_selected_inventory_cached(&mut self) -> bool {
-        let rev = self.content_rev;
-        if self.cached_has_inventory.is_none_or(|(r, _)| r != rev) {
+        let rev = self.project.content_rev;
+        if self.cache.has_inventory.is_none_or(|(r, _)| r != rev) {
             let has = self
+                .project
                 .pages
                 .iter()
                 .filter(|p| p.selected)
                 .any(|p| p.analyzed && !p.regions.is_empty());
-            self.cached_has_inventory = Some((rev, has));
+            self.cache.has_inventory = Some((rev, has));
         }
-        self.cached_has_inventory.map(|(_, v)| v).unwrap_or(false)
+        self.cache.has_inventory.map(|(_, v)| v).unwrap_or(false)
     }
     fn source_exists_cached(&mut self, path: &std::path::Path) -> bool {
         let now = Instant::now();
-        if let Some((exists, at)) = self.source_exists_cache.get(path) {
+        if let Some((exists, at)) = self.cache.source_exists.get(path) {
             if now.duration_since(*at) < Duration::from_secs(2) {
                 return *exists;
             }
         }
-        if self.source_exists_cache.len() > 256 {
-            self.source_exists_cache.clear();
+        if self.cache.source_exists.len() > 256 {
+            self.cache.source_exists.clear();
         }
         let exists = path.exists();
-        self.source_exists_cache
+        self.cache
+            .source_exists
             .insert(path.to_path_buf(), (exists, now));
         exists
     }
 
     fn set_focus(&mut self, i: usize) {
-        if self.focus != Some(i) && self.guard_review(app_review_workspace::Action::Focus(i)) {
+        if self.selection.focus != Some(i)
+            && self.guard_review(app_review_workspace::Action::Focus(i))
+        {
             return;
         }
-        if i >= self.pages.len() {
+        if i >= self.project.pages.len() {
             return;
         }
-        if self.focus != Some(i) {
+        if self.selection.focus != Some(i) {
+            self.cancel_crop_gesture();
+            self.worker.failures = 0;
             let _ = self.send_task(Task::PrioritizePreparation(i));
-            self.elements = self.elements.for_next_page();
-            self.workspace.draft = None;
-            self.undo_coalescing.reset();
-            self.focus = Some(i);
-            self.original = None;
-            self.comparison_original = None;
-            self.cleaned = None;
-            self.preview_geometry = None;
-            self.pixels = None;
-            self.preview_qa = None;
-            self.preview_filters.clear();
-            self.selected_region = None;
-            self.highlighted_bbox = None;
-            self.crop_drag = None;
-            self.drag = None;
-            self.preview_error.clear();
-            self.original_view.fit();
-            self.normalized_view.fit();
-            self.comparison_view.fit();
-            self.expanded_view.fit();
+            self.review.elements = self.review.elements.for_next_page();
+            self.review.workspace.draft = None;
+            self.history.coalescing.reset();
+            self.selection.focus = Some(i);
+            self.preview.clear_images();
+            self.review.selected_region = None;
+            self.review.highlighted_bbox = None;
+            self.views.original.fit();
+            self.views.normalized.fit();
+            self.views.comparison_view.fit();
+            self.views.expanded_view.fit();
             self.preview_only();
         }
     }
     fn go(&mut self, step: usize) {
-        if step != self.step && self.guard_review(app_review_workspace::Action::Step(step)) {
+        if step != self.flow.step && self.guard_review(app_review_workspace::Action::Step(step)) {
             return;
         }
+        self.invalidate_paint_checks();
+        self.flow.limit_cache.set(None);
         if !self.navigation_allowed(step) {
             self.set_notice(self.transition_reason(step), NoticeKind::Warning);
             return;
         }
-        if self.step != step {
-            self.undo_coalescing.reset();
-            self.step = step;
-            self.workspace.draft = None;
-            self.drag = None;
-            self.crop_drag = None;
-            self.original_view.fit();
-            self.normalized_view.fit();
-            self.comparison_view.fit();
-            self.cleaned = None;
-            self.preview_geometry = None;
-            self.comparison_original = None;
-            self.preview_qa = None;
-            self.preview_filters.clear();
-            self.selected_region = None;
-            self.highlighted_bbox = None;
-            self.pending_zoom = None;
+        if self.flow.step != step {
+            self.cancel_crop_gesture();
+            self.worker.failures = 0;
+            self.history.coalescing.reset();
+            if self.flow.step == 2 {
+                self.invalidate_preparation_validation();
+                self.flow.validation_request = None;
+                self.review.workspace.adjustment = None;
+                self.review.workspace.rule_preview = None;
+            }
+            self.flow.step = step;
+            self.review.workspace.draft = None;
+            self.views.original.fit();
+            self.views.normalized.fit();
+            self.views.comparison_view.fit();
+            self.preview.cleaned = None;
+            self.preview.geometry = None;
+            self.preview.comparison_original = None;
+            self.preview.qa = None;
+            self.preview.filters.clear();
+            self.review.selected_region = None;
+            self.review.highlighted_bbox = None;
+            self.thumbnails.pending_zoom = None;
             if step == 2 {
                 self.reset_review_presentation();
             }
@@ -689,31 +806,37 @@ impl App {
         }
     }
     fn send_task(&mut self, task: Task) -> bool {
-        if self.tx.send((self.project_generation, task)).is_ok() {
+        if self
+            .worker
+            .tx
+            .send((self.worker.project_generation, task))
+            .is_ok()
+        {
             return true;
         }
-        self.busy = false;
-        self.preview_inflight = false;
-        self.search_busy = false;
-        self.thumb_zoom_loading = None;
+        self.worker.busy = false;
+        self.preview.inflight = false;
+        self.search.busy = false;
+        self.thumbnails.zoom_loading = None;
         self.error(tr(
             "Não foi possível enviar a tarefa ao processamento. Tente novamente.",
         ));
         false
     }
     fn dispatch(&mut self, task: Task) {
-        if self.busy {
+        if self.worker.busy {
             return;
         }
-        self.cancel.store(false, Ordering::Relaxed);
-        self.foreground_ocr = matches!(&task, Task::RecognizeDraft { .. });
-        self.foreground_ocr_progress = Default::default();
-        self.busy = true;
-        self.progress = (0, 1, tr("Preparando…"));
+        self.worker.cancel.store(false, Ordering::Relaxed);
+        self.crop.snapshot_pending = matches!(&task, Task::AutoCrop(_));
+        self.worker.foreground_ocr = matches!(&task, Task::RecognizeDraft { .. });
+        self.worker.foreground_ocr_progress = Default::default();
+        self.worker.busy = true;
+        self.worker.progress = (0, 1, tr("Preparando…"));
         self.send_task(task);
     }
     fn import(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || self.busy {
+        if paths.is_empty() || self.worker.busy {
             return;
         }
         if self.guard_review(app_review_workspace::Action::Import(paths.clone())) {
@@ -728,6 +851,7 @@ impl App {
             return;
         }
         let current_has_doc = self
+            .project
             .pages
             .iter()
             .any(|p| matches!(p.source, Source::Pdf { .. } | Source::Docx { .. }));
@@ -738,8 +862,8 @@ impl App {
         if let Some(msg) = warn {
             self.set_notice(tr(msg), NoticeKind::Warning);
         }
-        let start = if replace { 0 } else { self.pages.len() };
-        self.pending_import = Some((replace, warn));
+        let start = if replace { 0 } else { self.project.pages.len() };
+        self.worker.pending_import = Some((replace, warn));
         self.dispatch(Task::Import(chosen, start));
     }
     fn dialog_import(&mut self) {
@@ -759,11 +883,12 @@ impl App {
         }
     }
     fn load_demo(&mut self) {
-        let path = std::env::temp_dir().join(format!("PI_Vision_Demo_{}.jpg", std::process::id()));
-        match std::fs::write(&path, include_bytes!("../assets/Demo_Separacao.jpg")) {
+        let path = crate::preferences::unique_temp_path(&std::env::temp_dir().join("hmi-demo"))
+            .with_extension("jpg");
+        match crate::preferences::write_new(&path, include_bytes!("../assets/Demo_Separacao.jpg")) {
             Ok(()) => {
-                if !self.demo_temp_paths.contains(&path) {
-                    self.demo_temp_paths.push(path.clone());
+                if !self.shell.demo_temp_paths.contains(&path) {
+                    self.shell.demo_temp_paths.push(path.clone());
                 }
                 self.import(vec![path]);
             }
@@ -771,91 +896,111 @@ impl App {
         }
     }
     fn open_thumb_zoom(&mut self, i: usize) {
-        if i >= self.pages.len() {
+        if i >= self.project.pages.len() {
             return;
         }
         self.set_focus(i);
-        self.thumb_zoom = Some(i);
-        self.thumb_zoom_view.fit();
-        if self.thumb_zoom_tex.as_ref().is_none_or(|(id, key, _)| {
-            *id != i || *key != worker::image_revision(&self.pages[i].source)
-        }) && self.thumb_zoom_loading != Some(i)
+        self.thumbnails.zoom = Some(i);
+        self.thumbnails.zoom_view.fit();
+        if self
+            .thumbnails
+            .zoom_texture
+            .as_ref()
+            .is_none_or(|(id, key, _)| {
+                *id != i || *key != worker::image_revision(&self.project.pages[i].source)
+            })
+            && self.thumbnails.zoom_loading != Some(i)
         {
-            self.thumb_zoom_loading = Some(i);
-            let _ = self.send_task(Task::LoadZoom(i, self.pages[i].source.clone()));
+            self.thumbnails.zoom_loading = Some(i);
+            let _ = self.send_task(Task::LoadZoom(i, self.project.pages[i].source.clone()));
         }
     }
     fn run_search(&mut self) {
-        let q = self.search_query.trim().to_owned();
-        if q.is_empty() || self.pages.is_empty() {
-            self.search_matches.clear();
-            self.search_last_query.clear();
-            self.search_pos = 0;
+        let q = self.search.query.trim().to_owned();
+        if q.is_empty() || self.project.pages.is_empty() {
+            self.search.matches.clear();
+            self.search.last_query.clear();
+            self.search.position = 0;
             return;
         }
-        self.search_busy = true;
-        self.search_pos = 0;
-        let _ = self.send_task(Task::SearchText(self.pages.clone(), q, self.search_rev));
+        self.search.busy = true;
+        self.search.position = 0;
+        let _ = self.send_task(Task::SearchText(
+            self.project.pages.clone(),
+            q,
+            self.search.revision,
+        ));
     }
     fn jump_to_match(&mut self, pos: usize) {
-        if self.search_matches.is_empty() {
+        if self.search.matches.is_empty() {
             return;
         }
-        let idx = pos % self.search_matches.len();
-        self.search_pos = idx;
-        let page_id = self.search_matches[idx];
-        if page_id >= self.pages.len() {
+        let idx = pos % self.search.matches.len();
+        self.search.position = idx;
+        let page_id = self.search.matches[idx];
+        if page_id >= self.project.pages.len() {
             return;
         }
-        self.filter.clear();
+        self.selection.filter.clear();
         self.set_focus(page_id);
-        self.scroll_to_page = Some(page_id);
+        self.selection.scroll_to_page = Some(page_id);
     }
     pub(super) fn set_notice(&mut self, msg: String, kind: NoticeKind) {
-        self.notice = msg;
-        self.notice_kind = kind;
+        self.feedback.notice = msg;
+        self.feedback.notice_kind = kind;
     }
     pub(super) fn error(&mut self, s: String) {
         self.set_notice(s.clone(), NoticeKind::Warning);
-        if self.errors.contains(&s) {
+        if self.feedback.errors.contains(&s) {
             return;
         }
-        self.errors.push(s);
-        if self.errors.len() > 200 {
-            self.errors.remove(0);
+        self.feedback.errors.push(s);
+        if self.feedback.errors.len() > 200 {
+            self.feedback.errors.remove(0);
         }
     }
     /// The worker thread died (panic) or its channel closed: unblock the UI and restart it so
     /// the window never stays stuck in `busy` and can still be closed normally.
     fn recover_worker(&mut self, ctx: &egui::Context) {
         self.interrupt_preparation();
-        self.workspace.validation_job = None;
-        self.validation_request = None;
-        self.workspace.ocr = None;
-        self.pending_import = None;
-        self.foreground_ocr = false;
-        self.foreground_ocr_progress = Default::default();
-        self.progress = Default::default();
-        self.pending_zoom = None;
-        self.thumbs.retain(|_, image| image.is_some());
-        self.busy = false;
-        self.search_busy = false;
-        self.preview_inflight = false;
-        self.thumb_zoom_loading = None;
-        self.cancel.store(false, Ordering::Relaxed);
-        let (tx, rx) = worker::start(ctx.clone(), self.cancel.clone());
-        self.tx = tx;
-        self.rx = rx;
-        self.error(tr(
-            "O processamento em segundo plano foi interrompido e reiniciado.",
-        ));
-        self.invalidate();
+        self.crop.snapshot_pending = false;
+        self.review.workspace.validation_job = None;
+        self.flow.validation_request = None;
+        self.review.workspace.ocr = None;
+        self.worker.pending_import = None;
+        self.worker.foreground_ocr = false;
+        self.worker.foreground_ocr_progress = Default::default();
+        self.worker.progress = Default::default();
+        self.thumbnails.pending_zoom = None;
+        self.thumbnails.images.retain(|_, image| image.is_some());
+        self.worker.busy = false;
+        self.search.busy = false;
+        self.preview.inflight = false;
+        self.thumbnails.zoom_loading = None;
+        self.worker.cancel.store(false, Ordering::Relaxed);
+        if self.worker.failures == 0 {
+            self.thumbnails.visible.clear();
+        }
+        let (tx, rx) = worker::start(ctx.clone(), self.worker.cancel.clone());
+        self.worker.tx = tx;
+        self.worker.rx = rx;
+        self.worker.failures = self.worker.failures.saturating_add(1);
+        if self.worker.failures >= 2 {
+            self.preview.due = None;
+            self.cancel_analysis();
+            self.error(tr("O processamento falhou novamente. A repetição automática foi suspensa. Tente novamente."));
+        } else {
+            self.error(tr(
+                "O processamento em segundo plano foi interrompido e reiniciado.",
+            ));
+            self.preview_only();
+        }
     }
     fn receive(&mut self, ctx: &egui::Context) {
         loop {
-            let msg = match self.rx.try_recv() {
+            let msg = match self.worker.rx.try_recv() {
                 Ok((generation, msg)) => {
-                    if generation != self.project_generation {
+                    if generation != self.worker.project_generation {
                         continue;
                     }
                     msg
@@ -866,19 +1011,41 @@ impl App {
                     break;
                 }
             };
-            self.workspace.problem_cache = None;
+            if matches!(
+                &msg,
+                Message::Preview(_, Ok(_))
+                    | Message::Prepared(_, _, _, Ok(_))
+                    | Message::Imported(..)
+                    | Message::Finished
+                    | Message::Exported(Ok(_))
+            ) {
+                self.worker.failures = 0;
+            }
+            if !matches!(
+                &msg,
+                Message::Progress(..)
+                    | Message::OcrProgress(..)
+                    | Message::DraftProgress(..)
+                    | Message::Thumbnail(..)
+                    | Message::ZoomLoaded(..)
+            ) {
+                self.invalidate_paint_checks();
+                crate::ocr::invalidate_recognition_identity();
+                self.review.workspace.problem_cache = None;
+            }
             match msg {
                 Message::Imported(mut pages, errors) => {
-                    self.busy = false;
-                    let Some((replace, warning)) = self.pending_import.take() else {
+                    self.worker.busy = false;
+                    let Some((replace, warning)) = self.worker.pending_import.take() else {
                         continue;
                     };
-                    let total =
-                        pages
-                            .len()
-                            .saturating_add(if replace { 0 } else { self.pages.len() });
+                    let total = pages.len().saturating_add(if replace {
+                        0
+                    } else {
+                        self.project.pages.len()
+                    });
                     if pages.is_empty()
-                        || self.cancel.load(Ordering::Relaxed)
+                        || self.worker.cancel.load(Ordering::Relaxed)
                         || total > crate::session::MAX_PAGES
                     {
                         for error in errors {
@@ -887,7 +1054,7 @@ impl App {
                         if total > crate::session::MAX_PAGES {
                             self.error(tr("Projeto excede 10.000 páginas"));
                         }
-                        if self.cancel.load(Ordering::Relaxed) {
+                        if self.worker.cancel.load(Ordering::Relaxed) {
                             self.set_notice(
                                 tr("Importação cancelada. O projeto anterior foi mantido."),
                                 NoticeKind::Info,
@@ -897,69 +1064,66 @@ impl App {
                     }
                     self.snapshot();
                     if replace {
-                        self.pages.clear();
-                        self.session_path = None;
+                        self.project.pages.clear();
+                        self.project.session_path = None;
                         self.reset_project_state();
                     }
-                    let old = self.pages.len();
+                    let old = self.project.pages.len();
                     for p in &mut pages {
                         p.selected = false;
                     }
-                    self.pages.append(&mut pages);
-                    for (idx, p) in self.pages.iter_mut().enumerate() {
+                    self.project.pages.append(&mut pages);
+                    for (idx, p) in self.project.pages.iter_mut().enumerate() {
                         p.id = idx;
                     }
-                    self.range = range_text(&self.pages);
-                    self.range_error.clear();
-                    self.busy = false;
-                    self.go(0);
-                    self.visible_thumbs.clear();
-                    self.bump_content();
-                    if self.focus.is_none() && !self.pages.is_empty() {
-                        self.set_focus(old.min(self.pages.len() - 1));
-                    }
+                    self.selection.range = range_text(&self.project.pages);
+                    self.selection.range_error.clear();
+                    self.worker.busy = false;
+                    // The header derives guidance from the current selection and step.
+                    // Clear the old prompt before navigation can emit a new warning.
                     if let Some(msg) = warning {
                         self.set_notice(tr(msg), NoticeKind::Warning);
                     } else {
-                        self.set_notice(
-                            tr(format!(
-                                "{} itens disponíveis. Marque as telas que deseja incluir no lote.",
-                                self.pages.len()
-                            )),
-                            NoticeKind::Info,
-                        );
+                        self.set_notice(String::new(), NoticeKind::Info);
+                    }
+                    self.go(0);
+                    self.thumbnails.visible.clear();
+                    self.bump_content();
+                    if self.selection.focus.is_none() && !self.project.pages.is_empty() {
+                        self.set_focus(old.min(self.project.pages.len() - 1));
                     }
                     for e in errors {
                         self.error(e);
                     }
                 }
                 Message::Thumbnail(id, source, revision, result) => {
-                    if self.pages.get(id).is_none_or(|p| p.source != source) {
+                    if self
+                        .project
+                        .pages
+                        .get(id)
+                        .is_none_or(|p| p.source != source)
+                    {
                         continue;
                     }
-                    if !self.visible_thumbs.contains(&id) {
+                    if !self.thumbnails.visible.contains(&id) {
                         continue;
                     }
-                    if revision != worker::image_revision(&source) {
-                        self.visible_thumbs.clear();
+                    if revision != self.refresh_image_revision(id, &source) {
+                        self.thumbnails.visible.clear();
                         continue;
                     }
-                    self.thumbnail_revisions.insert(id, revision);
+                    self.thumbnails.revisions.insert(id, revision);
                     match result {
                         Ok(img) => {
-                            let rgba = img.to_rgba8();
                             let tex = ctx.load_texture(
                                 format!("thumb-{id}"),
-                                egui::ColorImage::from_rgba_unmultiplied(
-                                    [rgba.width() as usize, rgba.height() as usize],
-                                    rgba.as_raw(),
-                                ),
+                                img,
                                 egui::TextureOptions::LINEAR,
                             );
-                            self.thumbs.insert(id, Some(tex));
+                            self.thumbnails.images.insert(id, Some(tex));
                         }
                         Err(e) => {
-                            self.thumbs.insert(id, None);
+                            self.thumbnails.images.insert(id, None);
                             self.error(tr(format!(
                                 "Miniaturas de {}: {e}",
                                 source
@@ -970,33 +1134,37 @@ impl App {
                             )));
                         }
                     }
-                    self.lru.retain(|old| *old != id);
-                    self.lru.push_back(id);
+                    self.thumbnails.lru.retain(|old| *old != id);
+                    self.thumbnails.lru.push_back(id);
                     self.trim_thumbnails();
                 }
                 Message::ZoomLoaded(id, source, revision, result) => {
-                    if self.thumb_zoom_loading != Some(id) {
+                    if self.thumbnails.zoom_loading != Some(id) {
                         continue;
                     }
-                    self.thumb_zoom_loading = None;
-                    if self.thumb_zoom == Some(id)
-                        && self.pages.get(id).is_some_and(|p| p.source == source)
+                    self.thumbnails.zoom_loading = None;
+                    if self.thumbnails.zoom == Some(id)
+                        && self
+                            .project
+                            .pages
+                            .get(id)
+                            .is_some_and(|p| p.source == source)
                     {
-                        if revision != worker::image_revision(&source) {
+                        if revision != self.refresh_image_revision(id, &source) {
                             self.open_thumb_zoom(id);
                             continue;
                         }
                         match result {
                             Ok(img) => {
-                                self.thumb_zoom_tex = Some((
+                                self.thumbnails.zoom_texture = Some((
                                     id,
                                     revision,
-                                    texture(ctx, &format!("thumb-zoom-{id}"), &img),
+                                    texture(ctx, &format!("thumb-zoom-{id}"), img),
                                 ));
                             }
                             Err(e) => {
-                                if self.thumb_zoom == Some(id) {
-                                    self.thumb_zoom = None;
+                                if self.thumbnails.zoom == Some(id) {
+                                    self.thumbnails.zoom = None;
                                 }
                                 let msg = tr("Não foi possível ampliar a tela: {}").replacen(
                                     "{}",
@@ -1009,24 +1177,24 @@ impl App {
                     }
                 }
                 Message::SearchResults(query, matches, rev) => {
-                    if rev != self.search_rev {
+                    if rev != self.search.revision {
                         continue;
                     }
                     let matches: Vec<usize> = matches
                         .into_iter()
-                        .filter(|idx| *idx < self.pages.len())
+                        .filter(|idx| *idx < self.project.pages.len())
                         .collect();
-                    self.search_busy = false;
-                    self.search_last_query = query;
-                    self.search_matches = matches;
-                    self.search_pos = 0;
-                    if self.search_matches.is_empty() {
+                    self.search.busy = false;
+                    self.search.last_query = query;
+                    self.search.matches = matches;
+                    self.search.position = 0;
+                    if self.search.matches.is_empty() {
                         self.set_notice(
                             tr("Nenhum resultado encontrado para a busca no documento."),
                             NoticeKind::Warning,
                         );
                     } else {
-                        let total = self.search_matches.len();
+                        let total = self.search.matches.len();
                         self.jump_to_match(0);
                         self.set_notice(
                             tr(format!("{total} página(s) encontrada(s) na busca.")),
@@ -1035,8 +1203,8 @@ impl App {
                     }
                 }
                 Message::Preview(rev, result) => {
-                    self.preview_inflight = false;
-                    if rev != self.rev {
+                    self.preview.inflight = false;
+                    if rev != self.preview.revision {
                         continue;
                     }
                     match result.map(|images| *images) {
@@ -1053,8 +1221,9 @@ impl App {
                         }) => {
                             if let Some(version) = source_version {
                                 if self
+                                    .selection
                                     .focus
-                                    .and_then(|i| self.pages.get(i))
+                                    .and_then(|i| self.project.pages.get(i))
                                     .and_then(|p| p.source.version().ok())
                                     != Some(version)
                                 {
@@ -1066,54 +1235,52 @@ impl App {
                             // OCR and its pixels belong to this exact revision. Apply both together;
                             // an independent Updated message would invalidate and discard the image.
                             if let Some(page) =
-                                analyzed_page.filter(|_| self.workspace.adjustment.is_none())
+                                analyzed_page.filter(|_| self.review.workspace.adjustment.is_none())
                             {
-                                if let Some(current) =
-                                    self.focus.and_then(|i| self.pages.get_mut(i))
+                                if let Some(current) = self
+                                    .selection
+                                    .focus
+                                    .and_then(|i| self.project.pages.get_mut(i))
                                 {
                                     if current.id == page.id && current.source == page.source {
                                         *current = *page;
-                                        self.dirty = true;
+                                        self.project.dirty = true;
                                         self.bump_content();
                                     }
                                 }
                             }
-                            self.comparison_original = comparison_original
-                                .map(|image| texture(ctx, "comparison-before", &image));
-                            if self.original.is_none()
-                                || self.pixels.is_none()
-                                || self.preview_source_version != source_version
+                            self.preview.comparison_original = comparison_original
+                                .map(|image| texture(ctx, "comparison-before", image));
+                            if self.preview.original.is_none()
+                                || self.preview.pixels.is_none()
+                                || self.preview.source_version != source_version
                             {
-                                self.pixels = Some(a.to_rgb8());
-                                self.original = Some(texture(ctx, "preview-before", a.as_ref()));
-                                self.preview_source_version = source_version;
+                                self.preview.pixels = Some(a.pixels);
+                                self.preview.original =
+                                    Some(texture(ctx, "preview-before", a.image));
+                                self.preview.source_version = source_version;
                             }
-                            self.cleaned =
-                                b.as_ref().map(|image| texture(ctx, "preview-after", image));
-                            self.preview_error = warning;
-                            self.preview_qa = qa_gate;
-                            self.preview_filters = filters_applied;
+                            self.preview.cleaned =
+                                b.map(|image| texture(ctx, "preview-after", image));
+                            self.preview.rendered(warning);
+                            self.preview.qa = qa_gate;
+                            self.preview.filters = filters_applied;
                             self.align_pending_region();
                         }
                         Err(e) => {
-                            self.preview_error = e;
-                            self.original = None;
-                            self.comparison_original = None;
-                            self.cleaned = None;
-                            self.preview_geometry = None;
-                            self.pixels = None;
-                            self.preview_qa = None;
-                            self.preview_filters.clear();
+                            self.preview.clear_images();
+                            self.preview.error = e;
                         }
                     }
                 }
                 Message::ControlCandidates(configuration, result) => {
-                    self.busy = false;
-                    if let Some(d) = self.workspace.adjustment.as_ref() {
+                    self.worker.busy = false;
+                    if let Some(d) = self.review.workspace.adjustment.as_ref() {
                         if configuration == self.rule_preview_key(&d.value) {
                             match result {
                                 Ok(candidates) => {
-                                    self.workspace.rule_preview = Some((configuration, candidates))
+                                    self.review.workspace.rule_preview =
+                                        Some((configuration, candidates))
                                 }
                                 Err(e) => self.error(e),
                             }
@@ -1149,19 +1316,21 @@ impl App {
                 }
                 Message::DraftProgress(request, detail) => {
                     if self
+                        .review
                         .workspace
                         .ocr
                         .as_ref()
                         .is_some_and(|job| job.request == request)
-                        && !self.cancel.load(Ordering::Relaxed)
+                        && !self.worker.cancel.load(Ordering::Relaxed)
                     {
-                        self.foreground_ocr_progress.update(detail);
+                        self.worker.foreground_ocr_progress.update(detail);
                     }
                 }
                 Message::FigureSuggested(id, source, old, result) => {
-                    self.busy = false;
-                    if self.cancel.load(Ordering::Relaxed)
+                    self.worker.busy = false;
+                    if self.worker.cancel.load(Ordering::Relaxed)
                         || !self
+                            .project
                             .pages
                             .get(id)
                             .is_some_and(|p| p.source == source && p.crop == old)
@@ -1169,41 +1338,58 @@ impl App {
                         continue;
                     }
                     match result {
-                        Ok((version,_)) if source.version().ok()!=Some(version)=>self.set_notice(tr("O PDF mudou. Solicite outra sugestão."),NoticeKind::Warning),
+                        Ok((version,_)) if source.version().ok()!=Some(version)=>self.set_notice(tr("A origem mudou. Solicite outra sugestão."),NoticeKind::Warning),
                         Ok((_,Some(rect)))=>{
                             if old!=rect {
                                 self.snapshot();
-                                self.pages[id].set_crop(rect);
-                                self.selected_region=None;
-                                self.highlighted_bbox=None;
+                                self.project.pages[id].set_crop(rect);
+                                self.review.selected_region=None;
+                                self.review.highlighted_bbox=None;
                                 self.invalidate();
                             }
                             self.set_notice(tr("Confira a figura e as margens antes de confirmar. Ctrl+Z desfaz o recorte."),NoticeKind::Info);
                         }
-                        Ok((_,None))=>self.set_notice(tr("Não foi possível isolar uma figura principal. Ajuste o recorte manualmente."),NoticeKind::Warning),
+                        Ok((_,None))=>self.set_notice(tr("Sem sugestão segura. O recorte foi mantido. Ajuste as bordas manualmente."),NoticeKind::Warning),
                         Err(error)=>self.error(error),
                     }
                 }
-                Message::Updated(page) => {
-                    let id = page.id;
-                    if let Some(p) = self.pages.get_mut(id) {
-                        if p.source == page.source {
-                            *p = *page;
-                            self.bump_content();
-                            if self.focus == Some(id) {
-                                self.selected_region = None;
-                                self.highlighted_bbox = None;
-                            }
-                        }
+                Message::Updated(id, source, crop) => {
+                    // Merge only the detected crop. OCR may have updated regions,
+                    // warnings or manual decisions since this batch was queued.
+                    const LOW_CONFIDENCE: &str =
+                        "Moldura não identificada com confiança. Ajuste o recorte manualmente.";
+                    let Some(current) = self.project.pages.get(id) else {
+                        continue;
+                    };
+                    let warn = crop == BoxN::default();
+                    let warned = current.warnings.iter().any(|w| w == LOW_CONFIDENCE);
+                    if current.source != source || (current.crop == crop && warn == warned) {
+                        continue;
                     }
-                    if self.focus == Some(id) {
-                        self.invalidate();
+                    if std::mem::take(&mut self.crop.snapshot_pending) {
+                        self.snapshot();
+                    }
+                    let current = &mut self.project.pages[id];
+                    current.set_crop(crop);
+                    if warn && !warned {
+                        current.warnings.push(LOW_CONFIDENCE.into());
+                    } else if !warn {
+                        current.warnings.retain(|w| w != LOW_CONFIDENCE);
+                    }
+                    self.flow.preparation.dirty = true;
+                    self.project.dirty = true;
+                    self.bump_content();
+                    if self.selection.focus == Some(id) {
+                        self.review.selected_region = None;
+                        self.review.highlighted_bbox = None;
+                        self.preview_only();
                     }
                 }
-                Message::Progress(i, n, s) => self.progress = (i, n, s),
+                Message::Progress(i, n, s) => self.worker.progress = (i, n, s),
                 Message::Finished => {
-                    self.busy = false;
-                    if self.cancel.load(Ordering::Relaxed) {
+                    self.crop.snapshot_pending = false;
+                    self.worker.busy = false;
+                    if self.worker.cancel.load(Ordering::Relaxed) {
                         self.set_notice(
                             tr("Processamento cancelado. Resultados parciais foram mantidos."),
                             NoticeKind::Warning,
@@ -1216,7 +1402,7 @@ impl App {
                     }
                 }
                 Message::InventoryExported(result) => {
-                    self.busy = false;
+                    self.worker.busy = false;
                     match result {
                         Ok(path) => self.set_notice(
                             tr(format!("Inventário salvo em {}", path.display())),
@@ -1226,8 +1412,8 @@ impl App {
                     }
                 }
                 Message::InventoryImported(result) => {
-                    self.busy = false;
-                    if self.cancel.load(Ordering::Relaxed) {
+                    self.worker.busy = false;
+                    if self.worker.cancel.load(Ordering::Relaxed) {
                         self.set_notice(tr("Inventário cancelado"), NoticeKind::Info);
                         continue;
                     }
@@ -1243,7 +1429,8 @@ impl App {
                             // Check the entire transaction before taking an undo
                             // snapshot or replacing any of the reviewed regions.
                             if edits.iter().any(|edit| {
-                                self.pages
+                                self.project
+                                    .pages
                                     .get(edit.before.id)
                                     .is_none_or(|page| !edit.still_current(page))
                             }) {
@@ -1252,8 +1439,9 @@ impl App {
                             }
                             self.snapshot();
                             for edit in edits {
-                                let current = &mut self.pages[edit.before.id];
+                                let current = &mut self.project.pages[edit.before.id];
                                 current.regions = edit.regions;
+                                current.readout_links = edit.readout_links;
                                 current.touch_review();
                             }
                             self.review_committed(None);
@@ -1269,7 +1457,7 @@ impl App {
                     self.receive_validation(revision, result)
                 }
                 Message::Exported(result) => {
-                    self.busy = false;
+                    self.worker.busy = false;
                     match result {
                         Ok(report) => {
                             let kind = if report.failed > 0 || report.qa_warning_screens > 0 {
@@ -1284,8 +1472,8 @@ impl App {
                                 )),
                                 kind,
                             );
-                            self.cached_export_current = None;
-                            self.report = Some(report);
+                            self.export.cached_current = None;
+                            self.export.report = Some(report);
                         }
                         Err(e) => self.error(e),
                     }
@@ -1297,90 +1485,94 @@ impl App {
         // Background preparation may finish while a foreground task owns dispatch.
         // Retry the preserved validation intent after consuming foreground results.
         self.finish_prepared_validation();
-        if self.preview_due.is_some_and(|t| t <= Instant::now())
-            && !self.preview_inflight
-            && !self.busy
+        if self.preview.due.is_some_and(|t| t <= Instant::now())
+            && !self.preview.inflight
+            && !self.worker.busy
         {
-            self.preview_due = None;
-            if matches!(self.step, 1 | 2) {
-                if let Some(i) = self.focus {
+            self.preview.due = None;
+            if matches!(self.flow.step, 1 | 2) {
+                if let Some(i) = self.selection.focus {
                     if let Some(p) = self
+                        .project
                         .pages
                         .get(i)
-                        .filter(|_| self.step != 2 || !self.preparation_pending(i))
+                        .filter(|_| self.flow.step != 2 || !self.preparation_pending(i))
                     {
-                        self.preview_inflight = true;
+                        self.preview.inflight = true;
                         let _ = self.send_task(Task::Preview(
                             Box::new(p.clone()),
                             self.preview_settings(),
-                            self.rev,
-                            self.step < 2 || !self.preparation_ready(i) || p.needs_ocr(),
+                            self.preview.revision,
+                            self.flow.step < 2 || !self.preparation_ready(i) || p.needs_ocr(),
                         ));
                     }
                 }
             }
         }
         if let Some(t) = self
-            .preview_due
-            .filter(|_| !self.preview_inflight && !self.busy)
+            .preview
+            .due
+            .filter(|_| !self.preview.inflight && !self.worker.busy)
         {
             ctx.request_repaint_after(t.saturating_duration_since(Instant::now()));
         }
     }
     fn trim_thumbnails(&mut self) {
-        let budget = 40.max(self.visible_thumbs.len());
-        while self.thumbs.len() > budget {
+        let budget = 40.max(self.thumbnails.visible.len());
+        while self.thumbnails.images.len() > budget {
             let Some(index) = self
+                .thumbnails
                 .lru
                 .iter()
-                .position(|id| !self.visible_thumbs.contains(id))
+                .position(|id| !self.thumbnails.visible.contains(id))
             else {
                 break;
             };
-            if let Some(id) = self.lru.remove(index) {
-                self.thumbs.remove(&id);
-                self.thumbnail_revisions.remove(&id);
+            if let Some(id) = self.thumbnails.lru.remove(index) {
+                self.thumbnails.images.remove(&id);
+                self.thumbnails.revisions.remove(&id);
             }
         }
     }
     fn request_thumbnails(&mut self, visible: Vec<usize>, prefetch: Vec<usize>) {
         let visible: Vec<usize> = visible
             .into_iter()
-            .filter(|i| *i < self.pages.len())
+            .filter(|i| *i < self.project.pages.len())
             .collect();
         let prefetch: Vec<usize> = prefetch
             .into_iter()
-            .filter(|i| *i < self.pages.len())
+            .filter(|i| *i < self.project.pages.len())
             .collect();
         let mut stale = false;
         for id in &visible {
             if self
-                .thumbnail_revisions
+                .thumbnails
+                .revisions
                 .get(id)
-                .is_some_and(|v| *v != worker::image_revision(&self.pages[*id].source))
+                .is_some_and(|v| *v != self.paint_image_revision(*id))
             {
-                self.thumbs.remove(id);
-                self.thumbnail_revisions.remove(id);
+                self.thumbnails.images.remove(id);
+                self.thumbnails.revisions.remove(id);
                 stale = true;
             }
         }
         if stale {
-            self.visible_thumbs.clear();
+            self.thumbnails.visible.clear();
         }
-        if self.busy || self.visible_thumbs == visible {
+        if self.worker.busy || self.thumbnails.visible == visible {
             return;
         }
         let missing = visible
             .iter()
-            .filter(|id| !self.thumbs.contains_key(id))
-            .map(|id| self.pages[*id].clone())
+            .filter(|id| !self.thumbnails.images.contains_key(id))
+            .map(|id| self.project.pages[*id].clone())
             .collect();
         let prefetch = prefetch
             .into_iter()
-            .filter(|id| !self.thumbs.contains_key(id))
-            .map(|id| self.pages[id].clone())
+            .filter(|id| !self.thumbnails.images.contains_key(id))
+            .map(|id| self.project.pages[id].clone())
             .collect();
-        self.visible_thumbs = visible;
+        self.thumbnails.visible = visible;
         self.trim_thumbnails();
         let _ = self.send_task(Task::Thumbnails(missing, prefetch));
     }
@@ -1400,7 +1592,7 @@ impl App {
                         .inner_margin(7.)
                         .soft_show(ui, |ui| {
                             ui.add(
-                                egui::Image::new(&self.app_icon)
+                                egui::Image::new(&self.shell.app_icon)
                                     .fit_to_exact_size(Vec2::splat(32.)),
                             );
                         });
@@ -1422,7 +1614,7 @@ impl App {
                         ui.spacing_mut().interact_size.y = 34.;
                         ui.menu_button(tr("Ajuda"), |ui| {
                             if ui.soft_button(tr("Guia de uso")).clicked() {
-                                self.show_help = true;
+                                self.open_user_guide();
                                 ui.close();
                             }
                             for (topic, label) in [
@@ -1436,12 +1628,12 @@ impl App {
                                 }
                             }
                             if ui.soft_button(tr("Sobre")).clicked() {
-                                self.show_about = true;
+                                self.shell.show_about = true;
                                 ui.close();
                             }
                             if ui
                                 .soft_add_enabled(
-                                    !self.busy,
+                                    !self.worker.busy,
                                     egui::Button::new(tr("Abrir demonstração")),
                                 )
                                 .clicked()
@@ -1487,12 +1679,12 @@ impl App {
                     ui.spacing_mut().interact_size.y = 34.;
                     let step_tips = [
                         "Etapa 1: abrir PDF, DOCX ou imagens e marcar páginas",
-                        "Etapa 2: recortar somente a área do display e listar números",
+                        "Etapa 2: delimitar e confirmar a área do display",
                         "Etapa 3: conferir a imagem e resolver somente as pendências de análise",
                         "Etapa 4: conferir o pacote e salvar imagens e tags em Excel no ZIP",
                     ];
                     for (i, label) in STEPS.iter().enumerate() {
-                        let active = self.step == i;
+                        let active = self.flow.step == i;
                         let enabled = self.navigation_allowed(i);
                         let response = ui
                             .add_enabled_ui(enabled, |ui| {
@@ -1503,8 +1695,7 @@ impl App {
                                         "{} {} · {}",
                                         if active {
                                             "→"
-                                        } else if i < self.workflow_limit()
-                                            && i < self.workflow_reached
+                                        } else if i < self.workflow_limit() && i < self.flow.reached
                                         {
                                             "OK"
                                         } else {
@@ -1528,7 +1719,7 @@ impl App {
                         ui.label(
                             RichText::new(tr(format!(
                                 "Etapa {} de {}",
-                                self.step + 1,
+                                self.flow.step + 1,
                                 STEPS.len()
                             )))
                             .small()
@@ -1553,7 +1744,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(22, 10)),
             )
             .show(ctx, |ui| {
-                let review_status=if self.step==2 {Some(self.review_footer_status())}else{None};
+                let review_status=if self.flow.step==2 {Some(self.review_footer_status())}else{None};
                 let ocr_active = self.ocr_activity();
                 if let Some((label, completed, total)) = &ocr_active {
                     ui.horizontal(|ui| {
@@ -1565,22 +1756,22 @@ impl App {
                         }
                     });
                 }
-                if self.busy && ocr_active.is_none() {
+                if self.worker.busy && ocr_active.is_none() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(tr(&self.progress.2));
+                        ui.label(tr(&self.worker.progress.2));
                         if ui.soft_button(tr("Cancelar")).clicked() {
-                            self.cancel.store(true, Ordering::Relaxed);
+                            self.worker.cancel.store(true, Ordering::Relaxed);
                         }
                     });
                     ui.add(
                         egui::ProgressBar::new(
-                            self.progress.0 as f32 / self.progress.1.max(1) as f32,
+                            self.worker.progress.0 as f32 / self.worker.progress.1.max(1) as f32,
                         )
                         .desired_height(5.),
                     );
                 }
-                if self.step==2 {
+                if self.flow.step==2 {
                     let problems=self.review_problems(true);
                     let blockers=problems.iter().filter(|p|p.origin==app_review_problems::Origin::UnsafeRemoval).count();
                     if blockers > 0 {
@@ -1597,20 +1788,20 @@ impl App {
                     if show_status {
                     ui.label(
                         RichText::new(tr(format!(
-                            "{} selecionadas / {} itens",
+                            "Seleção · {} de {}",
                             self.count(),
-                            self.pages.len()
+                            self.project.pages.len()
                         )))
                         .strong()
                         .color(palette().accent),
                     );
                     }
-                    let actions_width = match self.step {
+                    let actions_width = match self.flow.step {
                         2 => 395.0_f32,
                         3 => 430.0_f32,
                         _ => 260.0_f32,
                     };
-                    let notice_color = match self.notice_kind {
+                    let notice_color = match self.feedback.notice_kind {
                         NoticeKind::Info => palette().muted,
                         NoticeKind::Success => palette().accent,
                         NoticeKind::Warning => palette().warning,
@@ -1618,17 +1809,17 @@ impl App {
                     if show_status { ui.add_sized(
                         [(ui.available_width() - actions_width).max(40.), 20.],
                         egui::Label::new(
-                            RichText::new(tr(if self.preview_inflight {
-                                if self.step == 2 && self.ocr_activity().is_some()
+                            RichText::new(tr(if self.preview.inflight {
+                                if self.flow.step == 2 && self.ocr_activity().is_some()
                                 {
                                     "Reconhecendo valores e tags para aplicar a remoção…"
                                 } else {
                                     "Atualizando prévia em alta definição…"
                                 }
-                            } else if self.notice_kind==NoticeKind::Warning {
-                                &self.notice
+                            } else if self.feedback.notice_kind==NoticeKind::Warning {
+                                &self.feedback.notice
                             } else {
-                                review_status.as_deref().unwrap_or(&self.notice)
+                                review_status.as_deref().unwrap_or(&self.feedback.notice)
                             }))
                             .small()
                             .color(notice_color),
@@ -1636,26 +1827,26 @@ impl App {
                         .truncate(),
                     ); }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let next_tip = if self.busy {
+                        let next_tip = if self.worker.busy {
                             "Aguarde o término do processamento ou cancele a tarefa em andamento."
                         } else if self.count() == 0 {
                             "Selecione pelo menos uma tela para continuar."
                         } else {
-                            match self.step {
+                            match self.flow.step {
                                 0 => "Abre o enquadramento das telas selecionadas. A seleção pode ser alterada ao voltar.",
                                 1 => "Confirma os recortes e inicia automaticamente o OCR necessário. A tela em foco é preparada primeiro.",
                                 2 => "Verifica o lote e abre o resumo da exportação. Os avisos de QA permanecem disponíveis para revisão.",
                                 _ => "Escolha onde salvar o ZIP com PNG sem perdas, JPG de qualidade 100 e Tags.xlsx. A revisão precisa continuar válida.",
                             }
                         };
-                        if self.step < 3 {
+                        if self.flow.step < 3 {
                         let action_label = self.advance_label();
-                        let prompt_advance = self.step < 2 || self.workspace.pane == app_review_workspace::Pane::Queue
-                            && self.workspace.draft.is_none()
-                            && self.focus.is_some_and(|id| self.preparation_ready(id));
+                        let prompt_advance = self.flow.step < 2 || self.review.workspace.pane == app_review_workspace::Pane::Queue
+                            && self.review.workspace.draft.is_none()
+                            && self.selection.focus.is_some_and(|id| self.preparation_ready(id));
                         let next_response=ui
                             .soft_add_enabled(
-                                !self.busy && self.count() > 0 && !(self.step==2&&self.validation_waiting()),
+                                !self.worker.busy && self.count() > 0 && !(self.flow.step==2&&self.validation_waiting()),
                                 egui::Button::new(
                                     RichText::new(tr(action_label))
                                     .color(ui_kit::contrast_text(palette().accent)),
@@ -1666,46 +1857,50 @@ impl App {
                         if prompt_advance {
                             ui_kit::prompt_action(ui, &next_response);
                         }
-                        if self.step==2&&self.workspace.focus_queue&&self.workspace.draft.is_none()&&self.workspace.pending.is_none()&&!self.queue_contains_rows(){next_response.request_focus();self.workspace.focus_queue=false;}
+                        if self.flow.step==2&&self.review.workspace.focus_queue&&self.review.workspace.draft.is_none()&&self.review.workspace.pending.is_none()&&!self.queue_contains_rows(){next_response.request_focus();self.review.workspace.focus_queue=false;}
                         if next_response.clicked() {
                             self.advance_workflow();
                         }
                         } else {
                             self.export_action(ui);
                         }
-                        if self.step > 0
+                        if self.flow.step > 0
                             && ui
-                                .soft_add_enabled(!self.busy, egui::Button::new(tr("←  Voltar")))
+                                .soft_add_enabled(!self.worker.busy, egui::Button::new(tr("←  Voltar")))
                                 .help_on_hover(tr("Retorna à etapa anterior preservando a seleção, os recortes e as análises válidas. Aguarde o processamento em andamento para navegar."))
                                 .clicked()
                         {
-                            let target = if self.count() == 0 { 0 } else { self.step - 1 };
+                            let target = if self.count() == 0 { 0 } else { self.flow.step - 1 };
                             self.go(target);
                         }
-                        if !self.errors.is_empty()
+                        if !self.feedback.errors.is_empty()
                             && ui
                                 .soft_add(
                                     egui::Button::new(
-                                        RichText::new(tr(format!(
-                                            "⚠  {} avisos",
-                                            self.errors.len()
-                                        )))
+                                        RichText::new(if self.feedback.errors.len() == 1 {
+                                            tr("⚠  1 aviso")
+                                        } else {
+                                            tr(format!("⚠  {} avisos", self.feedback.errors.len()))
+                                        })
                                         .color(palette().warning),
                                     )
                                     .stroke(Stroke::new(1.0_f32, palette().warning)),
                                 )
                                 .clicked()
                         {
-                            self.show_errors = true;
+                            self.feedback.show_errors = true;
                         }
                     });
                 });
             });
     }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        if !self.pages.is_empty()
+        if !self.project.pages.is_empty()
             && ui
-                .soft_add_enabled(!self.busy, egui::Button::new(tr("Adicionar arquivos")))
+                .soft_add_enabled(
+                    !self.worker.busy,
+                    egui::Button::new(tr("Adicionar arquivos")),
+                )
                 .clicked()
         {
             self.dialog_import();
@@ -1713,7 +1908,7 @@ impl App {
     }
     fn file_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button(tr("Arquivo"), |ui| {
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!self.worker.busy, |ui| {
                 if ui.soft_button(tr("Adicionar arquivos")).clicked() {
                     ui.close();
                     self.dialog_import();
@@ -1722,13 +1917,13 @@ impl App {
                     ui.close();
                     self.open();
                 }
-                let label = if self.dirty {
+                let label = if self.project.dirty {
                     tr("Salvar sessão ●")
                 } else {
                     tr("Salvar sessão")
                 };
                 if ui
-                    .soft_add_enabled(!self.pages.is_empty(), egui::Button::new(label))
+                    .soft_add_enabled(!self.project.pages.is_empty(), egui::Button::new(label))
                     .clicked()
                 {
                     ui.close();
@@ -1736,8 +1931,8 @@ impl App {
                 }
                 if ui
                     .soft_add_enabled(
-                        !self.history.is_empty(),
-                        egui::Button::new(tr(format!("Desfazer ({})", self.history.len()))),
+                        !self.history.undo.is_empty(),
+                        egui::Button::new(tr(format!("Desfazer ({})", self.history.undo.len()))),
                     )
                     .clicked()
                 {
@@ -1746,7 +1941,7 @@ impl App {
                 }
                 if ui
                     .soft_add_enabled(
-                        !self.redo_history.is_empty(),
+                        !self.history.redo.is_empty(),
                         egui::Button::new(tr("Refazer")),
                     )
                     .clicked()
@@ -1776,7 +1971,7 @@ impl App {
         ui.add_space(8.);
         self.toolbar(ui);
         ui.add_space(6.);
-        if self.pages.is_empty() {
+        if self.project.pages.is_empty() {
             ui.add_space(48.);
             egui::Frame::new()
                 .fill(palette().panel)
@@ -1829,7 +2024,7 @@ impl App {
                         );
                         ui.add_space(20.);
                         ui.horizontal(|ui| {
-                            if self.busy {
+                            if self.worker.busy {
                                 ui.disable();
                             }
                             ui.add_space(((ui.available_width()-190.)*0.5).max(0.));
@@ -1848,27 +2043,27 @@ impl App {
                 "Selecione páginas individuais ou intervalos separados por vírgula (ex.: 1, 3-5).",
             );
             let r = ui.soft_input_enabled(
-                !self.busy,
-                egui::TextEdit::singleline(&mut self.range).margin(egui::Margin::symmetric(10, 6))
+                !self.worker.busy,
+                egui::TextEdit::singleline(&mut self.selection.range).margin(egui::Margin::symmetric(10, 6))
                     .hint_text("1, 3-5")
                     .desired_width(210.),
             ).help_on_hover(tr("Selecione pelas posições exibidas: 1, 3-5 inclui a primeira tela e as telas 3 a 5. A lista mostra o resultado da seleção."));
             if r.changed() {
-                match parse_range(&self.range, self.pages.len()) {
+                match parse_range(&self.selection.range, self.project.pages.len()) {
                     Ok(ids) => {
                         self.snapshot_coalesced(u64::MAX);
-                        for (i, p) in self.pages.iter_mut().enumerate() {
+                        for (i, p) in self.project.pages.iter_mut().enumerate() {
                             p.selected = ids.contains(&i);
                         }
-                        self.range_error.clear();
-                        self.dirty = true;
+                        self.selection.range_error.clear();
+                        self.project.dirty = true;
                         self.bump_content();
                     }
-                    Err(e) => self.range_error = e.to_string(),
+                    Err(e) => self.selection.range_error = e.to_string(),
                 }
             }
             if ui
-                .add_enabled_ui(!self.busy, |ui| {
+                .add_enabled_ui(!self.worker.busy, |ui| {
                     ui_kit::anim_button(
                         ui,
                         "sel-all-pages",
@@ -1883,16 +2078,16 @@ impl App {
                 .clicked()
             {
                 self.snapshot();
-                for p in &mut self.pages {
+                for p in &mut self.project.pages {
                     p.selected = true;
                 }
-                self.range = range_text(&self.pages);
-                self.range_error.clear();
-                self.dirty = true;
+                self.selection.range = range_text(&self.project.pages);
+                self.selection.range_error.clear();
+                self.project.dirty = true;
                 self.bump_content();
             }
             if ui
-                .add_enabled_ui(!self.busy, |ui| {
+                .add_enabled_ui(!self.worker.busy, |ui| {
                     ui_kit::anim_toggle_pill(
                         ui,
                         "sel-none-pages",
@@ -1907,12 +2102,12 @@ impl App {
                 .clicked()
             {
                 self.snapshot();
-                for p in &mut self.pages {
+                for p in &mut self.project.pages {
                     p.selected = false;
                 }
-                self.range.clear();
-                self.range_error.clear();
-                self.dirty = true;
+                self.selection.range.clear();
+                self.selection.range_error.clear();
+                self.project.dirty = true;
                 self.bump_content();
             }
             if self.count() == 0 {
@@ -1925,8 +2120,8 @@ impl App {
                 );
             }
         });
-        if !self.range_error.is_empty() {
-            ui.colored_label(palette().warning, tr(&self.range_error));
+        if !self.selection.range_error.is_empty() {
+            ui.colored_label(palette().warning, tr(&self.selection.range_error));
         }
         ui.label(RichText::new(tr("Números do intervalo = posição global na fila. DOCX usa figuras, na ordem do documento.")).small().color(palette().muted));
 
@@ -1938,8 +2133,8 @@ impl App {
                 "Pesquisa texto dentro do PDF ou ao redor das figuras do DOCX e leva direto à miniatura da página.",
             );
             let search_resp = ui.soft_input_enabled(
-                !self.busy && !self.search_busy,
-                egui::TextEdit::singleline(&mut self.search_query).margin(egui::Margin::symmetric(10, 6))
+                !self.worker.busy && !self.search.busy,
+                egui::TextEdit::singleline(&mut self.search.query).margin(egui::Margin::symmetric(10, 6))
                     .hint_text(tr("Buscar texto no PDF ou DOCX…"))
                     .desired_width(240.),
             ).help_on_hover(tr("Digite um texto para localizar páginas do PDF ou figuras do DOCX. Pressione Enter ou Buscar; o filtro por nome é separado."));
@@ -1947,7 +2142,7 @@ impl App {
                 search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui
                 .add_enabled_ui(
-                    !self.busy && !self.search_busy && !self.search_query.trim().is_empty(),
+                    !self.worker.busy && !self.search.busy && !self.search.query.trim().is_empty(),
                     |ui| {
                         ui_kit::anim_button(
                             ui,
@@ -1967,64 +2162,61 @@ impl App {
                 self.run_search();
             }
             if ui
-                .soft_add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("← Anterior")))
+                .soft_add_enabled(!self.search.matches.is_empty(), egui::Button::new(tr("← Anterior")))
                 .help_on_hover(tr("Ir para a página correspondente anterior"))
                 .clicked()
             {
-                let len = self.search_matches.len();
-                let prev = if self.search_pos == 0 {
+                let len = self.search.matches.len();
+                let prev = if self.search.position == 0 {
                     len - 1
                 } else {
-                    self.search_pos - 1
+                    self.search.position - 1
                 };
                 self.jump_to_match(prev);
             }
             if ui
-                .soft_add_enabled(!self.search_matches.is_empty(), egui::Button::new(tr("Próximo →")))
+                .soft_add_enabled(!self.search.matches.is_empty(), egui::Button::new(tr("Próximo →")))
                 .help_on_hover(tr("Ir para a próxima página correspondente"))
                 .clicked()
             {
-                let next = self.search_pos + 1;
+                let next = self.search.position + 1;
                 self.jump_to_match(next);
             }
-            if self.search_busy {
+            if self.search.busy {
                 ui.spinner();
                 ui.label(RichText::new(tr("Buscando…")).small().color(p.muted));
-            } else if !self.search_matches.is_empty() {
+            } else if !self.search.matches.is_empty() {
                 ui.label(
                     RichText::new(tr(format!(
                         "{} de {} página(s)",
-                        self.search_pos + 1,
-                        self.search_matches.len()
+                        self.search.position + 1,
+                        self.search.matches.len()
                     )))
                     .small()
                     .strong()
                     .color(p.amber),
                 );
-            } else if !self.search_last_query.is_empty() {
+            } else if !self.search.last_query.is_empty() {
                 ui.label(
                     RichText::new(tr("Sem resultados"))
                         .small()
                         .color(p.warning),
                 );
             }
-            if (!self.search_query.is_empty() || !self.search_last_query.is_empty())
+            if (!self.search.query.is_empty() || !self.search.last_query.is_empty())
                 && ui
                     .soft_small_button("×")
                     .help_on_hover(tr("Limpar busca"))
                     .clicked()
             {
-                self.search_query.clear();
-                self.search_last_query.clear();
-                self.search_matches.clear();
-                self.search_pos = 0;
-                self.search_busy = false;
-                self.search_rev = self.search_rev.wrapping_add(1);
+                self.search.query.clear();
+                self.search.discard_results();
             }
         });
 
-        let filter_lc = self.filter.to_lowercase();
+        let filter_lc = self.selection.filter.to_lowercase();
         let ids: Vec<_> = self
+            .project
             .pages
             .iter()
             .enumerate()
@@ -2032,11 +2224,16 @@ impl App {
             .map(|(i, _)| i)
             .collect();
         ui.horizontal(|ui| {
-            let filter_w =
-                (ui.available_width() - if self.filter.is_empty() { 0. } else { 170. }).max(120.);
+            let filter_w = (ui.available_width()
+                - if self.selection.filter.is_empty() {
+                    0.
+                } else {
+                    170.
+                })
+            .max(120.);
             ui.soft_input_enabled(
                 true,
-                egui::TextEdit::singleline(&mut self.filter)
+                egui::TextEdit::singleline(&mut self.selection.filter)
                     .margin(egui::Margin::symmetric(10, 6))
                     .hint_text(tr("Filtrar pelo nome do arquivo ou página…"))
                     .desired_width(filter_w),
@@ -2044,19 +2241,19 @@ impl App {
             .help_on_hover(tr(
                 "Filtra miniaturas pelo nome do arquivo ou número de página",
             ));
-            if !self.filter.is_empty() {
+            if !self.selection.filter.is_empty() {
                 if ui
                     .soft_small_button("×")
                     .help_on_hover(tr("Limpar filtro"))
                     .clicked()
                 {
-                    self.filter.clear();
+                    self.selection.filter.clear();
                 }
                 ui.label(
                     RichText::new(tr(format!(
                         "Exibindo {} de {}",
                         ids.len(),
-                        self.pages.len()
+                        self.project.pages.len()
                     )))
                     .small()
                     .color(palette().muted),
@@ -2066,7 +2263,7 @@ impl App {
         let cols = ((ui.available_width() / 240.).floor() as usize).clamp(1, 5);
         let rows = ids.len().div_ceil(cols);
         let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(target_id) = self.scroll_to_page.take() {
+        if let Some(target_id) = self.selection.scroll_to_page.take() {
             if let Some(pos) = ids.iter().position(|&id| id == target_id) {
                 let row_idx = pos / cols;
                 scroll_area = scroll_area.vertical_scroll_offset((row_idx as f32 * 208.0).max(0.0));
@@ -2094,9 +2291,9 @@ impl App {
                                 break;
                             };
                             let w = (ui.available_width() / ((cols - col) as f32) - 8.).max(120.);
-                            let focused = self.focus == Some(i);
-                            let is_selected = self.pages[i].selected;
-                            let is_match = self.search_matches.contains(&i);
+                            let focused = self.selection.focus == Some(i);
+                            let is_selected = self.project.pages[i].selected;
+                            let is_match = self.search.matches.contains(&i);
                             egui::Frame::new()
                                 .fill(palette().panel)
                                 .stroke(Stroke::new(
@@ -2123,7 +2320,7 @@ impl App {
                                     ui.vertical(|ui| {
                                         ui.set_width((w - 22.).max(100.));
                                         let tex =
-                                            self.thumbs.get(&i).and_then(|t| t.as_ref()).cloned();
+                                            self.thumbnails.images.get(&i).and_then(|t| t.as_ref()).cloned();
                                         let (r, response) = ui.allocate_exact_size(
                                             Vec2::new(ui.available_width(), 122.),
                                             egui::Sense::click(),
@@ -2137,13 +2334,13 @@ impl App {
                                                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)),
                                                 Color32::WHITE,
                                             );
-                                            self.lru.retain(|id| *id != i);
-                                            self.lru.push_back(i);
+                                            self.thumbnails.lru.retain(|id| *id != i);
+                                            self.thumbnails.lru.push_back(i);
                                         } else {
                                             ui.painter().text(
                                                 r.center(),
                                                 egui::Align2::CENTER_CENTER,
-                                                if self.thumbs.contains_key(&i) {
+                                                if self.thumbnails.images.contains_key(&i) {
                                                     tr("Prévia indisponível")
                                                 } else {
                                                     tr("Carregando…")
@@ -2208,14 +2405,14 @@ impl App {
                                                 check_stroke,
                                             );
                                         }
-                                        if response.double_clicked() && !self.busy {
-                                            self.pending_zoom = None;
-                                            self.thumb_zoom = None;
-                                            if !self.pages[i].selected {
+                                        if response.double_clicked() && !self.worker.busy {
+                                            self.thumbnails.pending_zoom = None;
+                                            self.thumbnails.zoom = None;
+                                            if !self.project.pages[i].selected {
                                                 self.snapshot();
-                                                self.pages[i].selected = true;
-                                                self.range = range_text(&self.pages);
-                                                self.dirty = true;
+                                                self.project.pages[i].selected = true;
+                                                self.selection.range = range_text(&self.project.pages);
+                                                self.project.dirty = true;
                                                 self.bump_content();
                                             }
                                             self.set_focus(i);
@@ -2224,19 +2421,19 @@ impl App {
                                             // Delay the enlarge-modal slightly so a double-click
                                             // (open in crop step) is not swallowed by the modal.
                                             let wait = Duration::from_millis(340);
-                                            self.pending_zoom = Some((i, Instant::now() + wait));
+                                            self.thumbnails.pending_zoom = Some((i, Instant::now() + wait));
                                             response.ctx.request_repaint_after(wait);
                                         }
                                         let label_tip = format!(
                                             "{}\n{}",
-                                            tr(&self.pages[i].label),
+                                            tr(&self.project.pages[i].label),
                                             tr("Clique para ampliar em tela cheia · Duplo clique para abrir no enquadramento")
                                         );
                                         response.help_on_hover(label_tip);
-                                        let mut selected = self.pages[i].selected;
+                                        let mut selected = self.project.pages[i].selected;
                                         if ui
                                             .add_enabled(
-                                                !self.busy,
+                                                !self.worker.busy,
                                                 egui::Checkbox::new(
                                                     &mut selected,
                                                     format!("Item {:03}", i + 1),
@@ -2245,15 +2442,15 @@ impl App {
                                             .changed()
                                         {
                                             self.snapshot();
-                                            self.pages[i].selected = selected;
-                                            self.range = range_text(&self.pages);
-                                            self.dirty = true;
+                                            self.project.pages[i].selected = selected;
+                                            self.selection.range = range_text(&self.project.pages);
+                                            self.project.dirty = true;
                                             self.bump_content();
                                             self.set_focus(i);
                                         }
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(tr(&self.pages[i].label))
+                                                RichText::new(tr(&self.project.pages[i].label))
                                                     .small()
                                                     .color(palette().muted),
                                             )
@@ -2267,30 +2464,37 @@ impl App {
             });
     }
     fn thumb_zoom_modal(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.thumb_zoom else {
+        let Some(id) = self.thumbnails.zoom else {
             return;
         };
-        if id >= self.pages.len() || self.show_about || self.show_help || self.confirm_close {
+        if id >= self.project.pages.len()
+            || self.shell.show_about
+            || self.shell.show_help
+            || self.shell.confirm_close
+        {
             return;
         }
-        let revision = worker::image_revision(&self.pages[id].source);
+        let revision = self.paint_image_revision(id);
         if self
-            .thumb_zoom_tex
+            .thumbnails
+            .zoom_texture
             .as_ref()
             .is_some_and(|(tid, key, _)| *tid == id && *key != revision)
         {
-            self.thumb_zoom_tex = None;
+            self.thumbnails.zoom_texture = None;
             self.open_thumb_zoom(id);
         }
         let tex_opt = self
-            .thumb_zoom_tex
+            .thumbnails
+            .zoom_texture
             .as_ref()
             .filter(|(tid, key, _)| *tid == id && *key == revision)
             .map(|(_, _, t)| t.clone())
             .or_else(|| {
-                self.thumbs
+                self.thumbnails
+                    .images
                     .get(&id)
-                    .filter(|_| self.thumbnail_revisions.get(&id) == Some(&revision))
+                    .filter(|_| self.thumbnails.revisions.get(&id) == Some(&revision))
                     .and_then(|t| t.clone())
             });
         let mut close = false;
@@ -2313,7 +2517,7 @@ impl App {
                         RichText::new(format!(
                             "Item {:03} · {}",
                             id + 1,
-                            tr(&self.pages[id].label)
+                            tr(&self.project.pages[id].label)
                         ))
                         .strong()
                         .size(16.)
@@ -2346,10 +2550,10 @@ impl App {
                         {
                             jump_to_crop = true;
                         }
-                        let mut sel = self.pages[id].selected;
+                        let mut sel = self.project.pages[id].selected;
                         if ui
                             .add_enabled(
-                                !self.busy,
+                                !self.worker.busy,
                                 egui::Checkbox::new(&mut sel, tr("Selecionar esta tela")),
                             )
                             .help_on_hover(tr(
@@ -2358,14 +2562,14 @@ impl App {
                             .changed()
                         {
                             self.snapshot();
-                            self.pages[id].selected = sel;
-                            self.range = range_text(&self.pages);
-                            self.dirty = true;
+                            self.project.pages[id].selected = sel;
+                            self.selection.range = range_text(&self.project.pages);
+                            self.project.dirty = true;
                             self.bump_content();
                         }
                         if ui
                             .soft_add_enabled(
-                                id + 1 < self.pages.len(),
+                                id + 1 < self.project.pages.len(),
                                 egui::Button::new(tr("Próxima →")),
                             )
                             .help_on_hover(tr("Visualizar próxima página"))
@@ -2389,7 +2593,7 @@ impl App {
                         "thumb-zoom-view",
                         &tr("VISUALIZAÇÃO AMPLIADA"),
                         &tex,
-                        &mut self.thumb_zoom_view,
+                        &mut self.thumbnails.zoom_view,
                         false,
                         false,
                     );
@@ -2401,18 +2605,18 @@ impl App {
                 }
             });
         if close {
-            self.thumb_zoom = None;
-        } else if jump_to_crop && !self.busy {
-            self.thumb_zoom = None;
-            if !self.pages[id].selected {
+            self.thumbnails.zoom = None;
+        } else if jump_to_crop && !self.worker.busy {
+            self.thumbnails.zoom = None;
+            if !self.project.pages[id].selected {
                 self.snapshot();
-                self.pages[id].selected = true;
-                self.range = range_text(&self.pages);
-                self.dirty = true;
+                self.project.pages[id].selected = true;
+                self.selection.range = range_text(&self.project.pages);
+                self.project.dirty = true;
                 self.bump_content();
             }
             self.set_focus(id);
-            self.workflow_reached = self.workflow_reached.max(1);
+            self.flow.reached = self.flow.reached.max(1);
             self.go(1);
         } else if let Some(next_id) = nav_target {
             self.open_thumb_zoom(next_id);
@@ -2444,7 +2648,8 @@ impl App {
         ui.add_space(6.);
     }
     fn selected_page_ids(&self) -> Vec<usize> {
-        self.pages
+        self.project
+            .pages
             .iter()
             .enumerate()
             .filter(|(_, p)| p.selected)
@@ -2456,7 +2661,11 @@ impl App {
         if ids.is_empty() {
             return;
         }
-        let current = self.focus.filter(|i| ids.contains(i)).unwrap_or(ids[0]);
+        let current = self
+            .selection
+            .focus
+            .filter(|i| ids.contains(i))
+            .unwrap_or(ids[0]);
         let pos = ids.iter().position(|i| *i == current).unwrap_or(0);
         let next = (pos as isize + delta).clamp(0, ids.len() as isize - 1) as usize;
         self.set_focus(ids[next]);
@@ -2466,8 +2675,12 @@ impl App {
         if ids.is_empty() {
             return;
         }
-        let current = self.focus.filter(|i| ids.contains(i)).unwrap_or(ids[0]);
-        if self.focus != Some(current) {
+        let current = self
+            .selection
+            .focus
+            .filter(|i| ids.contains(i))
+            .unwrap_or(ids[0]);
+        if self.selection.focus != Some(current) {
             self.set_focus(current);
         }
         let pos = ids.iter().position(|i| *i == current).unwrap_or(0);
@@ -2480,7 +2693,7 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if ui
-                        .soft_add_enabled(pos > 0 && !self.busy, egui::Button::new("←"))
+                        .soft_add_enabled(pos > 0 && !self.worker.busy, egui::Button::new("←"))
                         .help_on_hover("Alt+← / PgUp")
                         .clicked()
                     {
@@ -2490,14 +2703,17 @@ impl App {
                         RichText::new(tr(format!("Tela {} de {}", pos + 1, ids.len()))).strong(),
                     );
                     if ui
-                        .soft_add_enabled(pos + 1 < ids.len() && !self.busy, egui::Button::new("→"))
+                        .soft_add_enabled(
+                            pos + 1 < ids.len() && !self.worker.busy,
+                            egui::Button::new("→"),
+                        )
                         .help_on_hover("Alt+→ / PgDn")
                         .clicked()
                     {
                         self.set_focus(ids[pos + 1]);
                     }
                 });
-                if self.pages[current].analyzed {
+                if self.project.pages[current].analyzed {
                     ui.label(
                         RichText::new(tr("●  OCR concluído"))
                             .small()
@@ -2512,7 +2728,7 @@ impl App {
                 }
                 ui.add(
                     egui::Label::new(
-                        RichText::new(tr(&self.pages[current].label))
+                        RichText::new(tr(&self.project.pages[current].label))
                             .small()
                             .color(palette().muted),
                     )
@@ -2524,39 +2740,51 @@ impl App {
     fn crop_controls(&mut self, ui: &mut egui::Ui) {
         self.page_nav(ui);
         Self::section_card(ui, "Enquadramento", |ui| {
-            let confirmed = self
-                .pages
-                .iter()
-                .filter(|p| p.selected && p.crop_confirmed())
-                .count();
-            ui.label(tr(format!(
-                "{} de {} recortes conferidos",
-                confirmed,
-                self.count()
-            )));
-            ui.label(
-                RichText::new(tr("Arraste na página para recortar apenas o display."))
-                    .small()
-                    .color(palette().muted),
-            );
+            let confirmed = self.confirmed_count();
+            let total = self.count();
+            ui.label(if total == 1 {
+                tr(format!("{confirmed} de 1 recorte conferido"))
+            } else {
+                tr(format!("{confirmed} de {total} recortes conferidos"))
+            });
+            let Some(i) = self
+                .selection
+                .focus
+                .filter(|&i| self.project.pages.get(i).is_some_and(|page| page.selected))
+            else {
+                return;
+            };
+            let pdf = matches!(self.project.pages[i].source, Source::Pdf { .. });
+            let hint = if pdf {
+                "Usa os limites da imagem principal no PDF. Confira se há notas, legendas ou outras telas fora do recorte."
+            } else {
+                "Localiza a moldura do display apenas na tela atual."
+            };
             if ui
-                .add_enabled_ui(!self.busy, |ui| {
+                .add_enabled_ui(!self.worker.busy, |ui| {
                     ui_kit::anim_button(
                         ui,
-                        "crop-detect-batch",
-                        tr("Detectar molduras do lote"),
+                        "crop-suggest-current",
+                        tr("Sugerir recorte"),
                         palette().accent,
                         Color32::WHITE,
                         Vec2::new(ui.available_width(), 34.),
-                        "Detecta automaticamente a área útil do display removendo bordas brancas e cabeçalhos",
+                        hint,
                     )
                 })
                 .inner
                 .clicked()
             {
-                self.snapshot();
-                self.dispatch(Task::AutoCrop(self.selected()));
+                let page = &self.project.pages[i];
+                self.dispatch(Task::SuggestFigure(i, page.source.clone(), page.crop));
             }
+            ui.label(
+                RichText::new(tr(
+                    "Confira o título e as margens desta tela. Ajuste as bordas se precisar.",
+                ))
+                .small()
+                .color(palette().muted),
+            );
             ui.label(tr("Barras da estação são retiradas automaticamente; o título do sinótico é preservado."))
                 .help_on_hover(tr("Delimite o display real. A preparação reconhece as faixas da estação e mantém o título; confira na comparação se os limites do processo foram preservados."));
             ui.collapsing(tr("Precisão e inclinação"), |ui| {
@@ -2567,164 +2795,168 @@ impl App {
                         ui,
                         "Alterna a edição numérica entre pixels inteiros (px) e porcentagem (%)",
                     );
-                        ui.soft_selectable_value(&mut self.crop_in_pixels, false, "%")
+                        ui.soft_selectable_value(&mut self.crop.in_pixels, false, "%")
                             .help_on_hover(tr("Coordenadas em porcentagem (%)"));
-                        ui.soft_selectable_value(&mut self.crop_in_pixels, true, "px")
+                        ui.soft_selectable_value(&mut self.crop.in_pixels, true, "px")
                             .help_on_hover(tr("Coordenadas exatas em pixels (px)"));
                     });
                 });
-                if let Some(i) = self.focus {
-                    let old = self.pages[i].crop;
-                    let mut b = old;
-                    let dims = self
-                        .original
-                        .as_ref()
-                        .map(|t| (t.size()[0].max(1) as f32, t.size()[1].max(1) as f32));
-                    let (img_w, img_h) = dims.unwrap_or((1., 1.));
-                    if self.crop_in_pixels && dims.is_some() {
-                        let mut px_x = (b.x * img_w).round();
-                        let mut px_y = (b.y * img_h).round();
-                        let mut px_w = (b.w * img_w).round().max(1.);
-                        let mut px_h = (b.h * img_h).round().max(1.);
-                        let mut edited_px = false;
-                        egui::Grid::new("crop-values-px")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                for (label, val, max_v, min_v) in [
-                                    (tr("X (px)"), &mut px_x, (img_w - 1.).max(0.), 0.),
-                                    (tr("Y (px)"), &mut px_y, (img_h - 1.).max(0.), 0.),
-                                    (tr("Largura (px)"), &mut px_w, img_w, 1.),
-                                    (tr("Altura (px)"), &mut px_h, img_h, 1.),
-                                ] {
-                                    ui.label(label);
-                                    if ui
-                                        .soft_input_enabled(
-                                            !self.busy,
-                                            egui::DragValue::new(val)
-                                                .speed(0.5)
-                                                .range(min_v..=max_v)
-                                                .suffix(" px"),
-                                        )
-                                        .help_on_hover(tr("Posição ou tamanho do recorte em pixels da origem. Arraste o valor ou clique para digitar; o recorte deve permanecer dentro da página."))
-                                        .changed()
-                                    {
-                                        edited_px = true;
-                                    }
-                                    ui.end_row();
+                    let old = self.project.pages[i].crop;
+                let mut b = old;
+                let dims = self.preview.original
+                    .as_ref()
+                    .map(|t| (t.size()[0].max(1) as f32, t.size()[1].max(1) as f32));
+                let (img_w, img_h) = dims.unwrap_or((1., 1.));
+                if self.crop.in_pixels && dims.is_some() {
+                    let mut px_x = (b.x * img_w).round();
+                    let mut px_y = (b.y * img_h).round();
+                    let mut px_w = (b.w * img_w).round().max(1.);
+                    let mut px_h = (b.h * img_h).round().max(1.);
+                    let mut edited_px = false;
+                    egui::Grid::new("crop-values-px")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            for (label, val, max_v, min_v) in [
+                                (tr("X (px)"), &mut px_x, (img_w - 1.).max(0.), 0.),
+                                (tr("Y (px)"), &mut px_y, (img_h - 1.).max(0.), 0.),
+                                (tr("Largura (px)"), &mut px_w, img_w, 1.),
+                                (tr("Altura (px)"), &mut px_h, img_h, 1.),
+                            ] {
+                                ui.label(label);
+                                if ui
+                                    .soft_input_enabled(
+                                        !self.worker.busy,
+                                        egui::DragValue::new(val)
+                                            .speed(0.5)
+                                            .range(min_v..=max_v)
+                                            .suffix(" px"),
+                                    )
+                                    .help_on_hover(tr("Posição ou tamanho do recorte em pixels da origem. Arraste o valor ou clique para digitar; o recorte deve permanecer dentro da página."))
+                                    .changed()
+                                {
+                                    edited_px = true;
                                 }
-                            });
-                        if edited_px {
-                            px_x = px_x.clamp(0., (img_w - 1.).max(0.));
-                            px_y = px_y.clamp(0., (img_h - 1.).max(0.));
-                            px_w = px_w.clamp(1., (img_w - px_x).max(1.));
-                            px_h = px_h.clamp(1., (img_h - px_y).max(1.));
-                            b = BoxN {
-                                x: px_x / img_w,
-                                y: px_y / img_h,
-                                w: px_w / img_w,
-                                h: px_h / img_h,
-                            };
-                        }
-                    } else {
-                        egui::Grid::new("crop-values")
-                            .num_columns(2)
-                            .show(ui, |ui| {
-                                for (label, v) in [
-                                    (tr("X (%)"), &mut b.x),
-                                    (tr("Y (%)"), &mut b.y),
-                                    (tr("Largura (%)"), &mut b.w),
-                                    (tr("Altura (%)"), &mut b.h),
-                                ] {
-                                    ui.label(label);
-                                    let mut n = *v * 100.;
-                                    if ui
-                                        .soft_input_enabled(
-                                            !self.busy,
-                                            egui::DragValue::new(&mut n)
-                                                .speed(0.05)
-                                                .fixed_decimals(2)
-                                                .range(0.0..=100.0),
-                                        )
-                                        .help_on_hover(tr("Posição ou tamanho do recorte em porcentagem da página. X e Y indicam o canto superior esquerdo; largura e altura delimitam o conteúdo."))
-                                        .changed()
-                                    {
-                                        *v = n / 100.;
-                                    }
-                                    ui.end_row();
+                                ui.end_row();
+                            }
+                        });
+                    if edited_px {
+                        px_x = px_x.clamp(0., (img_w - 1.).max(0.));
+                        px_y = px_y.clamp(0., (img_h - 1.).max(0.));
+                        px_w = px_w.clamp(1., (img_w - px_x).max(1.));
+                        px_h = px_h.clamp(1., (img_h - px_y).max(1.));
+                        b = BoxN {
+                            x: px_x / img_w,
+                            y: px_y / img_h,
+                            w: px_w / img_w,
+                            h: px_h / img_h,
+                        };
+                    }
+                } else {
+                    egui::Grid::new("crop-values")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            for (label, v) in [
+                                (tr("X (%)"), &mut b.x),
+                                (tr("Y (%)"), &mut b.y),
+                                (tr("Largura (%)"), &mut b.w),
+                                (tr("Altura (%)"), &mut b.h),
+                            ] {
+                                ui.label(label);
+                                let mut n = *v * 100.;
+                                if ui
+                                    .soft_input_enabled(
+                                        !self.worker.busy,
+                                        egui::DragValue::new(&mut n)
+                                            .speed(0.05)
+                                            .fixed_decimals(2)
+                                            .range(0.0..=100.0),
+                                    )
+                                    .help_on_hover(tr("Posição ou tamanho do recorte em porcentagem da página. X e Y indicam o canto superior esquerdo; largura e altura delimitam o conteúdo."))
+                                    .changed()
+                                {
+                                    *v = n / 100.;
                                 }
-                            });
-                    }
-                    if b != old {
-                        b.w = b.w.min((1.0 - b.x).max(0.001));
-                        b.h = b.h.min((1.0 - b.y).max(0.001));
-                    }
-                    if b != old && b.valid() {
-                        self.snapshot_coalesced(i as u64 * 2);
-                        self.pages[i].set_crop(b);
-                        self.selected_region = None;
-                        self.highlighted_bbox = None;
-                        self.invalidate();
-                    }
-                    let mut angle = self.pages[i].angle;
-                    ui.label(tr("Correção manual da inclinação"));
-                    if ui
-                        .add_enabled_ui(!self.busy, |ui| {
-                            ui_kit::gradient_value_slider(ui, &mut angle, -5.0..=5.0, 0.1, "°")
-                                .help_on_hover(tr("Ajusta a inclinação da tela em graus. Use apenas se as linhas da origem estiverem inclinadas; a rotação reamostra a imagem e exige nova conferência do recorte."))
-                        })
-                        .inner
-                        .changed()
-                    {
-                        self.snapshot_coalesced(i as u64 * 2 + 1);
-                        self.pages[i].angle = angle;
-                        self.pages[i].manual_angle = true;
-                        self.invalidate();
-                    }
+                                ui.end_row();
+                            }
+                        });
+                }
+                if b != old {
+                    b.w = b.w.min((1.0 - b.x).max(0.001));
+                    b.h = b.h.min((1.0 - b.y).max(0.001));
+                }
+                if b != old && b.valid() {
+                    self.snapshot_coalesced(i as u64 * 2);
+                    self.project.pages[i].set_crop(b);
+                    self.review.selected_region = None;
+                    self.review.highlighted_bbox = None;
+                    self.invalidate();
+                }
+                let mut angle = self.project.pages[i].angle;
+                ui.label(tr("Correção manual da inclinação"));
+                if ui
+                    .add_enabled_ui(!self.worker.busy, |ui| {
+                        ui_kit::gradient_value_slider(ui, &mut angle, -5.0..=5.0, 0.1, "°")
+                            .help_on_hover(tr("Ajusta a inclinação da tela em graus. Use apenas se as linhas da origem estiverem inclinadas; a rotação reamostra a imagem e exige nova conferência do recorte."))
+                    })
+                    .inner
+                    .changed()
+                {
+                    self.snapshot_coalesced(i as u64 * 2 + 1);
+                    self.project.pages[i].angle = angle;
+                    self.project.pages[i].manual_angle = true;
+                    self.invalidate();
                 }
             });
-            if let Some(i) = self.focus {
-                let old = self.pages[i].crop;
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .soft_add_enabled(
-                            !self.busy && self.count() > 1,
-                            egui::Button::new(tr("Copiar recorte para selecionadas")),
-                        )
-                        .help_on_hover(tr("Aplica o enquadramento proporcional desta tela às telas selecionadas. Confira as páginas com formatos ou margens diferentes antes de confirmar os recortes."))
-                        .clicked()
-                    {
-                        self.snapshot();
-                        for p in &mut self.pages {
-                            if p.selected {
-                                p.set_crop(old);
-                            }
+            let old = self.project.pages[i].crop;
+            ui.horizontal_wrapped(|ui| {
+                if (total > 1 || pdf) && ui
+                    .soft_add_enabled(
+                        !self.worker.busy,
+                        egui::Button::new(tr(if total > 1 {
+                            "Detectar molduras do lote"
+                        } else {
+                            "Detectar moldura"
+                        })),
+                    )
+                    .help_on_hover(tr("Detecta automaticamente a área útil do display removendo bordas brancas e cabeçalhos"))
+                    .clicked()
+                {
+                    self.dispatch(Task::AutoCrop(self.selected()));
+                }
+                if total > 1 && ui
+                    .soft_add_enabled(
+                        !self.worker.busy,
+                        egui::Button::new(tr("Copiar recorte para selecionadas")),
+                    )
+                    .help_on_hover(tr("Aplica o enquadramento proporcional desta tela às telas selecionadas. Confira as páginas com formatos ou margens diferentes antes de confirmar os recortes."))
+                    .clicked()
+                {
+                    self.snapshot();
+                    for p in &mut self.project.pages {
+                        if p.selected {
+                            p.set_crop(old);
                         }
-                        self.selected_region = None;
-                        self.highlighted_bbox = None;
-                        self.invalidate();
-                        self.set_notice(
-                            tr("Enquadramento proporcional aplicado ao lote. Confira páginas de formatos diferentes."),
-                            NoticeKind::Success,
-                        );
                     }
-                    if matches!(self.pages[i].source, Source::Pdf{..}) && ui.soft_add_enabled(!self.busy,egui::Button::new(tr("Sugerir recorte da figura")))
-                        .help_on_hover(tr("Usa os limites da imagem principal no PDF. Confira se há notas, legendas ou outras telas fora do recorte."))
-                        .clicked(){
-                        self.dispatch(Task::SuggestFigure(i,self.pages[i].source.clone(),old));
-                    }
-                    if ui
-                        .soft_add_enabled(!self.busy, egui::Button::new(tr("Usar página inteira")))
-                        .help_on_hover(tr("Substitui o recorte atual pela página completa. Use quando a origem já contém apenas o sinótico; Ctrl+Z restaura o recorte anterior."))
-                        .clicked()
-                    {
-                        self.snapshot();
-                        self.pages[i].set_crop(BoxN::default());
-                        self.selected_region = None;
-                        self.highlighted_bbox = None;
-                        self.invalidate();
-                    }
-                });
-            }
+                    self.review.selected_region = None;
+                    self.review.highlighted_bbox = None;
+                    self.invalidate();
+                    self.set_notice(
+                        tr("Enquadramento proporcional aplicado ao lote. Confira páginas de formatos diferentes."),
+                        NoticeKind::Success,
+                    );
+                }
+                if ui
+                    .soft_add_enabled(!self.worker.busy, egui::Button::new(tr("Usar página inteira")))
+                    .help_on_hover(tr("Substitui o recorte atual pela página completa. Use quando a origem já contém apenas o sinótico; Ctrl+Z restaura o recorte anterior."))
+                    .clicked()
+                {
+                    self.snapshot();
+                    self.project.pages[i].set_crop(BoxN::default());
+                    self.review.selected_region = None;
+                    self.review.highlighted_bbox = None;
+                    self.invalidate();
+                }
+            });
         });
         ui.label(
             RichText::new(tr("AJUSTE PRECISO"))
@@ -2744,7 +2976,8 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        for path in &self.demo_temp_paths {
+        self.worker.cancel.store(true, Ordering::Relaxed);
+        for path in &self.shell.demo_temp_paths {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -2752,46 +2985,47 @@ impl Drop for App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        crate::localization::set_language(self.preferences.language);
+        crate::localization::set_language(self.shell.preferences.language);
         self.receive(ctx);
+        self.begin_paint_checks();
         self.element_shortcuts(ctx);
-        if self.diagnostics.smoke.is_none()
+        if self.shell.diagnostics.smoke.is_none()
             && ctx.input(|i| i.viewport().close_requested())
-            && (self.dirty || self.busy || self.review_draft_dirty())
+            && (self.project.dirty || self.worker.busy || self.review_draft_dirty())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.guard_review(app_review_workspace::Action::CloseApp) {
-                self.confirm_close = true;
+                self.shell.confirm_close = true;
             }
         }
-        let modal_open = self.show_about
-            || self.show_help
-            || self.confirm_close
-            || self.thumb_zoom.is_some()
-            || self.show_errors
-            || self.expanded.is_some()
-            || self.workspace.pending.is_some();
+        let modal_open = self.shell.show_about
+            || self.shell.show_help
+            || self.shell.confirm_close
+            || self.thumbnails.zoom.is_some()
+            || self.feedback.show_errors
+            || self.views.expanded.is_some()
+            || self.review.workspace.pending.is_some();
         if !ctx.wants_keyboard_input()
-            && (matches!(self.step, 1 | 2) || modal_open)
+            && (matches!(self.flow.step, 1 | 2) || modal_open)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Num0))
         {
-            self.original_view.fit();
-            self.normalized_view.fit();
-            self.comparison_view.fit();
-            self.expanded_view.fit();
-            self.thumb_zoom_view.fit();
+            self.views.original.fit();
+            self.views.normalized.fit();
+            self.views.comparison_view.fit();
+            self.views.expanded_view.fit();
+            self.thumbnails.zoom_view.fit();
         }
-        if let Some((pending, due)) = self.pending_zoom {
+        if let Some((pending, due)) = self.thumbnails.pending_zoom {
             if Instant::now() >= due {
-                self.pending_zoom = None;
-                if !self.busy && !modal_open {
+                self.thumbnails.pending_zoom = None;
+                if !self.worker.busy && !modal_open {
                     self.open_thumb_zoom(pending);
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(60));
             }
         }
-        if !self.busy && !modal_open {
+        if !self.worker.busy && !modal_open {
             if !ctx.wants_keyboard_input()
                 && ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::CTRL, egui::Key::Y)
@@ -2813,7 +3047,7 @@ impl eframe::App for App {
             {
                 self.undo();
             }
-            if !self.pages.is_empty()
+            if !self.project.pages.is_empty()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
             {
                 self.save();
@@ -2821,7 +3055,7 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::O)) {
                 self.dialog_import();
             }
-            if !ctx.wants_keyboard_input() && matches!(self.step, 1 | 2) {
+            if !ctx.wants_keyboard_input() && matches!(self.flow.step, 1 | 2) {
                 if ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft)
                         || i.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)
@@ -2846,32 +3080,32 @@ impl eframe::App for App {
                 self.import(paths);
             }
         }
-        if !self.show_about && !self.confirm_close {
-            help_ui::handle_shortcuts(ctx, &mut self.show_help);
+        if !self.shell.show_about && !self.shell.confirm_close {
+            help_ui::handle_shortcuts(ctx, &mut self.shell.show_help, &mut self.shell.help);
         }
         ui_kit::dismiss_help_on_escape(ctx);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            if self.confirm_close {
-                self.confirm_close = false;
-            } else if self.show_about {
-                self.show_about = false;
-            } else if self.workspace.pending.is_some() {
-                self.workspace.pending = None;
-                self.workspace.editor_focus = self.workspace.draft.is_some();
-            } else if self.thumb_zoom.is_some() {
-                self.thumb_zoom = None;
-            } else if self.expanded.is_some() {
-                self.expanded = None;
-            } else if self.show_errors {
-                self.show_errors = false;
+            if self.shell.confirm_close {
+                self.shell.confirm_close = false;
+            } else if self.shell.show_about {
+                self.shell.show_about = false;
+            } else if self.review.workspace.pending.is_some() {
+                self.review.workspace.pending = None;
+                self.review.workspace.editor_focus = self.review.workspace.draft.is_some();
+            } else if self.thumbnails.zoom.is_some() {
+                self.thumbnails.zoom = None;
+            } else if self.views.expanded.is_some() {
+                self.views.expanded = None;
+            } else if self.feedback.show_errors {
+                self.feedback.show_errors = false;
             } else if self.cancel_crop_gesture() {
                 // A local gesture can be cancelled while a background job continues.
-            } else if self.busy {
+            } else if self.worker.busy {
                 // Escape never interrupts a running job; use the "Cancelar" button.
-            } else if (self.workspace.draft.is_some()
-                || self.selected_region.is_some()
-                || self.highlighted_bbox.is_some()
-                || self.workspace.pixel_problem.is_some())
+            } else if (self.review.workspace.draft.is_some()
+                || self.review.selected_region.is_some()
+                || self.review.highlighted_bbox.is_some()
+                || self.review.workspace.pixel_problem.is_some())
                 && !self.guard_review(app_review_workspace::Action::CloseEditor)
             {
                 self.close_review_editor();
@@ -2879,7 +3113,7 @@ impl eframe::App for App {
         }
         self.top(ctx);
         self.footer(ctx);
-        if self.step == 1 || self.step == 2 && !self.workspace.collapsed {
+        if self.flow.step == 1 || self.flow.step == 2 && !self.review.workspace.collapsed {
             egui::SidePanel::left("controls")
                 .default_width(300.)
                 .min_width(280.)
@@ -2893,7 +3127,7 @@ impl eframe::App for App {
                 )
                 .show(ctx, |ui| {
                     ui.set_max_width(ui.available_width());
-                    if self.step == 2 {
+                    if self.flow.step == 2 {
                         self.review_controls(ui);
                         return;
                     }
@@ -2902,7 +3136,7 @@ impl eframe::App for App {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width());
-                            ui.add_enabled_ui(!self.busy, |ui| match self.step {
+                            ui.add_enabled_ui(!self.worker.busy, |ui| match self.flow.step {
                                 1 => self.crop_controls(ui),
                                 2 => self.review_controls(ui),
                                 _ => {}
@@ -2911,23 +3145,21 @@ impl eframe::App for App {
                 });
         }
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(palette().background)
-                    .inner_margin(if self.step == 2 {
-                        egui::Margin::symmetric(10, 16)
-                    } else {
-                        egui::Margin::same(22)
-                    }),
-            )
-            .show(ctx, |ui| match self.step {
+            .frame(egui::Frame::new().fill(palette().background).inner_margin(
+                if self.flow.step == 2 {
+                    egui::Margin::symmetric(10, 16)
+                } else {
+                    egui::Margin::same(22)
+                },
+            ))
+            .show(ctx, |ui| match self.flow.step {
                 0 => self.selection(ui),
                 1 => self.canvas(ui, false),
                 2 => self.canvas(ui, true),
                 3 => self.export_page(ui),
                 _ => {}
             });
-        if !self.busy && !modal_open && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        if !self.worker.busy && !modal_open && ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let screen = ctx.content_rect();
             let hint = ctx.input(|i| {
                 let paths = i
@@ -2972,8 +3204,8 @@ impl eframe::App for App {
                     );
                 });
         }
-        if self.show_errors {
-            let mut show_errors = self.show_errors;
+        if self.feedback.show_errors {
+            let mut show_errors = self.feedback.show_errors;
             egui::Window::new(tr("Avisos do processamento"))
                 .open(&mut show_errors)
                 .default_width(680.)
@@ -2987,30 +3219,34 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui.soft_button(tr("Tentar miniaturas novamente")).clicked() {
-                            self.thumbs.retain(|_, texture| texture.is_some());
-                            self.lru.retain(|id| self.thumbs.contains_key(id));
-                            self.visible_thumbs.clear();
+                            self.thumbnails
+                                .images
+                                .retain(|_, texture| texture.is_some());
+                            self.thumbnails
+                                .lru
+                                .retain(|id| self.thumbnails.images.contains_key(id));
+                            self.thumbnails.visible.clear();
                             self.set_notice(
                                 tr("Tentando novamente as miniaturas que falharam."),
                                 NoticeKind::Info,
                             );
                         }
                         if ui.soft_button(tr("Limpar avisos")).clicked() {
-                            self.errors.clear();
+                            self.feedback.errors.clear();
                         }
                     });
                     egui::ScrollArea::vertical()
                         .max_height(500.)
                         .show(ui, |ui| {
-                            for e in self.errors.iter().rev() {
+                            for e in self.feedback.errors.iter().rev() {
                                 ui.label(tr(e));
                                 ui.separator();
                             }
                         });
                 });
-            self.show_errors = show_errors;
+            self.feedback.show_errors = show_errors;
         }
-        if self.confirm_close {
+        if self.shell.confirm_close {
             egui::Modal::new(egui::Id::new("confirm-close-modal"))
                 .frame(
                     egui::Frame::window(&ctx.style())
@@ -3026,29 +3262,29 @@ impl eframe::App for App {
                             .color(palette().text),
                     );
                     ui.add_space(6.);
-                    ui.label(if self.busy {
+                    ui.label(if self.worker.busy {
                         tr("Há um processamento em andamento. Cancele-o antes de fechar.")
                     } else {
                         tr("Há alterações não salvas nesta sessão.")
                     });
                     ui.horizontal(|ui| {
                         if ui.soft_button(tr("Continuar trabalhando")).clicked() {
-                            self.confirm_close = false;
+                            self.shell.confirm_close = false;
                         }
-                        if self.busy {
+                        if self.worker.busy {
                             if ui.soft_button(tr("Cancelar processamento")).clicked() {
-                                self.cancel.store(true, Ordering::Relaxed);
-                                self.confirm_close = false;
+                                self.worker.cancel.store(true, Ordering::Relaxed);
+                                self.shell.confirm_close = false;
                             }
                         } else {
                             if ui.soft_button(tr("Salvar e fechar")).clicked() {
                                 self.save();
-                                if !self.dirty {
+                                if !self.project.dirty {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
                             if ui.soft_button(tr("Fechar sem salvar")).clicked() {
-                                self.dirty = false;
+                                self.project.dirty = false;
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
@@ -3058,46 +3294,31 @@ impl eframe::App for App {
         self.review_draft_modal(ctx);
         self.about(ctx);
         self.help_window(ctx);
-        if !self.show_about && !self.show_help {
+        if !self.shell.show_about && !self.shell.show_help {
             self.thumb_zoom_modal(ctx);
             self.expanded_image(ctx);
         }
-        if self.diagnostics.smoke.is_some() {
+        if self.shell.diagnostics.smoke.is_some() {
             self.capture_ui_smoke(ctx);
         }
         if ctx.input(|i| i.pointer.any_released()) {
-            self.undo_coalescing.reset();
+            self.history.coalescing.reset();
         }
-        if let Some(path) = self.diagnostics.screenshot.clone() {
-            if !self.busy
-                && !self.preview_inflight
-                && self.preview_due.is_none()
-                && !self.diagnostics.capture_sent
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
-                self.diagnostics.capture_sent = true;
-            }
-            for event in ctx.input(|i| i.events.clone()) {
-                if let egui::Event::Screenshot { image, .. } = event {
-                    if let Err(error) = app_smoke::save_rgba_screenshot(&path, &image) {
-                        self.error(format!("Falha ao salvar captura de tela: {error}"));
-                    }
-                    self.diagnostics.screenshot = None;
-                    self.diagnostics.capture_sent = false;
-                    break;
+        if let Some(path) = self.shell.diagnostics.screenshot.clone() {
+            let ready = !self.worker.busy && !self.preview.inflight && self.preview.due.is_none();
+            if let Some(image) = self.shell.diagnostics.capture.poll(ctx, ready) {
+                if let Err(error) = app_smoke::save_rgba_screenshot(&path, &image) {
+                    self.error(format!("Falha ao salvar captura de tela: {error}"));
                 }
+                self.shell.diagnostics.screenshot = None;
             }
         }
     }
 }
-fn texture(ctx: &egui::Context, name: &str, img: &image::DynamicImage) -> TextureHandle {
-    let img = img.to_rgba8();
+fn texture(ctx: &egui::Context, name: &str, img: egui::ColorImage) -> TextureHandle {
     ctx.load_texture(
         name,
-        egui::ColorImage::from_rgba_unmultiplied(
-            [img.width() as usize, img.height() as usize],
-            img.as_raw(),
-        ),
+        img,
         // Fit smoothly, but inspect magnified source pixels without bilinear blur.
         egui::TextureOptions {
             magnification: egui::TextureFilter::Nearest,
@@ -3181,13 +3402,93 @@ fn classify_import_paths(paths: &[PathBuf]) -> (Vec<PathBuf>, bool, Option<&'sta
     (imgs, false, warn)
 }
 
+fn explorer_command(
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> Option<std::process::Command> {
+    if !root.is_absolute() || !path.is_dir() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new(root.join("explorer.exe"));
+    cmd.arg(std::path::absolute(path).ok()?);
+    Some(cmd)
+}
+
 fn open_folder(path: &std::path::Path) {
-    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    if let Some(mut cmd) =
+        std::env::var_os("SystemRoot").and_then(|root| explorer_command(root.as_ref(), path))
+    {
+        let _ = cmd.spawn();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_guidance_follows_selection_and_crop_without_losing_warnings() {
+        let ctx = egui::Context::default();
+        let (mut app, out, _work) = regression::app(&ctx);
+        let src = regression::source("import-guidance");
+        app.import(vec![src.path().to_owned()]);
+        out.send((
+            app.worker.project_generation,
+            Message::Imported(vec![Page::new(0, "A".into(), src.clone())], vec![]),
+        ))
+        .unwrap();
+        app.receive(&ctx);
+        assert!(app.feedback.notice.is_empty());
+        assert_eq!(
+            app.workflow_instruction(),
+            "Selecione pelo menos uma tela para delimitar."
+        );
+        app.project.pages[0].selected = true;
+        app.advance_workflow();
+        assert_eq!(app.flow.step, 1);
+        assert!(app.feedback.notice.is_empty());
+        app.error("Invalid image".into());
+        app.go(0);
+        app.advance_workflow();
+        assert_eq!(app.feedback.notice_kind, NoticeKind::Warning);
+        assert_eq!(app.feedback.notice, "Invalid image");
+
+        for (language, selection, crop, warning) in [
+            (
+                Language::Portuguese,
+                "Seleção · 1 de 1",
+                "0 de 1 recorte conferido",
+                "⚠  1 aviso",
+            ),
+            (
+                Language::English,
+                "Selection · 1 of 1",
+                "0 of 1 crop reviewed",
+                "⚠  1 warning",
+            ),
+        ] {
+            crate::localization::set_language(language);
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360., 900.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.footer(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| app.crop_controls(ui));
+                },
+            );
+            for label in [selection, crop, warning] {
+                assert_eq!(
+                    regression::ux_text_centers(&frame.shapes, label).len(),
+                    1,
+                    "{label}"
+                );
+            }
+        }
+        crate::localization::set_language(Language::Portuguese);
+        std::fs::remove_file(src.path()).unwrap();
+    }
 
     #[test]
     fn mixed_file_drop_reports_unsupported_entries_without_losing_valid_images() {

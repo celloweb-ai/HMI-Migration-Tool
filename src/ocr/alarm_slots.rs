@@ -5,6 +5,7 @@ use crate::model::ReviewChoice;
 
 #[cfg(test)]
 mod corpus;
+pub(crate) mod printed;
 
 type Rect = (u32, u32, u32, u32);
 fn field(src: &RgbImage, tag: Rect) -> Option<Rect> {
@@ -138,7 +139,7 @@ fn read_glyphs(
     };
     let dark = |i, j| {
         let p = src.get_pixel(i, j).0;
-        processing::luma(p) < 120
+        crate::pixel_ops::luma(p) < 120
             && (slot || p.into_iter().all(|v| v <= 128))
             && component.is_none_or(|(l, t, r, b)| i >= l && i < r && j >= t && j < b)
     };
@@ -255,7 +256,7 @@ fn typed_glyphs(src: &RgbImage, token: Rect, edge: u32, word: &str) -> Option<Re
     }
     let ink = |i: usize, j: usize| {
         let p = src.get_pixel(l + i as u32, t + j as u32).0;
-        p.into_iter().all(|v| v <= 128) && processing::luma(p) < 120
+        p.into_iter().all(|v| v <= 128) && crate::pixel_ops::luma(p) < 120
     };
     let mut seen = vec![false; w * h];
     let mut flood = crate::cv::components::FloodFill::default();
@@ -555,8 +556,8 @@ fn classify(v: &mut Region, rect: BoxN) {
     v.kind = Kind::ActiveAlarm;
     v.rect = rect;
     v.independently_confirmed = true;
-    v.remove = true;
-    v.removal_requested = true;
+    v.remove = false;
+    v.removal_requested = false;
     v.review_choice = None;
 }
 
@@ -614,14 +615,14 @@ pub(super) fn apply(src: &RgbImage, rows: &mut Vec<Region>) {
                 kind: Kind::ActiveAlarm,
                 text: text.into(),
                 rect,
-                remove: true,
+                remove: false,
                 manual: false,
                 numeric_only: false,
                 number_bbox: None,
                 independently_confirmed: true,
                 confidence: None,
                 uid: crate::model::new_region_id(),
-                removal_requested: true,
+                removal_requested: false,
                 review_choice: None,
             });
         }
@@ -633,7 +634,7 @@ pub(super) fn apply(src: &RgbImage, rows: &mut Vec<Region>) {
     }
     let confirmed: Vec<_> = rows
         .iter()
-        .filter(|r| crate::safety::active_alarm(r))
+        .filter(|r| crate::safety::proven_active_alarm(r))
         .map(|r| r.rect)
         .collect();
     rows.retain(|r| {
@@ -748,7 +749,7 @@ mod tests {
                 }
                 apply(&src, &mut rows);
                 assert_eq!(rows.len(), 3, "{word} {tag}");
-                assert!(crate::safety::active_alarm(&rows[2]));
+                assert!(crate::safety::proven_active_alarm(&rows[2]));
                 assert_eq!(rows[2].text, word);
             }
         }
@@ -772,10 +773,11 @@ mod tests {
                 assert_eq!(r.kind, Kind::ActiveAlarm, "{w}");
                 assert_eq!(r.text, w);
                 r.apply_operational_policy();
-                assert!(crate::safety::active_alarm(r));
-                assert!(!crate::safety::preserved_alarm_limit(r));
+                assert!(crate::safety::proven_active_alarm(r));
+                assert!(crate::safety::preserved_alarm_limit(r));
+                assert!(!r.remove && !r.removal_requested);
                 r.review_choice = Some(ReviewChoice::Keep);
-                assert!(!crate::safety::active_alarm(r));
+                assert!(crate::safety::proven_active_alarm(r));
                 assert!(crate::safety::preserved_alarm_limit(r));
             }
         }
@@ -929,7 +931,7 @@ mod tests {
             recognized.extend_from_slice(&original[2..]);
             overlay(&mut active);
             apply(&active, &mut recognized);
-            assert!(crate::safety::active_alarm(&recognized[3]), "{word}");
+            assert!(crate::safety::proven_active_alarm(&recognized[3]), "{word}");
         }
     }
 
@@ -948,7 +950,10 @@ mod tests {
                 }
                 let before = image.clone();
                 apply(&image, &mut rows);
-                assert!(crate::safety::active_alarm(&rows[3]), "{word} {canvas}");
+                assert!(
+                    crate::safety::proven_active_alarm(&rows[3]),
+                    "{word} {canvas}"
+                );
                 assert_eq!(image, before, "Classification must not edit source pixels");
                 assert_eq!(rows[2].kind, Kind::Unit);
                 assert_eq!(rows[2].text, "barg");
@@ -1034,7 +1039,7 @@ mod tests {
                 assert_eq!(protected, before, "{text} {confidence} negative {variant}");
             }
             apply(&image, &mut rows);
-            assert!(crate::safety::active_alarm(&rows[3]));
+            assert!(crate::safety::proven_active_alarm(&rows[3]));
             assert!(!rows.iter().any(|r| r.uid == shadow.uid));
             assert_eq!(rows.len(), 4);
         }
@@ -1052,7 +1057,7 @@ mod tests {
         }
         let before = image.clone();
         apply(&image, &mut rows);
-        assert!(crate::safety::active_alarm(&rows[3]));
+        assert!(crate::safety::proven_active_alarm(&rows[3]));
         assert_eq!(image, before);
     }
 }

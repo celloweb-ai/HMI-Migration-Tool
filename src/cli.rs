@@ -39,7 +39,7 @@ pub fn export_session(path: &std::path::Path, destination: &std::path::Path) -> 
     use anyhow::{ensure, Context};
     let saved = crate::session::load_validated_session(path)?;
     ensure!(
-        saved.version == crate::model::PIPELINE_VERSION,
+        saved.version == crate::versions::SESSION_SCHEMA,
         "Revalide a sessão na interface."
     );
     let approved = saved

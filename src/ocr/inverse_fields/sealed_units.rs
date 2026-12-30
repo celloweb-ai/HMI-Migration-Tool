@@ -87,7 +87,7 @@ fn source_unit_glyph(rgb: &RgbImage, (l, t, r, b): Bounds) -> Option<Bounds> {
             if p == plane {
                 continue;
             }
-            if processing::px_sat(p) > 18 || processing::luma(p) >= plane[0] {
+            if crate::pixel_ops::px_sat(p) > 18 || crate::pixel_ops::luma(p) >= plane[0] {
                 return None;
             }
             ink += 1;
@@ -158,10 +158,10 @@ fn number_ink(rgb: &RgbImage, (l, t, u, d): Bounds) -> Option<Bounds> {
     for y in t..d {
         for x in l..u {
             let p = rgb.get_pixel(x, y).0;
-            if processing::px_sat(p) > 15 {
+            if crate::pixel_ops::px_sat(p) > 15 {
                 return None;
             }
-            if processing::luma(p) > 12 {
+            if crate::pixel_ops::luma(p) > 12 {
                 left = left.min(x);
                 right = right.max(x + 1);
                 count += 1;
@@ -346,7 +346,7 @@ fn confirm_sealed_units(
         }
         let mut patch = image::imageops::crop_imm(rgb, nx - 5, t, u - (nx - 5), d - t).to_image();
         for p in patch.pixels_mut() {
-            p.0 = [255 - processing::luma(p.0); 3];
+            p.0 = [255 - crate::pixel_ops::luma(p.0); 3];
         }
         let Some((value, vs)) = read(&patch, BoxN::default(), Probe::Number)? else {
             continue;

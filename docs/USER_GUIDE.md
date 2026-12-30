@@ -1,10 +1,10 @@
 # HMI Migration Tool — User guide
 
-In version 4.1.10, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
+In version 4.1.11, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
 
 ## Start here
 
-HMI Migration Tool prepares synoptic backgrounds for rebuilding objects in PI Vision. The workflow has four steps: Select screens → Crop display → Review → Export.
+HMI Migration Tool prepares synoptic backgrounds for rebuilding objects in PI Vision. Follow the four steps in order. **Select screens → Crop → Review → Export**.
 
 Default cleanup is automatic and preserves geometry, static identifiers, outlines and units. The default output profile is 3072 × 1806 px, preserving proportions. Each screen receives a lossless PNG and an optional quality-100 JPG. The ZIP includes Tags.xlsx.
 
@@ -44,21 +44,23 @@ A session accepts one PDF/DOCX document or an image batch. Do not mix documents 
 
 - The queue starts with no screens selected. Check the desired thumbnails and verify the count.
 - Bulk selection offers all, none and a range. Use the displayed positions starting at 1; for example, 1-3, 5.
-- The name filter narrows the list. Search in document finds PDF/DOCX content; Previous and Next navigate results.
+- To find text in a PDF or DOCX, type in **Search document:** and press Enter. Use **← Previous** and **Next match →** to move between results. The name filter narrows the list by filename.
 - Inspect thumbnails. Double-clicking selects a card and opens cropping; enlargement controls let you examine the source.
 - Return to this step to change which screens will be exported.
 
 A rejected import preserves the current project. When replacing unsaved work, choose save, discard or cancel as prompted.
 
-## 2. Crop display
+## 2. Crop
 
-Include the synoptic and its title while excluding document logos, stamps and margins. Detect batch frames proposes crops for selected screens; check each proposal.
+Choose **Suggest crop** for the current screen. For a PDF, the suggestion uses the main figure. For an image or DOCX file, the app looks for the display border. Check that the whole synoptic and its title are included and that document logos, stamps and margins are outside the crop. Adjust the edges if needed. Ctrl+Z undoes the last adjustment.
+
+With one PDF page selected, **Detect display border** gives you another way to frame the display. With multiple screens selected, **Detect display borders in batch** looks for the border on each screen. This can replace previous crops. Check each screen before confirming.
 
 ### Correct the crop
 
-- Use Crop display and drag corner or edge handles. The magnifier helps check the boundary.
+- Drag the corner or edge handles on the image. Use the magnifier to check the boundary.
 - Use full page restores the source framing when it is already suitable or you need to start again.
-- Copy crop to selected applies the same proportional position. Check pages with different sizes or layouts.
+- **Copy crop to selected screens** applies the same proportional crop. Check pages with different sizes or layouts.
 - Precision and skew provides X, Y, width and height in px or %. Apply manual skew correction only when needed.
 - Automatic station cleanup removes confirmed supervisory bars and borders while preserving the title. Check the framing in the comparison.
 
@@ -76,9 +78,9 @@ The focused screen has priority. Review each ready comparison while the rest con
 
 During active OCR, the red indicator pulses and the progress bar follows completed work and the actual phase. Going back and forward with unchanged crops reuses valid analysis. Correcting a region refreshes the preview; a changed source or crop may require analysis of the affected screen.
 
-Cancel preserves completed results. Use Resume preparation or Try again when offered. Cancellation occurs between processing calls; an active call may need to finish.
+**Cancel** preserves completed results. The current operation may need to finish before processing stops. Choose **Resume preparation** to continue.
 
-If a screen fails, read its error before retrying. Reanalyze recovers missing, stale or failed analysis; you do not need to start OCR manually after Confirm crops.
+If preparation fails, read the message, correct the cause and choose **Try again** on the affected screen. **Confirm crops** starts OCR automatically when needed.
 
 ## 3. Review
 
@@ -100,7 +102,7 @@ The header identifies the current screen. You can review a comparison while the 
 - Select a decision to locate it on the original image. When there are several decisions, Previous and Next appear only in the available directions. Use Alt+Up or Alt+Down while the list has focus. To change screens, use the arrows beside the screen number.
 - Technical warnings describe issues with no available image decision. Read the guidance. If preparation fails, address the cause and choose Try again.
 - View detected elements opens the list of regions within the crop, including treated items. Back to issues returns to the current screen’s decisions.
-- View tags opens a temporary view. Choose Back to review to return. Diagnostics, What is preserved? and Station rules are under Help.
+- **View tags** opens a temporary view. Choose **Return to review** to close it. Diagnostics, What is preserved? and Station rules are under Help.
 
 Validation covers all selected screens. Automatic protections and protections from older sessions remain in effect.
 
@@ -148,7 +150,7 @@ When A and R appear above O, the letters sit directly on the background without 
 
 Cleanup removes **L, LL, H and HH** when their position beside a readout, the tag, the reading, the frame and the priority symbol confirm an active alarm indication. These letters remain in fixed limits, captions and units. When in doubt, compare the full indicator with the original capture.
 
-For SET @, the program keeps the label and unit and removes confirmed live readings. A printed lift pressure next to a complete PSV tag may be an engineering annotation. The same applies to a setting next to BASE LINE linked to a single PCV. Check the context before correcting the analysis.
+For SET @, the program removes the confirmed numeric value and keeps SET @ and the unit, including next to valve tags.
 
 The app clears recognized states in dedicated fields, including NORMAL, ACTVTD, ALARM, STOP, DISABLE and N_AVAILABLE. When an equipment ID in a SEQ STATUS field ends with the separate word TRIPPED, only TRIPPED is removed. The field label, equipment ID and outline remain. Cleanup also removes exclamation indicators and recognized CTRL station selectors outside the header.
 
@@ -195,6 +197,8 @@ After a review change, an earlier result is marked as historical. Export again t
 ## Tags and inventory
 
 Tags.xlsx is mandatory in the ZIP. Its Tags sheet provides occurrences eligible under final geometry, including literal tags without normalization, screen, associated original reading and unit, normalized and pixel position/size, and PNG/JPG filenames. Original readings remain in the workbook after removal from the image. Normalized coordinates use 0 to 1 and refer to the final canvas.
+
+The column headers in **Tags.xlsx** and the sheet name **Ocorrências** follow a fixed Portuguese convention in every interface language. This keeps existing scripts compatible. When importing the workbook into another system, use the original sheet names **Tags** and **Ocorrências** and the exact column headers.
 
 A tag can have several occurrences. Reading or unit fields may be blank if there is no unique confirmed association. To review the association, open Inventory links · optional for the corresponding reading.
 
@@ -266,10 +270,26 @@ Shortcuts follow focus and operation availability. While typing, check focus bef
 
 ## Review and export
 
-Use `--inspect inspection --page 1 --ocr-reference reference.json source.pdf` to check a separate list of expected occurrences. A sample or an absent list cannot establish full coverage. The `normalization_verified` field in `quality.json` requires a complete reference, a unique match for each required occurrence, no unexpected removals, and a passing inspection. QA warnings remain visible during export. See the [reference format](COBERTURA_OCR.md).
+On a composite PDF page, choose **Suggest crop** to preview the dominant image. Check notes and other displays outside the proposed bounds. Ctrl+Z restores the previous crop.
 
-Choose an output size in Batch adjustments. Older projects retain 3072 × 1806 until you choose a different size. Validate the batch again after changing the size or source. Save at the export step before running `HMI_Migration_Tool.exe --session review.pivision --export approved.zip`. The workbook includes the original Tags sheet and an Ocorrências sheet linking each row to its tag and readout identifiers.
+In **Batch adjustments**, choose the output size. The 1908 × 1032 display area and the 1920 × 1200 monitor are separate presets. Older projects retain 3072 × 1806 until you choose a different size. Validate the batch again after changing the size or source.
 
-On a composite PDF page, choose **Suggest figure crop** to preview the dominant raster area. Check notes and other displays outside the proposed bounds. Undo restores the previous crop. The 1908 × 1032 display area and the 1920 × 1200 monitor are separate presets.
+### Optional OCR coverage check
 
-The companion sheet retains its first four columns and adds the unit UID and the optional reading role. The CLI returns QA findings in warnings and counts the affected screens in qa_warning_screens. The inspection command still reports failed QA checks. Investigate all reported regions and compare the final files before deployment.
+To compare a page against an independent list of expected occurrences, prepare a file in the [reference format](COBERTURA_OCR.md). From the application folder, run the following command in PowerShell with a new output folder.
+
+~~~powershell
+.\HMI_Migration_Tool.exe --inspect inspection --page 1 --ocr-reference reference.json source.pdf
+~~~
+
+Check `quality.json`. The `normalization_verified` field requires a complete reference, a unique match for each required occurrence, no unexpected removals and a passing inspection. A sample or a missing reference cannot establish full coverage.
+
+### Export a validated session
+
+Save the session in **Export**. Use a new ZIP filename and run the command in the same environment.
+
+~~~powershell
+.\HMI_Migration_Tool.exe --session review.pivision --export approved.zip
+~~~
+
+Check `warnings` for QA findings and `qa_warning_screens` for the number of affected screens. Inspect the reported regions before deployment. In **Tags.xlsx**, each row in **Ocorrências** identifies a row in **Tags**, its PNG file, the tag, reading and unit IDs, and the optional PV or SP role.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain_profile::{is_suo, quality_field_tag, ASUO, MOS, MSUO};
 
 /// A clipped compound such as `).01 Bar` must not protect an independently
 /// confirmed `0.01` plus `Bar` at the same occurrence. Only the redundant
@@ -229,8 +230,8 @@ fn padded_identifier_prefix(
         let mut ink = [0u32; 2];
         for x in x0.min(lx)..right {
             let pixel = rgb.get_pixel(x, y).0;
-            let level = processing::luma(pixel);
-            if processing::px_sat(pixel) > 12 {
+            let level = crate::pixel_ops::luma(pixel);
+            if crate::pixel_ops::px_sat(pixel) > 12 {
                 return false;
             }
             if x < lx || !(top..bottom).contains(&y) {
@@ -482,7 +483,7 @@ fn prune_shadow_labels_with_source(regions: &mut Vec<Region>, rgb: Option<&RgbIm
                     .all(|c| c.is_ascii_digit() || c.is_whitespace())
             });
             let proven_badge_prefix = timer_prefix.is_some_and(|prefix| {
-                matches!(prefix, "MSUO" | "ASUO" | "MOS")
+                matches!(prefix, MSUO | ASUO | MOS)
                     && semantic.iter().any(|label| {
                         label.uid != r.uid
                             && label.text.trim() == prefix
@@ -503,7 +504,7 @@ fn prune_shadow_labels_with_source(regions: &mut Vec<Region>, rgb: Option<&RgbIm
                 && other.kind == Kind::Status
                 && other.independently_confirmed
                 && other.review_choice != Some(crate::model::ReviewChoice::Pending)
-                && matches!(other.text.trim(), "ASUO" | "MSUO")
+                && is_suo(other.text.trim())
                 && text.eq_ignore_ascii_case(other.text.trim())
                 && r.rect.contains_center(other.rect)
                 && r.rect.x >= other.rect.x - other.rect.w * 0.3
@@ -575,7 +576,7 @@ fn is_inside_status_cell(rgb: &RgbImage, rect: BoxN) -> bool {
     }
 
     let px_lum =
-        |x: usize, y: usize| -> u8 { processing::luma(rgb.get_pixel(x as u32, y as u32).0) };
+        |x: usize, y: usize| -> u8 { crate::pixel_ops::luma(rgb.get_pixel(x as u32, y as u32).0) };
     let req_cols = ((span_x1 - span_x0) * 75) / 100;
     let has_top_border = (y_top..ry0.max(y_top + 1))
         .any(|y| (span_x0..span_x1).filter(|&x| px_lum(x, y) <= 95).count() >= req_cols);
@@ -730,7 +731,7 @@ fn glyph_width_scale(rgb: &RgbImage, height: f32) -> f32 {
 fn repair_unit_boundaries(
     regions: &mut [Region],
     rgb: &RgbImage,
-    alerts: &processing::SourceAlerts,
+    alerts: &crate::ocr::valve_alarms::SourceAlerts,
 ) {
     let snapshot = regions.to_vec();
     for (i, value) in snapshot.iter().enumerate().filter(|(_, r)| {
@@ -763,7 +764,7 @@ fn repair_unit_boundaries(
             unit.text.chars().filter(|c| !c.is_whitespace()).count(),
         );
         let split = if let Some((patch, context)) = alerts.numeric_patch(rgb, bounds) {
-            processing::split_number_unit_by_ink_projection(
+            crate::cv::ink::split_number_unit_by_ink_projection(
                 &patch,
                 BoxN::default(),
                 counts.0,
@@ -771,7 +772,7 @@ fn repair_unit_boundaries(
             )
             .map(|(number, unit)| (number.global(context), unit.global(context)))
         } else {
-            processing::split_number_unit_by_ink_projection(rgb, bounds, counts.0, counts.1)
+            crate::cv::ink::split_number_unit_by_ink_projection(rgb, bounds, counts.0, counts.1)
         };
         let Some((number, engineering)) = split else {
             continue;
@@ -835,7 +836,7 @@ fn mos_counter(rgb: &RgbImage, number: &Region, regions: &[Region]) -> bool {
         let text = label.text.trim().trim_end_matches(':').trim_end();
         text.split_whitespace()
             .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("MOS"))
+            .is_some_and(|s| s.eq_ignore_ascii_case(MOS))
             && text
                 .split_whitespace()
                 .next_back()
@@ -846,7 +847,9 @@ fn mos_counter(rgb: &RgbImage, number: &Region, regions: &[Region]) -> bool {
     }
     let seed = x - glyph / 2;
     let surface = rgb.get_pixel(seed, mid).0;
-    if processing::px_sat(surface) > 10 || !(100..=145).contains(&processing::luma(surface)) {
+    if crate::pixel_ops::px_sat(surface) > 10
+        || !(100..=145).contains(&crate::pixel_ops::luma(surface))
+    {
         return false;
     }
     let flat = |xx, yy| {
@@ -896,12 +899,12 @@ fn mos_counter(rgb: &RgbImage, number: &Region, regions: &[Region]) -> bool {
                 || xx > r
                 || yy + 1 < y
                 || yy > b
-                || processing::px_sat(pixel) > 18
-                || processing::luma(pixel) > processing::luma(surface) + 8
+                || crate::pixel_ops::px_sat(pixel) > 18
+                || crate::pixel_ops::luma(pixel) > crate::pixel_ops::luma(surface) + 8
             {
                 return false;
             }
-            if processing::luma(pixel) < 80 {
+            if crate::pixel_ops::luma(pixel) < 80 {
                 ink += 1;
             }
         }
@@ -946,7 +949,7 @@ fn isolated_digit_witness(primary: &Candidate, other: &Candidate, rgb: &RgbImage
     {
         return false;
     }
-    let light = |xx, yy| processing::luma(rgb.get_pixel(xx, yy).0);
+    let light = |xx, yy| crate::pixel_ops::luma(rgb.get_pixel(xx, yy).0);
     let bg = light(x, (y + d) / 2);
     if bg < 100 || light(r - 1, (y + d) / 2).abs_diff(bg) > 12 {
         return false;
@@ -1048,7 +1051,7 @@ pub(super) fn fuse_detections_with_verifier(
             review_choice: None,
         })
         .collect();
-    let alerts = processing::SourceAlerts::capture(rgb, &context);
+    let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(rgb, &context);
     let contextual = super::readouts::verified_context_readings(rgb, &detections, value_pills);
     let mut expanded = Vec::new();
     for (index, det) in detections.iter().enumerate() {
@@ -1259,7 +1262,7 @@ pub(super) fn fuse_detections_with_verifier(
 
     // Apply contextual qualification and independent-crop confirmation for automatic removal.
     let snapshot = regions.clone();
-    let state_alerts = processing::source_alert_boxes(rgb, &snapshot);
+    let state_alerts = crate::ocr::valve_alarms::source_alert_boxes(rgb, &snapshot);
     for reg in &mut regions {
         // G18 10.3.4. A separate MOS badge under a confirmed, closed
         // digital field is not a second line of its ALARM/FAULT text.
@@ -1360,12 +1363,7 @@ pub(super) fn fuse_detections_with_verifier(
                         .filter(|tag| {
                             tag.kind == Kind::Tag
                                 && tag.confidence.unwrap_or(0.) >= 0.9
-                                && [
-                                    "PI-", "PDI-", "PIC-", "PDIC-", "TI-", "TIC-", "FI-", "FIC-",
-                                    "FQI-", "LI-", "LIC-", "AI-", "AIC-", "PY-",
-                                ]
-                                .iter()
-                                .any(|prefix| tag.text.starts_with(prefix))
+                                && quality_field_tag(&tag.text)
                         })
                         .map(|tag| tag.rect),
                 )
@@ -1491,7 +1489,7 @@ pub(super) fn fuse_detections_with_verifier(
                             | "RATE"
                             | "DURATION"
                             | "CYCLE"
-                            | "MOS"
+                            | MOS
                     )
                 });
                 let is_cue = has_table_kw
@@ -1577,6 +1575,21 @@ pub(super) fn fuse_detections_with_verifier(
         let up = reg.text.trim().to_ascii_uppercase();
         let is_field_mode = matches!(up.as_str(), "M" | "M*" | "A*");
         let is_short_flag = is_field_mode || matches!(up.as_str(), "B" | "SI");
+        // A tile seam can isolate the final letter of a train name next to
+        // the step number. It is not a mode attached to that number.
+        if up == "B"
+            && flag_snapshot.iter().any(|other| {
+                let gap = reg.rect.x - other.rect.x - other.rect.w;
+                other.kind == Kind::Label
+                    && other.text.to_ascii_uppercase().ends_with(" TRAIN")
+                    && other.confidence.unwrap_or_default() >= 0.9
+                    && gap.abs() < reg.rect.w * 0.65
+                    && (reg.rect.y + reg.rect.h * 0.5 - other.rect.y - other.rect.h * 0.5).abs()
+                        < reg.rect.h * 0.35
+            })
+        {
+            continue;
+        }
         let is_override_flag = crate::safety::override_badge(&up);
         if is_short_flag {
             if reg.rect.w > 0.032
@@ -1615,8 +1628,7 @@ pub(super) fn fuse_detections_with_verifier(
                 && other.text.trim().len() >= 4
                 && ((other.kind == Kind::Label)
                     || (other.kind == Kind::Tag
-                        && !(up == "MOS"
-                            && other.text.trim().to_ascii_uppercase().ends_with("MOS"))))
+                        && !(up == MOS && other.text.trim().to_ascii_uppercase().ends_with(MOS))))
                 && !(is_override_flag
                     && other.text.len() == 4
                     && other.text.to_ascii_uppercase().ends_with("SUO")
@@ -1638,7 +1650,7 @@ pub(super) fn fuse_detections_with_verifier(
             // Only modes::apply can establish field geometry and the independent
             // pair for M, M* and A*. Its verified region replaces this candidate.
             if is_field_mode || !reg.independently_confirmed {
-                if up != "MOS" {
+                if up != MOS {
                     reg.review_choice = Some(crate::model::ReviewChoice::Pending);
                 }
                 continue;
@@ -1677,7 +1689,7 @@ pub(super) fn fuse_detections_with_verifier(
         .filter(|r| {
             r.kind == Kind::Status
                 && r.independently_confirmed
-                && r.text.trim().eq_ignore_ascii_case("MOS")
+                && r.text.trim().eq_ignore_ascii_case(MOS)
         })
         .map(|r| r.rect)
         .collect();
@@ -1687,7 +1699,7 @@ pub(super) fn fuse_detections_with_verifier(
         }
         let trimmed = reg.text.trim_end();
         let upper = trimmed.to_ascii_uppercase();
-        if !upper.ends_with("MOS") {
+        if !upper.ends_with(MOS) {
             continue;
         }
         if let Some(mos) = separate_mos
@@ -1708,7 +1720,7 @@ pub(super) fn fuse_detections_with_verifier(
     super::recovery::apply_positions(&mut regions, &detections, rgb);
     super::modes::apply(&mut regions, &detections, rgb);
     super::overrides::apply(&mut regions, &detections, rgb);
-    crate::processing::normalize_mode_labels(&mut regions, rgb);
+    crate::pump_modes::normalize_mode_labels(&mut regions, rgb);
     // L (litres) and h (hours) inside a bright value field remain units.
     // The separate limit labels sit outside the field and keep Alarm semantics.
     let roles = regions.clone();
@@ -1727,8 +1739,8 @@ pub(super) fn fuse_detections_with_verifier(
         for y in y0..y1 {
             for x in [x0.saturating_sub(2), (x1 + 2).min(rgb.width() - 1)] {
                 let p = rgb.get_pixel(x, y).0;
-                if processing::px_sat(p) < 15 {
-                    samples.push(processing::luma(p));
+                if crate::pixel_ops::px_sat(p) < 15 {
+                    samples.push(crate::pixel_ops::luma(p));
                 }
             }
         }
@@ -1892,15 +1904,17 @@ mod tests {
             "A decimal suffix is not unit ink: {unit:?}"
         );
         assert!((number.rect.x + number.rect.w) * 600. >= unit_start as f32 - 8.);
-        let alerts = processing::SourceAlerts::capture(&rgb, &fused);
+        let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(&rgb, &fused);
         let (patch, _) = alerts
             .numeric_patch(&rgb, reading.rect)
             .expect("Source-proved alert fragment");
-        assert!(patch.pixels().all(|p| processing::px_sat(p.0) < 24));
+        assert!(patch.pixels().all(|p| crate::pixel_ops::px_sat(p.0) < 24));
         let no_context: Vec<_> = fused.into_iter().filter(|r| r.kind != Kind::Tag).collect();
-        assert!(processing::SourceAlerts::capture(&rgb, &no_context)
-            .numeric_patch(&rgb, reading.rect)
-            .is_none());
+        assert!(
+            crate::ocr::valve_alarms::SourceAlerts::capture(&rgb, &no_context)
+                .numeric_patch(&rgb, reading.rect)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1953,13 +1967,13 @@ mod tests {
         let original = regions.clone();
         let bounds = union_boxes(&[regions[0].rect, regions[1].rect]).unwrap();
         let (_, wrong_unit) =
-            processing::split_number_unit_by_ink_projection(&source, bounds, 7, 4).unwrap();
+            crate::cv::ink::split_number_unit_by_ink_projection(&source, bounds, 7, 4).unwrap();
         let glyph_x = regions[0].rect.h * 300. / 600.;
         assert!(
             wrong_unit.x < regions[1].rect.x - glyph_x * 0.5,
             "The fixture must exercise the misleading decimal gap"
         );
-        let alerts = processing::SourceAlerts::capture(&source, &regions);
+        let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(&source, &regions);
         repair_unit_boundaries(&mut regions, &source, &alerts);
         assert_eq!(regions,original,"Compare horizontal distance against a glyph's pixel height, accounting for image aspect");
     }
@@ -3308,7 +3322,7 @@ mod tests {
             ),
         ];
         let clipped = regions[1].rect;
-        let alerts = processing::SourceAlerts::capture(&rgb, &regions);
+        let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(&rgb, &regions);
         repair_unit_boundaries(&mut regions, &rgb, &alerts);
         assert!(regions[1].rect.x < clipped.x);
         assert_eq!(regions[0].rect.iou(regions[1].rect), 0.);
@@ -3355,7 +3369,7 @@ mod tests {
         ];
         let old = regions[1].rect;
         assert_eq!(regions[0].rect.iou(old), 0.);
-        let alerts = processing::SourceAlerts::capture(&rgb, &regions);
+        let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(&rgb, &regions);
         repair_unit_boundaries(&mut regions, &rgb, &alerts);
         assert!(
             regions[1].rect.x > old.x,

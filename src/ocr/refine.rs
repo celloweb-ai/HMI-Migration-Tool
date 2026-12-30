@@ -1,6 +1,7 @@
 //! Final evidence checks, run for newly recognized and cached automatic rows.
 //! The review merge happens afterwards. No screen IDs or QA references enter OCR.
 use super::*;
+use crate::domain_profile::{is_pdcv_tag, ASUO, LCP, MOS, MSUO, UCP};
 use crate::model::ReviewChoice;
 use std::collections::HashSet;
 
@@ -48,7 +49,7 @@ fn fitting(rgb: &RgbImage, b: BoxN) -> bool {
     }
     let left = x.saturating_sub(g * 2);
     let right = (r + 2 * g).min(w);
-    let ink = |i, j| processing::luma(rgb.get_pixel(i, j).0) < 120;
+    let ink = |i, j| crate::pixel_ops::luma(rgb.get_pixel(i, j).0) < 120;
     let mut horizontal = false;
     let mut vertical = false;
     for (start, stop) in [(v, (v + g * 2).min(h)), (y.saturating_sub(g * 2), y)] {
@@ -97,7 +98,7 @@ fn embedded(rgb: &RgbImage, r: &Region) -> Option<Region> {
             return Some(right);
         }
         let pos = l + (right - l) * index as u32 / t.len() as u32;
-        let quiet = |x| (y..b).all(|j| processing::luma(rgb.get_pixel(x, j).0) > 148);
+        let quiet = |x| (y..b).all(|j| crate::pixel_ops::luma(rgb.get_pixel(x, j).0) > 148);
         let mut best = None;
         let mut n = 0;
         for x in pos.saturating_sub(g).max(l)..(pos + g).min(right) {
@@ -154,7 +155,7 @@ fn split_controller(rgb: &RgbImage, r: &Region, rows: &[Region]) -> Option<(BoxN
         (y..b)
             .filter(|&j| {
                 let q = rgb.get_pixel(i, j).0;
-                processing::px_sat(q) <= 12 && (85..=130).contains(&processing::luma(q))
+                crate::pixel_ops::px_sat(q) <= 12 && (85..=130).contains(&crate::pixel_ops::luma(q))
             })
             .count()
             * 10
@@ -213,7 +214,7 @@ fn captions(rows: &mut Vec<Region>, rgb: &RgbImage) {
             // OCR lower-case ell only. A real upper-case L is never rewritten.
             rows[i].text = t.replacen('l', "I", 1);
         } else if r.kind == Kind::Label {
-            if matches!(t, "LCP" | "UCP" | "MOS") && crate::safety::preserved_badge(r) {
+            if matches!(t, LCP | UCP | MOS) && crate::safety::preserved_badge(r) {
                 rows[i].kind = Kind::Status;
             } else if equipment.is_match(t) || (number.is_match(t) && fitting(rgb, r.rect)) {
                 rows[i].kind = Kind::Tag;
@@ -341,7 +342,7 @@ fn split_positions(
         if !rows.iter().any(|t| {
             t.kind == Kind::Tag
                 && reliable(t)
-                && t.text.starts_with("PDCV-")
+                && is_pdcv_tag(&t.text)
                 && (frame.x + frame.w * 0.5 - t.rect.x - t.rect.w * 0.5).abs() < frame.w * 0.4
                 && (t.rect.h * 2.0..=t.rect.h * 6.0).contains(&(frame.y - t.rect.y))
         }) {
@@ -350,7 +351,7 @@ fn split_positions(
         if crate::cv::Tone::for_region(rgb, frame)
             .canvas()
             .into_iter()
-            .zip(processing::dominant(rgb))
+            .zip(crate::pixel_ops::dominant(rgb))
             .any(|(a, b)| a.abs_diff(b) > 10)
         {
             continue;
@@ -480,7 +481,7 @@ fn panel_states(
             || r.kind != Kind::Label
             || r.confidence.unwrap_or_default() < 0.90
             || r.review_choice.is_some_and(|c| c != ReviewChoice::Pending)
-            || !matches!(word, "ASUO" | "MSUO" | "AUTO")
+            || !matches!(word, ASUO | MSUO | "AUTO")
             || budget == 0
         {
             continue;
@@ -541,6 +542,85 @@ fn panel_states(
     Ok(())
 }
 
+// An automatic unit box sometimes includes the black end of an inverted
+// plate, or the preceding digit. Align both OCR footprints with the actual
+// gap using only the original pixels, before the review merge and QA.
+fn align_readout_units(rgb: &RgbImage, rows: &mut [Region]) {
+    use crate::processing::residual_fields::{inverse_bounds, reading_bounds};
+    let (width, height) = rgb.dimensions();
+    for i in 0..rows.len() {
+        let unit = &rows[i];
+        if !reliable(unit) || unit.kind != Kind::Unit || unit.remove {
+            continue;
+        }
+        let rect = unit.rect.to_pixel_rect(width, height);
+        let mut number = None;
+        let edge = if unit.text.trim().eq_ignore_ascii_case("rpm") {
+            let Some((_, _, edge, _)) = inverse_bounds(rgb, rect) else {
+                continue;
+            };
+            edge
+        } else if unit.text.trim().eq_ignore_ascii_case("barg") {
+            let Some((index, edge)) = rows.iter().enumerate().find_map(|(idx, v)| {
+                if v.kind != Kind::Value || !v.remove || !reliable(v) || !v.independently_confirmed
+                {
+                    return None;
+                }
+                let n = v.rect.to_pixel_rect(width, height);
+                let g = n.3 - n.1;
+                if n.2.abs_diff(rect.0) >= g / 2 || (n.1 + n.3).abs_diff(rect.1 + rect.3) >= g / 2 {
+                    return None;
+                }
+                let (_, top, gap, bottom) = reading_bounds(rgb, n, rect, true)?;
+                // A real digit must occupy the part incorrectly marked as
+                // the unit. Never transfer empty padding or punctuation.
+                (gap > n.2
+                    && gap > rect.0
+                    && gap - rect.0 >= (bottom - top) / 4
+                    && (top..bottom)
+                        .filter(|&y| {
+                            (rect.0..gap)
+                                .any(|x| crate::pixel_ops::luma(rgb.get_pixel(x, y).0) < 110)
+                        })
+                        .count()
+                        * 3
+                        >= (bottom - top) as usize)
+                    .then_some((idx, gap))
+            }) else {
+                continue;
+            };
+            number = Some(index);
+            edge
+        } else {
+            continue;
+        };
+        if edge <= rect.0
+            || edge >= rect.2
+            || !(edge..rect.2).any(|x| {
+                (rect.1..rect.3).any(|y| crate::pixel_ops::luma(rgb.get_pixel(x, y).0) < 110)
+            })
+        {
+            continue;
+        }
+        if let Some(index) = number {
+            let value = &mut rows[index];
+            let right = (edge as f32 - 0.125) / width as f32;
+            value.rect.w = right - value.rect.x;
+            if let Some(n) = &mut value.number_bbox {
+                if n.x + n.w < right {
+                    n.w = right - n.x;
+                }
+            }
+        }
+        let unit = &mut rows[i];
+        let end = unit.rect.x + unit.rect.w;
+        // Offset below a quarter pixel prevents floor() from reclaiming
+        // the previous column when normalized coordinates round down.
+        unit.rect.x = (edge as f32 + 0.125) / width as f32;
+        unit.rect.w = end - unit.rect.x;
+    }
+}
+
 pub(super) fn apply(
     rgb: &RgbImage,
     rows: &mut Vec<Region>,
@@ -555,7 +635,7 @@ pub(super) fn apply(
     bad_fragments::retire(rgb, rows);
     mode_fragment::retire(rgb, rows);
     status_fragments::resolve(rgb, rows);
-    processing::correct_standby_units(rgb, rows);
+    crate::pump_modes::correct_standby_units(rgb, rows);
     captions(rows, rgb);
     qualified_readings::apply(rgb, rows);
     context::resolve(rows, rgb);
@@ -564,7 +644,9 @@ pub(super) fn apply(
     let Some(models) = models else {
         flow_mode::trim_unit_padding(rgb, rows);
         unit_split::apply(rgb, rows);
+        align_readout_units(rgb, rows);
         nested_readings::prune(rows);
+        alarm_slots::printed::classify(rgb, rows);
         return Ok(());
     };
     clipped_text::verify(rgb, rows, models, cancel)?;
@@ -587,7 +669,7 @@ pub(super) fn apply(
     flow_mode::confirm_setpoints(rgb, rows);
     alarm_slots::apply(rgb, rows);
     output_alarm::apply(rgb, rows);
-    processing::last_good::retire_icon_zeros(rgb, rows);
+    super::last_good::retire_icon_zeros(rgb, rows);
     paired_reading::apply(rgb, rows);
     let mut retries = 0;
     for i in 0..rows.len() {
@@ -634,7 +716,10 @@ pub(super) fn apply(
         rows[i].remove = true;
     }
     unit_split::apply(rgb, rows);
+    align_readout_units(rgb, rows);
     nested_readings::prune(rows);
+    setpoints::align_unit_boundaries(rgb, rows);
+    alarm_slots::printed::classify(rgb, rows);
     check_cancel(cancel)
 }
 
@@ -663,6 +748,66 @@ mod tests {
             review_choice: None,
             independently_confirmed: false,
         }
+    }
+    #[test]
+    fn pressure_reading_recovers_the_last_digit_and_preserves_the_unit() {
+        let mut image = RgbImage::from_pixel(256, 128, Rgb([192; 3]));
+        for y in 32..56 {
+            for x in 40..199 {
+                image.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        for y in 37..51 {
+            for x in [
+                90, 94, 105, 116, 123, 124, 126, 127, 132, 133, 140, 145, 152,
+            ] {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        for y in 43..55 {
+            image.put_pixel(160, y, Rgb([0; 3]));
+        }
+        let mut value = row("0.13", Kind::Value, 89. / 256.);
+        value.rect.y = 28. / 128.;
+        value.rect.w = 31. / 256.;
+        value.rect.h = 32. / 128.;
+        value.independently_confirmed = true;
+        value.remove = true;
+        value.number_bbox = Some(value.rect);
+        let mut unit = row("barg", Kind::Unit, 123. / 256.);
+        unit.rect.w = 41. / 256.;
+        unit.rect.h = value.rect.h;
+        unit.rect.y = value.rect.y;
+        let mut rows = vec![value, unit];
+        align_readout_units(&image, &mut rows);
+        assert_eq!(rows[0].rect.to_pixel_rect(256, 128), (89, 28, 130, 60));
+        assert_eq!(rows[0].number_bbox, Some(rows[0].rect));
+        assert_eq!(rows[1].rect.to_pixel_rect(256, 128), (130, 28, 164, 60));
+        let once = rows.clone();
+        align_readout_units(&image, &mut rows);
+        assert_eq!(once, rows);
+    }
+    #[test]
+    fn rpm_unit_uses_the_physical_edge_for_automatic_rows_only() {
+        let mut image = RgbImage::from_pixel(256, 128, Rgb([221; 3]));
+        for y in 32..56 {
+            for x in 48..144 {
+                image.put_pixel(x, y, Rgb([0; 3]));
+            }
+        }
+        image.put_pixel(150, 42, Rgb([0; 3]));
+        let mut unit = row("rpm", Kind::Unit, 141. / 256.);
+        unit.rect.w = 32. / 256.;
+        unit.rect.h = 24. / 128.;
+        let mut manual = unit.clone();
+        manual.manual = true;
+        let mut rows = vec![unit, manual.clone()];
+        align_readout_units(&image, &mut rows);
+        assert_eq!(rows[0].rect.to_pixel_rect(256, 128), (144, 32, 173, 56));
+        assert_eq!(rows[1].rect, manual.rect);
+        let once = rows.clone();
+        align_readout_units(&image, &mut rows);
+        assert_eq!(once, rows);
     }
     #[test]
     fn paired_controller_recovers_only_the_name_printed_on_the_first_button() {

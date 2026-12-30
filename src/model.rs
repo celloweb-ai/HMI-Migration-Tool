@@ -1,3 +1,8 @@
+pub(crate) mod readouts;
+pub(crate) mod seals;
+pub(crate) mod spatial;
+pub(crate) use crate::domain_profile::{is_control_valve_tag, is_valve_tag};
+use crate::domain_profile::{ASUO, MOS, MSUO};
 mod resolution;
 mod source_path;
 pub(crate) mod source_revision;
@@ -5,8 +10,6 @@ use anyhow::{bail, Result};
 pub use resolution::OutputResolution;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf, time::SystemTime};
-
-pub const PIPELINE_VERSION: u32 = 36;
 
 #[cfg(test)]
 mod operational_policy_tests {
@@ -76,14 +79,16 @@ mod operational_policy_tests {
                     r.manual = choice.is_some();
                     let mut page =
                         Page::new(0, "badges".into(), Source::Image("unused.png".into()));
-                    page.pipeline_version = PIPELINE_VERSION - 1;
+                    page.pipeline_version = crate::versions::PAGE_ANALYSIS - 1;
                     page.regions.push(r);
                     page.normalize_loaded_session();
                     let r = &mut page.regions[0];
                     assert_eq!(r.uid, uid);
                     assert_eq!(r.kind, kind);
                     assert_eq!(r.manual, choice.is_some());
-                    assert!(!r.automatic_indicator() && !crate::review::optional_indicator(r));
+                    assert!(
+                        !r.automatic_indicator() && !crate::model::seals::optional_indicator(r)
+                    );
                     assert!(!r.remove && !r.removal_requested);
                     assert_eq!(r.review_choice, Some(ReviewChoice::Keep));
                     assert!(!r.apply_operational_policy());
@@ -129,7 +134,7 @@ mod operational_policy_tests {
                 let uid = r.uid;
                 let mut page = Page::new(0, "limits".into(), Source::Image("unused.png".into()));
                 page.regions.push(r);
-                page.pipeline_version = PIPELINE_VERSION - 1;
+                page.pipeline_version = crate::versions::PAGE_ANALYSIS - 1;
                 page.normalize_loaded_session();
                 let r = &page.regions[0];
                 assert_eq!(r.uid, uid);
@@ -180,7 +185,7 @@ mod operational_policy_tests {
         assert!(!operational.remove_units && operational.preserve_static_labels);
         assert_eq!(
             operational.background,
-            Some([crate::processing::luma([200, 100, 50]); 3])
+            Some([crate::pixel_ops::luma([200, 100, 50]); 3])
         );
         assert_eq!(raw.background, Some([200, 100, 50]));
         assert!(!raw.remove_values && !raw.remove_dynamic_status && raw.remove_units);
@@ -235,21 +240,6 @@ mod operational_policy_tests {
         assert_eq!(label.review_choice, Some(ReviewChoice::Keep));
     }
 }
-/// Shared classification of canonical, uppercase valve tags.
-pub(crate) fn is_control_valve_tag(text: &str) -> bool {
-    [
-        "FV-", "PV-", "PDV-", "TV-", "LV-", "PCV-", "FCV-", "LCV-", "TCV-", "MOV-", "HCV-",
-    ]
-    .iter()
-    .any(|prefix| text.starts_with(prefix))
-}
-pub(crate) fn is_valve_tag(text: &str) -> bool {
-    is_control_valve_tag(text)
-        || ["XV-", "SDV-", "BDV-"]
-            .iter()
-            .any(|prefix| text.starts_with(prefix))
-}
-
 /// Binds saved OCR to the on-disk revision of its source, independently of crop/settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SourceVersion {
@@ -485,7 +475,7 @@ fn remove_default() -> bool {
 }
 impl Region {
     pub fn choose(&mut self, choice: ReviewChoice) {
-        let choice = if self.kind == Kind::Unit || crate::safety::preserved_badge(self) {
+        let choice = if self.kind == Kind::Unit || seals::preserved_badge(self) {
             ReviewChoice::Keep
         } else {
             choice
@@ -603,7 +593,7 @@ impl Region {
         {
             self.kind = Kind::Status;
         }
-        if crate::safety::preserved_alarm_limit(self) || crate::safety::preserved_badge(self) {
+        if seals::preserved_alarm_limit(self) || seals::preserved_badge(self) {
             self.remove = false;
             self.review_choice = Some(ReviewChoice::Keep);
             self.removal_requested = false;
@@ -630,7 +620,7 @@ impl Region {
             self.remove = false;
             self.review_choice = Some(ReviewChoice::Keep);
             self.removal_requested = false;
-        } else if (self.automatic_indicator() && crate::safety::confirmed(self))
+        } else if (self.automatic_indicator() && seals::confirmed(self))
             || (self.kind == Kind::Value
                 && self.numeric_only
                 && crate::numeric::parse_numeric_reading(&self.text).is_some()
@@ -659,13 +649,13 @@ impl Region {
                 }
                 Kind::Status => {
                     self.automatic_indicator()
-                        || crate::safety::preserved_badge(self)
+                        || seals::preserved_badge(self)
                         || crate::numeric::is_dynamic_status_text(&self.text)
                         || (self.independently_confirmed
                             && self.text.trim().eq_ignore_ascii_case("NORMAL"))
                 }
                 Kind::ActiveAlarm => false,
-                Kind::Alarm => crate::safety::preserved_alarm_limit(self),
+                Kind::Alarm => seals::preserved_alarm_limit(self),
                 Kind::Label | Kind::Tag | Kind::Unit | Kind::Interlock | Kind::Protect => true,
             };
         if !valid {
@@ -722,9 +712,9 @@ fn modal_family(text: &str) -> Option<&'static str> {
     match text.trim().to_ascii_uppercase().as_str() {
         "M" | "M*" => Some("M"),
         "A" | "A*" => Some("A"),
-        "MOS" => Some("MOS"),
-        "ASUO" => Some("ASUO"),
-        "MSUO" => Some("MSUO"),
+        MOS => Some(MOS),
+        ASUO => Some(ASUO),
+        MSUO => Some(MSUO),
         _ => None,
     }
 }
@@ -772,7 +762,7 @@ fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBindin
             .iter()
             .enumerate()
             .filter_map(|(index, region)| {
-                (crate::safety::proven_active_alarm(region)
+                (seals::proven_active_alarm(region)
                     && region.text == manual.text
                     && same_readout_row(manual.rect, region.rect)
                     && covered_fraction(manual.rect, region.rect) >= 0.8
@@ -838,7 +828,7 @@ fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBindin
             .enumerate()
             .filter_map(|(index, region)| {
                 (region.kind == Kind::Status
-                    && region.text.trim().eq_ignore_ascii_case("MSUO")
+                    && region.text.trim().eq_ignore_ascii_case(MSUO)
                     && same_readout_row(manual.rect, region.rect)
                     && covered_fraction(manual.rect, region.rect) >= 0.8
                     && region.rect.w <= manual.rect.w * 1.8)
@@ -933,7 +923,7 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
     for ((old, candidates), owned) in manual.iter_mut().zip(bindings).zip(owners) {
         let confirmed = |index: usize| {
             detected[index].independently_confirmed
-                && (crate::safety::proven_active_alarm(&detected[index])
+                && (seals::proven_active_alarm(&detected[index])
                     || detected[index].confidence.unwrap_or(0.) >= 0.9)
                 && detected[index].review_choice != Some(ReviewChoice::Pending)
                 && claims.get(&index) == Some(&1)
@@ -950,8 +940,8 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
                 recovered.remove = old.remove;
                 recovered.removal_requested = old.removal_requested;
                 recovered.review_choice = old.review_choice;
-                if crate::safety::override_badge(&recovered.text)
-                    || crate::safety::preserved_badge(&recovered)
+                if crate::domain_profile::override_badge(&recovered.text)
+                    || seals::preserved_badge(&recovered)
                 {
                     // The old occurrence may have requested removal before the
                     // full override badge was identified in a new OCR pass.
@@ -1029,7 +1019,7 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop_approval: Option<CropApproval>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub readout_links: Vec<crate::review::ReadoutLink>,
+    pub readout_links: Vec<readouts::ReadoutLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pixel_cleanups: Vec<PixelCleanup>,
     pub regions: Vec<Region>,
@@ -1052,7 +1042,7 @@ impl Page {
     pub fn touch_review(&mut self) {
         self.review_epoch = NEXT_REVIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    pub fn new(id: usize, label: String, source: Source) -> Self {
+    pub(crate) fn from_source(id: usize, label: String, source: Source) -> Self {
         let source_version = source.version().ok();
         Self {
             review_epoch: NEXT_REVIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1066,8 +1056,8 @@ impl Page {
             pixel_cleanups: Vec::new(),
             regions: vec![],
             analyzed: false,
-            analysis_recognition: Some(crate::ocr::recognition_identity()),
-            pipeline_version: PIPELINE_VERSION,
+            analysis_recognition: None,
+            pipeline_version: crate::versions::PAGE_ANALYSIS,
             analysis_source_version: source_version,
             analysis_crop: None,
             angle: 0.,
@@ -1096,6 +1086,16 @@ impl Page {
         });
         true
     }
+    pub(crate) fn source_warning_once(&mut self, message: &str) {
+        // Older save/reopen cycles may already contain multiple copies.
+        let mut seen = false;
+        self.warnings
+            .retain(|warning| warning != message || !std::mem::replace(&mut seen, true));
+        if !seen {
+            self.warnings.push(message.to_owned());
+        }
+    }
+
     pub fn normalize_loaded_session(&mut self) {
         self.touch_review();
         let mut ids = std::collections::HashSet::new();
@@ -1121,7 +1121,7 @@ impl Page {
         if self.analysis_source_version.is_none() && self.angle.is_finite() && self.angle != 0. {
             self.manual_angle = true;
         }
-        if self.pipeline_version != PIPELINE_VERSION {
+        if self.pipeline_version != crate::versions::PAGE_ANALYSIS {
             self.analyzed = false;
             self.pixel_cleanups.clear();
             self.crop_approval = None;
@@ -1132,9 +1132,8 @@ impl Page {
             }
         } else if self.analyzed && self.analysis_source_version.is_none() {
             self.analyzed = false;
-            self.warnings.push(
-                "Sessão sem identificação da origem analisada: o OCR será validado novamente."
-                    .into(),
+            self.source_warning_once(
+                "Sessão sem identificação da origem analisada: o OCR será validado novamente.",
             );
         }
         self.apply_operational_policy();
@@ -1143,7 +1142,7 @@ impl Page {
     pub fn apply_operational_policy(&mut self) -> bool {
         let mut changed = false;
         let mut legacy = false;
-        let anchored: std::collections::HashSet<_> = crate::review::occurrences(self)
+        let anchored: std::collections::HashSet<_> = readouts::occurrences(self)
             .into_iter()
             .filter(|link| link.tag.is_some() && link.unit.is_some())
             .map(|link| link.value)
@@ -1187,18 +1186,6 @@ impl Page {
         }
         changed
     }
-    pub fn needs_ocr(&self) -> bool {
-        !self.analyzed
-            || self.analysis_recognition.as_ref() != Some(&crate::ocr::recognition_identity())
-            || self.analysis_crop.is_some_and(|crop| crop != self.crop)
-            || self.pipeline_version != PIPELINE_VERSION
-            || self
-                .source
-                .version()
-                .ok()
-                .is_none_or(|current| self.analysis_source_version != Some(current))
-    }
-
     /// Reapply a keep/remove decision to newly recognized values instead of retaining
     /// a stale manually selected number from a replaced source document.
     pub fn prepare_changed_source(&mut self, current: SourceVersion) -> bool {
@@ -1222,39 +1209,6 @@ impl Page {
             }
         }
         changed
-    }
-    pub fn apply_ocr_result(
-        &mut self,
-        regions: Vec<Region>,
-        detected_angle: f32,
-        source_version: SourceVersion,
-    ) {
-        let changed_source = self.prepare_changed_source(source_version);
-        self.replace_ocr_regions(regions);
-        if !self.manual_angle || !self.angle.is_finite() {
-            self.angle = if detected_angle.is_finite() {
-                detected_angle.clamp(-5., 5.)
-            } else {
-                0.
-            };
-        }
-        self.analyzed = true;
-        self.analysis_recognition = Some(crate::ocr::recognition_identity());
-        self.analysis_source_version = Some(source_version);
-        self.analysis_crop = Some(self.crop);
-        self.warnings.retain(|w| {
-            w.starts_with("DOCX:") || w.starts_with("Raster:") || w.starts_with("PDF:")
-        });
-        if changed_source {
-            self.warnings.push(
-                "Origem revalidada: confira recortes e decisões manuais após atualizar o OCR."
-                    .into(),
-            );
-        }
-        if self.regions.is_empty() {
-            self.warnings
-                .push("OCR não encontrou texto; revise as áreas manualmente.".into());
-        }
     }
     pub fn set_crop(&mut self, crop: BoxN) {
         if crop.valid() && self.crop != crop {
@@ -1316,7 +1270,7 @@ impl Page {
             .collect();
         for mut m in manual {
             if m.kind == Kind::ActiveAlarm
-                && !crate::safety::proven_active_alarm(&m)
+                && !seals::proven_active_alarm(&m)
                 && m.review_choice != Some(ReviewChoice::Keep)
             {
                 m.choose(ReviewChoice::Pending);
@@ -1368,9 +1322,9 @@ impl Page {
         });
         detected.extend(keep_manual);
         detected.extend(unresolved_manual);
-        crate::review::preserve_linked_ids(&self.regions, &self.readout_links, &mut detected);
+        readouts::preserve_linked_ids(&self.regions, &self.readout_links, &mut detected);
         self.regions = detected;
-        self.pipeline_version = PIPELINE_VERSION;
+        self.pipeline_version = crate::versions::PAGE_ANALYSIS;
         self.apply_operational_policy();
     }
 }
@@ -1437,7 +1391,7 @@ pub struct Settings {
     #[serde(default = "yes")]
     pub remove_colored_borders: bool,
     #[serde(default)]
-    pub safety_seals: crate::safety::SealPolicy,
+    pub safety_seals: seals::SealPolicy,
     #[serde(default = "yes")]
     pub preserve_static_labels: bool,
     #[serde(default)]
@@ -1481,7 +1435,7 @@ impl Default for Settings {
             remove_units: false,
             remove_dynamic_status: true,
             remove_colored_borders: true,
-            safety_seals: crate::safety::SealPolicy::Preserve,
+            safety_seals: seals::SealPolicy::Preserve,
             preserve_static_labels: true,
             experion_monochrome: false,
             trim_system_chrome: true,
@@ -1523,7 +1477,7 @@ impl Settings {
         settings.clean_experion_controls = true;
         settings.background = settings
             .background
-            .map(|color| [crate::processing::luma(color); 3]);
+            .map(|color| [crate::pixel_ops::luma(color); 3]);
         settings
     }
     pub fn size(&self) -> (u32, u32) {
@@ -1549,7 +1503,7 @@ impl Settings {
         self.remove_units = false;
         self.remove_dynamic_status = false;
         self.remove_colored_borders = false;
-        self.safety_seals = crate::safety::SealPolicy::Preserve;
+        self.safety_seals = seals::SealPolicy::Preserve;
         self.preserve_static_labels = true;
         self.experion_monochrome = false;
         self.trim_system_chrome = false;
@@ -1562,7 +1516,7 @@ impl Settings {
     /// Legacy effects remain explicit and unchanged until the operator resets them.
     pub fn legacy_effects(&self) -> Vec<&'static str> {
         let mut effects = Vec::new();
-        if self.safety_seals != crate::safety::SealPolicy::Preserve {
+        if self.safety_seals != seals::SealPolicy::Preserve {
             effects.push("Neutralização de selos");
         }
         if !self.preserve_static_labels {
@@ -1599,7 +1553,7 @@ impl Settings {
         self.reset_post_filters();
         self.background = None;
         self.contrast = true;
-        self.safety_seals = crate::safety::SealPolicy::Preserve;
+        self.safety_seals = seals::SealPolicy::Preserve;
         self.preserve_static_labels = true;
         self.remove_units = false;
         self.experion_monochrome = false;
@@ -1805,17 +1759,18 @@ mod tests {
                 assert!(renewed.manual);
                 if scenario == 0 {
                     assert!(crate::safety::proven_active_alarm(renewed));
-                    assert_eq!(renewed.review_choice, Some(choice));
-                    assert_eq!(
-                        crate::safety::active_alarm(renewed),
-                        choice == ReviewChoice::Remove
-                    );
+                    let expected = match choice {
+                        ReviewChoice::Pending => ReviewChoice::Pending,
+                        _ => ReviewChoice::Keep,
+                    };
+                    assert_eq!(renewed.review_choice, Some(expected));
+                    assert!(crate::safety::preserved_alarm_limit(renewed) && !renewed.remove);
                 } else {
                     assert!(
                         !crate::safety::proven_active_alarm(renewed),
                         "{choice:?} scenario {scenario}"
                     );
-                    assert!(!crate::safety::active_alarm(renewed));
+                    assert!(!renewed.remove);
                     assert_eq!(
                         renewed.review_choice,
                         Some(if choice == ReviewChoice::Keep {
@@ -1885,11 +1840,11 @@ mod tests {
                 .find(|r| r.uid == removed.uid)
                 .unwrap();
             assert!(crate::safety::proven_active_alarm(renewed));
-            assert!(!crate::safety::active_alarm(renewed));
+            assert!(!renewed.remove);
             assert_eq!(renewed.review_choice, Some(ReviewChoice::Pending));
             renewed.choose(ReviewChoice::Remove);
             renewed.apply_operational_policy();
-            assert!(crate::safety::active_alarm(renewed));
+            assert!(crate::safety::preserved_alarm_limit(renewed) && !renewed.remove);
             let kept = page.regions.iter().find(|r| r.uid == kept.uid).unwrap();
             assert!(!kept.remove && kept.review_choice == Some(ReviewChoice::Keep));
         }

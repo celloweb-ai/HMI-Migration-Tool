@@ -98,7 +98,7 @@ fn searches(
         for y in (y0 + 2)..y1.saturating_sub(2) {
             for x in (x0 + 2)..x1.saturating_sub(2) {
                 let p = rgb.get_pixel(x, y).0;
-                if processing::px_sat(p) < 24 && processing::luma(p) < 165 {
+                if crate::pixel_ops::px_sat(p) < 24 && crate::pixel_ops::luma(p) < 165 {
                     ink += 1;
                 }
             }
@@ -138,7 +138,7 @@ pub(super) fn recover(
         let mut local = image::imageops::crop_imm(rgb, a, b, c - a, d - b).to_image();
         let base = if search.role == Row::Tag { 192i16 } else { 221 };
         for p in local.pixels_mut() {
-            let gray = (235 + (processing::luma(p.0) as i16 - base) * 3).clamp(0, 255) as u8;
+            let gray = (235 + (crate::pixel_ops::luma(p.0) as i16 - base) * 3).clamp(0, 255) as u8;
             *p = image::Rgb([gray; 3]);
         }
         let scale = (960 / local.width()).clamp(1, 3);

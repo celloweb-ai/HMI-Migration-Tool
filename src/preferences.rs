@@ -50,33 +50,56 @@ pub struct Preferences {
     pub theme: Theme,
     pub ram_only_cache: bool,
 }
+/// Create exclusively. A name collision must never delete the other writer's file.
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl Preferences {
     pub fn path() -> PathBuf {
         app_data_dir().join("preferences.json")
     }
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        if path.metadata()?.len() > 16384 {
-            anyhow::bail!("Arquivo de preferências inválido");
-        }
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        use std::io::Read;
+        const LIMIT: u64 = 16_384;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(
+            file.metadata()?.len() <= LIMIT,
+            "Arquivo de preferências inválido"
+        );
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= LIMIT,
+            "Arquivo de preferências inválido"
+        );
+        Ok(serde_json::from_slice(&bytes)?)
     }
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let temporary = unique_temp_path(path);
-        let result = (|| -> anyhow::Result<()> {
-            std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-            std::fs::rename(&temporary, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
+        write_new(&temporary, &serde_json::to_vec_pretty(self)?)?;
+        if let Err(e) = std::fs::rename(&temporary, path) {
             let _ = std::fs::remove_file(&temporary);
+            return Err(e.into());
         }
-        result
+        Ok(())
     }
     pub fn apply(&self, ctx: &egui::Context) {
         crate::privacy::configure(self.ram_only_cache);
@@ -271,4 +294,20 @@ mod tests {
             assert_eq!(ctx.style().visuals.dark_mode, theme == Theme::Dark);
         }
     }
+}
+
+#[test]
+fn preferences_refuse_oversized_input_and_never_replace_a_temp_collision() {
+    let path = unique_temp_path(&std::env::temp_dir().join("preferences-test"));
+    write_new(&path, &vec![b' '; 16385]).unwrap();
+    assert_eq!(
+        write_new(&path, b"{}").unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(Preferences::load(&path)
+        .unwrap_err()
+        .to_string()
+        .contains("inválido"));
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 16385);
+    std::fs::remove_file(path).unwrap();
 }

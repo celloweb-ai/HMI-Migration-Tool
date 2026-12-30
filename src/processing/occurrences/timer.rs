@@ -1,6 +1,7 @@
 //! Complete a timer mask only when the source contains the expected columns
 //! of digits and separate pairs of dots. A dashed lead can itself OCR as "!1".
 use super::*;
+use crate::domain_profile::{is_suo, MOS};
 
 pub(in crate::processing) struct Plan(Vec<Strip>, Vec<(u32, u32, u8)>);
 
@@ -19,11 +20,9 @@ impl Plan {
             return Self(strips, rims);
         }
         let index = Spatial::new(page.regions.iter().enumerate().map(|(i, r)| (i, r.rect)));
-        for label in page
-            .regions
-            .iter()
-            .filter(|r| r.kind == Kind::Label && r.text.ends_with(" MOS"))
-        {
+        for label in page.regions.iter().filter(|r| {
+            r.kind == Kind::Label && r.text.strip_suffix(MOS).is_some_and(|s| s.ends_with(' '))
+        }) {
             if let Some(strip) = timer_before_mos(img, page, label, settings) {
                 strips.push(strip);
             }
@@ -156,7 +155,7 @@ fn timer_before_mos(
     label: &Region,
     settings: &Settings,
 ) -> Option<Strip> {
-    let word = label.text.strip_suffix(" MOS")?;
+    let word = label.text.strip_suffix(MOS)?.strip_suffix(' ')?;
     if label.manual
         || label.review_choice.is_some()
         || label.removal_requested
@@ -194,7 +193,7 @@ fn timer_before_mos(
             continue;
         }
         if q.independently_confirmed
-            && matches!(q.text.trim(), "ASUO" | "MSUO")
+            && is_suo(q.text.trim())
             && e <= x
             && e + 2 * g >= x
             && (y + d).abs_diff(t + b) < g / 2

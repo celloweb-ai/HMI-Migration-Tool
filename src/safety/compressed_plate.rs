@@ -1,7 +1,7 @@
 //! Compressed Station screenshots have no exact palette. Measure each
 //! compartment separately, even when OCR grouped a stack as one token.
 use super::*;
-use crate::processing::luma;
+use crate::pixel_ops::luma;
 use image::{GrayImage, Luma};
 
 type Bounds = (u32, u32, u32, u32);

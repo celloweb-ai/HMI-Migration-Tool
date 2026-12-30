@@ -145,9 +145,7 @@ pub(super) fn neutralize(image: &mut RgbImage, page: &Page) {
 
 fn neutralize_mode_buttons(image: &mut RgbImage, page: &Page) {
     let (w, h) = image.dimensions();
-    let background = dominant(image);
-    let source = image.clone();
-    let modes: Vec<_> = page
+    let mut candidates = page
         .regions
         .iter()
         .filter(|r| {
@@ -157,11 +155,17 @@ fn neutralize_mode_buttons(image: &mut RgbImage, page: &Page) {
                     "AUTO" | "MANUAL"
                 )
         })
-        .filter_map(|r| {
-            let rect = r.rect.clipped_local(page.crop)?;
+        .filter_map(|r| Some((r, r.rect.clipped_local(page.crop)?)))
+        .peekable();
+    if candidates.peek().is_none() {
+        return;
+    }
+    let background = dominant(image);
+    let modes: Vec<_> = candidates
+        .filter_map(|(r, rect)| {
             let (a, b, c, d) = rect.to_pixel_rect(w, h);
             crate::experion_theme::control_frame(
-                &source,
+                image,
                 (a as usize, b as usize, c as usize, d as usize),
                 background,
             )
@@ -174,6 +178,10 @@ fn neutralize_mode_buttons(image: &mut RgbImage, page: &Page) {
             })
         })
         .collect();
+    if modes.len() < 2 {
+        return;
+    }
+    let source = candidate_snapshot(image);
     for (text, (a, b, c, d), letters) in &modes {
         let height = d - b;
         if height < 8
@@ -303,7 +311,9 @@ mod tests {
                 review_choice: None,
             });
         }
+        CANDIDATE_SNAPSHOTS.set(0);
         neutralize_mode_buttons(&mut image, &page);
+        assert_eq!(CANDIDATE_SNAPSHOTS.get(), 1);
         for (x, y) in [(400, 90), (737, 90), (450, 60), (450, 130)] {
             assert_eq!(
                 image.get_pixel(x, y).0,

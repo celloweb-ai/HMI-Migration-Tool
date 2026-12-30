@@ -322,8 +322,9 @@ fn alpha_uses_opaque_edges_for_light_and_dark_sources() {
 #[test]
 fn contextual_docx_text_keeps_xml_entities_tabs_breaks_and_cdata() {
     let xml = br#"<document><p><t>A&amp;B</t><tab/><t><![CDATA[<01>]]></t><br/><t>C&#x44;</t></p></document>"#;
-    let parsed = parse_docx_paragraphs(xml, &HashMap::new()).unwrap();
-    assert_eq!(parsed[0].1.trim(), "A&B\t<01>\nCD");
+    let targets = HashMap::new();
+    let parsed = parse_docx_paragraphs(xml, &targets).unwrap();
+    assert_eq!(parsed[0].text.trim(), "A&B\t<01>\nCD");
 }
 
 #[test]
@@ -385,4 +386,88 @@ fn figure_suggestion_is_opt_in_and_rejects_overlap_or_two_screens() {
         release_thread_documents();
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn pdfium_resolution_never_searches_relative_paths_or_a_release_build_tree() {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    let choices: Vec<_> = pdfium_candidates(dir).collect();
+    assert_eq!(choices[0], dir.join("pdfium.dll"));
+    assert_eq!(choices.len(), 1 + usize::from(cfg!(debug_assertions)));
+    assert!(pdfium_candidates(Path::new("relative")).all(|p| p.is_absolute()));
+}
+
+#[test]
+fn zero_dimension_alpha_edges_are_empty_even_when_only_one_axis_is_zero() {
+    for (width, height) in [(0, 0), (0, 1), (1, 0)] {
+        let image = DynamicImage::new_rgba8(width, height);
+        assert_eq!(alpha_background(&image), [255; 3]);
+    }
+}
+
+#[test]
+fn pdf_search_rejects_excess_pages_characters_and_utf8_bytes() {
+    assert!(
+        collect_pdf_texts((crate::session::MAX_PAGES + 1) as u16, 4, |_| {
+            panic!("Page limit must be checked before PDFium extracts text")
+        })
+        .is_err()
+    );
+    assert!(check_pdf_chars(-1).is_err());
+    assert!(check_pdf_chars(MAX_PDF_PAGE_CHARS).is_ok());
+    assert!(check_pdf_chars(MAX_PDF_PAGE_CHARS + 1).is_err());
+    assert!(collect_pdf_texts(2, 4, |_| Ok("á".into())).is_ok());
+    assert!(collect_pdf_texts(3, 4, |_| Ok("á".into())).is_err());
+}
+
+#[test]
+fn pdf_object_budget_is_shared_across_visits() {
+    let path = crate::preferences::unique_temp_path(&std::env::temp_dir().join("scan.pdf"));
+    std::fs::write(&path, pdf_fixture(0, false)).unwrap();
+    with_document(&path, |document| {
+        let page = document.pages().get(0)?;
+        let objects = page.objects();
+        let object = objects.iter().next().context("missing fixture text")?;
+        let mut layout = PdfLayout::default();
+        let mut remaining = 1usize;
+        let identity = [1., 0., 0., 1., 0., 0.];
+        scan_image_objects(&object, &page, 0, identity, &mut layout, &mut remaining)?;
+        assert!(
+            scan_image_objects(&object, &page, 1, identity, &mut layout, &mut remaining).is_err()
+        );
+        Ok(())
+    })
+    .unwrap();
+    release_thread_documents();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn docx_layout_and_search_check_depth_and_truncation() {
+    let targets = HashMap::new();
+    for n in [MAX_XML_DEPTH, MAX_XML_DEPTH + 1] {
+        let xml = "<p>".repeat(n) + &"</p>".repeat(n);
+        assert_eq!(
+            docx::figures(xml.as_bytes(), &targets).is_ok(),
+            n == MAX_XML_DEPTH
+        );
+        assert_eq!(
+            parse_docx_paragraphs(xml.as_bytes(), &targets).is_ok(),
+            n == MAX_XML_DEPTH
+        );
+    }
+    assert!(parse_docx_paragraphs(b"<document><p></p>", &targets).is_err());
+}
+
+#[test]
+fn docx_search_shares_blip_targets_and_rejects_logical_amplification() {
+    let targets = HashMap::from([("x".to_owned(), "a".repeat(32 * 1024))]);
+    let block = r#"<blip embed="x"/><blip embed="x"></blip>"#;
+    let xml = format!("<p>{block}</p>");
+    let parsed = parse_docx_paragraphs(xml.as_bytes(), &targets).unwrap();
+    assert_eq!(parsed[0].media.len(), 2);
+    assert!(std::ptr::eq(parsed[0].media[0], parsed[0].media[1]));
+    let xml = format!("<p>{}</p>", block.repeat(256));
+    assert!(parse_docx_paragraphs(xml.as_bytes(), &targets).is_err());
 }

@@ -101,7 +101,7 @@ fn flow_controller_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detection
             let quiet = (r..x0)
                 .filter(|&xx| {
                     let p = rgb.get_pixel(xx, y).0;
-                    processing::px_sat(p) <= 30 && processing::luma(p) >= 205
+                    crate::pixel_ops::px_sat(p) <= 30 && crate::pixel_ops::luma(p) >= 205
                 })
                 .count();
             setpoint |= quiet * 100 >= (x0 - r) as usize * 80;
@@ -153,7 +153,7 @@ pub(super) fn field_anchor(rgb: &RgbImage, d: &Detection, detections: &[Detectio
             let bright = (a..b)
                 .filter(|&x| {
                     let p = rgb.get_pixel(x, y.min(h - 1)).0;
-                    processing::px_sat(p) <= 80 && processing::luma(p) >= 200
+                    crate::pixel_ops::px_sat(p) <= 80 && crate::pixel_ops::luma(p) >= 200
                 })
                 .count();
             bright * 100 >= (b - a) as usize * 65
@@ -375,8 +375,8 @@ pub(super) fn normalize_gray_cell_for_recognition(image: &mut RgbImage, rect: Bo
     for y in b..d {
         for x in a..c {
             let p = image.get_pixel(x, y).0;
-            let l = processing::luma(p);
-            if processing::px_sat(p) <= 18 {
+            let l = crate::pixel_ops::luma(p);
+            if crate::pixel_ops::px_sat(p) <= 18 {
                 if (75..=145).contains(&l) {
                     gray.push(l);
                 }
@@ -395,8 +395,8 @@ pub(super) fn normalize_gray_cell_for_recognition(image: &mut RgbImage, rect: Bo
     for y in b..d {
         for x in a..c {
             let p = image.get_pixel(x, y).0;
-            let l = processing::luma(p);
-            if processing::px_sat(p) <= 18 && l >= fill.saturating_sub(8) {
+            let l = crate::pixel_ops::luma(p);
+            if crate::pixel_ops::px_sat(p) <= 18 && l >= fill.saturating_sub(8) {
                 let alpha =
                     (l.saturating_sub(fill) as f32 / (255 - fill).max(1) as f32).clamp(0., 1.);
                 image.put_pixel(x, y, image::Rgb([(235. - 215. * alpha).round() as u8; 3]));
@@ -482,7 +482,7 @@ pub(crate) fn proven_unread_cells(rgb: &RgbImage, regions: &[Region]) -> (Vec<Bo
             .flat_map(|y| (a + inset..c - inset).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let p = rgb.get_pixel(x, y).0;
-                processing::px_sat(p) <= 18 && processing::luma(p) >= 200
+                crate::pixel_ops::px_sat(p) <= 18 && crate::pixel_ops::luma(p) >= 200
             })
             .count();
         white >= 5

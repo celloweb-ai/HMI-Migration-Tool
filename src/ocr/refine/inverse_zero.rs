@@ -34,7 +34,7 @@ fn paired_unit<'a>(rows: &'a [Region], value: &Region, w: u32, h: u32) -> Option
 
 fn zero_mask(rgb: &RgbImage, (l, t, r, b): Rect, inverse: bool) -> Option<(Rect, Vec<(u32, u32)>)> {
     sealed_zero((l, t, r, b), |x, y| {
-        let intensity = processing::luma(rgb.get_pixel(x, y).0);
+        let intensity = crate::pixel_ops::luma(rgb.get_pixel(x, y).0);
         if inverse {
             intensity >= 108
         } else {

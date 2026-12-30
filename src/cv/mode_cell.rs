@@ -1,7 +1,7 @@
 use super::components::FloodFill;
 use crate::{
     model::BoxN,
-    processing::{luma, px_sat},
+    pixel_ops::{luma, px_sat},
 };
 use image::RgbImage;
 

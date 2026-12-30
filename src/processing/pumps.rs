@@ -1,6 +1,7 @@
 //! Neutralize proven pump fill regions; retain their original raster outlines.
 use super::*;
 use crate::cv::components::FloodFill;
+use crate::domain_profile::{pump_fill_prefix, PBE};
 
 struct Surface {
     bounds: (usize, usize, usize, usize),
@@ -39,7 +40,22 @@ fn matching_ovals(outer: &Surface, inner: &Surface) -> bool {
 
 pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas: [u8; 3]) -> usize {
     let (w, h) = img.dimensions();
-    let source = img.clone();
+    let mut candidates = page
+        .regions
+        .iter()
+        .filter(|r| r.kind == Kind::Tag && r.confidence.unwrap_or(0.) >= 0.9)
+        .filter_map(|tag| {
+            let text = tag.text.to_ascii_uppercase();
+            let prefix = pump_fill_prefix(&text)?;
+            tag.rect
+                .clipped_local(page.crop)
+                .map(|r| (r, prefix == PBE))
+        })
+        .peekable();
+    if candidates.peek().is_none() {
+        return 0;
+    }
+    let source = candidate_snapshot(img);
     let mut changed = 0;
     let keep: Vec<_> = page
         .regions
@@ -47,29 +63,7 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
         .filter(|r| r.kind == Kind::Protect || (r.manual && !r.remove))
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .collect();
-    for tag in page
-        .regions
-        .iter()
-        .filter(|r| r.kind == Kind::Tag && r.confidence.unwrap_or(0.) >= 0.9)
-    {
-        let prefix = tag
-            .text
-            .split('-')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if crate::model::is_valve_tag(&tag.text.to_ascii_uppercase())
-            || !prefix.starts_with('P')
-            || [
-                "PV", "PI", "PIC", "PDI", "PDIC", "PDIT", "PS", "PSI", "PT", "PIT",
-            ]
-            .contains(&prefix.as_str())
-        {
-            continue;
-        }
-        let Some(r) = tag.rect.clipped_local(page.crop) else {
-            continue;
-        };
+    for (r, is_pbe) in candidates {
         let glyph = (r.h * h as f32).round().max(6.) as u32;
         let cx = ((r.x + r.w * 0.5) * w as f32) as u32;
         let top = ((r.y + r.h) * h as f32) as u32;
@@ -141,7 +135,7 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
                         && iw * 100 <= bw * 65
                         && iw * 100 >= ih * 80
                         && (bw * 100 <= bh * 125 && iw * 100 <= ih * 125
-                            || (prefix == "PBE" && matching_ovals(outer, v)))
+                            || (is_pbe && matching_ovals(outer, v)))
                         && v.points.len() * 100 >= iw as usize * ih as usize * 35
                         && symbol_catalog::pump_rings(
                             (bw as usize, bh as usize),

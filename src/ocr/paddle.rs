@@ -144,14 +144,32 @@ fn starts(length: u32) -> (u32, Vec<u32>) {
     (tile, starts)
 }
 
-fn inference_pool() -> &'static rayon::ThreadPool {
+fn inference_pool() -> Result<&'static rayon::ThreadPool> {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
+    try_inference_pool(&POOL, || {
         rayon::ThreadPoolBuilder::new()
             .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 4)))
             .build()
-            .expect("OCR inference pool")
     })
+}
+
+fn try_inference_pool(
+    pool: &OnceLock<rayon::ThreadPool>,
+    build: impl FnOnce() -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError>,
+) -> Result<&rayon::ThreadPool> {
+    if let Some(existing) = pool.get() {
+        return Ok(existing);
+    }
+    // Resource exhaustion can be transient. Only a successful pool is cached.
+    static INITIALIZING: Mutex<()> = Mutex::new(());
+    let _guard = INITIALIZING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = pool.get() {
+        return Ok(existing);
+    }
+    let ready = build().context("Falha ao iniciar as threads de OCR")?;
+    Ok(pool.get_or_init(|| ready))
 }
 
 fn native_tile(
@@ -216,7 +234,7 @@ pub(super) fn page(
     let engine = engine(models)?;
     check_cancel(cancel)?;
     timing::device(engine.device);
-    let background = processing::dominant(rgb);
+    let background = crate::pixel_ops::dominant(rgb);
     // Detect on the untouched page. Native text may be invisible, clipped or
     // superimposed on a different raster word. Filling its box with the page
     // color could erase a reading or draw a false plate on a local surface.
@@ -234,6 +252,7 @@ pub(super) fn page(
             })
         })
         .collect();
+    let pool = inference_pool()?;
     let infer = |tiles: &[Tile], recover: bool| -> Vec<Result<(Vec<Detection>, Vec<Tile>)>> {
         let progress = progress::Batch::new(
             if recover {
@@ -243,7 +262,7 @@ pub(super) fn page(
             },
             tiles.len(),
         );
-        inference_pool().install(|| {
+        pool.install(|| {
             tiles
                 .par_iter()
                 .enumerate()
@@ -568,7 +587,7 @@ pub(super) fn mode_boxes_filtered(
         }
         let gray = |x: usize, y: usize| {
             let p = rgb.get_pixel(sx + x as u32, sy + y as u32).0;
-            processing::px_sat(p) <= 18 && (75..=145).contains(&processing::luma(p))
+            crate::pixel_ops::px_sat(p) <= 18 && (75..=145).contains(&crate::pixel_ops::luma(p))
         };
         let mut visited = vec![false; sw * sh];
         let mut fill = crate::cv::components::FloodFill::default();
@@ -605,7 +624,7 @@ pub(super) fn mode_boxes_filtered(
                 ];
                 let bright = outside.iter().any(|&xx| {
                     (sy + b as u32..=sy + cy as u32)
-                        .filter(|&yy| processing::luma(rgb.get_pixel(xx, yy).0) >= 200)
+                        .filter(|&yy| crate::pixel_ops::luma(rgb.get_pixel(xx, yy).0) >= 200)
                         .count()
                         * 100
                         >= bh as usize * 70
@@ -768,6 +787,24 @@ pub(super) fn confirmations(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inference_pool_reports_spawn_failure_and_can_retry() {
+        let pool = OnceLock::new();
+        let failed = try_inference_pool(&pool, || {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .spawn_handler(|_| Err(std::io::Error::other("test failure")))
+                .build()
+        });
+        assert!(failed.is_err());
+        assert!(pool.get().is_none());
+        let ready = try_inference_pool(&pool, || {
+            rayon::ThreadPoolBuilder::new().num_threads(1).build()
+        })
+        .unwrap();
+        assert_eq!(ready.current_num_threads(), 1);
+    }
+
     #[test]
     fn native_pdf_words_replace_only_the_identical_raster_line() {
         use super::*;

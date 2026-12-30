@@ -6,7 +6,7 @@ fn fixture(n: usize) -> (egui::Context, App) {
     let ctx = egui::Context::default();
     let (mut app, _out, _work) = regression::app(&ctx);
     let source = regression::source(&format!("review-navigation-{n}"));
-    app.demo_temp_paths.push(source.path().to_path_buf());
+    app.shell.demo_temp_paths.push(source.path().to_path_buf());
     let mut page = Page::new(0, "Screen".into(), source);
     page.selected = true;
     page.analyzed = true;
@@ -35,11 +35,11 @@ fn fixture(n: usize) -> (egui::Context, App) {
             review_choice: Some(ReviewChoice::Pending),
         });
     }
-    app.pages = vec![page];
-    app.focus = Some(0);
-    app.step = 2;
-    app.workflow_reached = 2;
-    app.preparation.dirty = false;
+    app.project.pages = vec![page];
+    app.selection.focus = Some(0);
+    app.flow.step = 2;
+    app.flow.reached = 2;
+    app.flow.preparation.dirty = false;
     let mut qa = crate::experion_theme::run_qa_gate(
         &image::RgbImage::from_pixel(1, 1, image::Rgb([192; 3])),
         (1, 1),
@@ -82,8 +82,8 @@ fn global_warning_is_visible_but_never_opens_a_decision() {
     }
     assert!(!app.queue_contains_rows());
     app.next_review_problem(true);
-    assert!(app.workspace.problem.is_none());
-    assert!(app.workspace.draft.is_none());
+    assert!(app.review.workspace.problem.is_none());
+    assert!(app.review.workspace.draft.is_none());
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn local_decisions_stop_at_both_ends_and_leave_technical_notices_alone() {
     app.close_review_editor();
     app.switch_review_list(true);
     app.next_review_problem(true);
-    assert!(app.workspace.draft.is_none());
+    assert!(app.review.workspace.draft.is_none());
     let shapes = draw(&ctx, &mut app);
     assert_eq!(
         regression::ux_text_centers(&shapes, "Voltar às pendências").len(),

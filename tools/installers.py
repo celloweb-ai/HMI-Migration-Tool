@@ -187,8 +187,21 @@ Section "Instalar"
   SetOutPath "$PLUGINSDIR"
   File "/oname=@@MSI_NAME@@" "@@MSI@@"
   DetailPrint "Instalando HMI Migration Tool para o usuario atual..."
+  ; A trailing backslash can escape the closing quote in the MSI command line.
+  ; Keep the wizard's directory intact. A drive root must stay absolute (C:\. not C:).
+  StrCpy $1 "$INSTDIR"
+trim_install_folder:
+  StrCpy $2 $1 1 -1
+  StrCmp $2 '\' 0 install_folder_ready
+  StrCpy $2 $1 1 -2
+  StrCmp $2 ':' install_drive_root
+  StrCpy $1 $1 -1
+  Goto trim_install_folder
+install_drive_root:
+  StrCpy $1 "$1."
+install_folder_ready:
   ClearErrors
-  ExecWait '"$SYSDIR\msiexec.exe" /i "$PLUGINSDIR\@@MSI_NAME@@" /qn /norestart INSTALLFOLDER="$INSTDIR" /L*v "$TEMP\HMI_Migration_Tool_@@VERSION@@_install.log"' $0
+  ExecWait '"$SYSDIR\msiexec.exe" /i "$PLUGINSDIR\@@MSI_NAME@@" /qn /norestart INSTALLFOLDER="$1" /L*v "$TEMP\HMI_Migration_Tool_@@VERSION@@_install.log"' $0
   IfErrors launch_failed
   StrCmp $0 0 success
   StrCmp $0 3010 reboot_needed

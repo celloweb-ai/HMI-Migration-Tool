@@ -1,12 +1,12 @@
 # HMI Migration Tool — Guia de uso
 
-Na versão 4.1.10, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
+Na versão 4.1.11, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
 
-Consulte os [critérios de normalização](QA_PIPELINE_33.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
+Consulte os [critérios de normalização](QA_4.1.11.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
 
 ## Comece aqui
 
-O HMI Migration Tool prepara fundos de sinóticos para a montagem de objetos no PI Vision. O fluxo tem quatro etapas: Selecionar telas → Delimitar display → Revisar → Exportar.
+O HMI Migration Tool prepara fundos de sinóticos para a montagem de objetos no PI Vision. Siga as quatro etapas na ordem **Selecionar telas → Delimitar → Revisar → Exportar**.
 
 A limpeza padrão é automática, preservando geometria, identificadores estáticos, contornos e unidades. O perfil de saída padrão é 3072 × 1806 px, com proporções preservadas. Cada tela recebe um PNG sem perdas. O ZIP também inclui Tags.xlsx e, por padrão, uma cópia JPG de qualidade 100.
 
@@ -46,19 +46,21 @@ Uma sessão recebe um documento PDF/DOCX ou um lote de imagens. Não misture doc
 
 - A fila começa sem telas marcadas. Marque as caixas das miniaturas desejadas e confira a contagem.
 - A seleção em massa reúne todas, nenhuma e intervalo. Use as posições exibidas, começando em 1; por exemplo, 1-3, 5.
-- O filtro de nome reduz a lista. Buscar no documento procura conteúdo em PDF/DOCX; Anterior e Próximo percorrem resultados.
+- Para localizar texto em PDF ou DOCX, digite no campo **Buscar no documento:** e pressione Enter. Percorra os resultados com **← Anterior** e **Próximo →**. O filtro de nome reduz a lista pelo nome do arquivo.
 - Inspecione as miniaturas. Um duplo clique seleciona o cartão e abre o enquadramento; os controles de ampliação permitem examinar a origem.
 - Para mudar o lote exportado, volte a esta etapa e altere a seleção.
 
 Uma importação recusada mantém o projeto atual. Ao trocar de trabalho com alterações não salvas, escolha salvar, descartar ou cancelar conforme a mensagem.
 
-## 2. Delimitar display
+## 2. Delimitar
 
-O recorte deve conter o sinótico e seu título, deixando de fora logotipos do documento, carimbos e margens. Detectar molduras do lote propõe o enquadramento das selecionadas; confira cada proposta.
+Clique em **Sugerir recorte** para enquadrar a tela atual. Em PDFs, a sugestão usa a figura principal. Em imagens e documentos DOCX, o aplicativo procura a moldura do display. Confira se o sinótico e o título estão inteiros e se logotipos do documento, carimbos e margens ficaram de fora. Ajuste as bordas se precisar. Ctrl+Z desfaz o último ajuste.
+
+Com uma única página de PDF selecionada, **Detectar moldura** oferece outra opção de enquadramento. Com várias telas selecionadas, **Detectar molduras do lote** procura a moldura de cada uma. Essa ação pode substituir os recortes anteriores. Confira cada tela antes de confirmar.
 
 ### Corrigir o enquadramento
 
-- Use Recortar display e arraste as alças dos cantos ou bordas. A lupa ajuda a conferir o limite.
+- Arraste as alças dos cantos ou das bordas da imagem. Use a lupa para conferir o limite.
 - Usar página inteira restaura o enquadramento quando a origem já está pronta ou você precisa recomeçar.
 - Copiar recorte para selecionadas aplica a mesma posição proporcional. Confira páginas com tamanhos ou disposições diferentes.
 - Precisão e inclinação oferece X, Y, largura e altura em px ou %. Corrija a inclinação manual somente quando necessário.
@@ -78,9 +80,9 @@ A tela em foco recebe prioridade. Revise cada comparação pronta enquanto o res
 
 Durante o OCR ativo, o indicador vermelho pulsa e a barra acompanha o trabalho concluído e a fase real. Voltar e avançar com os mesmos recortes reaproveita análises válidas. Corrigir uma região atualiza a prévia; mudar origem ou recorte pode exigir nova análise da tela afetada.
 
-Cancelar preserva o concluído. Use Retomar preparação ou Tentar novamente quando aparecerem. O cancelamento ocorre entre chamadas de processamento; uma chamada em execução pode precisar terminar.
+**Cancelar** preserva os resultados concluídos. O aplicativo pode precisar concluir a operação em andamento antes de parar. Para continuar, clique em **Retomar preparação**.
 
-Se uma tela falhar, leia o erro antes de repetir. Reanalisar recupera uma análise ausente, desatualizada ou com falha; não é necessário iniciar OCR manualmente após Confirmar recortes.
+Se a preparação falhar, leia a mensagem, corrija a causa e clique em **Tentar novamente** na tela afetada. **Confirmar recortes** inicia o OCR automaticamente quando necessário.
 
 ## 3. Revisar
 
@@ -150,7 +152,7 @@ Quando A e R ficam acima de O, as letras aparecem diretamente sobre o fundo, sem
 
 O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a leitura, a moldura e o símbolo de prioridade confirmam uma indicação de alarme ativo. As mesmas letras permanecem em limites fixos, legendas e unidades. Em caso de dúvida, compare o indicador completo com a captura.
 
-Em SET @, o programa preserva a legenda e a unidade e retira a leitura dinâmica confirmada. Uma pressão de abertura impressa junto à tag completa de uma PSV pode ser uma anotação de engenharia. O mesmo vale para um ajuste ao lado de BASE LINE vinculado a uma única PCV. Confira o contexto antes de corrigir a análise.
+Em SET @, o programa retira o valor numérico confirmado e conserva SET @ e a unidade, inclusive junto a tags de válvulas.
 
 O programa limpa estados reconhecidos em campos próprios, como NORMAL, ACTVTD, ALARM, STOP, DISABLE e N_AVAILABLE. Em uma faixa SEQ STATUS com a identificação do equipamento seguida de TRIPPED, a limpeza retira apenas TRIPPED. A legenda, a identificação e a moldura permanecem. A limpeza também retira indicadores de exclamação e o seletor CTRL entre estações quando reconhecido fora do cabeçalho.
 
@@ -197,6 +199,8 @@ Depois de mudar a revisão, o resultado anterior fica identificado como históri
 ## Tags e inventário
 
 Tags.xlsx acompanha obrigatoriamente o ZIP. A aba Tags traz as ocorrências elegíveis pela geometria final, inclusive tags literais sem normalização, tela, valor original e unidade associados, posição e tamanho normalizados e em pixels, e nomes de PNG/JPG. As leituras originais são conservadas na planilha mesmo quando retiradas da imagem. Coordenadas normalizadas usam 0 a 1 e se referem ao canvas final.
+
+Os cabeçalhos de **Tags.xlsx** e o nome da aba **Ocorrências** seguem uma convenção fixa em português, independentemente do idioma da interface. Isso mantém a compatibilidade com os scripts existentes. Ao integrar a planilha a outro sistema, preserve os nomes das abas **Tags** e **Ocorrências** e os cabeçalhos originais.
 
 Uma tag pode ter várias ocorrências. Valor ou unidade podem ficar vazios se faltar uma associação única e confirmada. Para revisar a associação, abra Vínculos do inventário · opcional na leitura correspondente.
 
@@ -265,3 +269,29 @@ Os atalhos seguem o foco e a disponibilidade da operação. Enquanto digita, con
 - Alt+↑ / Alt+↓ com a fila em foco percorrem as decisões da tela atual.
 - Enter na fila: abrir a ocorrência. Tab: percorrer campos sem aplicar.
 - Esc: cancelar o arrasto ou sair do modo; ao fechar uma edição alterada, decidir sobre o rascunho.
+
+## Revisão e exportação
+
+Em uma página de PDF com várias figuras, clique em **Sugerir recorte** para conferir o enquadramento da imagem principal. Verifique as notas e outras telas fora dos limites sugeridos. Ctrl+Z restaura o recorte anterior.
+
+Em **Ajustes do lote**, escolha o tamanho de saída. A área útil de 1908 × 1032 e o monitor de 1920 × 1200 são opções distintas. Projetos antigos mantêm 3072 × 1806 até você escolher outro tamanho. Valide o lote novamente depois de mudar a resolução ou a origem.
+
+### Conferência opcional da cobertura do OCR
+
+Para comparar uma página com uma lista independente de ocorrências esperadas, prepare um arquivo no [formato de referência](COBERTURA_OCR.md). Na pasta do aplicativo, execute o comando abaixo no PowerShell com uma nova pasta de saída.
+
+~~~powershell
+.\HMI_Migration_Tool.exe --inspect conferencia --page 1 --ocr-reference referencia.json entrada.pdf
+~~~
+
+Confira `quality.json`. O campo `normalization_verified` exige uma referência completa, uma correspondência única para cada ocorrência obrigatória, nenhuma remoção inesperada e aprovação na inspeção. Uma amostra ou a ausência de referência impede a confirmação de cobertura integral.
+
+### Exportar uma sessão validada
+
+Salve a sessão na etapa **Exportar**. Escolha um nome de ZIP livre e execute o comando no mesmo ambiente.
+
+~~~powershell
+.\HMI_Migration_Tool.exe --session revisao.pivision --export aprovado.zip
+~~~
+
+Consulte os avisos de QA em `warnings` e o total de telas afetadas em `qa_warning_screens`. Confira as regiões indicadas antes do uso operacional. Em **Tags.xlsx**, cada linha de **Ocorrências** identifica a linha da aba **Tags**, o arquivo PNG, os identificadores da tag, da leitura e da unidade e a função opcional PV ou SP.

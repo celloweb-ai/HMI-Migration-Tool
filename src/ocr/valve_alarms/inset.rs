@@ -3,7 +3,7 @@ use super::*;
 // JPEG colour bleed can connect a warning square to the outer pill. In
 // that case the colour component spans both, but the luminance profile
 // still shows a thin wall, a clear gap and a separate dark square.
-pub(in crate::processing) fn erase_compressed_inset(
+pub(crate) fn erase_compressed_inset(
     img: &mut RgbImage,
     [left, top, right, bottom]: [usize; 4],
     protected: &[BoxN],
@@ -56,10 +56,7 @@ pub(in crate::processing) fn erase_compressed_inset(
 
 // Shared with OCR refinement. An apparent zero can only be retired when
 // this same probe resolves both the separate wall and the central mark.
-pub(in crate::processing) fn compressed_inset(
-    img: &RgbImage,
-    field: [usize; 4],
-) -> Option<[usize; 4]> {
+pub(crate) fn compressed_inset(img: &RgbImage, field: [usize; 4]) -> Option<[usize; 4]> {
     inspect(img, field, false)
 }
 

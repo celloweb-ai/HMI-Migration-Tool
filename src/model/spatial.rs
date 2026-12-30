@@ -1,5 +1,5 @@
 //! Bounded uniform-grid queries for occurrence links and overlap review.
-use crate::model::BoxN;
+use super::BoxN;
 const GRID: u32 = 32;
 const MAX_CANDIDATES: usize = 4096;
 #[derive(Default)]

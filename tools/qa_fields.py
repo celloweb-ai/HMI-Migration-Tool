@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from qa_inventory import CURRENT_PIPELINE, csv_row, digest, load, save, run_tesseract
+from qa_inventory import PAGE_ANALYSIS, csv_row, digest, load, save, run_tesseract
 
 ASSETS = {
     "pp-ocrv6_small_rec.onnx": "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
@@ -178,7 +178,7 @@ def recognize(screen, spec, reader, tesseract=None):
         raise ValueError("Forneça somente geometria e identidade do recorte")
     page = load(screen/"review-session.pivision")["pages"][0]
     if (page["source"]["Pdf"]["page"]+1 != spec["source_page"] or not page["analyzed"]
-            or page["pipeline_version"] != CURRENT_PIPELINE or any(r["manual"] for r in page["regions"])):
+            or page["pipeline_version"] != PAGE_ANALYSIS or any(r["manual"] for r in page["regions"])):
         raise ValueError("A sessão deve conter a análise automática original da página")
     with Image.open(screen/"original-crop.png") as raw:
         image = raw.convert("RGB")

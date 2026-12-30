@@ -1,6 +1,7 @@
 //! Restore neutral tones only where the source proves the geometry. Run
 //! before the independent residual audit. Never use a QA finding as a mask.
 use super::*;
+use crate::domain_profile::is_suo;
 use image::GrayImage;
 mod interlock;
 pub(super) mod notes;
@@ -59,36 +60,6 @@ pub(super) fn apply(
         squares(src, out, guard);
         outlines(src, out, guard, page);
         suo_slots(src, out, guard, page, settings);
-    }
-    for p in page
-        .regions
-        .iter()
-        .filter(|p| crate::safety::active_alarm(p))
-    {
-        let Some(a) = p.rect.clipped_local(page.crop) else {
-            continue;
-        };
-        let (x, y, r, b) = a.to_pixel_rect(w, h);
-        if r - x > 144 || b - y > 80 || x < 2 || y < 2 || r + 2 >= w || b + 2 >= h {
-            continue;
-        }
-        let bg = *src.get_pixel(x - 2, y - 2);
-        if bg.0 != [bg.0[0]; 3]
-            || !(180..=235).contains(&bg.0[0])
-            || !(x - 2..=r + 1)
-                .all(|i| *src.get_pixel(i, y - 2) == bg && *src.get_pixel(i, b + 1) == bg)
-            || !(y - 2..=b + 1)
-                .all(|j| *src.get_pixel(x - 2, j) == bg && *src.get_pixel(r + 1, j) == bg)
-        {
-            continue;
-        }
-        for j in y - 1..=b {
-            for i in x - 1..=r {
-                if guard.get_pixel(i, j)[0] == 0 {
-                    out.put_pixel(i, j, bg);
-                }
-            }
-        }
     }
 }
 
@@ -413,7 +384,7 @@ fn suo_slots(
         !r.manual
             && r.kind == Kind::Status
             && r.independently_confirmed
-            && matches!(r.text.as_str(), "ASUO" | "MSUO")
+            && is_suo(r.text.as_str())
             && crate::safety::preserved_badge(r)
     }) {
         let Some(local) = mode.rect.clipped_local(page.crop) else {
@@ -609,13 +580,7 @@ mod tests {
             };
             let mut result = source.clone();
             apply(&source, &mut result, &guard, &p, &settings);
-            for (x, y, pixel) in source.enumerate_pixels() {
-                if (99..=116).contains(&x) && (39..=62).contains(&y) {
-                    assert_eq!(result.get_pixel(x, y).0, [plane; 3]);
-                } else {
-                    assert_eq!(result.get_pixel(x, y), pixel);
-                }
-            }
+            assert_eq!(result, source);
             p.regions[0].choose(ReviewChoice::Keep);
             let mut kept = source.clone();
             apply(&source, &mut kept, &guard, &p, &settings);
@@ -633,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_only_confirmed_alarm_slots_and_keep_protected_pixels() {
+    fn keep_all_four_alarm_types_even_with_legacy_removal_flags() {
         use crate::model::{Region, ReviewChoice, Source};
         let mut src = RgbImage::from_pixel(256, 128, Rgb([192; 3]));
         let mut guard = GrayImage::new(256, 128);
@@ -682,13 +647,7 @@ mod tests {
         };
         let mut end = src.clone();
         apply(&src, &mut end, &guard, &page, &settings);
-        for (x, y, p) in end.enumerate_pixels() {
-            if (33..62).contains(&y) || y == 32 && guard.get_pixel(x, y)[0] == 0 {
-                assert_eq!(p.0, [192; 3]);
-            } else {
-                assert_eq!(p, src.get_pixel(x, y));
-            }
-        }
+        assert_eq!(end, src);
         for r in &mut page.regions {
             r.review_choice = Some(ReviewChoice::Keep);
         }

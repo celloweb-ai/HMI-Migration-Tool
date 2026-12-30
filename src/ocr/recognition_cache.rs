@@ -16,10 +16,39 @@ use std::{
 
 // Version of the cached detector + fusion result only. Bump when any
 // operation preceding cache.store changes. Refinement always runs on hits.
-const BASE_RECOGNITION_VERSION: u32 = 36;
+const BASE_RECOGNITION_VERSION: u32 = 37;
 const ENTRY_LIMIT: u64 = 2 * 1024 * 1024;
 const DISK_LIMIT: u64 = 64 * 1024 * 1024;
 const FILE_LIMIT: usize = 1000;
+const SCAN_INTERVAL: usize = 32;
+
+// One active cache directory per process. Stores and cache purges already hold
+// privacy::disk_io(), so accounting follows the same ordering as publication.
+static DISK_USAGE: Mutex<Option<DiskUsage>> = Mutex::new(None);
+
+struct DiskUsage {
+    root: PathBuf,
+    generation: u64,
+    bytes: u64,
+    count: usize,
+    writes: usize,
+}
+
+impl DiskUsage {
+    fn needs_scan(&mut self, root: &Path, generation: u64, old: Option<u64>, new: u64) -> bool {
+        if self.root != root || self.generation != generation {
+            return true;
+        }
+        self.bytes = self
+            .bytes
+            .saturating_sub(old.unwrap_or(0))
+            .saturating_add(new);
+        self.count += usize::from(old.is_none());
+        self.writes += 1;
+        self.bytes > DISK_LIMIT || self.count > FILE_LIMIT || self.writes >= SCAN_INTERVAL
+    }
+}
+
 #[cfg(test)]
 const MODEL_FILES: [&str; 4] = [
     super::paddle::ASSETS[0],
@@ -203,7 +232,10 @@ impl Entry {
         if self.1 != crate::privacy::generation() {
             return Ok(());
         }
-        let root = self.0.parent().unwrap();
+        let root = self
+            .0
+            .parent()
+            .ok_or_else(|| std::io::Error::other("Cache OCR sem diretório"))?;
         let bytes = serde_json::to_vec(&CachedRecognition {
             regions: regions.to_vec(),
             angle,
@@ -217,12 +249,28 @@ impl Entry {
             return Ok(());
         }
         fs::create_dir_all(root)?;
+        let old = fs::symlink_metadata(&self.0)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
         let temp = crate::preferences::unique_temp_path(&self.0);
-        let write = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &self.0));
-        if write.is_err() {
-            let _ = fs::remove_file(&temp);
+        publish_entry(&temp, &self.0, &bytes)?;
+        let mut usage = DISK_USAGE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if usage
+            .as_mut()
+            .is_none_or(|u| u.needs_scan(root, self.1, old, bytes.len() as u64))
+        {
+            // Reconcile other processes periodically, or immediately at a budget boundary.
+            // Invalidate first so a failed scan is retried at the next write.
+            *usage = None;
+            *usage = Some(self.prune(root)?);
         }
-        write?;
+        Ok(())
+    }
+
+    fn prune(&self, root: &Path) -> std::io::Result<DiskUsage> {
         let mut files: Vec<_> = fs::read_dir(root)?
             .flatten()
             .filter_map(|e| {
@@ -249,14 +297,99 @@ impl Entry {
                 count -= 1;
             }
         }
-        Ok(())
+        Ok(DiskUsage {
+            root: root.to_owned(),
+            generation: self.1,
+            bytes: total,
+            count,
+            writes: 0,
+        })
     }
+}
+
+fn publish_entry(temp: &Path, destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::preferences::write_new(temp, bytes)?;
+    if let Err(error) = fs::rename(temp, destination) {
+        let _ = fs::remove_file(temp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Kind, Page, Source};
+
+    #[test]
+    fn ocr_scan_is_amortized_but_budget_and_namespace_changes_are_immediate() {
+        let root = Path::new("cache");
+        let mut usage = DiskUsage {
+            root: root.into(),
+            generation: 3,
+            bytes: 500,
+            count: 1,
+            writes: 0,
+        };
+        for _ in 1..SCAN_INTERVAL {
+            assert!(!usage.needs_scan(root, 3, None, 100));
+        }
+        assert!(usage.needs_scan(root, 3, None, 100));
+        assert_eq!(usage.count, 1 + SCAN_INTERVAL);
+        usage.writes = 0;
+        usage.count = FILE_LIMIT;
+        usage.bytes = DISK_LIMIT;
+        assert!(!usage.needs_scan(root, 3, Some(100), 100));
+        assert!(usage.needs_scan(root, 3, Some(100), 101));
+        usage.bytes = 500;
+        assert!(usage.needs_scan(root, 3, None, 1));
+        usage.count = 1;
+        assert!(usage.needs_scan(root, 4, None, 1));
+        assert!(usage.needs_scan(Path::new("other"), 3, None, 1));
+    }
+
+    #[test]
+    fn ocr_prune_keeps_the_published_entry_and_unrelated_files() {
+        let root = std::env::temp_dir().join(format!(
+            "ocr-prune-{}-{}",
+            std::process::id(),
+            crate::model::new_region_id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let current = Entry(root.join(format!("{:064x}.json", 1)), 3);
+        let other = root.join(format!("{:064x}.json", 2));
+        let unrelated = root.join("notes.json");
+        fs::write(&current.0, b"current").unwrap();
+        fs::write(&unrelated, b"mine").unwrap();
+        fs::File::create(&other)
+            .unwrap()
+            .set_len(DISK_LIMIT)
+            .unwrap();
+        let usage = current.prune(&root).unwrap();
+        assert!(!other.exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"mine");
+        assert_eq!(fs::read(&current.0).unwrap(), b"current");
+        assert_eq!((usage.bytes, usage.count, usage.writes), (7, 1, 0));
+        fs::remove_file(current.0).unwrap();
+        fs::remove_file(unrelated).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cache_never_truncates_or_removes_a_foreign_temp_file() {
+        let path = std::env::temp_dir().join(format!(
+            "ocr-{}-{}.json",
+            std::process::id(),
+            crate::model::new_region_id()
+        ));
+        let temp = crate::preferences::unique_temp_path(&path);
+        fs::write(&temp, b"previous").unwrap();
+        let error = publish_entry(&temp, &path, b"new").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&temp).unwrap(), b"previous");
+        assert!(!path.exists());
+        fs::remove_file(temp).unwrap();
+    }
 
     #[test]
     fn cached_recognition_invalidates_changed_pixels_tokens_models_and_preserves_manual_decisions()

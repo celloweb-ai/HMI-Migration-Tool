@@ -1,8 +1,8 @@
-# HMI Migration Tool 4.1.10
+# HMI Migration Tool 4.1.11
 
 O HMI Migration Tool prepara fundos de sinóticos para o AVEVA PI Vision. Processa os documentos localmente, retira indicações dinâmicas confirmadas e preserva as unidades, os identificadores e os contornos.
 
-Na versão 4.1.10, a revisão destaca o elemento na imagem original e permite decidir o que fica no fundo do sinótico. O pipeline 36 reforça a separação entre valores e unidades e verifica a integridade de símbolos e títulos. Consulte as [notas da versão](docs/RELEASE_4.1.10.md), os [critérios de verificação](docs/QA_4.1.10.md), a [cobertura do OCR](docs/COBERTURA_OCR.md) e o [fluxo de revisão e exportação](docs/REVISAO_E_EXPORTACAO.md).
+Na versão 4.1.11, a revisão destaca o elemento na imagem original e permite decidir o que fica no fundo do sinótico. O pipeline 38 reforça a separação entre valores e unidades e verifica a integridade de símbolos e títulos. Consulte as [notas da versão](docs/RELEASE_4.1.11.md), os [critérios de verificação](docs/QA_4.1.11.md), a [cobertura do OCR](docs/COBERTURA_OCR.md) e o [fluxo de revisão e exportação](docs/REVISAO_E_EXPORTACAO.md).
 
 A [varredura do pipeline 28](docs/VARREDURA_PIPELINE_28.md) explica os critérios de preservação de linhas e de revisão de contadores e barras de nível.
 
@@ -36,11 +36,11 @@ O ZIP contém **um PNG sem perdas por tela** em `displays/` e **Tags.xlsx** na r
 
 O perfil padrão é **3072 × 1806 px**, com proporções preservadas. Prévia, QA, inventários e exportação compartilham a mesma geometria. O título permanece centralizado e o aplicativo aproveita faixas superiores vazias sem esticar os símbolos.
 
-A limpeza retira BAD no campo de qualidade e as indicações L, LL, H e HH quando há evidência de alarme ativo. Preserva legendas, limites fixos, unidades e regiões protegidas. As caixas MOS, ASUO e MSUO permanecem visíveis sem o realce de ativação.
+A limpeza retira BAD no campo de qualidade e preserva as letras L, LL, H e HH presentes na origem, inclusive em alarmes ativos. Preserva legendas, limites fixos, unidades e regiões protegidas. As caixas MOS, ASUO e MSUO permanecem visíveis sem o realce de ativação.
 
 Os preenchimentos dinâmicos reconhecidos em níveis, válvulas, atuadores e campos circulares ficam claros. Contornos, graduações e textos fixos permanecem. PSD, ESD e HIPPS mantêm a identificação em preto sobre cinza claro. Nas bombas, os indicadores conservam a disposição da origem. Nas tríades reconhecidas, inclusive as espelhadas, as letras aparecem diretamente sobre o fundo.
 
-A [versão 4.1.10 para Windows x64](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.10) oferece ZIP portátil, MSI e Setup EXE. Compare o SHA-256 do arquivo escolhido com a entrada em `SHA256SUMS.txt` antes de instalar.
+A [versão 4.1.11 para Windows x64](https://github.com/celloweb-ai/HMI-Migration-Tool/releases/tag/v4.1.11) oferece ZIP portátil, MSI e Setup EXE. Compare o SHA-256 do arquivo escolhido com a entrada em `SHA256SUMS.txt` antes de instalar.
 
 `Tags.xlsx` lista as tags elegíveis pela geometria final, incluindo identificadores literais que não correspondem ao padrão de normalização. Para cada ocorrência, registra a leitura original, a unidade quando a associação é inequívoca, as coordenadas normalizadas e em pixels e os nomes das imagens exportadas. A coluna JPG fica vazia quando essa cópia é omitida. A leitura original permanece na planilha após sua retirada da imagem. Associações ambíguas ficam vazias para revisão. O inventário de **edição da revisão** em CSV/XLSX/JSON continua como ação secundária e não substitui a planilha automática. Veja [templates e schema 2](templates/README.md).
 
@@ -51,14 +51,14 @@ O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e c
 Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
 
 ```powershell
-Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.10_Windows_x64_Portatil.zip'
+Unblock-File -LiteralPath '.\HMI_Migration_Tool_4.1.11_Windows_x64_Portatil.zip'
 ```
 
 Extraia todo o pacote, execute **`Desbloquear.cmd`** por duplo clique e depois abra `HMI_Migration_Tool.exe`. O script remove a marca de download dos arquivos da própria pasta e subpastas, informa falhas e retorna código diferente de zero se algum arquivo não puder ser processado. Se o Actions entregar um ZIP externo contendo o `Portatil.zip`, desbloqueie cada ZIP antes da respectiva extração.
 
 O MOTW (`Zone.Identifier`) é aplicado no computador de destino durante o download; removê-lo no runner não evita a marca no próximo download. `Unblock-File` remove esse fluxo, conforme a [documentação da Microsoft](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/unblock-file?view=powershell-5.1). O wrapper usa `ExecutionPolicy Bypass` somente no processo iniciado, sem alterar políticas globais, registro ou GPO.
 
-Também é possível obter o pacote com [`gh release download v4.1.10`](https://cli.github.com/manual/gh_release_download) ou distribuí-lo por compartilhamento interno ou Intune conforme a política da organização. Veja o [guia do portátil](LEIA-ME.md#desbloqueio-do-pacote-no-windows) para o procedimento completo. O desbloqueio não assina o executável nem substitui regras de segurança corporativas.
+Também é possível obter o pacote com [`gh release download v4.1.11`](https://cli.github.com/manual/gh_release_download) ou distribuí-lo por compartilhamento interno ou Intune conforme a política da organização. Veja o [guia do portátil](LEIA-ME.md#desbloqueio-do-pacote-no-windows) para o procedimento completo. O desbloqueio não assina o executável nem substitui regras de segurança corporativas.
 
 MSI e Setup EXE instalam o aplicativo para o usuário atual. Consulte [Instaladores Windows](docs/INSTALADORES_WINDOWS.md) e o [fluxo de verificação local](docs/RELEASE_LOCAL_WINDOWS.md).
 
