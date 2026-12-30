@@ -673,20 +673,7 @@ impl Plan {
         );
         page.regions = detections
             .iter()
-            .map(|d| Region {
-                uid: crate::model::new_region_id(),
-                text: d.text.clone(),
-                rect: d.rect,
-                kind: classify(&d.text),
-                confidence: Some(d.confidence),
-                manual: false,
-                remove: false,
-                numeric_only: false,
-                number_bbox: None,
-                independently_confirmed: false,
-                removal_requested: false,
-                review_choice: None,
-            })
+            .map(Detection::provisional_region)
             .collect();
         Self::capture(source, &page)
     }

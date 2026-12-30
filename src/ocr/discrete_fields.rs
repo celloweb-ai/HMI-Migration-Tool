@@ -430,20 +430,7 @@ pub(super) fn recover(
     }
     let context: Vec<_> = detections
         .iter()
-        .map(|d| Region {
-            uid: crate::model::new_region_id(),
-            text: d.text.clone(),
-            rect: d.rect,
-            kind: classify(&d.text),
-            confidence: Some(d.confidence),
-            manual: false,
-            remove: false,
-            numeric_only: false,
-            number_bbox: None,
-            independently_confirmed: false,
-            removal_requested: false,
-            review_choice: None,
-        })
+        .map(Detection::provisional_region)
         .collect();
     let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(rgb, &context);
     #[cfg(test)]

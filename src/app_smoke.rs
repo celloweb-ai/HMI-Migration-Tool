@@ -22,6 +22,34 @@ pub(super) struct UiSmoke {
     pub(super) frames: usize,
     capture: FrameCapture,
     pub(super) initial_crop: BoxN,
+    preferences: PreferenceProbe,
+}
+
+struct PreferenceProbe {
+    path: PathBuf,
+    before: Option<SourceVersion>,
+}
+
+impl PreferenceProbe {
+    fn snapshot(path: &std::path::Path) -> std::io::Result<Option<SourceVersion>> {
+        match Source::Image(path.to_path_buf()).version() {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn start(path: PathBuf) -> std::io::Result<Self> {
+        Ok(Self {
+            before: Self::snapshot(&path)?,
+            path,
+        })
+    }
+
+    fn changed(&self) -> bool {
+        // A failed final check cannot be reported as evidence of isolation.
+        Self::snapshot(&self.path).map_or(true, |after| after != self.before)
+    }
 }
 
 /// A viewport screenshot is deferred to another frame by eframe. On Windows
@@ -267,6 +295,12 @@ impl App {
         directory: PathBuf,
     ) -> anyhow::Result<()> {
         std::fs::create_dir_all(&directory)?;
+        let preferences = PreferenceProbe::start(
+            self.shell
+                .preferences_path
+                .clone()
+                .unwrap_or_else(Preferences::path),
+        )?;
         let source = directory.join("Demo_Separacao.jpg");
         std::fs::write(&source, include_bytes!("../assets/Demo_Separacao.jpg"))?;
         let mut page = Page::new(0, "Demo_Separacao.jpg".into(), Source::Image(source));
@@ -294,6 +328,7 @@ impl App {
         self.set_focus(0);
         self.shell.preferences_path = None;
         self.shell.diagnostics.smoke = Some(UiSmoke {
+            preferences,
             directory,
             stage: 0,
             frames: 0,
@@ -483,7 +518,7 @@ impl App {
                     "version": env!("CARGO_PKG_VERSION"),
                     "screenshots": SMOKE_STAGES.iter().map(|s| s.0).collect::<Vec<_>>(),
                     "errors": self.feedback.errors,
-                    "preferences_written": false
+                    "preferences_written": smoke.preferences.changed()
                 });
                 std::fs::write(
                     smoke.directory.join("ui-smoke.json"),
@@ -501,6 +536,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_probe_detects_new_changed_and_removed_preferences() {
+        let path = crate::preferences::unique_temp_path(&std::env::temp_dir().join("smoke-prefs"));
+        let empty = PreferenceProbe::start(path.clone()).unwrap();
+        assert!(!empty.changed());
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(empty.changed());
+        let initial = PreferenceProbe::start(path.clone()).unwrap();
+        assert!(!initial.changed());
+        std::fs::write(&path, b"{\"theme\":1}").unwrap();
+        assert!(initial.changed());
+        std::fs::remove_file(path).unwrap();
+        assert!(initial.changed());
+    }
 
     #[test]
     fn capture_checks_the_drawable_at_readback_including_minimum_window_transition() {

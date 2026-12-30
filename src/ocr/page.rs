@@ -28,7 +28,12 @@ impl Page {
         source_version: SourceVersion,
     ) {
         let changed_source = self.prepare_changed_source(source_version);
-        self.replace_ocr_regions(regions);
+        let conflicts = if changed_source {
+            self.replace_changed_ocr_regions(regions)
+        } else {
+            self.replace_ocr_regions(regions);
+            Vec::new()
+        };
         if !self.manual_angle || !self.angle.is_finite() {
             self.angle = if detected_angle.is_finite() {
                 detected_angle.clamp(-5., 5.)
@@ -49,6 +54,7 @@ impl Page {
                     .into(),
             );
         }
+        self.warnings.extend(conflicts);
         if self.regions.is_empty() {
             self.warnings
                 .push("OCR não encontrou texto; revise as áreas manualmente.".into());

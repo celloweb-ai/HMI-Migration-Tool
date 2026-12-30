@@ -281,7 +281,7 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
                 p.pipeline_version,
                 &p.analysis_recognition,
                 (
-                    p.source.path().as_os_str().as_encoded_bytes(),
+                    p.source.approval_path_bytes(),
                     match &p.source {
                         Source::Image(_) => (None, None),
                         Source::Pdf { page, .. } => (Some(page), None),
@@ -309,7 +309,10 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
         crate::versions::RENDER_PIPELINE,
         ocr::fresh_recognition_identity(),
         ocr::recognition_content_identity(),
-        crate::privacy::generation(),
+        // Retain the original tuple layout for sessions saved with the
+        // default cache. Process-local cache epochs belong to worker keys,
+        // never to the identity of an approved screen.
+        0_u64,
     );
     // Never reuse an approval after a serialization failure.
     let Ok(bytes) = serde_json::to_vec(&snapshot) else {
@@ -684,6 +687,7 @@ fn export_impl(
                 anyhow::ensure!(p.source.version()? == source_version, "O arquivo de origem mudou durante a exportação. Refaça a revisão.");
                 check_cancel()?;
                 let processed = processing::render_operational(&original, &p, settings_ref).0;
+                processed.qa.check_integrity()?;
                 let final_tags=output_tags(&p,&processed.geometry);
                 let output = processed.image;
                 let post_report = processed.report;
@@ -747,7 +751,10 @@ fn export_impl(
                     );
                     exported += 1;
                 }
-                Err(e) if approved.is_some() => {
+                Err(e)
+                    if approved.is_some()
+                        || e.is::<crate::experion_theme::IntegrityViolation>() =>
+                {
                     bail!("{label_fallback}: {e:#}. Nenhum ZIP final foi gravado.")
                 }
                 Err(e) => warnings.push(format!("{label_fallback}: {e:#}")),

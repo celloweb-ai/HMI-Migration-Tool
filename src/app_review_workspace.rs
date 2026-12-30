@@ -68,6 +68,9 @@ pub(super) enum Treatment {
 }
 
 impl Draft {
+    pub(super) fn text_id(&self) -> egui::Id {
+        egui::Id::new(("region-draft-text", self.page, self.value.uid))
+    }
     pub fn dirty(&self) -> bool {
         self.base != self.value || self.association_changed || self.split.is_some()
     }
@@ -230,6 +233,8 @@ impl Adjustment {
     }
 }
 pub(super) struct ReturnPoint {
+    pub pane: Pane,
+    pub all: bool,
     pub page: usize,
     pub source: Source,
     pub version: Option<SourceVersion>,
@@ -274,6 +279,7 @@ pub(super) struct Workspace {
     pub ocr: Option<DraftOcr>,
     pub problem: Option<(usize, Option<u64>, String)>,
     pub pixel_problem: Option<super::app_review_problems::Problem>,
+    pub deferred_problem: Option<Box<super::app_review_problems::Problem>>,
     pub last_treatment: Option<(usize, u64)>,
     pub rule_preview: Option<(String, RuleCandidates)>,
     pub validation_job: Option<u64>,
@@ -282,6 +288,7 @@ pub(super) struct Workspace {
 
 impl Workspace {
     pub(super) fn enter_pane(&mut self, pane: Pane) {
+        self.deferred_problem = None;
         self.collapsed = false;
         self.pane = pane;
         if matches!(pane, Pane::Queue | Pane::Tags) {
@@ -586,6 +593,9 @@ impl App {
         self.snapshot();
         let page = &mut self.project.pages[d.page];
         page.regions[idx] = value.clone();
+        if !association_only {
+            page.clear_ocr_reclassification(value.uid);
+        }
         let mut unit_id = d.unit;
         if let Some(mut unit) = engineering {
             let same = page.regions.iter().position(|r| {
@@ -673,6 +683,9 @@ impl App {
         true
     }
     pub(super) fn close_review_editor(&mut self) {
+        self.review.workspace.deferred_problem = None;
+        self.review.elements.pending_focus = None;
+        self.review.elements.pending_bounds = None;
         self.review.workspace.pixel_problem = None;
         self.review.workspace.problem = None;
         if let Some(d) = &self.review.workspace.draft {
@@ -686,6 +699,7 @@ impl App {
         self.review.workspace.restore_scroll = true;
     }
     pub(super) fn discard_review_drafts(&mut self) {
+        self.clear_candidate_focus();
         let appearance = self.review.workspace.adjustment.take().is_some();
         self.review.workspace.draft = None;
         self.review.workspace.serial = self.review.workspace.serial.wrapping_add(1);
@@ -729,6 +743,7 @@ impl App {
             self.project.settings = d.value;
             self.review_committed(None);
         }
+        self.clear_candidate_focus();
         self.review.workspace.enter_pane(Pane::Queue);
         true
     }
@@ -760,7 +775,7 @@ impl App {
             }
             Action::Pane(p) => self.open_review_pane(p),
             Action::Return => self.return_to_review_context(),
-            Action::Problem(p) => self.focus_problem(&p),
+            Action::Problem(p) => self.follow_review_problem(p),
             Action::Import(paths) => self.import(paths),
             Action::Open => self.open(),
             Action::New => self.new_project(),
@@ -890,13 +905,22 @@ impl App {
         let Some(action) = self.review.workspace.pending.clone() else {
             return;
         };
+        let history = match &action {
+            Action::Undo => Some("Descartar edição e desfazer"),
+            Action::Redo => Some("Descartar edição e refazer"),
+            _ => None,
+        };
         let mut decision = 0;
         egui::Modal::new(egui::Id::new("review-draft-decision")).show(ctx,|ui|{
             ui.heading(tr("Há uma edição em andamento"));
-            ui.label(tr("Aplique a correção, descarte o rascunho ou continue editando. Os dados confirmados permanecem preservados."));
+            if history.is_some() {
+                ui.label(tr("O histórico contém apenas as alterações confirmadas. Aplicar uma nova edição apaga as opções de refazer."));
+            } else {
+                ui.label(tr("Aplique a correção, descarte o rascunho ou continue editando. Os dados confirmados permanecem preservados."));
+            }
             ui.horizontal_wrapped(|ui|{
-                if ui.soft_button(tr("Aplicar e prosseguir")).clicked(){decision=1;}
-                if ui.soft_button(tr("Descartar e prosseguir")).clicked(){decision=2;}
+                if history.is_none() && ui.soft_button(tr("Aplicar e prosseguir")).clicked(){decision=1;}
+                if ui.soft_button(tr(history.unwrap_or("Descartar e prosseguir"))).clicked(){decision=2;}
                 if ui.soft_button(tr("Continuar editando")).clicked(){decision=3;}
             });
         });

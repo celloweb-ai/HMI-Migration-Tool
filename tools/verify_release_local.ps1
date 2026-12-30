@@ -59,7 +59,7 @@ try {
     else {
         Invoke-Check auditTool @('cargo','install','cargo-audit','--version','0.23.0','--locked')
         Invoke-Check denyTool @('cargo','install','cargo-deny','--version','0.22.2','--locked')
-        Invoke-Check audit @('cargo','audit')
+        Invoke-Check audit @($Python,'tools/check_dependency_health.py',(Join-Path $folder 'dependency-health.json'))
         Invoke-Check deny @('cargo','deny','--locked','check')
         Invoke-Check package @($Python,'tools/package.py')
         Invoke-Check portableProof @($Python,'tools/package.py','--check-portable',$package)

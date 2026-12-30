@@ -1,4 +1,5 @@
 pub(crate) mod readouts;
+mod recognition_merge;
 pub(crate) mod seals;
 pub(crate) mod spatial;
 pub(crate) use crate::domain_profile::{is_control_valve_tag, is_valve_tag};
@@ -888,7 +889,11 @@ fn decision_bindings(manual: &Region, detected: &[Region]) -> Vec<DecisionBindin
 /// Recognition can recover the other half of a clipped occurrence. Rebind only
 /// unique, independently proved identities; generic protection/tag areas never
 /// acquire the geometry of nearby OCR text.
-fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]) {
+fn migrate_recovered_decisions(
+    manual: &mut Vec<Region>,
+    detected: &mut [Region],
+    reclassified: &mut std::collections::BTreeMap<u64, ReviewChoice>,
+) {
     let bindings: Vec<_> = manual
         .iter()
         .map(|r| decision_bindings(r, detected))
@@ -954,11 +959,18 @@ fn migrate_recovered_decisions(manual: &mut Vec<Region>, detected: &mut [Region]
                     recovered.remove = true;
                     recovered.removal_requested = true;
                     recovered.review_choice = Some(ReviewChoice::Remove);
+                    if let Some(previous) = old.review_choice.filter(|c| *c != ReviewChoice::Remove)
+                    {
+                        reclassified.insert(old.uid, previous);
+                    }
                 }
                 *old = recovered;
                 if let Some(index) = binding.unit {
                     let mut unit = detected[index].clone();
-                    unit.choose(ReviewChoice::Keep);
+                    // Keep this guard through the overlap merge, but the
+                    // operator never selected the recovered unit itself.
+                    unit.manual = false;
+                    unit.apply_operational_policy();
                     units.push(unit);
                 }
                 continue;
@@ -1022,6 +1034,10 @@ pub struct Page {
     pub readout_links: Vec<readouts::ReadoutLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pixel_cleanups: Vec<PixelCleanup>,
+    /// The original decision before a verified OCR recovery changed the action.
+    /// Keep the stable occurrence ID, without attributing the new action to the user.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) ocr_reclassifications: std::collections::BTreeMap<u64, ReviewChoice>,
     pub regions: Vec<Region>,
     pub analyzed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1054,6 +1070,7 @@ impl Page {
             crop_approval: None,
             readout_links: Vec::new(),
             pixel_cleanups: Vec::new(),
+            ocr_reclassifications: Default::default(),
             regions: vec![],
             analyzed: false,
             analysis_recognition: None,
@@ -1186,8 +1203,8 @@ impl Page {
         }
         changed
     }
-    /// Reapply a keep/remove decision to newly recognized values instead of retaining
-    /// a stale manually selected number from a replaced source document.
+    /// Invalidate source-bound evidence before matching prior decisions against
+    /// a fresh recognition. Retain old text only for the identity comparison.
     pub fn prepare_changed_source(&mut self, current: SourceVersion) -> bool {
         let changed = self
             .analysis_source_version
@@ -1196,13 +1213,6 @@ impl Page {
             self.pixel_cleanups.clear();
             self.readout_links.clear();
             for region in &mut self.regions {
-                if region.manual && region.kind == Kind::Value {
-                    region.text.clear();
-                    region.number_bbox = None;
-                    region.numeric_only = false;
-                    region.independently_confirmed = false;
-                    region.confidence = None;
-                }
                 if region.manual {
                     region.invalidate_active_alarm_proof();
                 }
@@ -1246,7 +1256,7 @@ impl Page {
                 used.insert(r.uid);
             }
         }
-        migrate_recovered_decisions(&mut manual, &mut detected);
+        migrate_recovered_decisions(&mut manual, &mut detected, &mut self.ocr_reclassifications);
         let mut unresolved_manual = Vec::new();
         let mut keep_manual = Vec::new();
         // A single match for each mask is still ambiguous when two masks
@@ -1299,6 +1309,8 @@ impl Page {
                     r.manual = true;
                     r.review_choice = m.review_choice;
                     if resolved_pending {
+                        self.ocr_reclassifications
+                            .insert(m.uid, ReviewChoice::Pending);
                         r.remove = true;
                         r.removal_requested = true;
                         r.review_choice = Some(ReviewChoice::Remove);
@@ -1326,6 +1338,7 @@ impl Page {
         self.regions = detected;
         self.pipeline_version = crate::versions::PAGE_ANALYSIS;
         self.apply_operational_policy();
+        self.prune_ocr_reclassifications();
     }
 }
 
@@ -1917,10 +1930,25 @@ mod tests {
                 assert_eq!(migrated.review_choice, Some(ReviewChoice::Remove));
                 assert!(migrated.remove && migrated.removal_requested);
                 assert!(migrated.manual && migrated.numeric_only);
+                assert_eq!(
+                    page.ocr_reclassified(migrated),
+                    choice != ReviewChoice::Remove
+                );
+                assert_eq!(
+                    page.ocr_reclassifications.get(&old.uid).copied(),
+                    (choice != ReviewChoice::Remove).then_some(choice)
+                );
                 let engineering = page.regions.iter().find(|r| r.kind == Kind::Unit).unwrap();
                 assert_eq!(engineering.review_choice, Some(ReviewChoice::Keep));
-                assert!(engineering.manual && !engineering.remove);
+                assert!(!engineering.manual && !engineering.remove);
+                assert!(!engineering.removal_requested && !engineering.authorized_for_removal());
+                assert_eq!(engineering.rect, unit.rect);
+                assert_eq!(engineering.uid, unit.uid);
             }
+            let mut restored: Page =
+                serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
+            restored.clear_ocr_reclassification(old.uid);
+            assert!(restored.ocr_reclassifications.is_empty());
         }
     }
 

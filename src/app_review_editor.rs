@@ -21,11 +21,45 @@ fn association_search_distinguishes_equal_text_by_uid() {
 }
 
 impl App {
+    /// A completed decision is shown as a result, not presented as a request
+    /// to repeat the same operation. Pending rows retain both choices.
+    pub(super) fn applied_review_choice(
+        &mut self,
+        draft: &app_review_workspace::Draft,
+    ) -> Option<ReviewChoice> {
+        if draft.dirty()
+            || !self.preparation_ready(draft.page)
+            || self
+                .batch_problems()
+                .iter()
+                .any(|p| p.page == draft.page && p.uid == Some(draft.base.uid))
+        {
+            return None;
+        }
+        let index = self
+            .project
+            .pages
+            .get(draft.page)?
+            .regions
+            .iter()
+            .position(|r| *r == draft.base)?;
+        self.element_states()
+            .get(index)
+            .copied()
+            .filter(|c| *c != ReviewChoice::Pending)
+    }
     pub(super) fn review_region_editor(&mut self, ui: &mut egui::Ui) {
         let Some(mut draft) = self.review.workspace.draft.clone() else {
             return;
         };
         let before = draft.value.clone();
+        let applied = self.applied_review_choice(&draft);
+        let by_operator = draft.base.manual
+            && self
+                .project
+                .pages
+                .get(draft.page)
+                .is_some_and(|page| !page.ocr_reclassified(&draft.base));
         let association = (draft.tag, draft.unit, draft.role);
         ui.horizontal_wrapped(|ui| {
             if ui.soft_button(tr("Voltar à lista")).clicked()
@@ -59,7 +93,8 @@ impl App {
                 ui.label(tr("Texto reconhecido"));
                 ui.label(RichText::new(tr(draft.value.kind.name())).strong().color(palette().accent));
             });
-            let text_response=ui.soft_input_enabled(true,egui::TextEdit::singleline(&mut draft.value.text).id(egui::Id::new(("region-draft-text", draft.page, draft.value.uid))).desired_width(f32::INFINITY))
+            let id = draft.text_id();
+            let text_response=ui.soft_input_enabled(true,egui::TextEdit::singleline(&mut draft.value.text).id(id).desired_width(f32::INFINITY))
                 .help_on_hover(tr("Corrija o texto da ocorrência e confira a ação indicada no botão. Tab muda de campo sem salvar."));
             if self.review.workspace.editor_focus{text_response.request_focus();self.review.workspace.editor_focus=false;}
             if text_response.changed() {
@@ -73,6 +108,13 @@ impl App {
                 ui.label(RichText::new(tr("Na imagem normalizada")).strong());
                 if let Some(split) = &draft.split {
                     ui.label(tr(format!("Prévia: retirar {} · preservar {}",split.number,split.unit)));
+                } else if let Some(choice) = applied.filter(|_| !draft.dirty()) {
+                    ui.label(tr(match (choice, by_operator) {
+                        (ReviewChoice::Remove, true) => "Remoção confirmada na revisão.",
+                        (ReviewChoice::Remove, false) => "Remoção automática aplicada.",
+                        (_, true) => "Preservação confirmada na revisão.",
+                        (_, false) => "Elemento preservado automaticamente.",
+                    }));
                 } else {
                     ui.label(tr(draft.outcome()));
                 }
@@ -147,12 +189,14 @@ impl App {
             return;
         };
         let dirty = draft.dirty();
+        let applied = applied.filter(|_| !dirty);
         let available = self.review.workspace.ocr.is_none();
         let alternate_keep = draft.can_keep_element();
         let restore_removal = draft.can_restore_removal();
         let treatment = draft.treatment();
         let keep_only = alternate_keep
-            && (matches!(treatment, Treatment::Invalid | Treatment::Unchanged)
+            && (applied == Some(ReviewChoice::Remove)
+                || matches!(treatment, Treatment::Invalid | Treatment::Unchanged)
                 || (treatment == Treatment::Pending && !dirty));
         let enabled = (treatment != Treatment::Invalid || keep_only) && available;
         let label = if keep_only {
@@ -170,15 +214,19 @@ impl App {
         } else {
             draft.action_help()
         };
-        let button = egui::Button::new(
-            RichText::new(tr(label))
-                .strong()
-                .color(ui_kit::contrast_text(palette().accent)),
-        )
-        .min_size(egui::vec2(ui.available_width(), 30.))
-        .fill(palette().accent);
+        let button = if applied.is_some() {
+            egui::Button::new(tr(label))
+        } else {
+            egui::Button::new(
+                RichText::new(tr(label))
+                    .strong()
+                    .color(ui_kit::contrast_text(palette().accent)),
+            )
+            .fill(palette().accent)
+        }
+        .min_size(egui::vec2(ui.available_width(), 30.));
         let apply = ui.soft_add_enabled(enabled, button).help_on_hover(tr(help));
-        if enabled {
+        if enabled && applied.is_none() {
             ui_kit::prompt_action(ui, &apply);
         }
         let keep = alternate_keep

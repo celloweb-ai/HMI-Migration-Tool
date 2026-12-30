@@ -275,6 +275,10 @@ pub(crate) fn validate_review(
             "Retirada sem confirmação numérica ou separação de unidade em {}",
             invalid.join(", ")
         );
+        prepared
+            .qa
+            .check_integrity()
+            .map_err(|error| anyhow::anyhow!("{} · {error}", page.label))?;
         let regional = regional_issues(page, settings);
         issues.extend(distinct_quality_issues(page, &prepared.qa, &regional));
         issues.extend(regional);
@@ -365,31 +369,45 @@ pub(crate) fn render_preview(
             filters_applied: vec![],
         });
     }
-    let mut page = page.clone();
+    let (page, changed) = prepare_preview_page(page.clone(), &original)?;
+    preview_from_operational(page, original, settings, source_version, changed)
+}
+
+pub(crate) fn prepare_preview_page(
+    mut page: Page,
+    original: &DynamicImage,
+) -> anyhow::Result<(Page, bool)> {
     let needs_ocr = page.needs_ocr();
     if needs_ocr {
         ocr::analyze(&mut page)?;
     }
-    let before = page.regions.clone();
-    page = processing::operational_page(&original, &page);
-    let policy_changed = before != page.regions;
-    preview_from_operational(
-        page,
-        original,
-        settings,
-        source_version,
-        needs_ocr || policy_changed,
-    )
+    let operational = processing::operational_page(original, &page);
+    let changed = needs_ocr || page.regions != operational.regions;
+    Ok((operational, changed))
 }
 
 pub(crate) fn preview_from_operational(
-    mut page: Page,
+    page: Page,
     original: Arc<DynamicImage>,
     settings: &Settings,
     source_version: Option<SourceVersion>,
     return_page: bool,
 ) -> anyhow::Result<PreviewImages> {
-    let (processed, comparison) = processing::render_operational(&original, &page, settings);
+    let (images, _) =
+        preview_with_diagnostics(page, original, settings, source_version, return_page, None)?;
+    Ok(images)
+}
+
+pub(crate) fn preview_with_diagnostics(
+    mut page: Page,
+    original: Arc<DynamicImage>,
+    settings: &Settings,
+    source_version: Option<SourceVersion>,
+    return_page: bool,
+    trace: processing::TraceCallback<'_>,
+) -> anyhow::Result<(PreviewImages, Option<crate::neutral_fill::Report>)> {
+    let (processed, comparison, fill) =
+        processing::render_with_diagnostics(&original, &page, settings, trace);
     // A failed fill remains visible in QA. Keep the rolled-back image
     // and its diagnostic available to the reviewer and to --inspect.
     for record in &processed.safety_records {
@@ -406,17 +424,20 @@ pub(crate) fn preview_from_operational(
     let clean = processed.image;
     let qa = processed.qa;
     let report = processed.report;
-    Ok(PreviewImages {
-        geometry: Some(processed.geometry),
-        warning: page.warnings.join(" · "),
-        analyzed_page: return_page.then(|| Box::new(page)),
-        original,
-        source_version,
-        normalized: Some(DynamicImage::ImageRgb8(clean)),
-        comparison_original: Some(DynamicImage::ImageRgb8(comparison)),
-        qa_gate: Some(qa),
-        filters_applied: report.filters_applied,
-    })
+    Ok((
+        PreviewImages {
+            geometry: Some(processed.geometry),
+            warning: page.warnings.join(" · "),
+            analyzed_page: return_page.then(|| Box::new(page)),
+            original,
+            source_version,
+            normalized: Some(DynamicImage::ImageRgb8(clean)),
+            comparison_original: Some(DynamicImage::ImageRgb8(comparison)),
+            qa_gate: Some(qa),
+            filters_applied: report.filters_applied,
+        },
+        fill,
+    ))
 }
 
 type AnalysisCache = Option<(Vec<u8>, Page)>;

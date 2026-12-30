@@ -6,6 +6,7 @@ use app_review_workspace::{Action, ReturnPoint};
 pub(super) enum Origin {
     Source,
     Preparation,
+    Integrity,
     UnsafeRemoval,
     Region,
     MissingValue { index: usize, uid: u64 },
@@ -61,7 +62,8 @@ pub(super) struct ProblemCache {
     pub at: Instant,
     pub key: Option<[u8; 32]>,
     pub settings: Settings,
-    pub records: Vec<Problem>,
+    records: Arc<Vec<Problem>>,
+    per_page: HashMap<usize, Vec<usize>>,
     pub ready: usize,
 }
 impl App {
@@ -69,6 +71,26 @@ impl App {
         LocalReview::collect(self.review_problems(false))
     }
     pub(super) fn review_problems(&mut self, batch: bool) -> Vec<Problem> {
+        let rows = self.batch_problems();
+        if batch {
+            return rows.as_ref().clone();
+        }
+        self.selection
+            .focus
+            .and_then(|id| {
+                self.review
+                    .workspace
+                    .problem_cache
+                    .as_ref()?
+                    .per_page
+                    .get(&id)
+            })
+            .into_iter()
+            .flatten()
+            .map(|&index| rows[index].clone())
+            .collect()
+    }
+    pub(super) fn batch_problems(&mut self) -> Arc<Vec<Problem>> {
         let key = self.workflow_key();
         if let Some(cache) = self.review.workspace.problem_cache.as_ref().filter(|c| {
             (key.is_some() || self.checked_during_paint(c.at))
@@ -76,15 +98,11 @@ impl App {
                 && c.settings == self.project.settings
                 && c.at.elapsed() < Duration::from_secs(1)
         }) {
-            return cache
-                .records
-                .iter()
-                .filter(|p| batch || Some(p.page) == self.selection.focus)
-                .cloned()
-                .collect();
+            return Arc::clone(&cache.records);
         }
         let mut ready = 0;
         let mut problems = Vec::new();
+        let mut revisions = HashMap::new();
         let ids: Vec<_> = self
             .project
             .pages
@@ -97,6 +115,20 @@ impl App {
             v.configuration
                 == export::review_configuration(&self.selected(), &self.project.settings)
         });
+        let mut validation_by_page = HashMap::<usize, Vec<_>>::new();
+        if let Some(validation) = self
+            .flow
+            .review_validation
+            .as_ref()
+            .filter(|_| validation_current)
+        {
+            for (index, issue) in validation.issues.iter().enumerate() {
+                validation_by_page
+                    .entry(issue.page_id)
+                    .or_default()
+                    .push(index);
+            }
+        }
         for id in ids {
             if self.preparation_ready(id) {
                 ready += 1;
@@ -104,23 +136,23 @@ impl App {
             let path = self.project.pages[id].source.path().to_path_buf();
             let missing = !self.source_exists_cached(&path);
             let page = &self.project.pages[id];
+            let mut seen = std::collections::HashSet::new();
             let mut add = |origin: Origin,
                            uid: Option<u64>,
                            message: String,
                            rect: Option<BoxN>,
                            component: Option<[u8; 32]>| {
-                if !problems.iter().any(|p: &Problem| {
-                    p.page == id
-                        && p.uid == uid
-                        && p.message == message
-                        && p.rect == rect
-                        && p.component == component
-                }) {
+                // Rectangles are finite. Keep +0 and -0 equal, as with BoxN::eq.
+                let area = rect
+                    .map(|b| [b.x, b.y, b.w, b.h].map(|v| if v == 0. { 0 } else { v.to_bits() }));
+                if seen.insert((uid, message.clone(), area, component)) {
                     problems.push(Problem {
                         page: id,
                         epoch: page.review_epoch,
                         source: page.source.clone(),
-                        version: page.source.version().ok(),
+                        version: *revisions
+                            .entry(path.clone())
+                            .or_insert_with(|| page.source.version().ok()),
                         crop: page.crop,
                         origin,
                         uid,
@@ -186,7 +218,11 @@ impl App {
                 );
             }
             if let Some(qa) = self.prepared_quality(id) {
+                let damage = qa.integrity_violation();
+                let mut located_damage = false;
                 for issue in worker::distinct_quality_issues(page, qa, &regional) {
+                    let severe = damage.is_some_and(|reason| issue.message.starts_with(reason));
+                    located_damage |= severe;
                     let locations: Vec<_> = qa
                         .pixel_findings
                         .iter()
@@ -195,7 +231,11 @@ impl App {
                     if !locations.is_empty() {
                         for (index, finding) in locations.iter().enumerate() {
                             add(
-                                Origin::Quality,
+                                if severe {
+                                    Origin::Integrity
+                                } else {
+                                    Origin::Quality
+                                },
                                 None,
                                 format!(
                                     "{}: {} · Ponto {}/{}",
@@ -211,24 +251,24 @@ impl App {
                         continue;
                     }
                     add(
-                        Origin::Quality,
+                        if severe {
+                            Origin::Integrity
+                        } else {
+                            Origin::Quality
+                        },
                         issue.region.map(|i| page.regions[i].uid),
                         issue.message,
                         None,
                         None,
                     );
                 }
+                if let Some(reason) = damage.filter(|_| !located_damage) {
+                    add(Origin::Integrity, None, reason.to_owned(), None, None);
+                }
             }
-            if validation_current {
-                for issue in self
-                    .flow
-                    .review_validation
-                    .as_ref()
-                    .unwrap()
-                    .issues
-                    .iter()
-                    .filter(|i| i.page_id == id)
-                {
+            if let Some(issues) = validation_by_page.remove(&id) {
+                for index in issues {
+                    let issue = &self.flow.review_validation.as_ref().unwrap().issues[index];
                     let uid = issue
                         .region
                         .and_then(|i| page.regions.get(i))
@@ -253,17 +293,20 @@ impl App {
             }
         }
         problems.sort_by_key(|p| (p.origin.clone(), p.page, p.uid));
+        let mut per_page = HashMap::<usize, Vec<usize>>::new();
+        for (index, problem) in problems.iter().enumerate() {
+            per_page.entry(problem.page).or_default().push(index);
+        }
+        let problems = Arc::new(problems);
         self.review.workspace.problem_cache = Some(ProblemCache {
             at: Instant::now(),
             key,
             settings: self.project.settings.clone(),
-            records: problems.clone(),
+            records: Arc::clone(&problems),
+            per_page,
             ready,
         });
         problems
-            .into_iter()
-            .filter(|p| batch || Some(p.page) == self.selection.focus)
-            .collect()
     }
     pub(super) fn remember_review_context(&mut self) {
         if self.review.workspace.returning.is_some() {
@@ -274,6 +317,8 @@ impl App {
         };
         let page = &self.project.pages[id];
         self.review.workspace.returning = Some(ReturnPoint {
+            pane: self.review.workspace.pane,
+            all: self.review.elements.all,
             page: id,
             source: page.source.clone(),
             version: page.source.version().ok(),
@@ -328,10 +373,76 @@ impl App {
         self.views.comparison_view = saved.comparison;
         self.views.comparison = saved.compare;
         self.views.split = saved.split;
+        self.review.elements.all = saved.all;
+        self.open_review_pane(saved.pane);
         self.review.workspace.list_scroll = saved.scroll;
         self.review.workspace.restore_scroll = true;
         // Geometry arriving later must not recenter the restored views.
         self.review.elements.pending_focus = None;
+        self.review.elements.pending_bounds = None;
+    }
+    /// Applying a draft can change the page epoch, reorder links and require
+    /// new QA evidence. Never reuse the previous target as actionable evidence.
+    pub(super) fn follow_review_problem(&mut self, target: Box<Problem>) {
+        let page = target.page;
+        if !self.project.pages.get(page).is_some_and(|p| {
+            p.selected
+                && p.source == target.source
+                && p.crop == target.crop
+                && p.source.version().ok() == target.version
+        }) {
+            self.set_notice(
+                tr("A origem ou o recorte mudou. Confira a lista atual."),
+                NoticeKind::Warning,
+            );
+            return;
+        }
+        if target.component.is_some()
+            && !self.preparation_ready(page)
+            && self.preparation_failure(page).is_none()
+        {
+            self.close_review_editor();
+            self.set_focus(page);
+            self.review
+                .workspace
+                .enter_pane(app_review_workspace::Pane::Queue);
+            self.review.elements.all = false;
+            self.review.workspace.deferred_problem = Some(target);
+            return;
+        }
+        let rows = self.batch_problems();
+        let current = rows.iter().find(|p| {
+            if p.page != page || p.uid != target.uid {
+                return false;
+            }
+            if p.uid.is_some() {
+                return true;
+            }
+            match (&p.origin, &target.origin) {
+                (Origin::MissingValue { uid: a, .. }, Origin::MissingValue { uid: b, .. }) => {
+                    a == b && p.rect == target.rect
+                }
+                (Origin::Quality, Origin::Quality) if target.component.is_some() => {
+                    p.component == target.component && p.rect == target.rect
+                }
+                _ => p.origin == target.origin && p.message == target.message,
+            }
+        });
+        if let Some(current) = current {
+            self.focus_problem(current);
+        } else {
+            self.close_review_editor();
+            self.set_focus(page);
+            self.review
+                .workspace
+                .enter_pane(app_review_workspace::Pane::Queue);
+            self.review.elements.all = false;
+            if let Some(next) = self.local_review().decisions.first() {
+                self.focus_problem(next);
+            } else {
+                self.set_notice(tr("A ocorrência não está mais na fila."), NoticeKind::Info);
+            }
+        }
     }
     pub(super) fn focus_problem(&mut self, problem: &Problem) {
         if !self.project.pages.get(problem.page).is_some_and(|p| {
@@ -342,7 +453,14 @@ impl App {
         }) {
             return;
         }
-        self.review.workspace.collapsed = false;
+        if self.review_draft_dirty() {
+            self.guard_review(Action::Problem(Box::new(problem.clone())));
+            return;
+        }
+        self.review
+            .workspace
+            .enter_pane(app_review_workspace::Pane::Queue);
+        self.review.elements.all = false;
         self.views.expanded = None;
         if let Some(uid) = problem.uid {
             if let Some(i) = self.project.pages[problem.page]
@@ -353,9 +471,6 @@ impl App {
                 self.select_element(problem.page, i);
             }
         } else {
-            if self.guard_review(Action::Problem(Box::new(problem.clone()))) {
-                return;
-            }
             self.review.workspace.pixel_problem = None;
             self.set_focus(problem.page);
             self.review.workspace.draft = None;

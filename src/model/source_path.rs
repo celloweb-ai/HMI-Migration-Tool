@@ -56,6 +56,12 @@ fn local_session_path(path: &Path) -> bool {
 }
 
 impl super::Source {
+    /// Same representation as the session, including the extended drive
+    /// prefix stripped on Windows. Never use a lossy UTF-8 conversion.
+    pub(crate) fn approval_path_bytes(&self) -> Vec<u8> {
+        portable(self.path()).into_os_string().into_encoded_bytes()
+    }
+
     pub(crate) fn session_path_allowed(&self) -> bool {
         let path = self.path();
         if !local_session_path(path) {

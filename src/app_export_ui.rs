@@ -28,6 +28,17 @@ impl App {
 
     fn export_summary(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Exportar pacote"));
+        let partial = self.export.report.as_ref().is_some_and(|r| r.failed > 0);
+        let latest = self.export.last_error.is_none() && (partial || self.report_matches_current());
+        if let Some(error) = &self.export.last_error {
+            ui.colored_label(
+                palette().warning,
+                RichText::new(tr("Falha ao exportar. Confira o erro e tente novamente.")).strong(),
+            );
+            ui.label(tr(error));
+        } else if latest {
+            self.export_report_panel(ui);
+        }
         ui.label(tr(
             "Imagens normalizadas e inventário de tags em um único ZIP.",
         ));
@@ -88,7 +99,7 @@ impl App {
                 "Telas com pendências no lote: {affected}. Todas serão incluídas no ZIP."
             )));
             ui.label(tr("Volte à revisão para conferir as ocorrências ou escolha Exportar ZIP para continuar."));
-        } else {
+        } else if self.export.last_error.is_none() && !latest {
             ui.label(
                 RichText::new(tr("Pacote pronto para exportação"))
                     .strong()
@@ -104,21 +115,27 @@ impl App {
             .color(palette().muted),
         );
         ui.label(RichText::new(tr("O fundo conserva unidades e limites fixos. As leituras retiradas continuam no inventário quando associadas a uma tag.")).small().color(palette().muted));
-        ui.add_space(18.);
-        ui.label(
-            RichText::new(tr("Escolha o destino na janela de salvamento."))
-                .small()
-                .color(palette().muted),
-        );
-        ui.add_space(16.);
-        self.export_report_panel(ui);
+        if !latest && self.export.last_error.is_none() {
+            ui.add_space(18.);
+            ui.label(
+                RichText::new(tr("Escolha o destino na janela de salvamento."))
+                    .small()
+                    .color(palette().muted),
+            );
+        }
+        if !latest && self.export.report.is_some() {
+            ui.collapsing(tr("Resultado anterior"), |ui| self.export_report_panel(ui));
+        }
     }
 
     pub(super) fn export_action(&mut self, ui: &mut egui::Ui) {
         let ready = self.workflow_limit() == 3 && self.count() > 0 && !self.worker.busy;
         let export = ui.soft_add_enabled(ready,egui::Button::new(RichText::new(tr("Exportar ZIP")).strong().color(ui_kit::contrast_text(palette().accent))).fill(palette().accent).min_size(Vec2::new(210.,44.)))
             .help_on_hover(tr("Escolha onde salvar o pacote. O pacote inclui PNG, Tags.xlsx e a cópia JPG quando habilitada."));
-        if !self.report_matches_current() {
+        if self.export.last_error.is_some()
+            || self.export.report.as_ref().is_some_and(|r| r.failed > 0)
+            || !self.report_matches_current()
+        {
             ui_kit::prompt_action(ui, &export);
         }
         if export.clicked() {
@@ -202,13 +219,28 @@ impl App {
                         .strong()
                         .color(palette().accent),
                     );
-                    ui.label(tr(format!(
-                        "{} telas  ·  {} tags únicas  ·  {} ocorrências  ·  {:.2} MB",
+                    ui.label(format!(
+                        "{} {}  ·  {} {}  ·  {} {}  ·  {:.2} MB",
                         report.exported,
+                        tr(if report.exported == 1 {
+                            "tela"
+                        } else {
+                            "telas"
+                        }),
                         report.tags,
+                        tr(if report.tags == 1 {
+                            "tag única"
+                        } else {
+                            "tags únicas"
+                        }),
                         report.occurrences,
+                        tr(if report.occurrences == 1 {
+                            "ocorrência"
+                        } else {
+                            "ocorrências"
+                        }),
                         report.bytes as f64 / 1_000_000.
-                    )));
+                    ));
                     ui.label(
                         RichText::new(tr(format!(
                             "{} de {} telas exportadas; {} não exportadas.",
@@ -306,6 +338,7 @@ impl App {
         else {
             return false;
         };
+        self.export.last_error = None;
         self.dispatch(Task::Export(
             self.selected(),
             self.project.settings.clone(),

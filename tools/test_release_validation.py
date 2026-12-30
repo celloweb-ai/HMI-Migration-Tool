@@ -250,7 +250,9 @@ class PythonDispatchTest(unittest.TestCase):
                 programs = [call["program"] for call in calls]
                 self.assertNotIn("unexpected-python", programs)
                 self.assertEqual(programs.count("training-python"), 1)
-                expected = 5 if mode == "baseline-offline" else 6 if mode == "baseline-provision" else 11
+                audits = [c["program"] for c in calls if "tools/check_dependency_health.py" in c["arguments"]]
+                self.assertEqual(audits, ["main-python"] if mode == "full" else [])
+                expected = 5 if mode == "baseline-offline" else 6 if mode == "baseline-provision" else 12
                 self.assertEqual(programs.count("main-python"), expected)
                 reports = list((folder / "evidence").glob("local-*/manifest.json"))
                 self.assertEqual(len(reports), 1)

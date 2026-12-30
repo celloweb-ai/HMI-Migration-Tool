@@ -162,7 +162,7 @@ fn percent_after_zero_requires_both_rings_and_the_entire_slash() {
     let mut clean = src.clone();
     paint(&mut clean, 90, 102, 19, 16, 192);
     assert!(missing_unit_strokes("%", &sample(&src, &clean, unit.rect)));
-    for case in 0..6 {
+    for case in 0..9 {
         let mut image = clean.clone();
         let mut source = src.clone();
         let mut reviewed = page.clone();
@@ -172,6 +172,16 @@ fn percent_after_zero_requires_both_rings_and_the_entire_slash() {
             3 => paint(&mut image, 118, 110, 2, 1, 192),
             4 => reviewed.regions[0].independently_confirmed = false,
             5 => paint(&mut source, 101, 104, 6, 12, 0),
+            6..=8 => {
+                reviewed.regions.push(region(Kind::Unit, "%", 104, 100, 24));
+                let text = if case == 8 { "20" } else { "10" };
+                reviewed
+                    .regions
+                    .push(region(Kind::Value, text, 88, 100, 16));
+                if case == 7 {
+                    paint(&mut image, 118, 110, 2, 1, 192);
+                }
+            }
             _ => (),
         }
         let mut frame = FinalFrame {
@@ -194,7 +204,7 @@ fn percent_after_zero_requires_both_rings_and_the_entire_slash() {
             .iter()
             .find(|o| o.region_uid == unit.uid)
             .unwrap();
-        if case == 0 {
+        if matches!(case, 0 | 6) {
             assert_eq!(check.result, OccurrenceResult::Preserved);
             assert_eq!(
                 check.evidence.as_ref().unwrap().method,
@@ -202,6 +212,44 @@ fn percent_after_zero_requires_both_rings_and_the_entire_slash() {
             );
         } else {
             assert_eq!(check.result, OccurrenceResult::LostUnit, "case {case}");
+        }
+    }
+}
+
+#[test]
+fn a_guard_does_not_certify_the_ink_of_an_overlapping_unit() {
+    for guard in [Kind::Tag, Kind::Protect, Kind::Unit] {
+        let (mut page, mut original) = canvas();
+        page.regions.push(region(Kind::Unit, "barg", 100, 100, 40));
+        page.regions.push(region(guard, "barg", 100, 100, 40));
+        for x in [106, 114, 122, 130] {
+            paint(&mut original, x, 104, 3, 12, 28);
+        }
+        for erased in [0, 10, 40] {
+            let mut image = original.clone();
+            paint(&mut image, 100, 100, erased, 20, 192);
+            let mut frame = FinalFrame {
+                geometry: ImageGeometry::new((800, 300), (0, 0, 800, 300), 0., (800, 300)),
+                report: Default::default(),
+                qa: crate::experion_theme::run_qa_gate(&image, (800, 300), 0),
+                safety_records: Vec::new(),
+                image,
+            };
+            verify(
+                &page,
+                &Settings::default().operational(),
+                &original,
+                &mut frame,
+                &HashMap::new(),
+            );
+            let expected = if erased == 0 {
+                OccurrenceResult::Preserved
+            } else {
+                OccurrenceResult::LostUnit
+            };
+            assert!(!frame.qa.occurrences.is_empty());
+            assert!(frame.qa.occurrences.iter().all(|o| o.result == expected));
+            assert_eq!(frame.qa.integrity_violation().is_some(), erased != 0);
         }
     }
 }
@@ -875,4 +923,77 @@ fn replay_selector_and_alarm_fields() {
     assert_eq!(detected, vec!["ALL", "DISABLE", "NONE", "NORMAL", "NORMAL"]);
     assert!(page.regions.iter().any(|r| r.text == "NORMAI"));
     assert!(!render.regions.iter().any(|r| r.text == "NORMAI"));
+}
+
+#[test]
+fn contextual_engineering_units_keep_their_stems_prefix_and_slash() {
+    for (label, width, lost_x) in [("m", 20, 105), ("μS/cm", 80, 110), ("µS/cm", 80, 136)] {
+        let (mut page, mut original) = canvas();
+        page.regions
+            .push(region(Kind::Unit, label, 100, 100, width));
+        page.regions.push(region(Kind::Label, "M", 260, 100, 20));
+        paint(&mut original, 100, 100, width, 20, 220);
+        for x in if width == 20 {
+            vec![105, 110, 115]
+        } else {
+            vec![110, 116, 130, 136, 148, 158, 166]
+        } {
+            paint(&mut original, x, 104, 2, 12, 28);
+        }
+        for damaged in [false, true] {
+            let mut image = original.clone();
+            if damaged {
+                paint(&mut image, lost_x, 104, 2, 12, 220);
+            }
+            let mut frame = FinalFrame {
+                geometry: ImageGeometry::new((800, 300), (0, 0, 800, 300), 0., (800, 300)),
+                report: Default::default(),
+                qa: crate::experion_theme::run_qa_gate(&image, (800, 300), 0),
+                safety_records: Vec::new(),
+                image,
+            };
+            verify(
+                &page,
+                &Settings::default().operational(),
+                &original,
+                &mut frame,
+                &HashMap::new(),
+            );
+            assert_eq!(frame.qa.occurrences.len(), 1);
+            let result = frame.qa.occurrences[0].result;
+            assert_eq!(
+                result,
+                if damaged {
+                    OccurrenceResult::LostUnit
+                } else {
+                    OccurrenceResult::Preserved
+                },
+                "{label}"
+            );
+            assert_eq!(frame.qa.passed, !damaged);
+        }
+    }
+}
+
+#[test]
+fn faint_reading_needs_strokes_and_flat_complete_output() {
+    let (_, mut original) = canvas();
+    let mut field = region(Kind::Value, "2.00", 100, 100, 40);
+    let output = original.clone();
+    for x in [104, 114, 124] {
+        for y in [104, 111] {
+            paint(&mut original, x, y, 4, 3, 164);
+        }
+    }
+    let check = |a, b, r: &Region| evidence::verify(a, b, r.rect, r.kind, r, None);
+    let (result, proof) = check(&original, &output, &field).unwrap();
+    assert_eq!(result, OccurrenceResult::Cleared);
+    assert_eq!(proof.method, "faint_strokes_on_flat_field");
+    let mut residual = output.clone();
+    paint(&mut residual, 101, 106, 1, 4, 162);
+    assert!(check(&original, &residual, &field).is_none());
+    assert!(check(&original, &original, &field).is_none());
+    assert!(check(&output, &output, &field).is_none());
+    field.independently_confirmed = false;
+    assert!(check(&original, &output, &field).is_none());
 }

@@ -37,6 +37,14 @@ pub struct Row {
     pub value: String,
     pub remove: bool,
     pub policy_action: String,
+    #[serde(default)]
+    pub requested_remove: Option<bool>,
+    #[serde(default)]
+    pub effective_kind: Option<Kind>,
+    #[serde(default)]
+    pub pixel_result: String,
+    #[serde(default)]
+    pub ocr_reclassified_from: Option<crate::model::ReviewChoice>,
     pub width: u32,
     pub height: u32,
     pub x: f32,
@@ -93,11 +101,14 @@ pub fn collect(
         let version = page.source.version()?;
         let original = ingest::load_native(&page.source)?;
         let hash = image_hash(&original);
-        let (canvas, frame_geometry, _) =
-            crate::processing::prepare_canvas(&original, page, &settings);
-        let mut adjusted = page.clone();
-        adjusted.crop = frame_geometry.source_crop();
-        let safety_records = crate::safety::describe(&canvas, &adjusted, &settings);
+        // Use the same disposable render roles and final pixel checks as the
+        // preview. Keep the raw region IDs/revisions for round-trip editing.
+        let (frame, _) = crate::processing::render_operational(&original, page, &settings);
+        cancelled(cancel)?;
+        let actions =
+            crate::processing::AppliedActions::new(page, &settings, &frame.qa, &frame.geometry);
+        let frame_geometry = frame.geometry;
+        let safety_records = frame.safety_records;
         let geometry = serde_json::to_string(&frame_geometry)?;
         let tags = export::tags(page);
         let mut associations = HashMap::new();
@@ -117,18 +128,19 @@ pub fn collect(
             let (x0, y0, x1, y1) = rect.to_pixel_rect(settings.size().0, settings.size().1);
             cancelled(cancel)?;
             let association = associations.get(&region_id).copied().flatten();
-            let record = records.get(&region.uid);
-            let action = if let Some(record) = record {
-                record.action
-            } else {
-                crate::processing::removal_action(region, page, &settings)
-            };
+            let applied = actions
+                .0
+                .get(&region.uid)
+                .context("Ação da região ausente")?;
+            let action = records
+                .get(&region.uid)
+                .map_or(applied.policy_action, |r| r.action);
             let required = geometry.len()
                 + page.label.len()
                 + region.text.len()
                 + hash.len()
                 + association.map_or(0, |r| r.unit.len() + r.value.len())
-                + 64;
+                + 160;
             budget = budget
                 .checked_sub(required)
                 .context("Inventário excede 32 MiB")?;
@@ -143,8 +155,19 @@ pub fn collect(
                 text: region.text.clone(),
                 unit: association.map(|r| r.unit.clone()).unwrap_or_default(),
                 value: association.map(|r| r.value.clone()).unwrap_or_default(),
-                remove: region.remove,
+                remove: applied.remove,
                 policy_action: action.into(),
+                requested_remove: Some(region.remove),
+                effective_kind: Some(applied.kind),
+                pixel_result: applied
+                    .proof
+                    .map(|result| {
+                        serde_json::to_value(result)
+                            .map(|v| v.as_str().unwrap_or_default().to_owned())
+                    })
+                    .transpose()?
+                    .unwrap_or_default(),
+                ocr_reclassified_from: applied.reclassified_from,
                 width: settings.size().0,
                 height: settings.size().1,
                 x: rect.x,
@@ -490,6 +513,7 @@ impl Edit {
             && old.selected == page.selected
             && old.analysis_source_version == page.analysis_source_version
             && old.regions == page.regions
+            && old.ocr_reclassifications == page.ocr_reclassifications
             && old.readout_links == page.readout_links
             && !page.needs_ocr()
     }
@@ -711,6 +735,7 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             region.number_bbox = None;
             region.refresh_numeric_confirmation();
             region.confirm_analysis();
+            page.clear_ocr_reclassification(row.region_uid);
             page.touch_review();
         }
     }
@@ -952,6 +977,10 @@ mod tests {
             value: "14,85".into(),
             remove: false,
             policy_action: "preserved".into(),
+            requested_remove: None,
+            effective_kind: None,
+            pixel_result: String::new(),
+            ocr_reclassified_from: None,
             width: 3072,
             height: 1806,
             x: rect.x,

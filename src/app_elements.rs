@@ -109,7 +109,6 @@ impl App {
     pub(super) fn select_element(&mut self, page: usize, index: usize) {
         self.focus_region(page, index);
         self.review.elements.keyboard = true;
-        self.review.scroll_to_region_editor = false;
     }
     #[cfg(test)]
     pub(super) fn next_element_issue(&mut self, forward: bool) {
@@ -123,11 +122,10 @@ impl App {
         if self.flow.step != 2
             || self.worker.busy && !self.validation_waiting()
             || !self.review.elements.keyboard
-            || self
-                .review
-                .workspace
-                .queue_focus
-                .is_none_or(|id| ctx.memory(|m| m.focused() != Some(id)))
+            || self.review.workspace.collapsed
+            || self.review.workspace.pane != app_review_workspace::Pane::Queue
+            || self.review.elements.all
+            || egui::Popup::is_any_open(ctx)
             || self.shell.show_help
             || self.shell.show_about
             || self.shell.confirm_close
@@ -138,12 +136,24 @@ impl App {
         {
             return;
         }
-        let alt = egui::Modifiers::ALT;
-        if ctx.input_mut(|i| i.consume_key(alt, egui::Key::ArrowDown)) {
-            self.next_review_problem(true);
+        let focused = ctx.memory(|m| m.focused());
+        let target = if let Some(draft) = &self.review.workspace.draft {
+            Some(draft.text_id())
+        } else {
+            self.review.workspace.queue_focus
+        };
+        if target.is_none() || focused != target {
+            return;
         }
-        if ctx.input_mut(|i| i.consume_key(alt, egui::Key::ArrowUp)) {
-            self.next_review_problem(false);
+        let alt = egui::Modifiers::ALT;
+        for (key, forward) in [(egui::Key::ArrowDown, true), (egui::Key::ArrowUp, false)] {
+            if ctx.input_mut(|i| i.consume_key(alt, key)) {
+                // egui queues directional focus before key dispatch, then applies
+                // it at end_pass. Keep focus on the newly selected decision.
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                self.next_review_problem(forward);
+                break;
+            }
         }
     }
 }
@@ -308,10 +318,7 @@ mod review_tests {
             "One click must already expose the editor"
         );
         assert!(app.review.workspace.draft.is_some());
-        assert!(
-            !app.review.scroll_to_region_editor,
-            "The direct editor no longer needs nested scrolling"
-        );
+        assert!(app.review.highlighted_bbox.is_some());
         assert_eq!(app.project.pages[0].regions, before);
         assert_eq!(
             app.project.pages[1].regions[0].review_choice,

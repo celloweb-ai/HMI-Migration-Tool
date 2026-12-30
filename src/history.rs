@@ -41,6 +41,12 @@ impl Default for History {
     }
 }
 impl History {
+    pub(crate) fn contains_path(&self, path: &std::path::Path) -> bool {
+        self.entries
+            .iter()
+            .any(|(entry, _)| entry.session_path.as_deref() == Some(path))
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

@@ -28,6 +28,8 @@ if ($LASTEXITCODE) { throw 'Falha na geracao/verificacao dos instaladores.' }
 
 As auditorias `cargo audit` e `cargo deny --locked check` continuam sendo
 necessarias para a publicacao. Use as versoes fixadas no workflow do projeto.
+O [inventário de manutenção por alvo](DEPENDENCIAS_WINDOWS.md) executa a primeira
+auditoria com uma cópia temporária atualizada da base RustSec.
 Os pacotes ja publicados nao precisam ser reconstruidos para testar sua instalacao.
 
 O empacotador confere os hashes dos modelos e aguarda estabilidade dos metadados

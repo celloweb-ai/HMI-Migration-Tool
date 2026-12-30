@@ -7,6 +7,7 @@ use crate::model::Region;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+pub(crate) mod actions;
 mod evidence;
 mod percent;
 mod readout;
@@ -651,7 +652,11 @@ fn sample(before: &RgbImage, after: &RgbImage, b: BoxN) -> Ink {
 // Use only strong dark-to-light transitions on a light surface. This
 // deliberately excludes the inverse command cells and soft fringes.
 fn missing_unit_strokes(text: &str, ink: &Ink) -> bool {
-    (text.trim() == "%" || (text.trim().len() > 1 && crate::numeric::is_known_unit(text)))
+    let unit = text.trim();
+    (matches!(unit, "%" | "m")
+        || unit.eq_ignore_ascii_case("μS/cm")
+        || unit.eq_ignore_ascii_case("µS/cm")
+        || (unit.len() > 1 && crate::numeric::is_known_unit(unit)))
         && ink.light_before * 5 >= ink.pixels * 2
         && ((ink.erased_core >= 8 && ink.erased_core * 20 >= ink.source)
             || (text.trim().len() > 1
@@ -662,7 +667,9 @@ fn missing_unit_strokes(text: &str, ink: &Ink) -> bool {
 
 fn classify(kind: Kind, ink: &Ink, protected: bool) -> OccurrenceResult {
     use OccurrenceResult::*;
-    if protected {
+    // A guard can veto erasing a value. It cannot prove that an overlapping
+    // unit survived. Measure the unit itself, even for duplicate OCR boxes.
+    if protected && kind != Kind::Unit {
         return Protected;
     }
     if ink.source < 8 || ink.source * 100 > ink.pixels * 65 {
@@ -722,9 +729,9 @@ pub(super) fn verify(
         .copied()
         .collect::<std::collections::HashSet<_>>();
     for (idx, region) in page.regions.iter().enumerate() {
-        let unit = region.kind == Kind::Unit
-            && !region.remove
-            && crate::numeric::is_known_unit(&region.text);
+        // The OCR role already includes contextual units (m, µS/cm, μS/cm).
+        // Reapplying the standalone vocabulary here would discard them.
+        let unit = region.kind == Kind::Unit && !region.remove;
         let suffix = suffixes.get(&region.uid);
         let field = inferred.contains(&region.uid) || suffix.is_some();
         if !(unit
@@ -803,7 +810,6 @@ pub(super) fn verify(
             }
         }
         if kind == Kind::Unit
-            && !protected
             && first != OccurrenceResult::LostUnit
             && unit_ink::lost_prefix(original, &frame.image, page, &frame.geometry, region, b)
         {

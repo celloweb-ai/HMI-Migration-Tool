@@ -32,10 +32,15 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo install cargo-deny --version 0.22.2 --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo audit
+          python tools/check_dependency_health.py evidence/dependency-health.json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo deny --locked check
           exit $LASTEXITCODE
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dependency-health
+          path: evidence/dependency-health.json
+          if-no-files-found: error
       - name: Build and package current sources
         run: python tools/package.py
       - name: Neutrality gate for the portable package

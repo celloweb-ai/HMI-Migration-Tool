@@ -2,6 +2,7 @@
 use crate::model::{Page, Settings, SourceVersion};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -81,7 +82,37 @@ fn session_is_valid(session: &Session) -> bool {
     data_is_valid(session.version, &session.pages, &session.settings)
 }
 
+/// Hash the exact serialized revision, before any migration or OCR refresh.
+pub(crate) type DiskRevision = [u8; 32];
+
+#[derive(Debug)]
+pub(crate) struct SaveConflict;
+impl std::fmt::Display for SaveConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("O arquivo da sessão foi alterado ou está em uso.")
+    }
+}
+impl std::error::Error for SaveConflict {}
+
+fn check_source_paths(pages: &[Page]) -> Result<()> {
+    ensure!(
+        pages.iter().all(|page| {
+            page.source.session_path_allowed()
+                && page
+                    .pixel_cleanups
+                    .iter()
+                    .all(|cleanup| cleanup.source.session_path_allowed())
+        }),
+        "A sessão contém uma origem de rede ou dispositivo. Use arquivos locais."
+    );
+    Ok(())
+}
+
 pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
+    load_session_revision(path).map(|(session, _)| session)
+}
+
+pub(crate) fn load_session_revision(path: &Path) -> Result<(Session, DiskRevision)> {
     let file = File::open(path)?;
     ensure!(
         file.metadata()?.len() <= MAX_SESSION,
@@ -94,16 +125,9 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
     ensure!(session_is_valid(&session), "Sessão inválida/incompatível");
     // Validate the entire project, including deselected pages, before
     // source.version(), thumbnails or the workflow can touch any source.
-    ensure!(
-        session.pages.iter().all(|page| {
-            page.source.session_path_allowed()
-                && page
-                    .pixel_cleanups
-                    .iter()
-                    .all(|cleanup| cleanup.source.session_path_allowed())
-        }),
-        "A sessão contém uma origem de rede ou dispositivo. Use arquivos locais."
-    );
+    check_source_paths(&session.pages)?;
+    let revision = Sha256::digest(&bytes).into();
+    drop(bytes);
     session.settings = session.settings.operational();
     if let Some(workflow) = &mut session.workflow {
         workflow.step = workflow.step.min(3);
@@ -128,7 +152,19 @@ pub(crate) fn load_validated_session(path: &Path) -> Result<Session> {
             );
         }
     }
-    Ok(session)
+    Ok((session, revision))
+}
+
+pub(crate) fn disk_revision(path: &Path) -> Result<Option<DiskRevision>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut digest = Sha256::new();
+    let length = std::io::copy(&mut file.take(MAX_SESSION + 1), &mut digest)?;
+    ensure!(length <= MAX_SESSION, "Sessão excede 128 MiB");
+    Ok(Some(digest.finalize().into()))
 }
 
 pub(crate) fn write_session_file(path: &Path, pages: &[Page], settings: &Settings) -> Result<()> {
@@ -140,6 +176,18 @@ pub(crate) fn write_session_with_workflow(
     settings: &Settings,
     workflow: Option<Workflow>,
 ) -> Result<()> {
+    save_session_revision(path, pages, settings, workflow, disk_revision(path)?)?;
+    Ok(())
+}
+
+pub(crate) fn save_session_revision(
+    path: &Path,
+    pages: &[Page],
+    settings: &Settings,
+    workflow: Option<Workflow>,
+    expected: Option<DiskRevision>,
+) -> Result<DiskRevision> {
+    check_source_paths(pages)?;
     let settings = settings.operational();
     let mut normalized = pages.to_vec();
     for page in &mut normalized {
@@ -178,17 +226,61 @@ pub(crate) fn write_session_with_workflow(
             settings,
             workflow,
         },
+        expected,
     )
 }
 
-fn publish_session(path: &Path, temporary: &Path, data: &impl Serialize) -> Result<()> {
+/// A stable sibling, independent of the target's file ID across replacements.
+/// Windows removes this lock on close, including after a process crash.
+fn lock_destination(path: &Path) -> Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".lock");
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
+            .open(name)
+        {
+            Ok(lock) => Ok(lock),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    || err.raw_os_error() == Some(32) =>
+            {
+                Err(SaveConflict.into())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let lock = File::open(parent)?;
+        lock.try_lock().map_err(|_| SaveConflict)?;
+        Ok(lock)
+    }
+}
+
+fn publish_session(
+    path: &Path,
+    temporary: &Path,
+    data: &impl Serialize,
+    expected: Option<DiskRevision>,
+) -> Result<DiskRevision> {
     // A create_new collision belongs to someone else. Only clean up a file
     // this invocation actually created, including after a failed rename.
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(temporary)?;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<DiskRevision> {
         let mut output = BufWriter::new(file);
         serde_json::to_writer_pretty(
             crate::bounded_io::LimitedWriter::new(&mut output, MAX_SESSION),
@@ -197,8 +289,11 @@ fn publish_session(path: &Path, temporary: &Path, data: &impl Serialize) -> Resu
         output.flush()?;
         output.get_ref().sync_all()?;
         drop(output);
+        let revision = disk_revision(temporary)?.ok_or(SaveConflict)?;
+        let _lock = lock_destination(path)?;
+        ensure!(disk_revision(path)? == expected, SaveConflict);
         fs::rename(temporary, path)?;
-        Ok(())
+        Ok(revision)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temporary);
@@ -211,6 +306,145 @@ mod tests {
     use super::*;
     use crate::model::{BoxN, Kind, Region, Source};
 
+    #[cfg(windows)]
+    #[test]
+    fn session_approval_survives_windows_import_and_a_new_process() -> Result<()> {
+        const CHILD: &str = "HMI_TEST_APPROVED_SESSION_CHILD";
+        if let Some(directory) = std::env::var_os(CHILD) {
+            let directory = PathBuf::from(directory);
+            // Deliberately invalidate the process caches but leave the models,
+            // files and review unchanged.
+            crate::privacy::configure(true);
+            crate::cli::export_session(
+                &directory.join("review.pivision"),
+                &directory.join("out.zip"),
+            )?;
+            return Ok(());
+        }
+        let root =
+            crate::preferences::unique_temp_path(&std::env::temp_dir().join("session-approval"));
+        fs::create_dir(&root)?;
+        let source = root.join("display.png");
+        let session = root.join("review.pivision");
+        image::RgbImage::from_pixel(400, 300, image::Rgb([191; 3])).save(&source)?;
+        let mut pages = crate::ingest::import(&source, 0)?;
+        let page = &mut pages[0];
+        page.selected = true;
+        assert!(page.confirm_crop());
+        page.apply_ocr_result(Vec::new(), 0., page.source.version()?);
+        let settings = Settings::default().operational();
+        let approved = crate::export::review_configuration(&pages, &settings);
+        write_session_with_workflow(
+            &session,
+            &pages,
+            &settings,
+            Some(Workflow {
+                step: 3,
+                reached: 3,
+                approval: Some(approved.clone()),
+            }),
+        )?;
+        let reopened = load_validated_session(&session)?;
+        assert_eq!(
+            crate::export::review_configuration(&reopened.pages, &reopened.settings),
+            approved
+        );
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "session::tests::session_approval_survives_windows_import_and_a_new_process",
+            ])
+            .env(CHILD, &root)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join("out.zip").is_file());
+        pages[0].crop.w = 0.5;
+        assert_ne!(
+            crate::export::review_configuration(&pages, &settings),
+            approved
+        );
+        fs::write(&source, b"source changed")?;
+        assert!(crate::cli::export_session(&session, &root.join("stale.zip")).is_err());
+        assert!(!root.join("stale.zip").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_edits_preserve_the_first_writer_and_allow_a_new_copy() {
+        let original = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("session-editor.pivision"),
+        );
+        let copy = crate::preferences::unique_temp_path(&original);
+        let page = Page::new(0, "before".into(), Source::Image("unused.png".into()));
+        let settings = Settings::default();
+        let saved = save_session_revision(&original, &[page], &settings, None, None).unwrap();
+        let (mut a, initial) = load_session_revision(&original).unwrap();
+        let (mut b, other) = load_session_revision(&original).unwrap();
+        assert_eq!(initial, saved);
+        assert_eq!(other, initial);
+        a.pages[0].label = "A".into();
+        b.pages[0].label = "B".into();
+        let newer =
+            save_session_revision(&original, &a.pages, &settings, None, Some(initial)).unwrap();
+        assert_ne!(newer, initial);
+        let err =
+            save_session_revision(&original, &b.pages, &settings, None, Some(other)).unwrap_err();
+        assert!(err.is::<SaveConflict>());
+        assert_eq!(disk_revision(&original).unwrap(), Some(newer));
+        assert_eq!(
+            load_validated_session(&original).unwrap().pages[0].label,
+            "A"
+        );
+        assert!(save_session_revision(&original, &b.pages, &settings, None, None).is_err());
+        save_session_revision(&copy, &b.pages, &settings, None, None).unwrap();
+        assert_eq!(load_validated_session(&copy).unwrap().pages[0].label, "B");
+        fs::remove_file(&original).unwrap();
+        assert!(
+            save_session_revision(&original, &a.pages, &settings, None, Some(newer))
+                .unwrap_err()
+                .is::<SaveConflict>()
+        );
+        assert!(!original.exists());
+        fs::remove_file(copy).unwrap();
+    }
+
+    #[test]
+    fn publishing_a_session_holds_a_short_exclusive_lock() {
+        let path = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("editor-lock.pivision"),
+        );
+        let lock = lock_destination(&path).unwrap();
+        assert!(lock_destination(&path).is_err());
+        drop(lock);
+        drop(lock_destination(&path).unwrap());
+    }
+
+    fn verify_rejected_sources(path: &Path, pages: &[Page]) {
+        let settings = Settings::default();
+        fs::write(path, b"original").unwrap();
+        let err = write_session_file(path, pages, &settings).unwrap_err();
+        assert!(err.to_string().contains("origem de rede ou dispositivo"));
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        // Exercise the independent load guard on a legacy file that predates
+        // the write-side preflight.
+        fs::write(
+            path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": crate::versions::SESSION_SCHEMA,
+                "pages": pages,
+                "settings": settings,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn session_creation_collision_preserves_the_unowned_temporary() {
         let target = crate::preferences::unique_temp_path(
@@ -221,7 +455,7 @@ mod tests {
             .unwrap()
             .write_all(b"other")
             .unwrap();
-        assert!(publish_session(&target, &temporary, &()).is_err());
+        assert!(publish_session(&target, &temporary, &(), None).is_err());
         assert_eq!(fs::read(&temporary).unwrap(), b"other");
         assert!(!target.exists());
         fs::remove_file(temporary).unwrap();
@@ -243,7 +477,7 @@ mod tests {
             path: r"\\.\NUL".into(),
             page: 0,
         };
-        write_session_file(&path, &[first, second], &Settings::default()).unwrap();
+        verify_rejected_sources(&path, &[first, second]);
         let before = crate::model::source_revision::read_bytes();
         let result = load_validated_session(&path);
         fs::remove_file(path).unwrap();
@@ -266,7 +500,7 @@ mod tests {
             version: serde_json::from_value(serde_json::json!({"length":1})).unwrap(),
             crop: page.crop,
         });
-        write_session_file(&path, &[page], &Settings::default()).unwrap();
+        verify_rejected_sources(&path, &[page]);
         let result = load_validated_session(&path);
         fs::remove_file(path).unwrap();
         assert!(result.is_err_and(|err| err.to_string().contains("origem de rede ou dispositivo")));

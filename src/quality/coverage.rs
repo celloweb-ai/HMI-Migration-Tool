@@ -43,6 +43,7 @@ pub(super) struct Coverage {
     matched: usize,
     missing_or_conflicting: Vec<Miss>,
     pub(super) unexpected_removals: Vec<u64>,
+    pub(super) material_unverified: Vec<u64>,
     pub(super) all_required_matched: Option<bool>,
     pub(super) full_coverage: bool,
 }
@@ -74,6 +75,7 @@ pub(super) fn evaluate(
     number: u32,
     crop: &image::RgbImage,
     reference: Option<&Path>,
+    actions: &processing::AppliedActions,
 ) -> Result<Coverage> {
     let mut result = Coverage {
         source_page: number,
@@ -84,6 +86,11 @@ pub(super) fn evaluate(
         matched: 0,
         missing_or_conflicting: Vec::new(),
         unexpected_removals: Vec::new(),
+        material_unverified: actions
+            .0
+            .iter()
+            .filter_map(|(&uid, action)| action.unverified.then_some(uid))
+            .collect(),
         all_required_matched: None,
         full_coverage: false,
     };
@@ -106,12 +113,21 @@ pub(super) fn evaluate(
             && spec.crop_rgb_sha256 == result.crop_rgb_sha256,
         "A referência de OCR não corresponde à página ou aos pixels do recorte"
     );
-    result.measure(page, spec)?;
+    result.measure(page, spec, actions)?;
     Ok(result)
 }
 
 impl Coverage {
-    fn measure(&mut self, page: &Page, spec: Reference) -> Result<()> {
+    pub(super) fn verified(&self, inspection_passed: bool) -> bool {
+        inspection_passed && self.full_coverage && self.material_unverified.is_empty()
+    }
+
+    fn measure(
+        &mut self,
+        page: &Page,
+        spec: Reference,
+        actions: &processing::AppliedActions,
+    ) -> Result<()> {
         let n = spec.elements.len();
         ensure!(
             (1..=4096).contains(&n),
@@ -146,8 +162,10 @@ impl Coverage {
                 }
                 if !r.manual
                     && r.text.trim() == elem.text.trim()
-                    && r.kind == elem.kind
-                    && r.remove == elem.remove
+                    && actions.0.get(&r.uid).is_some_and(|action| {
+                        (r.kind == elem.kind || action.kind == elem.kind)
+                            && action.remove == elem.remove
+                    })
                     && r.review_choice != Some(ReviewChoice::Pending)
                     && !r.blocks_export()
                 {
@@ -186,7 +204,10 @@ impl Coverage {
         if spec.scope == Scope::Full {
             self.unexpected_removals = observed
                 .iter()
-                .filter_map(|(r, _)| (r.remove && !used.contains(&r.uid)).then_some(r.uid))
+                .filter_map(|(r, _)| {
+                    (actions.0.get(&r.uid).is_some_and(|a| a.remove) && !used.contains(&r.uid))
+                        .then_some(r.uid)
+                })
                 .collect();
         }
         self.all_required_matched = Some(self.matched == n);
@@ -199,6 +220,18 @@ impl Coverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn actions(p: &Page) -> processing::AppliedActions {
+        processing::AppliedActions::from_checks(p, &Settings::default().operational(), &[], &[])
+    }
+
+    fn evaluate(
+        p: &Page,
+        n: u32,
+        image: &image::RgbImage,
+        path: Option<&Path>,
+    ) -> Result<Coverage> {
+        super::evaluate(p, n, image, path, &actions(p))
+    }
     fn sample() -> Page {
         let mut p = Page::new(0, "Fixture".into(), Source::Image("example.png".into()));
         p.crop = BoxN {
@@ -240,8 +273,60 @@ mod tests {
     }
     fn check(p: &Page, spec: Reference) -> Result<Coverage> {
         let mut c = evaluate(p, 1, &image::RgbImage::new(100, 100), None)?;
-        c.measure(p, spec)?;
+        c.measure(p, spec, &actions(p))?;
         Ok(c)
+    }
+    #[test]
+    fn inferred_status_proof_overrides_raw_action_and_detects_unlisted_removals() {
+        use crate::experion_theme::{OccurrenceCheck, OccurrenceResult};
+        let mut p = sample();
+        p.regions[0].text = "NORMAL".into();
+        p.regions[0].kind = Kind::Label;
+        let id = p.regions[0].uid;
+        let check = |outcome, expected_remove: Option<bool>| {
+            let measured = OccurrenceCheck {
+                region_uid: id,
+                kind: Kind::Status,
+                result: outcome,
+                evidence: None,
+                source_ink: 74,
+                retained_ink: 0,
+                overlapping_labels: vec![],
+            };
+            let observed = processing::AppliedActions::from_checks(
+                &p,
+                &Settings::default().operational(),
+                &[measured],
+                &[id],
+            );
+            let mut c =
+                super::evaluate(&p, 1, &image::RgbImage::new(100, 100), None, &observed).unwrap();
+            let mut reference = spec(Scope::Full);
+            if let Some(remove) = expected_remove {
+                reference.elements[0].kind = Kind::Label;
+                reference.elements[0].text = "NORMAL".into();
+                reference.elements[0].remove = remove;
+            } else {
+                reference.elements.remove(0);
+            }
+            c.measure(&p, reference, &observed).unwrap();
+            c
+        };
+        let correct = check(OccurrenceResult::Cleared, Some(true));
+        assert!(correct.verified(true));
+        assert!(!correct.verified(false));
+        let wrong = check(OccurrenceResult::Cleared, Some(false));
+        assert_eq!(wrong.matched, 1);
+        assert_eq!(wrong.unexpected_removals, vec![id]);
+        assert_eq!(
+            check(OccurrenceResult::Cleared, None).unexpected_removals,
+            vec![id]
+        );
+        let partial = check(OccurrenceResult::Inconclusive, Some(true));
+        assert!(partial.full_coverage);
+        assert_eq!(partial.material_unverified, vec![id]);
+        assert!(!partial.verified(true));
+        assert!(!p.regions[0].remove && p.regions[0].kind == Kind::Label);
     }
     #[test]
     fn coverage_requires_every_distinct_occurrence_and_correct_role() {

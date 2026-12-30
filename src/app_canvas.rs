@@ -12,7 +12,7 @@ impl App {
                 if self.review.workspace.collapsed {
                     let show = ui.soft_button(tr("Mostrar revisão"))
                         .help_on_hover(tr("Abre o estado da tela, as pendências e os detalhes da análise."));
-                    if !self.review_problems(false).is_empty() {
+                    if !self.preparation_paused() && !self.review_problems(false).is_empty() {
                         ui_kit::prompt_action(ui, &show);
                     }
                     if show.clicked() { self.review.workspace.collapsed = false; }

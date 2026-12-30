@@ -180,6 +180,7 @@ mod inverse_audit;
 mod limits;
 mod numeric_geometry;
 mod occurrences;
+pub(crate) use occurrences::actions::AppliedActions;
 mod placeholders;
 mod positions;
 pub(crate) mod preserved_labels;
@@ -928,6 +929,7 @@ pub fn clean(original: &DynamicImage, page: &Page, settings: &Settings) -> RgbIm
 }
 
 /// Optional local evidence for diagnosing the exact stage that changes a source pixel.
+#[cfg(test)]
 pub(crate) fn clean_with_trace(
     original: &DynamicImage,
     page: &Page,
@@ -938,7 +940,7 @@ pub(crate) fn clean_with_trace(
     (cleaned.image, cleaned.neutral_fill)
 }
 
-type TraceCallback<'a> = Option<&'a mut dyn FnMut(&str, &RgbImage)>;
+pub(crate) type TraceCallback<'a> = Option<&'a mut dyn FnMut(&str, &RgbImage)>;
 fn emit_trace(trace: &mut TraceCallback<'_>, stage: &str, image: &RgbImage) {
     #[cfg(test)]
     if std::env::var_os("HMI_TRACE_CLEANUP").is_some() {
@@ -986,15 +988,32 @@ pub(crate) fn render_operational(
     page: &Page,
     settings: &Settings,
 ) -> (FinalFrame, RgbImage) {
+    let (frame, aligned, _) = render_with_diagnostics(original, page, settings, None);
+    (frame, aligned)
+}
+
+/// Inspect the actual operational pass, including the same settings and fill.
+pub(crate) fn render_with_diagnostics(
+    original: &DynamicImage,
+    page: &Page,
+    settings: &Settings,
+    trace: TraceCallback<'_>,
+) -> (FinalFrame, RgbImage, Option<crate::neutral_fill::Report>) {
+    let tracing = trace.is_some();
     let settings = settings.operational();
-    let mut cleaned = clean_with_geometry_impl(original, page, &settings, None, true);
+    let mut cleaned = clean_with_geometry_impl(original, page, &settings, trace, true);
+    let fill = if tracing {
+        cleaned.neutral_fill.clone()
+    } else {
+        None
+    };
     let suffixes = std::mem::take(&mut cleaned.state_suffixes);
     let mut rendered = render_cleaned(cleaned, page, &settings);
     let aligned = rendered
         .geometry
         .comparison(original, settings.background.unwrap_or([192; 3]));
     occurrences::verify(page, &settings, &aligned, &mut rendered, &suffixes);
-    (rendered, aligned)
+    (rendered, aligned, fill)
 }
 
 pub(crate) fn render_reference_with_fill(
@@ -1403,6 +1422,84 @@ pub(crate) fn clean_with_geometry(
     trace: TraceCallback<'_>,
 ) -> Cleaned {
     clean_with_geometry_impl(original, page, settings, trace, false)
+}
+
+fn expand_filter_protection(protected_mask: &mut image::GrayImage, geometry: &ImageGeometry) {
+    // Preserve enough source context for the Lanczos support at the final
+    // scale; otherwise a new canvas can bleed into protected AA edge pixels.
+    let scale = (geometry.fitted.2 as f32 / geometry.rotated_size.0.max(1) as f32)
+        .min(geometry.fitted.3 as f32 / geometry.rotated_size.1.max(1) as f32)
+        .min(1.);
+    let support = (3. / scale.max(0.01)).ceil() as u8 + if geometry.rotation != 0. { 2 } else { 0 };
+    if protected_mask.pixels().any(|p| p[0] > 0) {
+        *protected_mask = imageproc::morphology::dilate(
+            protected_mask,
+            imageproc::distance_transform::Norm::LInf,
+            support,
+        );
+    }
+}
+
+fn apply_palette_preserving_text(
+    img: &mut RgbImage,
+    protected_mask: &mut image::GrayImage,
+    page: &Page,
+    settings: &Settings,
+) -> [u8; 3] {
+    let protected_reference = protected_mask
+        .pixels()
+        .any(|p| p[0] > 0)
+        .then(|| img.clone());
+    let native_canvas = dominant(img);
+    let text_surfaces = (settings.background.is_some() || settings.experion_monochrome)
+        .then(|| appearance::TextSurfaces::capture(img, page, settings));
+    // Step 2: Experion ISA-101 monochrome palette conversion or optional global background transfer.
+    if settings.experion_monochrome {
+        crate::experion_theme::apply_experion_monochrome(img, page, settings);
+    }
+    let old = dominant(img);
+    let eff_bg = if settings.experion_monochrome {
+        old
+    } else {
+        settings.background.unwrap_or(old)
+    };
+    let transfer = appearance::Transfer::new(native_canvas, eff_bg, settings.contrast);
+    if !settings.experion_monochrome && settings.background.is_some() {
+        transfer.apply(img);
+    }
+    if let Some(text_surfaces) = text_surfaces {
+        text_surfaces.apply(img, &transfer);
+    }
+
+    if let Some(reference) = protected_reference {
+        for ((dst, original), mask) in img
+            .pixels_mut()
+            .zip(reference.pixels())
+            .zip(protected_mask.pixels())
+        {
+            if mask[0] > 0 {
+                *dst = *original;
+            }
+        }
+    }
+    // Static text may adapt to the background profile, but final filters must
+    // not retouch its resulting lettering or AA contours.
+    for r in page.regions.iter().filter(|r| {
+        matches!(r.kind, Kind::Tag | Kind::Unit | Kind::Label)
+            && !region_is_removable(r, page, settings)
+    }) {
+        if let Some(rect) = r.rect.clipped_local(page.crop) {
+            let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if protected_mask.get_pixel(x, y)[0] == 0 {
+                        protected_mask.put_pixel(x, y, image::Luma([1]));
+                    }
+                }
+            }
+        }
+    }
+    eff_bg
 }
 
 fn clean_with_geometry_impl(
@@ -2130,19 +2227,7 @@ fn clean_with_geometry_impl(
         colors.lost_segments = lost;
         colors.limited |= limited;
     }
-    // Preserve enough source context for the Lanczos support at the final
-    // scale; otherwise a new canvas can bleed into protected AA edge pixels.
-    let scale = (geometry.fitted.2 as f32 / geometry.rotated_size.0.max(1) as f32)
-        .min(geometry.fitted.3 as f32 / geometry.rotated_size.1.max(1) as f32)
-        .min(1.);
-    let support = (3. / scale.max(0.01)).ceil() as u8 + if geometry.rotation != 0. { 2 } else { 0 };
-    if protected_mask.pixels().any(|p| p[0] > 0) {
-        protected_mask = imageproc::morphology::dilate(
-            &protected_mask,
-            imageproc::distance_transform::Norm::LInf,
-            support,
-        );
-    }
+    expand_filter_protection(&mut protected_mask, &geometry);
     let mut cleanup_validation = cleanup_audit.finish(&img);
     if let Some(audit) = frame_audit {
         cleanup_validation.checked_edges += audit.checked;
@@ -2163,59 +2248,7 @@ fn clean_with_geometry_impl(
             cleanup_validation.marker_findings.push((rect, count));
         }
     }
-    let protected_reference = protected_mask
-        .pixels()
-        .any(|p| p[0] > 0)
-        .then(|| img.clone());
-    let native_canvas = dominant(&img);
-    let text_surfaces = (settings.background.is_some() || settings.experion_monochrome)
-        .then(|| appearance::TextSurfaces::capture(&img, page, settings));
-    // Step 2: Experion ISA-101 monochrome palette conversion or optional global background transfer.
-    if settings.experion_monochrome {
-        crate::experion_theme::apply_experion_monochrome(&mut img, page, settings);
-    }
-    let old = dominant(&img);
-    let eff_bg = if settings.experion_monochrome {
-        old
-    } else {
-        settings.background.unwrap_or(old)
-    };
-    let transfer = appearance::Transfer::new(native_canvas, eff_bg, settings.contrast);
-    if !settings.experion_monochrome && settings.background.is_some() {
-        transfer.apply(&mut img);
-    }
-    if let Some(text_surfaces) = text_surfaces {
-        text_surfaces.apply(&mut img, &transfer);
-    }
-
-    if let Some(reference) = protected_reference {
-        for ((dst, original), mask) in img
-            .pixels_mut()
-            .zip(reference.pixels())
-            .zip(protected_mask.pixels())
-        {
-            if mask[0] > 0 {
-                *dst = *original;
-            }
-        }
-    }
-    // Static text may adapt to the background profile, but final filters must
-    // not retouch its resulting lettering or AA contours.
-    for r in page.regions.iter().filter(|r| {
-        matches!(r.kind, Kind::Tag | Kind::Unit | Kind::Label)
-            && !region_is_removable(r, page, settings)
-    }) {
-        if let Some(rect) = r.rect.clipped_local(page.crop) {
-            let (x0, y0, x1, y1) = rect.to_pixel_rect(img.width(), img.height());
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    if protected_mask.get_pixel(x, y)[0] == 0 {
-                        protected_mask.put_pixel(x, y, image::Luma([1]));
-                    }
-                }
-            }
-        }
-    }
+    let eff_bg = apply_palette_preserving_text(&mut img, &mut protected_mask, page, settings);
     placeholders::draw(&mut img, page, settings, &hard_protected_boxes);
     if geometry.rotation != 0. {
         img = rotate(&img, geometry.rotation, eff_bg);
@@ -3318,6 +3351,26 @@ fn remove_ink_with_layout(
         }
     }
 
+    blend_ink_background(
+        img,
+        (sx0, sy0, sw, sh),
+        &bg_plane,
+        &remove_mask,
+        &safe_sample,
+        &mut recon,
+    );
+}
+
+/// Only paint the removal mask. Neighbours outside the safe sampling set
+/// contribute the background plane instead of strokes from adjacent glyphs.
+fn blend_ink_background(
+    img: &mut RgbImage,
+    (sx0, sy0, sw, sh): (usize, usize, usize, usize),
+    bg_plane: &BgPlane,
+    remove_mask: &[bool],
+    safe_sample: &[bool],
+    recon: &mut [[f32; 3]],
+) {
     for _ in 0..16 {
         for ly in 0..sh {
             for lx in 0..sw {

@@ -1,6 +1,6 @@
 # Como medir a cobertura do OCR
 
-O pipeline 38 aplica as mesmas regras gerais de reconhecimento e normalização às telas, com base nas evidências da imagem. O processamento funciona sem inventário e sem referências por página.
+O pipeline 39 aplica as mesmas regras gerais de normalização às telas, com base nas evidências da imagem. O processamento funciona sem inventário e sem referências por página. No relatório `quality.json`, confira `pipeline_version` na raiz. Esse campo identifica a normalização usada na inspeção. A revisão de reconhecimento da página pode ser diferente.
 
 Uma tela pode parecer limpa e ainda conter um valor esquecido. Para aferir a cobertura, pode-se comparar o resultado a uma lista externa de ocorrências esperadas. Essa conferência complementar acontece depois da análise. A lista não fornece palavras ao reconhecedor, não define as remoções e não altera a imagem. A medição cobre apenas as ocorrências anotadas.
 
@@ -13,7 +13,7 @@ Consulte o padrão de engenharia da instalação para identificar a função de 
 - Diferencie estados, temporizadores e inibições. O programa confere a moldura do campo e procura a mesma palavra em outra leitura. Uma descrição lateral pode ter o mesmo texto de um estado. A ferramenta preserva a caixa de MOS, inclusive a borda superior.
 - Legendas de contagem de MOS têm uma segunda leitura com margens maiores e contraste diferente. As duas versões precisam concordar. A imagem de saída usa os pixels de origem.
 
-O padrão descreve a estrutura dos gráficos. Cada tela exige uma lista própria dos textos e das ações previstas. O programa também executa verificações visuais separadas, como continuidade de linhas, cor residual e preservação de contornos.
+Para medir a cobertura de um recorte, anote os textos e as ações previstas para esse recorte. O programa também executa verificações visuais separadas, como continuidade de linhas, cor residual e preservação de contornos.
 
 ## Preparar uma referência
 
@@ -43,11 +43,21 @@ Cada `id` deve ser único. A caixa `box_px` contém os limites esquerdo, superio
 
 ## Interpretar a inspeção
 
-A correspondência exige o mesmo texto, classe e ação. Só os espaços nas extremidades do texto são ignorados. Cada caixa deve conter o centro da outra e a área de interseção dividida pela área de união deve ser pelo menos 0,35. Uma região manual, pendente ou ambígua não comprova a leitura. Duas ocorrências não podem aproveitar a mesma detecção.
+A correspondência exige texto igual, classe compatível e a mesma ação. Só os espaços nas extremidades do texto são ignorados. A classe pode coincidir com a da região original ou com a identificada na normalização. Cada caixa deve conter o centro da outra e a área de interseção dividida pela área de união deve ser pelo menos 0,35. Uma região manual, pendente, bloqueada ou ambígua não comprova a leitura. Duas ocorrências não podem aproveitar a mesma detecção.
+
+Para conferir uma região, procure seu identificador em `applied_actions` e compare com `qa_gate.occurrences`. Um estado reconhecido inicialmente como rótulo pode ser identificado pela geometria do campo e removido na normalização.
+
+| Campos | Como interpretar |
+| --- | --- |
+| `source_kind`, `requested_remove` | Classe e solicitação de remoção registradas na região. |
+| `kind`, `policy_action`, `remove` | Classificação e ação usadas na aferição. Se faltar prova visual, `remove` pode refletir apenas a ação prevista. |
+| `proof`, `unverified` | `cleared` confirma a retirada e `preserved` confirma a preservação. Com `unverified: true`, compare o recorte original e o PNG antes de concluir. |
+| `reclassified_from` | Quando preenchido, registra a decisão anterior à reclassificação automática. |
 
 - `ocr_coverage.matched` e `required` dão a contagem. Sem inventário, o total esperado e `all_required_matched` ficam nulos. Nesse caso a cobertura é desconhecida.
 - `missing_or_conflicting` mostra o elemento esperado, o motivo da divergência e os identificadores próximos para conferência. Em inventário completo, `unexpected_removals` aponta também regiões selecionadas para remoção sem correspondência.
 - `full_coverage` só pode ser verdadeiro para um inventário completo, com todas as ocorrências confirmadas e nenhuma remoção extra. A ferramenta confia no escopo declarado pelo responsável pelo inventário.
-- `normalization_verified` exige cobertura completa e aprovação da inspeção, incluindo QA de imagem e pendências regionais. Um resultado favorável vale para o recorte, o inventário e a configuração conferidos.
+- `material_unverified` lista identificadores sem confirmação visual suficiente. Mesmo com `full_coverage: true`, uma ocorrência inconclusiva nessa lista impede confirmar a normalização.
+- `normalization_verified` exige `inspection_passed: true`, `full_coverage: true` e `material_unverified` vazio. Um resultado favorável vale para o recorte, a referência e a configuração conferidos.
 
-A inspeção retorna código de erro se houver divergências. A exportação mantém os avisos e permite gerar o ZIP. Uma falha técnica, como um arquivo de origem ausente ou um destino ocupado, exige correção. Consulte [Revisão e exportação](REVISAO_E_EXPORTACAO.md).
+A inspeção retorna erro em caso de divergência com a referência. O ZIP pode incluir telas com avisos. Uma remoção numérica insegura ou dano comprovado à unidade, ao contorno estático ou aos pixels protegidos bloqueia a exportação. Corrija também falhas técnicas, como uma origem ausente ou um destino ocupado. Consulte [Revisão e exportação](REVISAO_E_EXPORTACAO.md).

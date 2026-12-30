@@ -77,6 +77,9 @@ pub(super) fn verify(
             if let Some(result) = restored_with_adjacent_ink(before, after, (x, y, r, b)) {
                 return Some(result);
             }
+            if let Some(result) = faint_readout(before, after, (x, y, r, b)) {
+                return Some(result);
+            }
         }
         return cleared_field(&pixels, width, before, after, (x, y, r, b));
     }
@@ -158,6 +161,51 @@ pub(super) fn verify(
             visible + to_light,
         )
     })
+}
+
+// Use relative contrast only after independent numeric recognition. Require
+// multiple distinct strokes on both axes and a flat result across the WHOLE
+// box, including margins. Neither an empty field nor a tone change suffices.
+fn faint_readout(before: &RgbImage, after: &RgbImage, (x, y, r, b): Bounds) -> Option<Decision> {
+    let (w, h) = ((r - x) as usize, (b - y) as usize);
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let mut levels = Vec::with_capacity(w * h);
+    let (mut min, mut max) = (u8::MAX, 0);
+    for j in y..b {
+        for i in x..r {
+            let a = luma(before.get_pixel(i, j).0);
+            let z = after.get_pixel(i, j)[0];
+            min = min.min(z);
+            max = max.max(z);
+            if a < 145 || max - min > 4 {
+                return None;
+            }
+            levels.push(a);
+        }
+    }
+    let n = levels.len();
+    let mut sorted = levels.clone();
+    let bg = *sorted.select_nth_unstable(n / 2).1;
+    if bg.abs_diff(min) > 5 || bg.abs_diff(max) > 5 {
+        return None;
+    }
+    let ink = |i: usize| bg.saturating_sub(levels[i]) >= 18;
+    let changed = (0..n).filter(|&i| ink(i)).count();
+    if changed < 8 || changed * 50 < n || changed * 3 > n {
+        return None;
+    }
+    let multiple = |start: usize, stride: usize, len: usize| {
+        (1..len)
+            .filter(|&k| ink(start + k * stride) && !ink(start + (k - 1) * stride))
+            .take(2)
+            .count()
+            == 2
+    };
+    let rows = (0..h).filter(|j| multiple(j * w, 1, w)).take(2).count();
+    let cols = (0..w).filter(|i| multiple(*i, w, h)).take(2).count();
+    (rows == 2 && cols == 2).then(|| proof(Cleared, "faint_strokes_on_flat_field", n, changed))
 }
 
 // Single-letter equipment commands may be transcribed as electrical units.

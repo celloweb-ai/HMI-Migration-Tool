@@ -114,16 +114,25 @@ impl App {
             0 => "Confira a seleção e avance para delimitar as telas.",
             1 => "Use Sugerir recorte ou ajuste as bordas à mão. Confira cada tela antes de confirmar.",
             2 if self.review.workspace.pending.is_some() => "Conclua ou descarte a edição para continuar.",
-            2 if self.review.workspace.draft.is_some() => "Confira o elemento destacado e escolha o que fica na imagem.",
+            2 if self.review.workspace.draft.is_some() => {
+                if self.review.workspace.draft.clone().is_some_and(|d| self.applied_review_choice(&d).is_some()) {
+                    "Confira o elemento destacado na imagem original."
+                } else {
+                    "Confira o elemento destacado e escolha o que fica na imagem."
+                }
+            }
             2 if self.review.workspace.pane == app_review_workspace::Pane::Tags => "Confira os tags reconhecidos e volte à revisão para continuar.",
             2 if self.review.workspace.pane != app_review_workspace::Pane::Queue => "Confira a prévia dos ajustes e aplique ou descarte antes de continuar.",
-            2 if self.validation_waiting() => "Aguarde a validação. O trabalho concluído será reaproveitado.",
             2 if self.preparation_paused() => "A preparação foi pausada. Retome a análise para continuar.",
+            2 if self.validation_waiting() => "Aguarde a validação. O trabalho concluído será reaproveitado.",
             2 if self.preparation_problem().is_some() => "Confira a origem e a preparação da tela indicada.",
+            2 if self.batch_problems().iter().any(|p| p.origin == app_review_problems::Origin::Integrity) => "Confira a unidade ou o contorno afetado antes de exportar.",
             2 if self.removal_blocker().is_some() => "Revise a remoção indicada antes de exportar.",
-            2 if self.selection.focus.is_some_and(|id| !self.preparation_ready(id)) => "A análise é automática. A comparação aparecerá assim que esta tela estiver pronta.",
-            2 if !self.review_problems(true).is_empty() => "Confira os avisos na fila ou continue para exportar o lote.",
+            2 if self.review_preparing() => "O lote está em preparação. Você já pode conferir as telas prontas.",
+            2 if !self.batch_problems().is_empty() => "Confira os avisos na fila ou continue para exportar o lote.",
             2 => "Confira a imagem normalizada e continue para exportação.",
+            3 if self.export.last_error.is_some() => "Falha ao exportar. Confira o erro e tente novamente.",
+            3 if self.export.report.as_ref().is_some_and(|r| r.failed > 0) => "Exportação parcial. Confira as falhas antes de tentar novamente.",
             3 if self.report_matches_current() => "Pacote salvo. Você pode abrir a pasta ou voltar à revisão.",
             _ => "Confira o conteúdo e escolha onde salvar o pacote ZIP.",
         }
@@ -133,10 +142,12 @@ impl App {
         match step {
             0 => "Delimitar telas",
             1 => "Confirmar recortes",
+            2 if self.preparation_paused() => "Retomar preparação",
             2 if self.workflow_limit() == 3 => "Continuar para exportação",
             2 if self.preparation_problem().is_some() => "Revisar preparação",
             2 if self.removal_blocker().is_some() => "Revisar bloqueio",
-            2 if !self.review_problems(true).is_empty() => "Continuar com avisos",
+            2 if self.review_preparing() => "Validar após a preparação",
+            2 if !self.batch_problems().is_empty() => "Continuar com avisos",
             2 => "Validar e continuar",
             _ => "Exportar ZIP",
         }
@@ -313,6 +324,10 @@ impl App {
                     self.go(1);
                     return;
                 }
+                if self.preparation_paused() {
+                    self.start_preparation(false);
+                    return;
+                }
                 if self.review_current() {
                     self.flow.reached = self.flow.reached.max(3);
                     self.go(3);
@@ -348,11 +363,14 @@ impl App {
             self.flow.validation_request = None;
             return;
         }
-        if self.review_draft_dirty() || self.flow.validation_request != Some(revision) {
+        if self.flow.validation_request != Some(revision) {
             return;
         }
         self.flow.validation_request = None;
         self.worker.busy = false;
+        if self.review_draft_dirty() {
+            return;
+        }
         if revision != self.project.content_rev {
             self.set_notice(
                 tr("A revisão mudou durante a análise. Valide novamente."),
@@ -422,15 +440,18 @@ impl App {
         }
     }
     pub(super) fn removal_blocker(&mut self) -> Option<app_review_problems::Problem> {
-        self.review_problems(true)
-            .into_iter()
-            .find(|p| p.origin == app_review_problems::Origin::UnsafeRemoval)
+        use app_review_problems::Origin;
+        self.batch_problems()
+            .iter()
+            .find(|p| matches!(p.origin, Origin::Integrity | Origin::UnsafeRemoval))
+            .cloned()
     }
     fn preparation_problem(&mut self) -> Option<app_review_problems::Problem> {
         use app_review_problems::Origin;
-        self.review_problems(true)
-            .into_iter()
+        self.batch_problems()
+            .iter()
             .find(|p| matches!(p.origin, Origin::Source | Origin::Preparation))
+            .cloned()
     }
     pub(super) fn restore_workflow(&mut self, saved: Option<crate::session::Workflow>) {
         self.flow.validation_request = None;

@@ -1,15 +1,19 @@
 use super::*;
 
 impl App {
-    pub(super) fn can_import_inventory(&self, has_regions: bool) -> bool {
+    fn inventory_available(&self, has_regions: bool) -> bool {
         has_regions && !self.worker.busy && !self.review_draft_dirty()
     }
 
     pub(super) fn inventory_buttons(&mut self, ui: &mut egui::Ui, has_regions: bool) {
         ui.menu_button(tr("Inventário"),|ui| {
+        let available = self.inventory_available(has_regions);
+        if self.review_draft_dirty() {
+            ui.label(tr("Aplique ou descarte as alterações da revisão antes de importar ou exportar o inventário."));
+        }
         if ui
             .soft_add_enabled(
-                has_regions && !self.worker.busy,
+                available,
                 egui::Button::new(tr("Exportar inventário…")),
             )
             .help_on_hover(tr("Salva uma cópia do inventário em CSV, Excel ou JSON. O ZIP final já inclui Tags.xlsx automaticamente, sem esta ação."))
@@ -31,7 +35,7 @@ impl App {
         }
         if ui
             .soft_add_enabled(
-                self.can_import_inventory(has_regions),
+                available,
                 egui::Button::new(tr("Importar inventário…")),
             )
             .help_on_hover(tr("Importa correções de texto, tipo e posição. As colunas unit e value são informativas. Edite os vínculos na revisão de cada leitura."))
@@ -50,18 +54,61 @@ impl App {
 }
 
 #[test]
-fn inventory_import_stays_disabled_until_review_edits_are_resolved() {
+fn inventory_import_and_export_stay_disabled_until_review_edits_are_resolved() {
     let (mut app, _out, _work) = regression::app(&egui::Context::default());
-    assert!(app.can_import_inventory(true));
-    assert!(!app.can_import_inventory(false));
+    assert!(app.inventory_available(true));
+    assert!(!app.inventory_available(false));
     app.review.workspace.adjustment = Some(app_review_workspace::Adjustment {
         baseline: app.project.settings.clone(),
         value: app.project.settings.clone(),
         rules_text: "changed".into(),
     });
-    assert!(!app.can_import_inventory(true));
+    assert!(!app.inventory_available(true));
     app.discard_review_drafts();
-    assert!(app.can_import_inventory(true));
+    assert!(app.inventory_available(true));
     app.worker.busy = true;
-    assert!(!app.can_import_inventory(true));
+    assert!(!app.inventory_available(true));
+}
+
+#[test]
+fn inventory_export_uses_only_the_applied_text_in_all_formats() {
+    let (mut app, _out, _work) = regression::app(&egui::Context::default());
+    let src = regression::source("inventory-draft");
+    let mut page = Page::new(0, "A".into(), src.clone());
+    page.selected = true;
+    page.analyzed = true;
+    page.regions.push(
+        serde_json::from_value(serde_json::json!({
+            "text":"PT-100","kind":"Tag","manual":false,"remove":false,
+            "rect":{"x":0.25,"y":0.25,"w":0.25,"h":0.25}
+        }))
+        .unwrap(),
+    );
+    app.project.pages.push(page);
+    app.selection.focus = Some(0);
+    for apply in [false, true] {
+        app.open_region_draft(0, 0);
+        app.review.workspace.draft.as_mut().unwrap().value.text = "PT-200".into();
+        assert!(!app.inventory_available(true));
+        assert!(app.review_draft_dirty());
+        if apply {
+            assert!(app.apply_region_draft());
+        } else {
+            app.discard_review_drafts();
+        }
+        assert!(app.inventory_available(true));
+        let rows = crate::inventory::collect(
+            &app.selected(),
+            &app.project.settings,
+            &AtomicBool::new(false),
+            |_, _, _| {},
+        )
+        .unwrap();
+        for format in ["csv", "xlsx", "json"] {
+            let file = crate::inventory::encode(&rows, format).unwrap();
+            let decoded = crate::inventory::decode(&file, format).unwrap();
+            assert_eq!(decoded[0].text, if apply { "PT-200" } else { "PT-100" });
+        }
+    }
+    std::fs::remove_file(src.path()).unwrap();
 }

@@ -1,6 +1,6 @@
 # HMI Migration Tool — User guide
 
-In version 4.1.11, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
+In version 4.1.12, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
 
 ## Start here
 
@@ -78,7 +78,7 @@ The focused screen has priority. Review each ready comparison while the rest con
 
 During active OCR, the red indicator pulses and the progress bar follows completed work and the actual phase. Going back and forward with unchanged crops reuses valid analysis. Correcting a region refreshes the preview; a changed source or crop may require analysis of the affected screen.
 
-**Cancel** preserves completed results. The current operation may need to finish before processing stops. Choose **Resume preparation** to continue.
+**Cancel** preserves completed results. The current operation may need to finish before processing stops. Choose **Resume preparation** in the bottom bar to continue, even with the review panel collapsed. During preparation, choose **Validate after preparation** to start validation when the batch is ready.
 
 If preparation fails, read the message, correct the cause and choose **Try again** on the affected screen. **Confirm crops** starts OCR automatically when needed.
 
@@ -99,7 +99,7 @@ The app can separate a reading from its unit only when it can locate the digits 
 The header identifies the current screen. You can review a comparison while the other screens are still being prepared. Progress and warnings for other screens refer to the batch. Inspect the image even when the automatic checks report no warnings.
 
 - Issues on this screen shows separate counts for decisions and technical warnings. Multiple reasons to check the same region appear together.
-- Select a decision to locate it on the original image. When there are several decisions, Previous and Next appear only in the available directions. Use Alt+Up or Alt+Down while the list has focus. To change screens, use the arrows beside the screen number.
+- Select a decision to locate it on the original image. When there are several decisions, Previous and Next appear only in the available directions. Use Alt+Up or Alt+Down while the queue or the Recognized text field has focus. If you have an unsaved edit, choose what to do with it before changing items. To change screens, use the arrows beside the screen number.
 - Technical warnings describe issues with no available image decision. Read the guidance. If preparation fails, address the cause and choose Try again.
 - View detected elements opens the list of regions within the crop, including treated items. Back to issues returns to the current screen’s decisions.
 - **View tags** opens a temporary view. Choose **Return to review** to close it. Diagnostics, What is preserved? and Station rules are under Help.
@@ -124,7 +124,9 @@ Locate regions in the review list. The blinking highlight on the original image 
 
 For an unconfirmed reading with empty text, use Recognize text in this region when available. Check the result in the draft before confirming.
 
-Changes stay in a draft until confirmed. Discard edit cancels the draft and Back to list returns to the queue. Drafts are excluded from saved sessions, inventories and the ZIP.
+Changes stay in a draft until confirmed. Discard edit cancels the draft and Back to list returns to the queue. Drafts are excluded from saved sessions, inventories and the ZIP. When you have unsaved edits, Undo and Redo offer two options. Continue editing to keep your draft or discard the edit to move through the history of confirmed changes.
+
+When you open a reviewed item, check whether it was removed or kept. If the decision is correct, return to the list. Use the opposite action only to change the result.
 
 ### When Review blocker appears
 
@@ -166,7 +168,7 @@ In Batch adjustments, choose the output resolution. To change the background, se
 
 Restore appearance resets the draft’s visual settings while preserving crops, OCR, manual corrections and station rules. Check the appearance when resuming a session with older adjustments.
 
-Under Help → Station rules, enter exact text or a prefix with a trailing asterisk, one rule per line. A wildcard alone, more than 64 rules or more than 4,096 characters are rejected in full. Check candidates in batch uses the processing engine's identification conditions and lets you inspect candidates. Check an identifier misclassified as a label before confirming; tags, protections and preserved manual annotations are excluded by the engine. Rules belong to this project. Restore station rules is separate from Restore appearance.
+Under Help → Station rules, enter exact text or a prefix with a trailing asterisk, one rule per line. A wildcard alone, more than 64 rules or more than 4,096 characters are rejected in full. Check candidates in batch uses the processing engine's identification conditions and lets you inspect candidates. Click a result to highlight it in the original image without closing the draft rules. Check an identifier misclassified as a label before confirming; tags, protections and preserved manual annotations are excluded by the engine. Rules belong to this project. Restore station rules is separate from Restore appearance.
 
 Hover over buttons, icons and fields for contextual help. Disabled controls also explain their function and prerequisites. F1 opens the guide with its index and search.
 
@@ -176,7 +178,9 @@ Prefer a sharp source: enlargement or treatment cannot recover details absent fr
 
 When preparation finishes, choose Validate and continue. If Review blocker appears, inspect the item in Review. If there are only warnings, choose Review warnings to inspect them or Continue with warnings to open the summary. Continue to export appears when the batch has already been validated.
 
-QA checks dimensions, protected areas, outlines and residual pixels. A QA warning or pending analysis with the element preserved does not exclude the screen from the ZIP. The report retains the warnings. Exporting grants no new permission to erase pixels. An engineering review is still necessary.
+QA checks dimensions, protected areas, outlines and residual pixels. A screen with a warning or a pending decision that preserves the item can be included in the ZIP if there are no blockers. The report retains the warnings. Review the image before operational use.
+
+If QA confirms full or partial loss of a unit, damage to a static outline or a change to protected pixels, export is blocked for the entire batch. Compare the affected area with the original, correct the crop or removal that caused the damage and validate the batch again.
 
 In Export, check the summary and choose Export ZIP. Check the folder and edit the suggested filename if needed. Choose an unused name to keep an earlier package. If the source or crop changed, complete the requested preparation and validation before exporting.
 
@@ -264,7 +268,7 @@ Shortcuts follow focus and operation availability. While typing, check focus bef
 - Ctrl+wheel: zoom at the cursor.
 - Space+drag or middle button: pan.
 - Alt+← / Alt+→ or PgUp / PgDn: navigate selected screens in Crop/Review.
-- With the list in focus, Alt+↑ and Alt+↓ move between decisions on the current screen.
+- With the queue or the Recognized text field in focus, Alt+↑ and Alt+↓ move between decisions on the current screen.
 - Enter in the queue: open the occurrence. Tab: move between fields without applying.
 - Esc: cancel a drag or exit the mode; decide about a changed draft before closing it.
 
@@ -282,7 +286,7 @@ To compare a page against an independent list of expected occurrences, prepare a
 .\HMI_Migration_Tool.exe --inspect inspection --page 1 --ocr-reference reference.json source.pdf
 ~~~
 
-Check `quality.json`. The `normalization_verified` field requires a complete reference, a unique match for each required occurrence, no unexpected removals and a passing inspection. A sample or a missing reference cannot establish full coverage.
+Check `quality.json`. The `normalization_verified` field requires a complete reference, a unique match for each required occurrence, no unexpected removals, a passing inspection and an empty `ocr_coverage.material_unverified` list. This list identifies items that lack sufficient visual evidence. A sample or a missing reference cannot establish full coverage.
 
 ### Export a validated session
 

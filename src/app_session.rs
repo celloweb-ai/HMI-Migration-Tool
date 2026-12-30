@@ -1,5 +1,7 @@
 use super::*;
-use crate::session::{load_validated_session, write_session_with_workflow};
+use crate::session::{
+    disk_revision, load_session_revision, save_session_revision, DiskRevision, SaveConflict,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReplaceDecision {
@@ -15,21 +17,8 @@ impl App {
                 self.worker.cancel.store(true, Ordering::Relaxed);
                 self.worker.busy = false;
             }
-            match load_validated_session(&path) {
-                Ok(s) => {
-                    let workflow = s.workflow;
-                    self.project.pages = s.pages;
-                    self.project.settings = s.settings;
-                    self.reset_project_state();
-                    self.project.session_path = Some(path);
-                    self.selection.range = range_text(&self.project.pages);
-                    self.mark_saved();
-                    if !self.project.pages.is_empty() {
-                        self.set_focus(0);
-                    }
-                    self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
-                    self.restore_workflow(workflow);
-                }
+            match load_session_revision(&path) {
+                Ok((session, revision)) => self.install_session(path, session, revision),
                 Err(e) => {
                     self.error(tr(format!("Erro ao abrir: {e:#}")));
                 }
@@ -43,6 +32,49 @@ impl App {
                 self.go(target);
             }
         }
+    }
+
+    fn install_session(&mut self, path: PathBuf, session: Session, revision: DiskRevision) {
+        let preferred = self.selection.focus.filter(|&index| {
+            self.project.pages.get(index).is_some_and(|old| {
+                session
+                    .pages
+                    .get(index)
+                    .is_some_and(|p| p.source == old.source)
+            })
+        });
+        self.project.pages = session.pages;
+        self.project.settings = session.settings;
+        self.reset_project_state();
+        self.focus_session_page(preferred);
+        self.record_session(path, revision);
+        self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
+        self.restore_workflow(session.workflow);
+    }
+
+    fn focus_session_page(&mut self, preferred: Option<usize>) {
+        let pages = &self.project.pages;
+        if !pages.is_empty() {
+            let target = preferred
+                .filter(|&index| pages.get(index).is_some_and(|p| p.selected))
+                .or_else(|| pages.iter().position(|p| p.selected))
+                .or_else(|| preferred.filter(|&index| index < pages.len()))
+                .unwrap_or(0);
+            self.set_focus(target);
+        }
+    }
+
+    fn record_session(&mut self, path: PathBuf, revision: DiskRevision) {
+        // Undo can return to a different file. Keep its last observed revision,
+        // never adopt a later writer's contents as the baseline during undo.
+        self.project.session_revisions.retain(|key, _| {
+            self.history.undo.contains_path(key) || self.history.redo.contains_path(key)
+        });
+        self.project
+            .session_revisions
+            .insert(path.clone(), revision);
+        self.project.session_path = Some(path);
+        self.mark_saved();
     }
 
     /// Switching documents and restoring history both retire jobs sent under
@@ -154,7 +186,7 @@ impl App {
     }
     pub(super) fn undo(&mut self) {
         self.cancel_crop_gesture();
-        if self.guard_review(app_review_workspace::Action::Undo) {
+        if self.history.undo.is_empty() || self.guard_review(app_review_workspace::Action::Undo) {
             return;
         }
         self.review.workspace.draft = None;
@@ -166,7 +198,7 @@ impl App {
     }
     pub(super) fn redo(&mut self) {
         self.cancel_crop_gesture();
-        if self.guard_review(app_review_workspace::Action::Redo) {
+        if self.history.redo.is_empty() || self.guard_review(app_review_workspace::Action::Redo) {
             return;
         }
         self.review.workspace.draft = None;
@@ -216,7 +248,7 @@ impl App {
                         .or_else(|| Some(old_idx.min(self.project.pages.len() - 1)))
                 })
                 .unwrap_or(0);
-            self.set_focus(target_focus);
+            self.focus_session_page(Some(target_focus));
         }
         // restore_workflow can enqueue OCR immediately. Its first ticket must
         // use the restored focus and the final content revision.
@@ -251,21 +283,64 @@ impl App {
                 .save_file()
         });
         if let Some(path) = path {
-            match write_session_with_workflow(
-                &path,
-                &self.project.pages,
-                &self.project.settings,
-                Some(self.workflow()),
-            ) {
-                Ok(()) => {
-                    self.project.session_path = Some(path);
-                    self.mark_saved();
-                    self.set_notice(
-                        tr("Sessão salva. Os arquivos de origem permanecem nos caminhos originais."),
-                        NoticeKind::Success,
-                    );
+            if let Err(err) = self.save_to(path, false) {
+                if err.is::<SaveConflict>() {
+                    self.offer_session_copy();
+                } else {
+                    self.error(tr(format!("Erro ao salvar: {err:#}")));
                 }
-                Err(e) => self.error(tr(format!("Erro ao salvar: {e:#}"))),
+            }
+        }
+    }
+
+    fn save_to(&mut self, path: PathBuf, copy: bool) -> anyhow::Result<()> {
+        let expected = if copy {
+            None
+        } else if let Some(revision) = self.project.session_revisions.get(&path) {
+            Some(*revision)
+        } else {
+            // A new destination can already exist if the native file dialog
+            // confirmed replacing it. Check again just before publication.
+            disk_revision(&path)?
+        };
+        let revision = save_session_revision(
+            &path,
+            &self.project.pages,
+            &self.project.settings,
+            Some(self.workflow()),
+            expected,
+        )?;
+        self.record_session(path, revision);
+        self.set_notice(
+            tr("Sessão salva. Os arquivos de origem permanecem nos caminhos originais."),
+            NoticeKind::Success,
+        );
+        Ok(())
+    }
+
+    fn offer_session_copy(&mut self) {
+        let save = tr("Salvar cópia");
+        let choice = rfd::MessageDialog::new()
+            .set_title(tr("Conflito ao salvar a sessão"))
+            .set_description(tr("O arquivo foi alterado, removido ou está sendo salvo em outra janela. Salve uma cópia com outro nome para preservar as duas versões."))
+            .set_buttons(rfd::MessageButtons::OkCancelCustom(save.clone(), tr("Cancelar")))
+            .show();
+        if choice != rfd::MessageDialogResult::Ok
+            && choice != rfd::MessageDialogResult::Custom(save)
+        {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(tr("Sessão PI Vision"), &["pivision"])
+            .set_title(tr("Escolha um nome novo para a cópia da sessão."))
+            .save_file()
+        {
+            if let Err(err) = self.save_to(path, true) {
+                if err.is::<SaveConflict>() {
+                    self.error(tr("Escolha um nome novo para a cópia da sessão."));
+                } else {
+                    self.error(tr(format!("Erro ao salvar: {err:#}")));
+                }
             }
         }
     }
@@ -318,19 +393,9 @@ impl App {
         }
         // Save can replace the very file being opened, including via an alias.
         // Read it only after the operator's decision has taken effect.
-        let session = load_validated_session(&path)?;
+        let (session, revision) = load_session_revision(&path)?;
         self.snapshot();
-        let workflow = session.workflow;
-        self.project.pages = session.pages;
-        self.project.settings = session.settings;
-        self.reset_project_state();
-        if !self.project.pages.is_empty() {
-            self.set_focus(0);
-        }
-        self.project.session_path = Some(path);
-        self.mark_saved();
-        self.set_notice(tr("Sessão aberta."), NoticeKind::Success);
-        self.restore_workflow(workflow);
+        self.install_session(path, session, revision);
         Ok(true)
     }
     pub(super) fn new_project(&mut self) {
@@ -367,12 +432,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_history_does_not_prompt_to_discard_an_edit() {
+        let (mut app, _out, _work) = regression::app(&egui::Context::default());
+        app.review.workspace.adjustment = Some(app_review_workspace::Adjustment {
+            baseline: app.project.settings.clone(),
+            value: app.project.settings.clone(),
+            rules_text: "changed".into(),
+        });
+        app.undo();
+        app.redo();
+        assert!(app.review_draft_dirty());
+        assert!(app.review.workspace.pending.is_none());
+    }
+
+    #[test]
+    fn session_conflict_preserves_pending_changes_and_saves_a_separate_copy() {
+        let ctx = egui::Context::default();
+        let (mut first, _out_a, _work_a) = regression::app(&ctx);
+        let (mut second, _out_b, _work_b) = regression::app(&ctx);
+        let path =
+            crate::preferences::unique_temp_path(&std::env::temp_dir().join("concurrent.pivision"));
+        let copy = crate::preferences::unique_temp_path(&path);
+        let page = Page::new(0, "original".into(), Source::Image("missing.png".into()));
+        crate::session::write_session_file(&path, &[page], &Settings::default()).unwrap();
+        first.configure_start(None, Some(path.clone()));
+        second
+            .open_session(path.clone(), ReplaceDecision::Discard)
+            .unwrap();
+        first.project.pages[0].label = "first".into();
+        second.project.pages[0].label = "second".into();
+        second.project.dirty = true;
+        first.save_to(path.clone(), false).unwrap();
+        assert!(second
+            .save_to(path.clone(), false)
+            .unwrap_err()
+            .is::<SaveConflict>());
+        assert!(second.project.dirty);
+        assert_eq!(second.project.pages[0].label, "second");
+        assert_eq!(second.project.session_path.as_ref(), Some(&path));
+        second.save_to(copy.clone(), true).unwrap();
+        assert!(!second.project.dirty);
+        assert_eq!(second.project.session_path.as_ref(), Some(&copy));
+        assert_eq!(
+            crate::session::load_validated_session(&path).unwrap().pages[0].label,
+            "first"
+        );
+        assert_eq!(
+            crate::session::load_validated_session(&copy).unwrap().pages[0].label,
+            "second"
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(copy).unwrap();
+    }
+
+    #[test]
     fn project_change_retires_document_state_without_erasing_history_or_view_preferences() {
         let (mut app, _out, _work) = regression::app(&egui::Context::default());
         app.snapshot();
         app.views.synced = false;
         app.crop.in_pixels = false;
-        app.review.scroll_to_region_editor = true;
         app.history.text_edit_session = Some((0, 1));
         app.preview.inflight = true;
         app.preview.revision = 20;
@@ -389,7 +507,6 @@ mod tests {
         assert!(app.search.matches.is_empty());
         assert_eq!(app.preview.revision, 21);
         assert!(!app.preview.inflight && app.preview.due.is_none());
-        assert!(!app.review.scroll_to_region_editor);
         assert!(app.cache.tag_rows.is_none() && app.export.cached_current.is_none());
         assert!(app.history.text_edit_session.is_none());
         assert_eq!(app.history.undo.len(), 1);

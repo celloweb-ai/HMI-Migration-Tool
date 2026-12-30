@@ -2,6 +2,15 @@
 
 Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a distribuição.
 
+## 4.1.12 — integridade da exportação e revisão guiada
+
+- O pipeline 39 verifica a ação aplicada a cada ocorrência e impede a gravação do ZIP quando detecta perda de unidades, contornos ou áreas protegidas. Uma medição sem prova suficiente impede a certificação integral.
+- A revisão indica a decisão vigente e a próxima ação disponível. A retomada respeita a seleção, os atalhos do editor preservam o foco e a exportação parcial identifica as telas que falharam.
+- Sessões detectam gravações concorrentes e revalidam decisões após mudanças na origem. O inventário diferencia as ações do operador das reclassificações automáticas.
+- A inspeção reutiliza a codificação de estágios idênticos. A fila de revisão agrupa os avisos por tela e compartilha a verificação de versão por arquivo de origem.
+
+Consulte as [notas da versão](docs/RELEASE_4.1.12.md) e os [critérios de verificação](docs/QA_4.1.12.md).
+
 ## 4.1.11 — limpeza de campos e verificação de contornos
 
 - O pipeline 38 separa leituras de suas unidades em campos comuns e invertidos. A remoção de valores preserva o percentual das válvulas e as unidades junto às indicações de ajuste.

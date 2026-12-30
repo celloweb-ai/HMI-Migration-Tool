@@ -111,6 +111,7 @@ struct ProjectState {
     pages: Vec<Page>,
     settings: Settings,
     session_path: Option<PathBuf>,
+    session_revisions: HashMap<PathBuf, crate::session::DiskRevision>,
     dirty: bool,
     saved_content: Option<[u8; 32]>,
     content_rev: u64,
@@ -251,7 +252,6 @@ struct ReviewState {
     selected_region: Option<usize>,
     highlighted_bbox: Option<BoxN>,
     elements: app_elements::ElementReview,
-    scroll_to_region_editor: bool,
     workspace: app_review_workspace::Workspace,
 }
 
@@ -274,6 +274,7 @@ struct Feedback {
 #[derive(Default)]
 struct ExportState {
     report: Option<ExportReport>,
+    last_error: Option<String>,
     cached_current: Option<([u8; 32], bool)>,
 }
 
@@ -589,7 +590,6 @@ impl App {
             self.review.selected_region = Some(reg_idx);
             self.review.elements.selected_uid = Some(uid);
             self.review.highlighted_bbox = Some(rect);
-            self.review.scroll_to_region_editor = true;
             self.open_region_draft(page_idx, reg_idx);
             self.align_region_views(rect);
             if self.preview.geometry.is_none() {
@@ -742,10 +742,16 @@ impl App {
         {
             return;
         }
+        self.change_page(i);
+    }
+    // Also used by read-only inspection of the candidates of the current
+    // station rule. That operation stays inside the same settings draft.
+    fn change_page(&mut self, i: usize) {
         if i >= self.project.pages.len() {
             return;
         }
         if self.selection.focus != Some(i) {
+            self.review.workspace.deferred_problem = None;
             self.cancel_crop_gesture();
             self.worker.failures = 0;
             let _ = self.send_task(Task::PrioritizePreparation(i));
@@ -780,6 +786,8 @@ impl App {
             if self.flow.step == 2 {
                 self.invalidate_preparation_validation();
                 self.flow.validation_request = None;
+                self.review.workspace.deferred_problem = None;
+                self.clear_candidate_focus();
                 self.review.workspace.adjustment = None;
                 self.review.workspace.rule_preview = None;
             }
@@ -1440,6 +1448,11 @@ impl App {
                             self.snapshot();
                             for edit in edits {
                                 let current = &mut self.project.pages[edit.before.id];
+                                for (old, new) in current.regions.iter().zip(&edit.regions) {
+                                    if old != new {
+                                        current.ocr_reclassifications.remove(&old.uid);
+                                    }
+                                }
                                 current.regions = edit.regions;
                                 current.readout_links = edit.readout_links;
                                 current.touch_review();
@@ -1473,9 +1486,13 @@ impl App {
                                 kind,
                             );
                             self.export.cached_current = None;
+                            self.export.last_error = None;
                             self.export.report = Some(report);
                         }
-                        Err(e) => self.error(e),
+                        Err(e) => {
+                            self.export.last_error = Some(e.clone());
+                            self.error(e);
+                        }
                     }
                 }
                 Message::Error(e) => self.error(e),
@@ -1772,9 +1789,11 @@ impl App {
                     );
                 }
                 if self.flow.step==2 {
-                    let problems=self.review_problems(true);
+                    let problems=self.batch_problems();
                     let blockers=problems.iter().filter(|p|p.origin==app_review_problems::Origin::UnsafeRemoval).count();
-                    if blockers > 0 {
+                    if problems.iter().any(|p|p.origin==app_review_problems::Origin::Integrity) {
+                        ui.label(RichText::new(tr("Exportação bloqueada por dano à imagem.")).strong().color(palette().warning));
+                    } else if blockers > 0 {
                         let text = if blockers==1 {tr("1 remoção bloqueia a exportação")} else {tr(format!("{} remoções bloqueiam a exportação",blockers))};
                         ui.label(RichText::new(text).strong().color(palette().warning));
                     } else if !problems.is_empty(){ui.horizontal_wrapped(|ui|{
@@ -1829,6 +1848,10 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let next_tip = if self.worker.busy {
                             "Aguarde o término do processamento ou cancele a tarefa em andamento."
+                        } else if self.flow.step == 2 && self.preparation_paused() {
+                            "Retoma a preparação sem repetir as telas prontas."
+                        } else if self.flow.step == 2 && self.review_preparing() {
+                            "A validação começará quando todas as telas estiverem prontas."
                         } else if self.count() == 0 {
                             "Selecione pelo menos uma tela para continuar."
                         } else {
@@ -1843,7 +1866,8 @@ impl App {
                         let action_label = self.advance_label();
                         let prompt_advance = self.flow.step < 2 || self.review.workspace.pane == app_review_workspace::Pane::Queue
                             && self.review.workspace.draft.is_none()
-                            && self.selection.focus.is_some_and(|id| self.preparation_ready(id));
+                            && (self.preparation_paused() || !self.review_preparing()
+                                && self.local_review().decisions.is_empty());
                         let next_response=ui
                             .soft_add_enabled(
                                 !self.worker.busy && self.count() > 0 && !(self.flow.step==2&&self.validation_waiting()),
@@ -3136,11 +3160,7 @@ impl eframe::App for App {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width());
-                            ui.add_enabled_ui(!self.worker.busy, |ui| match self.flow.step {
-                                1 => self.crop_controls(ui),
-                                2 => self.review_controls(ui),
-                                _ => {}
-                            });
+                            ui.add_enabled_ui(!self.worker.busy, |ui| self.crop_controls(ui));
                         });
                 });
         }

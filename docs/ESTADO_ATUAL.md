@@ -1,8 +1,18 @@
 # Estado atual — HMI Migration Tool
 
-Na **versão 4.1.11**, o pipeline 38 reforça a separação entre números e unidades, a limpeza de estados em campos variáveis e a preservação dos contornos. A revisão reúne as decisões da tela atual. Ao validar o lote, **Revisar bloqueio** abre a ocorrência que exige correção. Confira a nova prévia antes de avançar.
+## Versão 4.1.12
 
-Consulte as [notas da versão](RELEASE_4.1.11.md), os [critérios de verificação](QA_4.1.11.md) e o [guia de uso](GUIA_DE_USO.md). Os resultados das versões anteriores se aplicam apenas às compilações indicadas.
+O **pipeline 39** controla a normalização, a aprovação da revisão e a inspeção do resultado. O reconhecimento de páginas continua na revisão 38 e o formato da sessão na revisão 36. Para comparar execuções da mesma versão do aplicativo, confira `pipeline_version` no nível principal de `quality.json` e registre o SHA-256 do executável. Abra a sessão e valide o lote novamente se a aprovação anterior estiver desatualizada.
+
+O QA bloqueia o pacote inteiro ao confirmar perda de uma unidade, alteração de pixels protegidos ou dano a um contorno estático. Evidência insuficiente exige conferência e impede atestar a normalização completa. A [cobertura do OCR](COBERTURA_OCR.md) explica como comparar a intenção de remoção com a evidência na imagem final.
+
+Na revisão, **Retomar preparação** recupera o trabalho após uma pausa. **Revisar bloqueio** leva à ocorrência correspondente. Confira o [fluxo de revisão e exportação](REVISAO_E_EXPORTACAO.md) e os [critérios de verificação atuais](QA_4.1.12.md).
+
+## Histórico da 4.1.11
+
+Na **versão 4.1.11** publicada, o pipeline 38 reforça a separação entre números e unidades, a limpeza de estados em campos variáveis e a preservação dos contornos. A revisão reúne as decisões da tela atual. Ao validar o lote, **Revisar bloqueio** abre a ocorrência que exige correção. Confira a nova prévia antes de avançar.
+
+Consulte as [notas da versão](RELEASE_4.1.11.md) e os [critérios de verificação da distribuição](https://github.com/celloweb-ai/HMI-Migration-Tool/blob/v4.1.11/docs/QA_4.1.11.md). Os resultados das versões anteriores se aplicam apenas às compilações indicadas.
 
 ## Histórico da 4.1.9
 

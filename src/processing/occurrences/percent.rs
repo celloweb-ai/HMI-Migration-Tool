@@ -84,8 +84,13 @@ pub(super) fn after_zero(
                         && base >= bottom
                 })
     });
-    values.next()?;
-    if values.next().is_some() {
+    // Two OCR passes can confirm the very same zero. Distinct readings or
+    // competing bounds must still invalidate the attribution.
+    let first = values.next()?;
+    if values.any(|v| {
+        v.text.trim() != first.text.trim()
+            || v.effective_numeric_rect() != first.effective_numeric_rect()
+    }) {
         return None;
     }
     for image in [before, after] {

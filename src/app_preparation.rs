@@ -218,6 +218,8 @@ impl App {
         {
             entry.token.store(true, Ordering::Relaxed);
             entry.stage = Stage::Waiting;
+            entry.phase = None;
+            entry.message = tr("Preparação pausada");
         }
     }
 
@@ -509,6 +511,21 @@ impl App {
                 }
             }
         }
+        self.review.workspace.problem_cache = None;
+        if self.selection.focus == Some(id)
+            && self.flow.step == 2
+            && self
+                .review
+                .workspace
+                .deferred_problem
+                .as_ref()
+                .is_some_and(|p| p.page == id)
+            && (self.preparation_ready(id) || self.preparation_failure(id).is_some())
+        {
+            if let Some(target) = self.review.workspace.deferred_problem.take() {
+                self.follow_review_problem(target);
+            }
+        }
         if self.selection.focus == Some(id)
             && self.flow.step == 2
             && self.review.workspace.adjustment.is_some()
@@ -584,6 +601,10 @@ impl App {
         .filter(|review| review.configuration == expected)
     }
     pub(super) fn validate_preparation(&mut self) {
+        if self.preparation_paused() {
+            self.start_preparation(false);
+            return;
+        }
         self.flow.preparation.waiting_validation = true;
         self.flow.preparation.dirty = true;
         self.schedule_preparation();

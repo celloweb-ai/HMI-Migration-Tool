@@ -1028,6 +1028,41 @@ fn numeric_witness_matches(primary: &Region, other: &Region, width: u32, height:
         && (b.x + b.w - a.x - a.w) * width as f32 <= pad
 }
 
+fn resolve_alarm_unit_roles(regions: &mut [Region], rgb: &RgbImage) {
+    // L (litres) and h (hours) inside a bright value field remain units.
+    // The separate limit labels sit outside the field and keep Alarm semantics.
+    let readings: Vec<_> = regions
+        .iter()
+        .filter(|r| r.kind == Kind::Value)
+        .map(|r| r.rect)
+        .collect();
+    for r in regions
+        .iter_mut()
+        .filter(|r| r.kind == Kind::Alarm && matches!(r.text.trim(), "L" | "l" | "h"))
+    {
+        let reading = readings.iter().any(|v| {
+            (v.y + v.h * 0.5 - r.rect.y - r.rect.h * 0.5).abs() <= r.rect.h * 0.7
+                && v.x + v.w <= r.rect.x
+                && r.rect.x - v.x - v.w <= glyph_width_scale(rgb, r.rect.h) * 0.8
+        });
+        let (x0, y0, x1, y1) = r.rect.to_pixel_rect(rgb.width(), rgb.height());
+        let mut samples = Vec::new();
+        for y in y0..y1 {
+            for x in [x0.saturating_sub(2), (x1 + 2).min(rgb.width() - 1)] {
+                let p = rgb.get_pixel(x, y).0;
+                if crate::pixel_ops::px_sat(p) < 15 {
+                    samples.push(crate::pixel_ops::luma(p));
+                }
+            }
+        }
+        samples.sort_unstable();
+        if reading && samples.get(samples.len() / 2).is_some_and(|&v| v >= 210) {
+            r.kind = Kind::Unit;
+            r.remove = false;
+        }
+    }
+}
+
 pub(super) fn fuse_detections_with_verifier(
     mut detections: Vec<Detection>,
     rgb: &RgbImage,
@@ -1036,20 +1071,7 @@ pub(super) fn fuse_detections_with_verifier(
     normalize_volume_zeros(&mut detections, rgb, value_pills);
     let context: Vec<_> = detections
         .iter()
-        .map(|d| Region {
-            uid: crate::model::new_region_id(),
-            text: d.text.clone(),
-            rect: d.rect,
-            kind: classify(&d.text),
-            confidence: Some(d.confidence),
-            manual: false,
-            remove: false,
-            numeric_only: false,
-            number_bbox: None,
-            independently_confirmed: false,
-            removal_requested: false,
-            review_choice: None,
-        })
+        .map(Detection::provisional_region)
         .collect();
     let alerts = crate::ocr::valve_alarms::SourceAlerts::capture(rgb, &context);
     let contextual = super::readouts::verified_context_readings(rgb, &detections, value_pills);
@@ -1721,35 +1743,7 @@ pub(super) fn fuse_detections_with_verifier(
     super::modes::apply(&mut regions, &detections, rgb);
     super::overrides::apply(&mut regions, &detections, rgb);
     crate::pump_modes::normalize_mode_labels(&mut regions, rgb);
-    // L (litres) and h (hours) inside a bright value field remain units.
-    // The separate limit labels sit outside the field and keep Alarm semantics.
-    let roles = regions.clone();
-    for r in regions
-        .iter_mut()
-        .filter(|r| r.kind == Kind::Alarm && matches!(r.text.trim(), "L" | "l" | "h"))
-    {
-        let reading = roles.iter().any(|v| {
-            v.kind == Kind::Value
-                && (v.rect.y + v.rect.h * 0.5 - r.rect.y - r.rect.h * 0.5).abs() <= r.rect.h * 0.7
-                && v.rect.x + v.rect.w <= r.rect.x
-                && r.rect.x - v.rect.x - v.rect.w <= glyph_width_scale(rgb, r.rect.h) * 0.8
-        });
-        let (x0, y0, x1, y1) = r.rect.to_pixel_rect(rgb.width(), rgb.height());
-        let mut samples = Vec::new();
-        for y in y0..y1 {
-            for x in [x0.saturating_sub(2), (x1 + 2).min(rgb.width() - 1)] {
-                let p = rgb.get_pixel(x, y).0;
-                if crate::pixel_ops::px_sat(p) < 15 {
-                    samples.push(crate::pixel_ops::luma(p));
-                }
-            }
-        }
-        samples.sort_unstable();
-        if reading && samples.get(samples.len() / 2).is_some_and(|&v| v >= 210) {
-            r.kind = Kind::Unit;
-            r.remove = false;
-        }
-    }
+    resolve_alarm_unit_roles(&mut regions, rgb);
     repair_unit_boundaries(&mut regions, rgb, &alerts);
     let shadows: Vec<_> = regions
         .iter()

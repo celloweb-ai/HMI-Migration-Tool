@@ -41,8 +41,7 @@ fn omitted_prefix(img: &RgbImage, page: &Page, target: BoxN) -> Vec<(u32, u32)> 
     let Some(unit) = page
         .regions
         .iter()
-        .filter(|r| r.kind == Kind::Unit)
-        .filter(|r| crate::numeric::is_known_unit(&r.text))
+        .filter(|r| r.kind == Kind::Unit && !r.remove && !r.text.trim().is_empty())
         .filter_map(|r| r.rect.clipped_local(page.crop))
         .find(|u| {
             u.x >= target.x + target.w * 0.8

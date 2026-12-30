@@ -45,5 +45,14 @@ $executables = @(cargo build --bin hmi-migration-tool --release --locked --messa
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($executables.Count -ne 1) { throw 'Expected one Cargo release executable' }
 $binary = Get-Item -LiteralPath $executables[0] -ErrorAction Stop
-@{path=$binary.FullName; sha256=(Get-FileHash -LiteralPath $binary.FullName -Algorithm SHA256).Hash.ToLowerInvariant()} |
+# The child Windows PowerShell may inherit a PSModulePath from pwsh without
+# Microsoft.PowerShell.Utility. Hash through .NET without changing module paths.
+$hasher = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $stream = [System.IO.File]::OpenRead($binary.FullName)
+    try {
+        $digest = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally { $stream.Dispose() }
+} finally { $hasher.Dispose() }
+@{path=$binary.FullName; sha256=$digest} |
     ConvertTo-Json | Set-Content -LiteralPath $ArtifactReport -Encoding UTF8

@@ -1,5 +1,7 @@
 //! Functional regressions for HMS-UX-AUD-003 Rev02 (T01–T32).
 use super::*;
+#[path = "app_review_workflow_tests.rs"]
+mod workflow_regression;
 use app_review_workspace::{Action, Pane};
 use std::sync::atomic::AtomicUsize;
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -276,6 +278,124 @@ fn frame(
         },
     )
     .shapes
+}
+
+#[test]
+fn audit4111_partial_result_precedes_package_cards_and_does_not_claim_success() {
+    let (ctx, mut app, _work, _out) = fixture(3);
+    crate::localization::set_language(Language::Portuguese);
+    app.flow.step = 3;
+    app.flow.reached = 3;
+    app.export.report = Some(ExportReport {
+        requested: 3,
+        exported: 1,
+        failed: 2,
+        tags: 0,
+        occurrences: 0,
+        qa_warning_screens: 0,
+        dimensions: (3072, 1806),
+        format: OutputFormat::Png,
+        path: "test.zip".into(),
+        configuration: export::configuration(&app.selected(), &app.project.settings),
+        warnings: vec!["Falha".into()],
+        filters_applied: vec![],
+        bytes: 24,
+    });
+    assert!(app.workflow_instruction().starts_with("Exportação parcial"));
+    let draw = |app: &mut App| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(850., 480.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.export_page(ui));
+            },
+        )
+        .shapes
+    };
+    let shapes = draw(&mut app);
+    let title = regression::ux_text_centers(&shapes, "Exportação parcial — confira as falhas");
+    assert_eq!(title.len(), 1);
+    assert!(title[0].y < 240.);
+    assert!(regression::ux_text_centers(&shapes, "Pacote pronto para exportação").is_empty());
+    app.export.last_error = Some("Teste de falha".into());
+    assert!(app.workflow_instruction().starts_with("Falha ao exportar"));
+    assert!(!regression::ux_text_centers(&draw(&mut app), "Teste de falha").is_empty());
+}
+
+#[test]
+fn audit4111_confirmed_damage_precedes_advisories_and_cache_is_local() {
+    let (_ctx, mut app, _work, _out) = fixture(2);
+    let mut warning = qa();
+    warning.passed = false;
+    warning.reasons.push("Aviso".into());
+    app.fixture_prepared(0, warning);
+    let mut damaged = qa();
+    damaged.passed = false;
+    damaged.damaged_static_edge_pixels = 1;
+    damaged
+        .pixel_findings
+        .push(crate::experion_theme::PixelFinding {
+            component: None,
+            reason: "pixels de contorno estático alterados".into(),
+            rect: app.project.pages[1].crop,
+            pixels: 1,
+        });
+    damaged
+        .reasons
+        .push("pixels de contorno estático alterados: 1".into());
+    app.fixture_prepared(1, damaged);
+    let problems = app.batch_problems();
+    assert_eq!(problems.len(), 2);
+    assert_eq!(app.removal_blocker().unwrap().page, 1);
+    assert!(app.removal_blocker().unwrap().rect.is_some());
+    assert_eq!(app.advance_label(), "Revisar bloqueio");
+    assert_eq!(app.review_problems(false).len(), 1);
+    assert_eq!(app.review_problems(false)[0].message, "Aviso");
+    app.advance_workflow();
+    assert_eq!(app.selection.focus, Some(1));
+    assert_eq!(
+        app.review_problems(false)[0].origin,
+        app_review_problems::Origin::Integrity
+    );
+}
+
+#[test]
+fn audit4111_shared_source_queue_preserves_order_and_reuses_its_page_index() {
+    for n in [1, 50, 500] {
+        let (_ctx, mut app, _work, _out) = fixture(n);
+        for id in 0..n {
+            let mut quality = qa();
+            quality.passed = false;
+            quality.reasons = (0..5).map(|i| format!("Aviso {i}")).collect();
+            app.fixture_prepared(id, quality);
+        }
+        app.begin_paint_checks();
+        let start = std::time::Instant::now();
+        let batch = app.batch_problems();
+        let cold = start.elapsed();
+        assert_eq!(batch.len(), 5 * n);
+        let start = std::time::Instant::now();
+        for id in [0, n / 2, n - 1] {
+            app.selection.focus = Some(id);
+            let local = app.review_problems(false);
+            assert_eq!(local.len(), 5);
+            for (i, p) in local.iter().enumerate() {
+                assert_eq!(p.page, id);
+                assert_eq!(p.message, format!("Aviso {i}"));
+                assert_eq!(batch[id * 5 + i].message, p.message);
+            }
+        }
+        assert!(std::sync::Arc::ptr_eq(&batch, &app.batch_problems()));
+        eprintln!(
+            "queue {n}: cold {cold:?}, three lookups {:?}",
+            start.elapsed()
+        );
+        app.project.content_rev += 1;
+        app.begin_paint_checks();
+        assert!(!std::sync::Arc::ptr_eq(&batch, &app.batch_problems()));
+    }
 }
 
 #[test]

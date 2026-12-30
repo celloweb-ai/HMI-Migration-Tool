@@ -7,6 +7,15 @@ use app_review_workspace::{Action, Pane};
 mod navigation_tests;
 
 impl App {
+    pub(super) fn review_preparing(&self) -> bool {
+        // Stale QA or an edited region does not mean that a task is running.
+        !self.preparation_paused()
+            && self
+                .project
+                .pages
+                .iter()
+                .any(|p| p.selected && self.preparation_pending(p.id))
+    }
     pub(super) fn review_footer_status(&mut self) -> String {
         if self.review_draft_dirty() {
             return tr("Edição em rascunho. Aplique ou descarte antes de prosseguir.");
@@ -14,24 +23,35 @@ impl App {
         if self.review.workspace.validation_job.is_some() {
             return tr("Validando a revisão vigente do lote.");
         }
+        if self.preparation_paused() {
+            return tr("As telas prontas serão reaproveitadas.");
+        }
         if self.validation_waiting() {
             return tr("Aguardando a preparação para validar o lote.");
         }
-        let problems = self.review_problems(true);
-        if self
-            .review
-            .workspace
-            .problem_cache
-            .as_ref()
-            .is_some_and(|c| c.ready < self.count())
+        let problems = self.batch_problems();
+        if problems.iter().any(|p| {
+            matches!(
+                p.origin,
+                app_review_problems::Origin::Preparation | app_review_problems::Origin::Source
+            )
+        }) {
+            return tr("Confira a origem e a preparação da tela indicada.");
+        }
+        if problems
+            .iter()
+            .any(|p| p.origin == app_review_problems::Origin::Integrity)
         {
-            return tr("A preparação do lote continua em segundo plano.");
+            return tr("Confira a unidade ou o contorno afetado antes de exportar.");
         }
         if problems
             .iter()
             .any(|p| p.origin == app_review_problems::Origin::UnsafeRemoval)
         {
             return tr("Mantenha o elemento ou separe o valor da unidade para removê-lo.");
+        }
+        if self.review_preparing() {
+            return tr("Você pode solicitar a validação agora ou aguardar o fim da preparação.");
         }
         if !problems.is_empty() {
             return tr("Há avisos na fila. Você pode exportar após a preparação.");
@@ -199,12 +219,8 @@ impl App {
             ui.label(tr(
                 "Confira os avisos abaixo. Eles não exigem uma decisão sobre a imagem.",
             ));
-        } else if self.recent_treatment(id).is_none() {
-            ui.label(tr(if self.preparation_ready(id) {
-                "Confira a imagem normalizada e continue para exportação."
-            } else {
-                "A análise está preparando esta tela. A comparação será liberada assim que estiver pronta."
-            }));
+        } else if self.recent_treatment(id).is_none() && self.preparation_ready(id) {
+            ui.label(tr("Nenhuma decisão pendente."));
         }
         if ui.link(tr("Ver elementos detectados")).clicked() {
             self.switch_review_list(true);
@@ -296,12 +312,17 @@ impl App {
             );
         }
         let editing = self.review_draft_dirty();
-        let problems = self.review_problems(true);
+        let problems = self.batch_problems();
         let qa = self.prepared_quality(id);
         let no_warnings =
             !editing && qa.is_some_and(|q| q.passed) && !problems.iter().any(|p| p.page == id);
         let quality = if editing {
             "Prévia em edição · qualidade ainda não validada"
+        } else if problems
+            .iter()
+            .any(|p| p.page == id && p.origin == app_review_problems::Origin::Integrity)
+        {
+            "Dano à imagem · exportação bloqueada"
         } else if problems
             .iter()
             .any(|p| p.page == id && p.origin == app_review_problems::Origin::UnsafeRemoval)
@@ -368,7 +389,7 @@ impl App {
         {
             self.return_to_review_context();
         }
-        if self.validation_waiting() {
+        if self.validation_waiting() && !self.preparation_paused() {
             ui.label(
                 RichText::new(tr(
                     "Validação do lote solicitada · aguardando a revisão vigente",
@@ -376,12 +397,7 @@ impl App {
                 .strong(),
             );
         }
-        if self.preparation_paused() {
-            if ui.soft_button(tr("Retomar preparação")).clicked() {
-                self.start_preparation(false);
-            }
-        } else if self.preparation_pending(id)
-            && ui.soft_small_button(tr("Cancelar preparação")).clicked()
+        if self.preparation_pending(id) && ui.soft_small_button(tr("Cancelar preparação")).clicked()
         {
             self.cancel_analysis();
         }
@@ -473,7 +489,7 @@ impl App {
             let selected = index.is_some_and(|i| Some(i) == self.review.selected_region)
                 || !all && current == Some(row);
             let treated = problem.is_none()
-                && region.is_some_and(|r| r.manual)
+                && region.is_some_and(|r| r.manual && !self.project.pages[id].ocr_reclassified(r))
                 && index
                     .is_some_and(|i| states.get(i).is_some_and(|s| *s != ReviewChoice::Pending));
             let title = if let Some(r) = region {
@@ -491,6 +507,8 @@ impl App {
                 let label = format!("{} · {tag}{}", tr(r.kind.name()), r.text);
                 if let Some(problem) = problem {
                     format!("{label}\n{}", tr(&problem.message))
+                } else if self.project.pages[id].ocr_reclassified(r) {
+                    format!("{}\n{label}", tr("Reclassificado pelo OCR"))
                 } else if treated {
                     let outcome = tr(if r.remove {
                         "Retirada solicitada"
@@ -535,7 +553,10 @@ impl App {
             };
             let response = ui
                 .push_id(target, |ui| {
-                    ui.soft_add_sized([ui.available_width(), 0.], button)
+                    ui.soft_add_sized(
+                        [ui.available_width(), if all { height } else { 0. }],
+                        button,
+                    )
                 })
                 .inner;
             if row == 0 && problem.is_some() && current.is_none() {
@@ -621,6 +642,10 @@ impl App {
         if self.guard_review(Action::Pane(pane)) {
             return;
         }
+        self.clear_candidate_focus();
+        if pane != Pane::Queue && self.review.workspace.draft.is_some() {
+            self.close_review_editor();
+        }
         self.review.workspace.enter_pane(pane);
         if matches!(pane, Pane::Adjustments | Pane::Rules) {
             self.open_adjustment();
@@ -664,14 +689,16 @@ impl App {
         // Separate measured rows keep the actions inside a narrow sidebar,
         // including in a bottom-up layout and at higher UI scaling.
         if ui.soft_button(tr("Descartar prévia")).clicked() {
+            self.clear_candidate_focus();
             self.review.workspace.enter_pane(Pane::Queue);
             self.preview_only();
         }
+        let can_apply = !self.worker.busy && self.station_rules_ready();
         let apply = ui.soft_add_enabled(
-            !self.worker.busy,
+            can_apply,
             egui::Button::new(tr(format!("Aplicar ao lote ({})", self.count()))),
         );
-        if self.review_draft_dirty() {
+        if can_apply && self.review_draft_dirty() {
             ui_kit::prompt_action(ui, &apply);
         }
         if apply.clicked() {
@@ -740,6 +767,51 @@ impl App {
             self.draft_changed();
         }
     }
+    pub(super) fn clear_candidate_focus(&mut self) {
+        if self.review.workspace.pane == Pane::Rules {
+            self.review.highlighted_bbox = None;
+            self.review.elements.pending_bounds = None;
+        }
+    }
+    // Candidate clicks inspect the original, without opening the region
+    // editor or forcing the operator to commit the rule being evaluated.
+    pub(super) fn inspect_rule_candidate(&mut self, page: usize, index: usize) {
+        if self.review.workspace.pane != Pane::Rules || self.review.workspace.draft.is_some() {
+            return;
+        }
+        let Some(rect) = self
+            .project
+            .pages
+            .get(page)
+            .filter(|p| p.selected)
+            .and_then(|p| p.regions.get(index))
+            .map(|r| r.rect)
+        else {
+            return;
+        };
+        self.change_page(page);
+        self.review.selected_region = None;
+        self.review.elements.selected_uid = None;
+        self.review.elements.pending_focus = None;
+        self.review.highlighted_bbox = Some(rect);
+        self.views.comparison = false;
+        self.align_region_views(rect);
+        self.review.elements.pending_bounds =
+            self.preview.geometry.is_none().then_some((page, rect));
+    }
+    fn station_rules_ready(&self) -> bool {
+        let Some(d) = self.review.workspace.adjustment.as_ref() else {
+            return false;
+        };
+        crate::experion_theme::validate_control_rules(&d.rules_text).is_ok()
+            && (d.value.interactive_controls == d.baseline.interactive_controls
+                || self
+                    .review
+                    .workspace
+                    .rule_preview
+                    .as_ref()
+                    .is_some_and(|(key, _)| self.paint_rule_preview_matches(&d.value, key)))
+    }
     fn review_rules(&mut self, ui: &mut egui::Ui) {
         self.open_adjustment();
         ui.heading(tr("Regras da estação"));
@@ -749,34 +821,34 @@ impl App {
         };
         let changed=ui.soft_input_enabled(true,egui::TextEdit::multiline(&mut d.rules_text).desired_rows(5).desired_width(f32::INFINITY)).help_on_hover(tr("As regras só alcançam controles elegíveis na área da estação. Tags, áreas protegidas e marcações manuais preservadas ficam excluídas. Nenhuma lista é truncada silenciosamente.")).changed();
         let parsed = crate::experion_theme::validate_control_rules(&d.rules_text);
+        let valid = parsed.is_ok();
         if let Err(e) = &parsed {
             ui.label(RichText::new(tr(e)).strong());
         }
-        if let Ok(rules) = parsed {
-            if changed {
-                d.value.interactive_controls = rules;
-                self.review.workspace.rule_preview = None;
-                self.preview_only();
-                self.draft_changed();
-            }
+        if changed {
+            d.value.interactive_controls =
+                parsed.unwrap_or_else(|_| d.baseline.interactive_controls.clone());
+            self.review.workspace.rule_preview = None;
+            self.clear_candidate_focus();
+            self.preview_only();
+            self.draft_changed();
         }
         ui.label(tr("Confira os candidatos reais antes de aplicar. Um identificador classificado como rótulo pode exigir correção da classificação."));
-        if ui
-            .soft_add_enabled(
-                !self.worker.busy,
-                egui::Button::new(tr("Verificar candidatos no lote")),
-            )
-            .clicked()
-        {
+        let verify = ui.soft_add_enabled(
+            valid && !self.worker.busy,
+            egui::Button::new(tr("Verificar candidatos no lote")),
+        );
+        if valid && !self.worker.busy && !self.station_rules_ready() {
+            ui_kit::prompt_action(ui, &verify);
+        }
+        if verify.clicked() {
             let Some(d) = self.review.workspace.adjustment.as_ref() else {
                 return;
             };
-            if crate::experion_theme::validate_control_rules(&d.rules_text).is_ok() {
-                let settings = d.value.clone();
-                let pages = self.selected();
-                let key = self.rule_preview_key(&settings);
-                self.dispatch(Task::ControlCandidates(pages, settings, key));
-            }
+            let settings = d.value.clone();
+            let pages = self.selected();
+            let key = self.rule_preview_key(&settings);
+            self.dispatch(Task::ControlCandidates(pages, settings, key));
         }
         if let Some((key, rows)) = self.review.workspace.rule_preview.clone() {
             let Some(d) = self.review.workspace.adjustment.as_ref() else {
@@ -800,7 +872,7 @@ impl App {
                             .find(|(_, r)| r.uid == uid)
                         {
                             let label = r.text.clone();
-                            if ui.soft_button(label).help_on_hover(tr("Confira este candidato na original. Descarte ou aplique o rascunho de regras antes de editar sua classificação.")).clicked(){self.select_element(page,i);}
+                            if ui.soft_button(label).help_on_hover(tr("Confira este candidato na original. Descarte ou aplique o rascunho de regras antes de editar sua classificação.")).clicked(){self.inspect_rule_candidate(page,i);}
                         }
                     }
                 }
@@ -813,6 +885,7 @@ impl App {
             d.rules_text = Settings::default().interactive_controls.join("\n");
             d.value.interactive_controls = Settings::default().interactive_controls;
             self.review.workspace.rule_preview = None;
+            self.clear_candidate_focus();
             self.preview_only();
             self.draft_changed();
         }

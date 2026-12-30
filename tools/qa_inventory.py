@@ -16,7 +16,7 @@ import tempfile
 # Mirrors src/versions.rs. Inspection artifacts can be validated outside the repository.
 SESSION_SCHEMA = 36
 PAGE_ANALYSIS = 38
-RENDER_PIPELINE = 38
+RENDER_PIPELINE = 39
 
 
 def csv_row(values):

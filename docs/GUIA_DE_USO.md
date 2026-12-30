@@ -1,8 +1,8 @@
 # HMI Migration Tool — Guia de uso
 
-Na versão 4.1.11, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
+Na versão 4.1.12, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
 
-Consulte os [critérios de normalização](QA_4.1.11.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
+Consulte os [critérios de normalização](QA_4.1.12.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
 
 ## Comece aqui
 
@@ -80,7 +80,7 @@ A tela em foco recebe prioridade. Revise cada comparação pronta enquanto o res
 
 Durante o OCR ativo, o indicador vermelho pulsa e a barra acompanha o trabalho concluído e a fase real. Voltar e avançar com os mesmos recortes reaproveita análises válidas. Corrigir uma região atualiza a prévia; mudar origem ou recorte pode exigir nova análise da tela afetada.
 
-**Cancelar** preserva os resultados concluídos. O aplicativo pode precisar concluir a operação em andamento antes de parar. Para continuar, clique em **Retomar preparação**.
+**Cancelar** preserva os resultados concluídos. O aplicativo pode precisar concluir a operação em andamento antes de parar. Para continuar, clique em **Retomar preparação** na barra inferior, mesmo com o painel de revisão recolhido. Durante a preparação, use **Validar após a preparação** para iniciar a validação assim que o lote estiver pronto.
 
 Se a preparação falhar, leia a mensagem, corrija a causa e clique em **Tentar novamente** na tela afetada. **Confirmar recortes** inicia o OCR automaticamente quando necessário.
 
@@ -101,7 +101,7 @@ O aplicativo só separa uma leitura da unidade quando consegue localizar os díg
 O cabeçalho identifica a tela em foco. Você pode conferir uma comparação pronta enquanto as outras telas são preparadas. O progresso e os avisos das demais telas dizem respeito ao lote. Mesmo sem avisos automáticos, confira a imagem.
 
 - Pendências desta tela mostra quantas decisões e quantos avisos técnicos há na tela atual. Se houver vários motivos para conferir a mesma região, eles aparecem juntos.
-- Selecione uma decisão para localizar a ocorrência na imagem original. Com mais de uma decisão, Anterior e Próxima aparecem nas direções disponíveis. Use Alt+↑ ou Alt+↓ com a lista em foco. Para mudar de sinótico, use as setas ao lado do número da tela.
+- Selecione uma decisão para localizar a ocorrência na imagem original. Com mais de uma decisão, Anterior e Próxima aparecem nas direções disponíveis. Use Alt+↑ ou Alt+↓ com a fila ou o campo Texto reconhecido em foco. Se houver uma edição em andamento, confirme o que fazer com ela antes de mudar de ocorrência. Para mudar de sinótico, use as setas ao lado do número da tela.
 - Avisos técnicos descrevem problemas sem uma decisão de imagem disponível. Leia a orientação. Se a preparação falhar, corrija a causa indicada e use Tentar novamente.
 - Ver elementos detectados abre a lista de regiões do recorte, inclusive as já tratadas. Voltar às pendências retorna às decisões dessa tela.
 - Ver tags abre uma consulta temporária. Use Voltar à revisão para retornar. Diagnóstico, O que é preservado? e Regras da estação ficam em Ajuda.
@@ -126,7 +126,9 @@ Localize a região na lista de revisão. O destaque piscante na imagem original 
 
 Para uma leitura com texto vazio e sem confirmação numérica, use Reconhecer texto nesta região quando disponível. Confira o resultado no rascunho antes de confirmar.
 
-As alterações ficam em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, no inventário ou no ZIP.
+As alterações ficam em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, no inventário ou no ZIP. Com uma edição em aberto, Desfazer e Refazer oferecem duas opções. Continue editando para conservar o rascunho ou descarte a edição para percorrer o histórico de alterações confirmadas.
+
+Ao abrir um elemento já tratado, confira se ele foi removido ou preservado. Se a decisão estiver correta, volte à lista. Só use a ação inversa se desejar mudar o resultado.
 
 ### Quando aparecer Revisar bloqueio
 
@@ -168,7 +170,7 @@ Em Ajustes do lote, escolha a resolução de saída. Para mudar o fundo, marque 
 
 Restaurar aparência repõe os ajustes visuais padrão no rascunho e preserva recortes, OCR, correções manuais e regras da estação. Confira a aparência ao retomar uma sessão com ajustes antigos.
 
-Em Ajuda → Regras da estação, use uma regra por linha: texto exato ou prefixo com asterisco final. O curinga isolado, mais de 64 regras ou mais de 4.096 caracteres são rejeitados integralmente. Verificar candidatos no lote executa as mesmas condições de identificação do processamento e permite inspecionar cada candidato. Confira um identificador mal classificado como rótulo antes de confirmar; tags, proteções e marcações manuais preservadas são excluídas pelo motor. As regras pertencem ao projeto. Restaurar regras da estação é uma operação separada de Restaurar aparência.
+Em Ajuda → Regras da estação, use uma regra por linha: texto exato ou prefixo com asterisco final. O curinga isolado, mais de 64 regras ou mais de 4.096 caracteres são rejeitados integralmente. Verificar candidatos no lote executa as mesmas condições de identificação do processamento e permite inspecionar cada candidato. Clique em um resultado para destacá-lo na imagem original sem fechar o rascunho de regras. Confira um identificador mal classificado como rótulo antes de confirmar; tags, proteções e marcações manuais preservadas são excluídas pelo motor. As regras pertencem ao projeto. Restaurar regras da estação é uma operação separada de Restaurar aparência.
 
 Passe o cursor sobre botões, ícones e campos para obter ajuda contextual. Controles desabilitados também explicam sua função e os pré-requisitos. F1 abre o guia com índice e busca.
 
@@ -178,7 +180,9 @@ Prefira uma origem nítida: ampliar ou tratar a imagem não recupera detalhes au
 
 Quando a preparação terminar, use Validar e continuar. Se aparecer Revisar bloqueio, confira a ocorrência na etapa Revisar. Com apenas avisos, use Revisar avisos para consultá-los ou Continuar com avisos para seguir ao resumo. Continuar para exportação aparece quando o lote já foi validado.
 
-O QA verifica dimensões, proteções, contornos e resíduos. Um aviso de QA ou uma análise pendente com o elemento preservado não exclui a tela do ZIP. O relatório mantém os avisos. Exportar não confirma novas retiradas nem substitui a conferência de engenharia.
+O QA verifica dimensões, proteções, contornos e resíduos. Um aviso de QA ou uma análise pendente com o elemento preservado permite incluir a tela no ZIP se não houver bloqueio. O relatório mantém os avisos. Confira a imagem antes do uso operacional.
+
+Se o QA confirmar perda total ou parcial de uma unidade, dano a um contorno estático ou alteração de pixels protegidos, a exportação do lote inteiro fica bloqueada. Compare a área indicada com a original, corrija o recorte ou a remoção que causou o dano e valide o lote novamente.
 
 Na etapa Exportar, confira o resumo e clique em Exportar ZIP. Confira a pasta e edite o nome sugerido, se necessário. Escolha um nome livre para preservar um pacote anterior. Se a origem ou o recorte mudou, conclua a preparação e a validação solicitadas antes de exportar.
 
@@ -266,7 +270,7 @@ Os atalhos seguem o foco e a disponibilidade da operação. Enquanto digita, con
 - Ctrl+roda: ampliar ou reduzir no cursor.
 - Space+arrastar ou botão do meio: mover a imagem.
 - Alt+← / Alt+→ ou PgUp / PgDn: percorrer selecionadas em Delimitar/Revisar.
-- Alt+↑ / Alt+↓ com a fila em foco percorrem as decisões da tela atual.
+- Alt+↑ / Alt+↓ com a fila ou o campo Texto reconhecido em foco percorrem as decisões da tela atual.
 - Enter na fila: abrir a ocorrência. Tab: percorrer campos sem aplicar.
 - Esc: cancelar o arrasto ou sair do modo; ao fechar uma edição alterada, decidir sobre o rascunho.
 
@@ -284,7 +288,7 @@ Para comparar uma página com uma lista independente de ocorrências esperadas, 
 .\HMI_Migration_Tool.exe --inspect conferencia --page 1 --ocr-reference referencia.json entrada.pdf
 ~~~
 
-Confira `quality.json`. O campo `normalization_verified` exige uma referência completa, uma correspondência única para cada ocorrência obrigatória, nenhuma remoção inesperada e aprovação na inspeção. Uma amostra ou a ausência de referência impede a confirmação de cobertura integral.
+Confira `quality.json`. O campo `normalization_verified` exige uma referência completa, uma correspondência única para cada ocorrência obrigatória, nenhuma remoção inesperada, aprovação na inspeção e uma lista `ocr_coverage.material_unverified` vazia. Essa lista identifica ocorrências sem confirmação visual suficiente. Uma amostra ou a ausência de referência impede a confirmação de cobertura integral.
 
 ### Exportar uma sessão validada
 

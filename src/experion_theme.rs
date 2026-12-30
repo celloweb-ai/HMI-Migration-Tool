@@ -1424,6 +1424,45 @@ pub struct QaGateReport {
     pub pixel_findings: Vec<PixelFinding>,
 }
 
+/// A proven loss is fatal for the whole package, even during a best-effort
+/// batch. Ordinary warnings and missing proof are handled separately.
+#[derive(Debug)]
+pub(crate) struct IntegrityViolation(pub &'static str);
+impl std::fmt::Display for IntegrityViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for IntegrityViolation {}
+
+impl QaGateReport {
+    pub(crate) fn integrity_violation(&self) -> Option<&'static str> {
+        if self.damaged_protected_pixels > 0 {
+            Some("pixels explicitamente protegidos alterados")
+        } else if self.damaged_static_edge_pixels > 0 {
+            Some("pixels de contorno estático alterados")
+        } else {
+            self.occurrences
+                .iter()
+                .find(|o| o.result == OccurrenceResult::LostUnit)
+                .map(|o| {
+                    if o.retained_ink == 0 {
+                        "A unidade desapareceu da imagem final"
+                    } else {
+                        "A unidade perdeu traços na imagem final"
+                    }
+                })
+        }
+    }
+
+    pub(crate) fn check_integrity(&self) -> Result<(), IntegrityViolation> {
+        match self.integrity_violation() {
+            Some(reason) => Err(IntegrityViolation(reason)),
+            None => Ok(()),
+        }
+    }
+}
+
 pub(crate) fn is_residual_magenta([r, g, b]: [u8; 3]) -> bool {
     r > 135 && b > 135 && g.saturating_add(55) < r.min(b)
 }

@@ -211,6 +211,27 @@ struct Detection {
     engine: Engine,
 }
 
+impl Detection {
+    /// Independent context for each OCR pass. No previous removal or review
+    /// intent is inherited when the text or geometry changes.
+    fn provisional_region(&self) -> Region {
+        Region {
+            uid: crate::model::new_region_id(),
+            text: self.text.clone(),
+            rect: self.rect,
+            kind: classify(&self.text),
+            confidence: Some(self.confidence),
+            manual: false,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: None,
+        }
+    }
+}
+
 fn tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -2223,10 +2244,53 @@ mod tests {
             .expect("Expected one dominant reference figure")
     }
 
+    fn check_fixture_render(page: &Page, out_dir: &Path) -> (RgbImage, RgbImage) {
+        use crate::model::Settings;
+        for r in &page.regions {
+            println!(
+                "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
+                r.kind,
+                r.remove,
+                r.numeric_only,
+                r.independently_confirmed,
+                r.confidence,
+                r.rect,
+                r.text
+            );
+        }
+
+        let orig = ingest::load(&page.source, 3200).unwrap();
+        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
+        let settings = Settings {
+            sharpness: false,
+            deskew: false,
+            ..Settings::default()
+        };
+        let processed = processing::clean_with_geometry(&orig, page, &settings, None);
+        let title_end = processed.geometry.title_end(processed.title_height);
+        let after = processed.image;
+
+        before.save(out_dir.join("before.png")).unwrap();
+        after.save(out_dir.join("after.png")).unwrap();
+        let fitted = processing::fit(
+            &after,
+            settings.size(),
+            crate::pixel_ops::dominant(&after),
+            &settings,
+        );
+        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
+        println!("  qa_gate={qa:?}");
+        fitted.save(out_dir.join("after_fitted.png")).unwrap();
+        assert_eq!(qa.dimensions, (3072, 1806));
+        assert!(!qa.experion_chrome_detected);
+        assert!(qa.passed, "{} QA gate failed: {:?}", page.label, qa.reasons);
+        (before, after)
+    }
+
     #[test]
     #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_mp_separator_page_114() {
-        use crate::model::{Settings, Source};
+        use crate::model::Source;
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
             .map(PathBuf::from)
             .expect("Set HMI_TEST_PDF to the validation PDF before running ignored tests");
@@ -2267,44 +2331,7 @@ mod tests {
             n_val_rm,
             n_val_keep
         );
-        for r in &page.regions {
-            println!(
-                "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind,
-                r.remove,
-                r.numeric_only,
-                r.independently_confirmed,
-                r.confidence,
-                r.rect,
-                r.text
-            );
-        }
-
-        let orig = ingest::load(&source, 3200).unwrap();
-        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
-        let settings = Settings {
-            sharpness: false,
-            deskew: false,
-            ..Settings::default()
-        };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.geometry.title_end(processed.title_height);
-        let after = processed.image;
-
-        before.save(out_dir.join("before.png")).unwrap();
-        after.save(out_dir.join("after.png")).unwrap();
-        let fitted = processing::fit(
-            &after,
-            settings.size(),
-            crate::pixel_ops::dominant(&after),
-            &settings,
-        );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
-        println!("  qa_gate={qa:?}");
-        fitted.save(out_dir.join("after_fitted.png")).unwrap();
-        assert_eq!(qa.dimensions, (3072, 1806));
-        assert!(!qa.experion_chrome_detected);
-        assert!(qa.passed, "Page 114 QA Gate failed: {:?}", qa.reasons);
+        let (before, after) = check_fixture_render(&page, &out_dir);
 
         let trim_dy = before.height().saturating_sub(after.height());
         let trim_dx = before.width().saturating_sub(after.width()) / 2;
@@ -2367,7 +2394,7 @@ mod tests {
     #[test]
     #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_electrostatic_treater_page_88() {
-        use crate::model::{Settings, Source};
+        use crate::model::Source;
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
             .map(PathBuf::from)
             .expect("Set HMI_TEST_PDF to the validation PDF before running ignored tests");
@@ -2407,44 +2434,7 @@ mod tests {
             n_val_rm,
             n_val_keep
         );
-        for r in &page.regions {
-            println!(
-                "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind,
-                r.remove,
-                r.numeric_only,
-                r.independently_confirmed,
-                r.confidence,
-                r.rect,
-                r.text
-            );
-        }
-
-        let orig = ingest::load(&source, 3200).unwrap();
-        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
-        let settings = Settings {
-            sharpness: false,
-            deskew: false,
-            ..Settings::default()
-        };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.geometry.title_end(processed.title_height);
-        let after = processed.image;
-
-        before.save(out_dir.join("before.png")).unwrap();
-        after.save(out_dir.join("after.png")).unwrap();
-        let fitted = processing::fit(
-            &after,
-            settings.size(),
-            crate::pixel_ops::dominant(&after),
-            &settings,
-        );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
-        println!("  qa_gate={qa:?}");
-        fitted.save(out_dir.join("after_fitted.png")).unwrap();
-        assert_eq!(qa.dimensions, (3072, 1806));
-        assert!(!qa.experion_chrome_detected);
-        assert!(qa.passed, "Page 88 QA Gate failed: {:?}", qa.reasons);
+        check_fixture_render(&page, &out_dir);
 
         assert!(
             page.regions.iter().any(|r| r.kind == Kind::Value
@@ -2480,7 +2470,7 @@ mod tests {
     #[test]
     #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_et_flash_vessel_page_119() {
-        use crate::model::{Settings, Source};
+        use crate::model::Source;
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
             .map(PathBuf::from)
             .expect("Set HMI_TEST_PDF to the validation PDF before running ignored tests");
@@ -2527,44 +2517,7 @@ mod tests {
             n_val_keep,
             n_unbounded
         );
-        for r in &page.regions {
-            println!(
-                "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind,
-                r.remove,
-                r.numeric_only,
-                r.independently_confirmed,
-                r.confidence,
-                r.rect,
-                r.text
-            );
-        }
-
-        let orig = ingest::load(&source, 3200).unwrap();
-        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
-        let settings = Settings {
-            sharpness: false,
-            deskew: false,
-            ..Settings::default()
-        };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.geometry.title_end(processed.title_height);
-        let after = processed.image;
-
-        before.save(out_dir.join("before.png")).unwrap();
-        after.save(out_dir.join("after.png")).unwrap();
-        let fitted = processing::fit(
-            &after,
-            settings.size(),
-            crate::pixel_ops::dominant(&after),
-            &settings,
-        );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
-        println!("  qa_gate={qa:?}");
-        fitted.save(out_dir.join("after_fitted.png")).unwrap();
-        assert_eq!(qa.dimensions, (3072, 1806));
-        assert!(!qa.experion_chrome_detected);
-        assert!(qa.passed, "Page 119 QA Gate failed: {:?}", qa.reasons);
+        check_fixture_render(&page, &out_dir);
 
         assert_eq!(
             n_unbounded, 0,
@@ -2610,7 +2563,7 @@ mod tests {
     #[test]
     #[ignore = "Requires HMI_TEST_PDF with the external validation document and OCR assets"]
     fn validate_compact_flotation_cell_1st_stage_c() {
-        use crate::model::{Settings, Source};
+        use crate::model::Source;
         let pdf_path = std::env::var_os("HMI_TEST_PDF")
             .map(PathBuf::from)
             .expect("Set HMI_TEST_PDF to the validation PDF before running ignored tests");
@@ -2661,44 +2614,7 @@ mod tests {
             n_status_rm,
             n_val_keep
         );
-        for r in &page.regions {
-            println!(
-                "  {:?} remove={} num_only={} agreed={} conf={:?} rect={:?} text={:?}",
-                r.kind,
-                r.remove,
-                r.numeric_only,
-                r.independently_confirmed,
-                r.confidence,
-                r.rect,
-                r.text
-            );
-        }
-
-        let orig = ingest::load(&source, 3200).unwrap();
-        let before = crate::image_geometry::crop(&orig, page.crop).to_rgb8();
-        let settings = Settings {
-            sharpness: false,
-            deskew: false,
-            ..Settings::default()
-        };
-        let processed = processing::clean_with_geometry(&orig, &page, &settings, None);
-        let title_end = processed.geometry.title_end(processed.title_height);
-        let after = processed.image;
-
-        before.save(out_dir.join("before.png")).unwrap();
-        after.save(out_dir.join("after.png")).unwrap();
-        let fitted = processing::fit(
-            &after,
-            settings.size(),
-            crate::pixel_ops::dominant(&after),
-            &settings,
-        );
-        let qa = crate::experion_theme::run_qa_gate(&fitted, settings.size(), title_end);
-        println!("  qa_gate={qa:?}");
-        fitted.save(out_dir.join("after_fitted.png")).unwrap();
-        assert_eq!(qa.dimensions, (3072, 1806));
-        assert!(!qa.experion_chrome_detected);
-        assert!(qa.passed, "Page 147 QA Gate failed: {:?}", qa.reasons);
+        check_fixture_render(&page, &out_dir);
 
         for expected in [
             "0", "0.0", "1.24", "1.17", "0.07", "0.88", "6.50", "11.00", "29", "60.00",

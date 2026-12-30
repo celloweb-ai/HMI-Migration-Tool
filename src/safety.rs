@@ -1482,6 +1482,7 @@ pub fn restore(
 }
 
 /// Inventory records use the same captured pixels and policy as the final restoration pass.
+#[cfg(test)]
 pub fn describe(image: &RgbImage, page: &Page, settings: &Settings) -> Vec<SafetyRecord> {
     capture(image, page)
         .into_iter()
