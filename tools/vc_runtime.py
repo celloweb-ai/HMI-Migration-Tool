@@ -56,6 +56,8 @@ def copy_runtime(destination):
         digest = hashlib.sha256(src.read_bytes()).hexdigest()
         verification = subprocess.check_output([
             "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            # A parent PowerShell 7 session may expose incompatible Security modules.
+            "$env:PSModulePath = $PSHOME + '\\Modules'; "
             "$ErrorActionPreference='Stop'; $s = Get-AuthenticodeSignature -LiteralPath $env:HMI_CRT_FILE; "
             "if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation,') { exit 1 }; "
             "(Get-Item -LiteralPath $env:HMI_CRT_FILE).VersionInfo.FileVersion",

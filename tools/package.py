@@ -481,6 +481,7 @@ def main():
         "shlwapi.dll", "uxtheme.dll", "dwmapi.dll", "imm32.dll", "opengl32.dll",
         "psapi.dll", "bcryptprimitives.dll", "setupapi.dll", "dbghelp.dll", "dxgi.dll",
         "d3d12.dll",  # Windows 10/11 Direct3D runtime imported by optional DirectML.
+        "uiautomationcore.dll",  # Windows UI Automation providers used by AccessKit.
     }
     for pe_file in (packaged_executable, *sorted(DEST.glob("*.dll")), *sorted((DEST / "models").rglob("*.dll"))):
         for dll in pe_imports(pe_file):
