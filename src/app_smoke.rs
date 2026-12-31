@@ -1,5 +1,15 @@
 use super::*;
 
+fn configure_normalized_view(views: &mut DisplayViews, stage: &str) {
+    // The first synchronized frame refits the normalized pane from the original.
+    // Keep this single diagnostic view independent so it actually exercises 100%.
+    views.normalized.fit();
+    views.synced = stage != "11-normalized-zoom";
+    if !views.synced {
+        views.normalized.set_100();
+    }
+}
+
 /// Command-line diagnostics are isolated from document and editing state.
 pub(super) struct Diagnostics {
     pub(super) smoke: Option<UiSmoke>,
@@ -370,13 +380,10 @@ impl App {
             self.open_adjustment();
         }
         self.project.settings = Settings::default();
-        self.views.normalized.fit();
+        configure_normalized_view(&mut self.views, SMOKE_STAGES[stage].0);
         self.views.comparison_view.fit();
         self.views.expanded_view.fit();
         self.views.expanded = if stage == 11 { Some(true) } else { None };
-        if stage == 10 {
-            self.views.normalized.scale = Some(1.);
-        }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(if stage == 12 {
             Vec2::new(1120., 740.)
         } else {
@@ -524,6 +531,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_zoom_stays_at_native_scale_and_does_not_leak_to_the_next_stage() {
+        let mut views = DisplayViews::default();
+        configure_normalized_view(&mut views, SMOKE_STAGES[10].0);
+        assert!(!views.synced);
+        assert_eq!(views.normalized.scale, Some(1.0));
+        configure_normalized_view(&mut views, SMOKE_STAGES[11].0);
+        assert!(views.synced);
+        assert_eq!(views.normalized.scale, None);
+    }
 
     #[test]
     fn smoke_probe_detects_new_changed_and_removed_preferences() {
