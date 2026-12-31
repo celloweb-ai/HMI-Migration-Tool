@@ -1,6 +1,6 @@
 # Revisar e exportar um projeto
 
-Estas instruções se aplicam ao pipeline 39. A normalização usa regras gerais sobre as evidências visuais e textuais da tela. Funciona sem inventário e sem referências por página. Listas externas de ocorrências esperadas servem apenas para uma aferição complementar depois da análise. Veja [Cobertura do OCR](COBERTURA_OCR.md).
+Estas instruções se aplicam ao pipeline 41. A normalização usa regras gerais sobre as evidências visuais e textuais da tela. Funciona sem inventário e sem referências por página. Listas externas de ocorrências esperadas servem apenas para uma aferição complementar depois da análise. Veja [Cobertura do OCR](COBERTURA_OCR.md).
 
 ## Conferir a origem
 
@@ -17,8 +17,8 @@ Uma borda com maioria absoluta da mesma cor opaca fornece o fundo para transpar�
 1. Confirme os recortes e acompanhe a preparação. Você pode revisar uma tela assim que a comparação estiver pronta. Se o OCR foi interrompido, use **Retomar preparação** na barra inferior, mesmo com a revisão recolhida. Enquanto o processamento estiver ativo, **Validar após a preparação** solicita a validação assim que o lote estiver pronto.
 2. Compare **Original** e **Normalizada** em **Dois painéis**. Confira identificadores, unidades, textos de engenharia, alarmes, limites fixos e circuitos. Uma cor isolada não determina a função de um símbolo.
 3. Use **Mostrar revisão** para abrir a lateral. **Pendências desta tela** conta separadamente decisões e avisos técnicos. Selecione uma decisão para ver o destaque na original. **Anterior** e **Próxima** percorrem as decisões da tela atual, nas direções disponíveis.
-4. Em **Corrigir análise**, confira o texto reconhecido, a classificação e o efeito previsto. Quando o conteúdo permitir, use **Manter na imagem** para conservar o elemento ou **Remover da imagem** para retirar uma leitura ou um estado dinâmico. Se o QA localizar um componente colorido, a escolha vale apenas para aquele componente e aquela geometria.
-5. Aguarde a atualização da prévia. Confira a unidade, a moldura e os símbolos próximos. Use **Ctrl+Z** se a decisão tiver afetado outro elemento. **Ver elementos detectados** também mostra as regiões já tratadas.
+4. Em **Corrigir análise**, confira o texto e a classificação. No rodapé do painel, escolha como o elemento deve ficar na normalizada. **Manter na imagem** conserva o elemento. **Remover da imagem** retira a leitura ou o estado dinâmico. Elementos protegidos não podem ser removidos. Se o QA localizar um componente colorido, a escolha vale apenas para aquele componente e aquela geometria.
+5. Aguarde a atualização da prévia. Confira a unidade, a moldura e os símbolos próximos. Use **Ctrl+Z** se a decisão tiver afetado outro elemento. Em **Ver elementos detectados**, reabra uma região para conferir a decisão aplicada. A ação inversa só aparece quando a alteração é permitida.
 
 Se a origem mudou, confira o recorte e as ocorrências apontadas no aviso. O aplicativo só recupera uma decisão anterior quando identifica a mesma ocorrência sem ambiguidade. **Reclassificado pelo OCR** indica uma alteração automática. Confira a nova prévia antes de decidir se precisa intervir.
 

@@ -10,6 +10,7 @@ use eframe::egui;
 use image::DynamicImage;
 #[cfg(test)]
 pub(crate) use preparation::prepare as prepare_for_review;
+pub(crate) use preparation::PreparationScan;
 pub use preparation::{preparation_key, PreparationJob, PreparedPage};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -40,7 +41,12 @@ pub enum Task {
     SuggestFigure(usize, Source, BoxN),
     AutoCrop(Vec<Page>),
     Export(Vec<Page>, Settings, PathBuf, String),
-    ExportInventory(Vec<Page>, Settings, PathBuf),
+    ExportInventory(
+        Vec<Page>,
+        Settings,
+        PathBuf,
+        Option<crate::session::DiskRevision>,
+    ),
     ImportInventory(Vec<Page>, PathBuf),
     ControlCandidates(Vec<Page>, Settings, String),
     ReleaseDocuments,
@@ -104,7 +110,12 @@ pub enum Message {
         result: Result<DraftOcrResult, String>,
     },
     ControlCandidates(String, Result<Vec<(usize, Vec<u64>)>, String>),
-    Updated(usize, Source, BoxN),
+    Updated(
+        usize,
+        Source,
+        BoxN,
+        Result<(SourceVersion, Option<BoxN>), String>,
+    ),
     Prepared(u64, usize, Vec<u8>, Result<Box<PreparedPage>, String>),
     PreparationStarted(u64, usize),
     PreparationPhase(u64, usize, AnalysisPhase),
@@ -444,14 +455,27 @@ type AnalysisCache = Option<(Vec<u8>, Page)>;
 type OriginalCache = Option<(Source, SourceVersion, Arc<DynamicImage>)>;
 
 fn analysis_key(page: &Page) -> anyhow::Result<Vec<u8>> {
+    analysis_key_at(
+        page,
+        page.source.version()?,
+        &ocr::fresh_recognition_identity(),
+        &ocr::recognition_content_identity(),
+    )
+}
+fn analysis_key_at(
+    page: &Page,
+    version: SourceVersion,
+    engine: &[u8],
+    content: &[u8],
+) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
         &page.source,
-        page.source.version()?,
+        version,
         page.crop,
         crate::versions::PAGE_ANALYSIS,
         crate::privacy::generation(),
-        ocr::fresh_recognition_identity(),
-        ocr::recognition_content_identity(),
+        engine,
+        content,
     ))?)
 }
 
@@ -917,13 +941,14 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                             total,
                             format!("Detectando moldura · {}", p.label),
                         ));
-                        match ingest::load(&p.source, 1600) {
-                            Ok(img) => {
-                                let b = compute_auto_crop(&p.source, &img);
-                                send(Message::Updated(p.id, p.source, b));
-                            }
-                            Err(e) => send(Message::Error(format!("{}: {e:#}", p.label))),
-                        }
+                        let result = (|| -> anyhow::Result<_> {
+                            let version = p.source.version()?;
+                            let img = ingest::load(&p.source, 1600)?;
+                            let b = compute_auto_crop(&p.source, &img);
+                            Ok((version, (b != BoxN::default() && b.valid()).then_some(b)))
+                        })()
+                        .map_err(|e| format!("{e:#}"));
+                        send(Message::Updated(p.id, p.source, p.crop, result));
                     }
                     send(Message::Finished);
                 }
@@ -938,14 +963,13 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                     );
                     send(Message::Exported(result.map_err(|e| format!("{e:#}"))));
                 }
-                Task::ExportInventory(pages, settings, path) => {
+                Task::ExportInventory(pages, settings, path, expected) => {
                     let result = (|| -> anyhow::Result<_> {
                         let rows =
                             crate::inventory::collect(&pages, &settings, &cancel, |i, n, text| {
                                 send(Message::Progress(i, n, text))
                             })?;
-                        anyhow::ensure!(!cancel.load(Ordering::Relaxed), "Inventário cancelado");
-                        crate::inventory::write_file(&path, &rows)?;
+                        crate::inventory::write_file(&path, &rows, expected, &pages, &cancel)?;
                         Ok(path)
                     })();
                     send(Message::InventoryExported(

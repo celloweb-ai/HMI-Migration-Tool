@@ -21,7 +21,25 @@ incluindo as dependências normais e de compilação de cada alvo de `deny.toml`
 Uma árvore de compilação pode conter ferramentas usadas apenas no computador
 de build. Não se deve contar todas essas entradas como componentes do executável.
 
-## Linha de base da versão 4.1.11
+## Correções na versão 4.1.13
+
+A revisão das seis dependências retirou as implementações sem manutenção.
+Os modelos de OCR e a biblioteca nativa PDFium 7543 permanecem os mesmos.
+
+| Componente anterior | Substituição e controle |
+| --- | --- |
+| `chrono` | `pdfium-render 0.9.8` com os recursos `pdfium_7543`, `image_025` e `thread_safe`. As funções opcionais de data não são necessárias para as operações de leitura. A contagem de páginas é validada antes da conversão para os índices da sessão. |
+| `ttf-parser` | O adaptador local `vendor/owned_ttf_parser` mantém a interface usada por `ab_glyph` e delega o processamento a `xberg-ttf-parser 1.1.0`. A origem do adaptador está em `vendor/owned_ttf_parser/NOTICE`. |
+| `paste` do crates.io | Os consumidores `tokenizers` e `rav1e` usam os nomes `paste::paste!` e `paste::item!`. A ponte local `adapters/pastey` mantém o nome de pacote `paste` no grafo e apenas reexporta essas duas macros de `pastey 0.2.4`. Nenhum código de `paste 1.0.15` permanece na compilação. |
+| `accesskit_winit 0.29.2` | A cópia em `vendor/accesskit_winit` mantém o adaptador de acessibilidade do Windows e limita as funcionalidades padrão a `rwh_06`. Consulte [a alteração local e a origem](../vendor/accesskit_winit/LOCAL.md). |
+| `zbus_names`, `zvariant` e `zvariant_derive` | `rfd 0.18.0` elimina a antiga cadeia de dependências de portal Linux do arquivo de versões. O Windows continua usando os diálogos nativos. |
+
+A auditoria dos adaptadores confere a origem local e a dependência única
+de cada adaptador no `Cargo.lock`. O relatório registra o nome, a versão, a
+origem e o SHA-256 da implementação baixada do crates.io. Reavalie essas
+pontes quando os consumidores oferecerem suporte direto às alternativas.
+
+## Histórico das versões 4.1.11 e 4.1.12
 
 Em 30/12/2026, a base RustSec `3231c6234` indicou seis avisos de manutenção.
 Cada árvore Windows, MSVC e GNU, tinha 341 pares nome/versão, incluindo a raiz.
@@ -50,8 +68,9 @@ e os testes do portátil, MSI e EXE.
 ## Procedimento a cada versão
 
 O responsável pela versão compara o relatório ao anterior e verifica os itens
-`REVIEW`, que sinalizam novos pacotes ou a entrada no Windows de pacotes antes
-ausentes. A lista de avisos é reconstruída a cada execução. Resolver um aviso
-não exige manter uma contagem histórica. Falha de consulta, saída ilegível ou
-erro de auditoria interrompe a verificação. O gate de licenças, fontes e
-dependências do `cargo deny` continua independente.
+`REVIEW`. Qualquer aviso de falta de manutenção no arquivo de versões,
+inclusive fora dos alvos Windows, interrompe a validação após a gravação do
+relatório. A lista é reconstruída a cada execução. Falha de consulta, saída
+ilegível, origem inesperada dos adaptadores ou erro de auditoria também
+interrompem a verificação. O `cargo deny` verifica de forma independente as
+licenças, fontes e dependências.

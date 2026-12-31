@@ -71,6 +71,9 @@ fn model_fingerprint(models: &Path) -> Option<Arc<Vec<u8>>> {
 struct CachedRecognition {
     regions: Vec<Region>,
     angle: Option<f32>,
+    // Older entries lack a binding to their input and must be recomputed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seal: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -164,6 +167,24 @@ impl Entry {
         ))
     }
 
+    fn payload_digest(&self, payload: &CachedRecognition) -> anyhow::Result<[u8; 32]> {
+        let mut digest = Sha256::new();
+        digest.update(b"ocr-payload-v1\0");
+        digest.update(self.0.file_name().unwrap_or_default().as_encoded_bytes());
+        serde_json::to_writer(&mut digest, payload)?;
+        Ok(digest.finalize().into())
+    }
+
+    fn encode(&self, regions: Vec<Region>, angle: Option<f32>) -> anyhow::Result<Vec<u8>> {
+        let mut payload = CachedRecognition {
+            regions,
+            angle,
+            seal: None,
+        };
+        payload.seal = Some(self.payload_digest(&payload)?);
+        Ok(serde_json::to_vec(&payload)?)
+    }
+
     pub(super) fn load(&self) -> Option<(Vec<Region>, Option<f32>)> {
         if self.1 != crate::privacy::generation() {
             return None;
@@ -185,7 +206,10 @@ impl Entry {
             }
             Arc::new(bytes)
         };
-        let cached: CachedRecognition = serde_json::from_slice(&bytes).ok()?;
+        let mut cached: CachedRecognition = serde_json::from_slice(&bytes).ok()?;
+        if cached.seal.take()? != self.payload_digest(&cached).ok()? {
+            return None;
+        }
         let mut ids = HashSet::new();
         if cached
             .angle
@@ -236,10 +260,7 @@ impl Entry {
             .0
             .parent()
             .ok_or_else(|| std::io::Error::other("Cache OCR sem diretório"))?;
-        let bytes = serde_json::to_vec(&CachedRecognition {
-            regions: regions.to_vec(),
-            angle,
-        })?;
+        let bytes = self.encode(regions.to_vec(), angle)?;
         if bytes.len() as u64 > ENTRY_LIMIT {
             return Ok(());
         }
@@ -432,14 +453,22 @@ mod tests {
         let entry = Entry::at(&root, &rgb, &[], &models).unwrap();
         entry.store(std::slice::from_ref(&region), Some(0.));
         let (regions, _) = entry.load().unwrap();
+        let valid = fs::read(&entry.0).unwrap();
+        let mut altered: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        altered["regions"][0]["text"] = "29".into();
+        clear_memory();
+        fs::write(&entry.0, serde_json::to_vec(&altered).unwrap()).unwrap();
+        assert!(entry.load().is_none());
+        let other = Entry::at(&root, &RgbImage::new(41, 20), &[], &models).unwrap();
+        fs::write(&other.0, &valid).unwrap();
+        assert!(other.load().is_none());
+        fs::remove_file(other.0).unwrap();
+        fs::write(&entry.0, &valid).unwrap();
+        assert!(entry.load().is_some());
         let mut detached = region.clone();
         detached.number_bbox = Some(BoxN { x: 0.65, ..rect });
         for invalid in [vec![], vec![region.clone(), region.clone()], vec![detached]] {
-            let bytes = serde_json::to_vec(&CachedRecognition {
-                regions: invalid,
-                angle: None,
-            })
-            .unwrap();
+            let bytes = entry.encode(invalid, None).unwrap();
             memory_put(entry.0.clone(), Arc::new(bytes), entry.1);
             assert!(entry.load().is_none());
         }

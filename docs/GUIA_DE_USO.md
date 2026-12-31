@@ -1,8 +1,8 @@
 # HMI Migration Tool — Guia de uso
 
-Na versão 4.1.12, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
+Na versão 4.1.13, compare a imagem normalizada com a original antes de exportar. Confira as unidades, os contornos, as placas e os comandos das bombas. A planilha Tags.xlsx guarda as leituras originais vinculadas às tags.
 
-Consulte os [critérios de normalização](QA_4.1.12.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
+Consulte os [critérios de normalização](QA_4.1.13.md), a [cobertura do OCR](COBERTURA_OCR.md) e as instruções de [revisão e exportação](REVISAO_E_EXPORTACAO.md).
 
 ## Comece aqui
 
@@ -120,7 +120,7 @@ Localize a região na lista de revisão. O destaque piscante na imagem original 
 
 1. Abra Mostrar revisão e selecione a ocorrência. Confira a área destacada na original e a mesma área na normalizada.
 2. Em Corrigir análise, confira o texto reconhecido e o resultado previsto. Se o tipo estiver incorreto, abra Corrigir classificação. Para separar uma leitura recém-classificada como Valor, confirme a classificação primeiro.
-3. Quando o conteúdo permitir, escolha Manter na imagem para preservar o elemento ou Remover da imagem para retirar a leitura ou o estado dinâmico identificado. Para uma leitura com unidade, confira a separação antes de remover.
+3. No rodapé do painel, escolha como o elemento deve ficar na imagem normalizada. Manter na imagem conserva o elemento. Remover da imagem retira a leitura ou o estado dinâmico. Confira a separação do número e da unidade antes de remover. Elementos protegidos não podem ser removidos.
 4. Se o QA localizar um componente colorido, confira sua função. Use Manter na imagem para um símbolo fixo ou Remover da imagem para o resíduo indicado. A ação se limita ao componente identificado.
 5. Aguarde a atualização da prévia e do QA. Confira a unidade, a moldura e os símbolos vizinhos. O item tratado aparece na lista com a decisão aplicada. Ctrl+Z desfaz a alteração.
 
@@ -128,7 +128,7 @@ Para uma leitura com texto vazio e sem confirmação numérica, use Reconhecer t
 
 As alterações ficam em rascunho até a confirmação. Descartar edição cancela o rascunho e Voltar à lista retorna à fila. Rascunhos não entram na sessão, no inventário ou no ZIP. Com uma edição em aberto, Desfazer e Refazer oferecem duas opções. Continue editando para conservar o rascunho ou descarte a edição para percorrer o histórico de alterações confirmadas.
 
-Ao abrir um elemento já tratado, confira se ele foi removido ou preservado. Se a decisão estiver correta, volte à lista. Só use a ação inversa se desejar mudar o resultado.
+Ao reabrir um elemento, confira a decisão aplicada. Se estiver correta, volte à lista. O painel só oferece a ação inversa quando a alteração é permitida.
 
 ### Quando aparecer Revisar bloqueio
 
@@ -152,7 +152,7 @@ A prévia, o PNG e o JPG usam somente branco, preto e tons de cinza, inclusive e
 
 Quando A e R ficam acima de O, as letras aparecem diretamente sobre o fundo, sem quadrados ou preenchimento escuro. No grupo com U e R acima de O, confira se a posição vazia continua livre. As placas PSD, ESD e HIPPS conservam o identificador em preto sobre cinza claro. Nas placas PSD, verifique os quatro lados da moldura e a ligação com a válvula.
 
-O programa retira **L, LL, H e HH** quando a posição junto ao visor, a tag, a leitura, a moldura e o símbolo de prioridade confirmam uma indicação de alarme ativo. As mesmas letras permanecem em limites fixos, legendas e unidades. Em caso de dúvida, compare o indicador completo com a captura.
+O programa preserva **L, LL, H e HH** sempre que aparecem no original, inclusive em alarmes ativos. A limpeza retira os realces de ativação e os estados dinâmicos. Os limites impressos, as legendas, as unidades e os contornos permanecem na imagem.
 
 Em SET @, o programa retira o valor numérico confirmado e conserva SET @ e a unidade, inclusive junto a tags de válvulas.
 

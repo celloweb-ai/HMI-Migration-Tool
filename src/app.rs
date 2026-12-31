@@ -240,11 +240,21 @@ struct DisplayViews {
     comparison_view: crate::viewer::ViewState,
 }
 
+#[derive(Default)]
+struct CropBatch {
+    total: usize,
+    applied: usize,
+    inconclusive: usize,
+    failures: usize,
+    first_problem: Option<String>,
+}
+
 struct CropState {
     drag: Option<Pos2>,
     resize: Option<(CropHandle, BoxN)>,
     in_pixels: bool,
     snapshot_pending: bool,
+    batch: CropBatch,
 }
 
 #[derive(Default)]
@@ -283,6 +293,7 @@ struct ProjectCache {
     has_inventory: Option<(u64, bool)>,
     tag_count: Option<(u64, usize, usize)>,
     tag_rows: Option<(u64, usize, Arc<Vec<export::TagRow>>)>,
+    tag_geometry: Option<crate::processing::ImageGeometry>,
     source_exists: HashMap<PathBuf, (bool, Instant)>,
 }
 
@@ -308,6 +319,7 @@ impl Default for CropState {
             resize: None,
             in_pixels: true,
             snapshot_pending: false,
+            batch: CropBatch::default(),
         }
     }
 }
@@ -659,6 +671,7 @@ impl App {
         self.invalidate_paint_checks();
         if self.flow.step == 0 {
             // All selection paths (range, grid and zoom) commit via bump_content.
+            self.review.workspace.returning = None;
             self.invalidate_preparation_validation();
             self.flow.validation_request = None;
             self.flow.preparation.dirty = true;
@@ -685,16 +698,21 @@ impl App {
             .map_or(0, |(_, _, count)| *count)
     }
     fn tag_rows(&mut self, index: usize) -> Arc<Vec<export::TagRow>> {
+        let geometry = self.preview.geometry;
         if self
             .cache
             .tag_rows
             .as_ref()
             .is_none_or(|(rev, i, _)| *rev != self.project.content_rev || *i != index)
+            || self.cache.tag_geometry != geometry
         {
+            self.cache.tag_geometry = geometry;
             self.cache.tag_rows = Some((
                 self.project.content_rev,
                 index,
-                Arc::new(export::tags(&self.project.pages[index])),
+                Arc::new(geometry.map_or_else(Vec::new, |g| {
+                    export::output_tags(&self.project.pages[index], &g)
+                })),
             ));
         }
         Arc::clone(
@@ -837,6 +855,10 @@ impl App {
         }
         self.worker.cancel.store(false, Ordering::Relaxed);
         self.crop.snapshot_pending = matches!(&task, Task::AutoCrop(_));
+        self.crop.batch = CropBatch::default();
+        if let Task::AutoCrop(pages) = &task {
+            self.crop.batch.total = pages.len();
+        }
         self.worker.foreground_ocr = matches!(&task, Task::RecognizeDraft { .. });
         self.worker.foreground_ocr_progress = Default::default();
         self.worker.busy = true;
@@ -1361,17 +1383,51 @@ impl App {
                         Err(error)=>self.error(error),
                     }
                 }
-                Message::Updated(id, source, crop) => {
-                    // Merge only the detected crop. OCR may have updated regions,
-                    // warnings or manual decisions since this batch was queued.
+                Message::Updated(id, source, old, result) => {
+                    // An inconclusive or obsolete suggestion must never reset a manual crop.
                     const LOW_CONFIDENCE: &str =
                         "Moldura não identificada com confiança. Ajuste o recorte manualmente.";
                     let Some(current) = self.project.pages.get(id) else {
                         continue;
                     };
-                    let warn = crop == BoxN::default();
-                    let warned = current.warnings.iter().any(|w| w == LOW_CONFIDENCE);
-                    if current.source != source || (current.crop == crop && warn == warned) {
+                    let label = current.label.clone();
+                    let candidate = match result {
+                        Ok((version, _))
+                            if current.source != source
+                                || current.crop != old
+                                || source.version().ok() != Some(version) =>
+                        {
+                            Err(tr("A origem mudou. Solicite outra sugestão."))
+                        }
+                        Ok((_, Some(rect))) if rect.valid() && rect != BoxN::default() => Ok(rect),
+                        Ok(_) => {
+                            self.crop.batch.inconclusive += 1;
+                            let message = format!("{label} · {}", tr("Sem sugestão segura. O recorte foi mantido. Ajuste as bordas manualmente."));
+                            self.crop
+                                .batch
+                                .first_problem
+                                .get_or_insert_with(|| message.clone());
+                            self.error(message);
+                            continue;
+                        }
+                        Err(err) => Err(err),
+                    };
+                    let crop = match candidate {
+                        Ok(crop) => crop,
+                        Err(message) => {
+                            let error = format!("{label} · {message}");
+                            self.crop.batch.failures += 1;
+                            self.crop
+                                .batch
+                                .first_problem
+                                .get_or_insert_with(|| error.clone());
+                            self.error(error);
+                            continue;
+                        }
+                    };
+                    self.crop.batch.applied += 1;
+                    if current.crop == crop && !current.warnings.iter().any(|w| w == LOW_CONFIDENCE)
+                    {
                         continue;
                     }
                     if std::mem::take(&mut self.crop.snapshot_pending) {
@@ -1379,11 +1435,7 @@ impl App {
                     }
                     let current = &mut self.project.pages[id];
                     current.set_crop(crop);
-                    if warn && !warned {
-                        current.warnings.push(LOW_CONFIDENCE.into());
-                    } else if !warn {
-                        current.warnings.retain(|w| w != LOW_CONFIDENCE);
-                    }
+                    current.warnings.retain(|w| w != LOW_CONFIDENCE);
                     self.flow.preparation.dirty = true;
                     self.project.dirty = true;
                     self.bump_content();
@@ -1397,11 +1449,31 @@ impl App {
                 Message::Finished => {
                     self.crop.snapshot_pending = false;
                     self.worker.busy = false;
-                    if self.worker.cancel.load(Ordering::Relaxed) {
-                        self.set_notice(
-                            tr("Processamento cancelado. Resultados parciais foram mantidos."),
-                            NoticeKind::Warning,
+                    let batch = std::mem::take(&mut self.crop.batch);
+                    let cancelled = batch
+                        .total
+                        .saturating_sub(batch.applied + batch.inconclusive + batch.failures);
+                    if cancelled > 0 || batch.first_problem.is_some() {
+                        let mut summary = format!(
+                            "{} {} · {} {} · {} {} · {} {}",
+                            tr("Recortes aplicados"),
+                            batch.applied,
+                            tr("Sem sugestão"),
+                            batch.inconclusive,
+                            tr("Falhas"),
+                            batch.failures,
+                            tr("Canceladas"),
+                            cancelled,
                         );
+                        if let Some(first) = batch.first_problem {
+                            summary.push_str(" · ");
+                            summary.push_str(&first);
+                        }
+                        if batch.applied == 0 && batch.failures > 0 {
+                            self.error(summary);
+                        } else {
+                            self.set_notice(summary, NoticeKind::Warning);
+                        }
                     } else {
                         self.set_notice(
                             tr("Processamento concluído. Confira os resultados e eventuais avisos."),
@@ -1473,15 +1545,15 @@ impl App {
                     self.worker.busy = false;
                     match result {
                         Ok(report) => {
-                            let kind = if report.failed > 0 || report.qa_warning_screens > 0 {
+                            let kind = if report.qa_warning_screens > 0 {
                                 NoticeKind::Warning
                             } else {
                                 NoticeKind::Success
                             };
                             self.set_notice(
                                 tr(format!(
-                                    "ZIP gerado com {} de {} telas · {} com avisos de QA · {} falhas de exportação",
-                                    report.exported, report.requested, report.qa_warning_screens,report.failed
+                                    "ZIP gerado com {} de {} telas · {} com avisos de QA",
+                                    report.exported, report.requested, report.qa_warning_screens
                                 )),
                                 kind,
                             );
@@ -1956,7 +2028,8 @@ impl App {
                 if ui
                     .soft_add_enabled(
                         !self.history.undo.is_empty(),
-                        egui::Button::new(tr(format!("Desfazer ({})", self.history.undo.len()))),
+                        egui::Button::new(tr(format!("Desfazer ({})", self.history.undo.len())))
+                            .shortcut_text("Ctrl+Z"),
                     )
                     .clicked()
                 {
@@ -1966,7 +2039,7 @@ impl App {
                 if ui
                     .soft_add_enabled(
                         !self.history.redo.is_empty(),
-                        egui::Button::new(tr("Refazer")),
+                        egui::Button::new(tr("Refazer")).shortcut_text("Ctrl+Y"),
                     )
                     .clicked()
                 {
@@ -3050,7 +3123,17 @@ impl eframe::App for App {
             }
         }
         if !self.worker.busy && !modal_open {
-            if !ctx.wants_keyboard_input()
+            // A selected review row is a focusable button. Return focus to it
+            // without swallowing global undo, redo or validation shortcuts.
+            let shortcuts = !ctx.wants_keyboard_input()
+                || (self.flow.step == 2
+                    && !egui::Popup::is_any_open(ctx)
+                    && self
+                        .review
+                        .workspace
+                        .queue_focus
+                        .is_some_and(|row| ctx.memory(|m| m.has_focus(row))));
+            if shortcuts
                 && ctx.input_mut(|i| {
                     i.consume_key(egui::Modifiers::CTRL, egui::Key::Y)
                         || i.consume_key(
@@ -3061,14 +3144,12 @@ impl eframe::App for App {
             {
                 self.redo();
             }
-            if !ctx.wants_keyboard_input()
+            if shortcuts
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter))
             {
                 self.advance_workflow();
             }
-            if !ctx.wants_keyboard_input()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z))
-            {
+            if shortcuts && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)) {
                 self.undo();
             }
             if !self.project.pages.is_empty()

@@ -20,6 +20,7 @@ pub(super) struct UiSmoke {
     pub(super) directory: PathBuf,
     pub(super) stage: usize,
     pub(super) frames: usize,
+    captures: std::collections::BTreeMap<String, String>,
     capture: FrameCapture,
     pub(super) initial_crop: BoxN,
     preferences: PreferenceProbe,
@@ -251,7 +252,7 @@ const SMOKE_STAGES: [(&str, Language, Theme, bool, usize); 23] = [
         2,
     ),
     (
-        "19-partial-export-warning",
+        "19-export-error-pt-dark",
         Language::Portuguese,
         Theme::Dark,
         false,
@@ -331,6 +332,7 @@ impl App {
             preferences,
             directory,
             stage: 0,
+            captures: Default::default(),
             frames: 0,
             capture: FrameCapture::default(),
             initial_crop,
@@ -357,6 +359,7 @@ impl App {
         self.shell.confirm_close = false;
         self.thumbnails.zoom = None;
         self.export.report = None;
+        self.export.last_error = None;
         self.feedback.errors.clear();
         self.feedback.notice =
             "Processamento concluído. Confira os resultados e eventuais avisos.".into();
@@ -405,29 +408,7 @@ impl App {
             self.views.comparison_view.scale = Some(0.8);
         }
         if stage == 18 {
-            self.export.report = Some(ExportReport {
-                qa_warning_screens: 0,
-                occurrences: 0,
-                path: PathBuf::from("Fixture_Partial.zip"),
-                format: OutputFormat::Png,
-                dimensions: (3072, 1806),
-                configuration: "smoke-fixture".into(),
-                requested: 3,
-                exported: 1,
-                failed: 2,
-                tags: 6,
-                warnings: vec![
-                    "Demo_02.jpg: Arquivo de origem não encontrado".into(),
-                    "Demo_03.jpg: Arquivo de origem não encontrado".into(),
-                ],
-                filters_applied: vec![
-                    "Background Snap (#C0C0C0 / paleta ±4)".into(),
-                    "Area Filter (escala da tela)".into(),
-                    "Grayscale Guard (AA neutro)".into(),
-                    "Unsharp Mask (força 40%, σ=1.1)".into(),
-                ],
-                bytes: 100000,
-            });
+            self.export.last_error = Some("Demo_02.jpg · Arquivo de origem indisponível".into());
         }
         if self.flow.step > step {
             self.go(step);
@@ -511,11 +492,18 @@ impl App {
                 .directory
                 .join(format!("{}.png", SMOKE_STAGES[smoke.stage].0));
             save_rgba_screenshot(&path, &image).expect("Save UI screenshot");
+            use sha2::{Digest, Sha256};
+            let capture = std::fs::read(&path).expect("Read UI screenshot");
+            smoke.captures.insert(
+                SMOKE_STAGES[smoke.stage].0.to_owned(),
+                format!("{:x}", Sha256::digest(capture)),
+            );
             smoke.stage += 1;
             smoke.frames = 0;
             if smoke.stage == SMOKE_STAGES.len() {
                 let report = serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
+                    "capture_sha256": smoke.captures,
                     "screenshots": SMOKE_STAGES.iter().map(|s| s.0).collect::<Vec<_>>(),
                     "errors": self.feedback.errors,
                     "preferences_written": smoke.preferences.changed()

@@ -28,8 +28,7 @@ impl App {
 
     fn export_summary(&mut self, ui: &mut egui::Ui) {
         ui.heading(tr("Exportar pacote"));
-        let partial = self.export.report.as_ref().is_some_and(|r| r.failed > 0);
-        let latest = self.export.last_error.is_none() && (partial || self.report_matches_current());
+        let latest = self.export.last_error.is_none() && self.report_matches_current();
         if let Some(error) = &self.export.last_error {
             ui.colored_label(
                 palette().warning,
@@ -132,10 +131,7 @@ impl App {
         let ready = self.workflow_limit() == 3 && self.count() > 0 && !self.worker.busy;
         let export = ui.soft_add_enabled(ready,egui::Button::new(RichText::new(tr("Exportar ZIP")).strong().color(ui_kit::contrast_text(palette().accent))).fill(palette().accent).min_size(Vec2::new(210.,44.)))
             .help_on_hover(tr("Escolha onde salvar o pacote. O pacote inclui PNG, Tags.xlsx e a cópia JPG quando habilitada."));
-        if self.export.last_error.is_some()
-            || self.export.report.as_ref().is_some_and(|r| r.failed > 0)
-            || !self.report_matches_current()
-        {
+        if self.export.last_error.is_some() || !self.report_matches_current() {
             ui_kit::prompt_action(ui, &export);
         }
         if export.clicked() {
@@ -192,7 +188,7 @@ impl App {
     pub(super) fn export_report_panel(&mut self, ui: &mut egui::Ui) {
         let report_current = self.report_matches_current();
         if let Some(report) = self.export.report.clone() {
-            let attention = report.failed > 0 || report.qa_warning_screens > 0;
+            let attention = report.qa_warning_screens > 0;
             egui::Frame::new()
                 .fill(if attention {
                     palette().panel
@@ -208,9 +204,7 @@ impl App {
                 .inner_margin(22.)
                 .soft_show(ui, |ui| {
                     ui.label(
-                        RichText::new(tr(if report.failed > 0 {
-                            "Exportação parcial — confira as falhas"
-                        } else if report.qa_warning_screens > 0 {
+                        RichText::new(tr(if report.qa_warning_screens > 0 {
                             "Pacote gerado com avisos de QA"
                         } else {
                             "Pacote gerado com sucesso"
@@ -241,18 +235,6 @@ impl App {
                         }),
                         report.bytes as f64 / 1_000_000.
                     ));
-                    ui.label(
-                        RichText::new(tr(format!(
-                            "{} de {} telas exportadas; {} não exportadas.",
-                            report.exported, report.requested, report.failed
-                        )))
-                        .strong()
-                        .color(if report.failed > 0 {
-                            palette().warning
-                        } else {
-                            palette().accent
-                        }),
-                    );
                     ui.label(format!(
                         "{} · {} × {} px",
                         tr(report.format.name()),
@@ -296,7 +278,6 @@ impl App {
                             )))
                             .color(palette().warning),
                         )
-                        .default_open(report.failed > 0)
                         .show(ui, |ui| {
                             for w in &report.warnings {
                                 ui.label(RichText::new(tr(w)).small());

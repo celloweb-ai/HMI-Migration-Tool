@@ -154,6 +154,9 @@ impl Draft {
     }
     pub(super) fn outcome(&self) -> &'static str {
         match self.treatment() {
+            Treatment::Invalid if self.base.drops_unit_suffix(&self.value.text) => {
+                "Mantenha a unidade no texto e use Separar valor e unidade."
+            }
             Treatment::Invalid if self.value.kind == Kind::Value => {
                 "Confira o número ou corrija a classificação."
             }
@@ -207,6 +210,7 @@ impl Draft {
     }
     pub(super) fn valid_data(&self) -> bool {
         self.value.rect.valid()
+            && !self.base.drops_unit_suffix(&self.value.text)
             && (self.value.kind == Kind::Protect || !self.value.text.trim().is_empty())
             && (self.value.kind != Kind::Value
                 || crate::numeric::parse_numeric_reading(&self.value.text).is_some())
@@ -919,7 +923,17 @@ impl App {
                 ui.label(tr("Aplique a correção, descarte o rascunho ou continue editando. Os dados confirmados permanecem preservados."));
             }
             ui.horizontal_wrapped(|ui|{
-                if history.is_none() && ui.soft_button(tr("Aplicar e prosseguir")).clicked(){decision=1;}
+                if history.is_none() {
+                    let treatment = self.review.workspace.draft.as_ref().map(Draft::treatment);
+                    let label = match treatment {
+                        Some(Treatment::Remove) => "Remover e prosseguir",
+                        Some(Treatment::Keep) => "Manter e prosseguir",
+                        Some(Treatment::Pending | Treatment::Classify) => "Salvar como pendente e prosseguir",
+                        _ => "Aplicar e prosseguir",
+                    };
+                    let enabled = treatment != Some(Treatment::Invalid) && self.review.workspace.ocr.is_none();
+                    if ui.soft_add_enabled(enabled, egui::Button::new(tr(label))).clicked(){decision=1;}
+                }
                 if ui.soft_button(tr(history.unwrap_or("Descartar e prosseguir"))).clicked(){decision=2;}
                 if ui.soft_button(tr("Continuar editando")).clicked(){decision=3;}
             });

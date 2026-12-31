@@ -49,7 +49,8 @@ def assess(r, before, after):
 
 def beside_readout(token, regions, size):
     """Priority for visual review only. Do not infer an alarm from a lone letter."""
-    if token["kind"] != "Alarm" or token["remove"] or token["text"].strip() not in TYPES:
+    if (token["kind"] not in ("Alarm", "ActiveAlarm") or token["remove"]
+            or token["text"].strip().upper() not in TYPES):
         return False
     box = token["rect"]
     width, height = size

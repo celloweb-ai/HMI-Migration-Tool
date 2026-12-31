@@ -2,6 +2,42 @@
 use super::*;
 use app_review_workspace::{Action, Treatment};
 
+/// Give both outcomes the same visual weight. The pulse calls attention to
+/// the choice as a whole, never to removal as a default.
+pub(super) fn image_choice(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    prompt: bool,
+    keep: Option<&str>,
+    remove: Option<&str>,
+) -> Option<ReviewChoice> {
+    let mut choice = None;
+    let group = ui.vertical_centered(|ui| {
+        for (action, label, effect) in [
+            (ReviewChoice::Keep, "Manter na imagem", keep),
+            (ReviewChoice::Remove, "Remover da imagem", remove),
+        ] {
+            let Some(effect) = effect else { continue };
+            let response = ui
+                .push_id(label, |ui| {
+                    let button = egui::Button::new(RichText::new(tr(label)).strong())
+                        .min_size(egui::vec2(ui.available_width(), 30.));
+                    ui.soft_add_enabled(enabled, button)
+                        .help_on_hover(tr(effect))
+                })
+                .inner;
+            let effect_label = ui.label(RichText::new(tr(effect)).small().color(palette().muted));
+            if response.labelled_by(effect_label.id).clicked() {
+                choice = Some(action);
+            }
+        }
+    });
+    if enabled && prompt {
+        ui_kit::prompt_action(ui, &group.response);
+    }
+    choice
+}
+
 fn association_matches(text: &str, uid: u64, filter: &str) -> bool {
     let query = filter.trim();
     if let Some(id) = query.strip_prefix('#') {
@@ -81,12 +117,11 @@ impl App {
         {
             return;
         }
-        // Keep the primary action reachable even with long labels, both
-        // languages and the optional inventory controls expanded.
-        let height = (ui.available_height() - 108.).max(20.);
+        // Measure body and actions together. A separately reserved footer
+        // clipped the last action as soon as translated labels wrapped.
         egui::ScrollArea::vertical()
             .id_salt(("review-editor-body", draft.page, draft.value.uid))
-            .max_height(height)
+            .max_height(ui.available_height())
             .auto_shrink([false,true])
             .show(ui,|ui|{
             ui.horizontal_wrapped(|ui| {
@@ -103,26 +138,10 @@ impl App {
                 draft.value.number_bbox = None;
                 draft.value.independently_confirmed = false;
             }
-            egui::Frame::new().fill(palette().subtle).corner_radius(8.).inner_margin(10.).show(ui,|ui|{
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(tr("Na imagem normalizada")).strong());
-                if let Some(split) = &draft.split {
-                    ui.label(tr(format!("Prévia: retirar {} · preservar {}",split.number,split.unit)));
-                } else if let Some(choice) = applied.filter(|_| !draft.dirty()) {
-                    ui.label(tr(match (choice, by_operator) {
-                        (ReviewChoice::Remove, true) => "Remoção confirmada na revisão.",
-                        (ReviewChoice::Remove, false) => "Remoção automática aplicada.",
-                        (_, true) => "Preservação confirmada na revisão.",
-                        (_, false) => "Elemento preservado automaticamente.",
-                    }));
-                } else {
-                    ui.label(tr(draft.outcome()));
-                }
-            });
+            if applied.is_none() && !matches!(draft.treatment(), Treatment::Remove | Treatment::Keep) {
+                ui.label(tr(draft.outcome()));
+            }
             if draft.value.kind==Kind::Value {
-                if draft.pending_compound() && draft.base.kind == Kind::Value && ui.soft_button(tr("Separar valor e unidade"))
-                    .help_on_hover(tr("Mostra os limites comprovados do número e da unidade. Confirme em Remover para retirar apenas o número e preservar a unidade."))
-                    .clicked(){self.review.workspace.draft=Some(draft.clone());self.split_draft();let Some(updated)=self.review.workspace.draft.clone() else {return;}; draft=updated;}
                 let ocr_available=draft.value.text.trim().is_empty()&&!draft.value.numeric_only&&draft.version.is_some();
                 if ocr_available && ui.soft_add_enabled(!self.worker.busy&&self.review.workspace.ocr.is_none(),egui::Button::new(tr("Reconhecer texto nesta região")))
                     .help_on_hover(tr("Reconhece uma leitura Valor com campo vazio e sem confirmação numérica. O resultado vai ao rascunho; confira e aplique para incorporá-lo."))
@@ -164,8 +183,6 @@ impl App {
                 }
                 });
             }
-            ui.label(RichText::new(tr("A imagem original permanece intacta. Ctrl+Z desfaz a última alteração.")).small().color(palette().muted));
-        });
         let value_changed = before != draft.value;
         if value_changed {
             draft.split = None;
@@ -198,54 +215,111 @@ impl App {
             && (applied == Some(ReviewChoice::Remove)
                 || matches!(treatment, Treatment::Invalid | Treatment::Unchanged)
                 || (treatment == Treatment::Pending && !dirty));
-        let enabled = (treatment != Treatment::Invalid || keep_only) && available;
-        let label = if keep_only {
-            "Manter na imagem"
-        } else if restore_removal {
-            "Remover da imagem"
-        } else {
-            draft.action_label()
-        };
-        let keep_help = "Preserva o elemento original na imagem normalizada e refaz a verificação.";
-        let help = if keep_only {
-            keep_help
-        } else if restore_removal {
-            "Solicita a remoção do elemento e refaz a verificação."
-        } else {
-            draft.action_help()
-        };
-        let button = if applied.is_some() {
-            egui::Button::new(tr(label))
-        } else {
-            egui::Button::new(
-                RichText::new(tr(label))
-                    .strong()
-                    .color(ui_kit::contrast_text(palette().accent)),
-            )
-            .fill(palette().accent)
-        }
-        .min_size(egui::vec2(ui.available_width(), 30.));
-        let apply = ui.soft_add_enabled(enabled, button).help_on_hover(tr(help));
-        if enabled && applied.is_none() {
-            ui_kit::prompt_action(ui, &apply);
-        }
         let keep = alternate_keep
-            && !keep_only
-            && ui
-                .soft_add_enabled(
+            || treatment == Treatment::Keep && applied != Some(ReviewChoice::Keep);
+        let remove = !keep_only && (restore_removal || treatment == Treatment::Remove);
+        if let Some(choice) = applied {
+            ui.label(RichText::new(tr("Na imagem normalizada")).strong());
+            ui.label(tr(match (choice, by_operator) {
+                (ReviewChoice::Remove, true) => "Remoção confirmada na revisão.",
+                (ReviewChoice::Remove, false) => "Remoção automática aplicada.",
+                (_, true) => "Preservação confirmada na revisão.",
+                (_, false) => "Elemento preservado automaticamente.",
+            }));
+        } else if keep || remove {
+            ui.label(RichText::new(tr("Na imagem normalizada")).strong());
+            ui.label(tr("O que fazer com o destaque?"));
+        }
+        if keep || remove {
+            if let Some(split) = &draft.split {
+                ui.label(tr(format!(
+                    "Prévia: retirar {} · preservar {}",
+                    split.number, split.unit
+                )));
+            } else if !draft.value.text.trim().is_empty() {
+                // OCR content is data, even when it coincides with a translation key.
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("“{}”", draft.value.text.trim()))
+                            .strong()
+                            .color(palette().accent),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&draft.value.text);
+            }
+            let keep_effect = if applied == Some(ReviewChoice::Remove) {
+                "O conteúdo volta a aparecer."
+            } else {
+                "O conteúdo inteiro fica visível."
+            };
+            let remove_effect = if draft.value.kind == Kind::Value {
+                "Sai só o número. A unidade fica."
+            } else {
+                "Sai só o estado destacado."
+            };
+            let choice = image_choice(
+                ui,
+                available,
+                applied.is_none(),
+                keep.then_some(keep_effect),
+                remove.then_some(remove_effect),
+            );
+            if let Some(choice) = choice {
+                // A protected item uses its normal classification transaction.
+                self.commit_review_choice(
+                    (choice == ReviewChoice::Remove || alternate_keep).then_some(choice),
+                );
+                return;
+            }
+        }
+        let split_available = draft.pending_compound()
+            && draft.base.kind == Kind::Value
+            && draft.valid_data();
+        if split_available {
+                let split = ui.soft_add_enabled(
                     available,
-                    egui::Button::new(tr("Manter na imagem"))
+                    egui::Button::new(tr("Separar valor e unidade"))
+                        .min_size(egui::vec2(ui.available_width(), 30.)),
+                ).help_on_hover(tr("Mostra os limites comprovados do número e da unidade. Confirme em Remover para retirar apenas o número e preservar a unidade."));
+                if split.clicked() {
+                    self.split_draft();
+                    return;
+                }
+                ui.label(
+                    RichText::new(tr("Confira a separação antes de remover."))
+                        .small()
+                        .color(palette().muted),
+                );
+        }
+        if keep || remove || split_available {
+            ui.label(
+                RichText::new(tr("A original não muda. Ctrl+Z desfaz."))
+                    .small()
+                    .color(palette().muted),
+            );
+        }
+        if !keep_only && !remove && treatment != Treatment::Keep {
+            let enabled = treatment != Treatment::Invalid && available;
+            let apply = ui
+                .soft_add_enabled(
+                    enabled,
+                    egui::Button::new(tr(draft.action_label()))
                         .min_size(egui::vec2(ui.available_width(), 30.)),
                 )
-                .help_on_hover(tr(keep_help))
-                .clicked();
-        if keep || (apply.clicked() && keep_only) {
-            self.commit_review_choice(Some(ReviewChoice::Keep));
-        } else if apply.clicked() {
-            self.commit_review_choice(restore_removal.then_some(ReviewChoice::Remove));
-        } else if dirty && ui.link(tr("Descartar edição")).clicked() {
+                .help_on_hover(tr(draft.action_help()));
+            if enabled && applied.is_none() {
+                ui_kit::prompt_action(ui, &apply);
+            }
+            if apply.clicked() {
+                self.apply_region_draft();
+                return;
+            }
+        }
+        if dirty && ui.link(tr("Descartar edição")).clicked() {
             self.close_review_editor();
             self.discard_review_drafts();
         }
+        });
     }
 }

@@ -15,8 +15,8 @@ import tempfile
 # Historical evidence remains immutable and must use its original tool snapshot.
 # Mirrors src/versions.rs. Inspection artifacts can be validated outside the repository.
 SESSION_SCHEMA = 36
-PAGE_ANALYSIS = 38
-RENDER_PIPELINE = 39
+PAGE_ANALYSIS = 40
+RENDER_PIPELINE = 41
 
 
 def csv_row(values):

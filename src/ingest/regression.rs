@@ -407,6 +407,16 @@ fn zero_dimension_alpha_edges_are_empty_even_when_only_one_axis_is_zero() {
 }
 
 #[test]
+fn signed_pdfium_page_counts_are_checked_before_session_conversion() {
+    let max = crate::session::MAX_PAGES as i32;
+    for count in [i32::MIN, -1, 0, max + 1, 65_537, i32::MAX] {
+        assert!(pdf_page_count(count).is_err(), "count = {count}");
+    }
+    assert_eq!(pdf_page_count(1).unwrap(), 1);
+    assert_eq!(i32::from(pdf_page_count(max).unwrap()), max);
+}
+
+#[test]
 fn pdf_search_rejects_excess_pages_characters_and_utf8_bytes() {
     assert!(
         collect_pdf_texts((crate::session::MAX_PAGES + 1) as u16, 4, |_| {

@@ -87,19 +87,12 @@ pub(super) fn neutralize(img: &mut RgbImage, page: &Page, hard: &[BoxN], canvas:
                 if luma(color) < 75 {
                     continue;
                 }
-                let cc = flood.take((sw, sh), (x, y), &mut seen, 1, |xx, yy, dx, dy| {
-                    dx.abs() + dy.abs() == 1
-                        && source
-                            .get_pixel(x0 + xx as u32, y0 + yy as u32)
-                            .0
-                            .iter()
-                            .zip(color)
-                            .all(|(a, b)| a.abs_diff(b) <= 4)
-                });
-                let (a, b, c, d) = cc.bounds;
-                if a == 0 || b == 0 || c + 1 == sw || d + 1 == sh || cc.points.len() < 8 {
+                let Some(cc) =
+                    flood.enclosed_surface(&source, (x0, y0), (sw, sh), (x, y), &mut seen, color)
+                else {
                     continue;
-                }
+                };
+                let (a, b, c, d) = cc.bounds;
                 surfaces.push(Surface {
                     bounds: (a, b, c, d),
                     color,

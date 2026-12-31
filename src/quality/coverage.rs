@@ -1,6 +1,7 @@
 //! Independent, occurrence-level acceptance for a display or a sampled area.
 //! The reference is only read after inference. It is never an OCR hint.
 use super::*;
+use crate::experion_theme::OccurrenceResult;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +44,8 @@ pub(super) struct Coverage {
     matched: usize,
     missing_or_conflicting: Vec<Miss>,
     pub(super) unexpected_removals: Vec<u64>,
+    /// Region IDs in a detected and actually cleared station control strip.
+    excluded_navigation: Vec<u64>,
     pub(super) material_unverified: Vec<u64>,
     pub(super) all_required_matched: Option<bool>,
     pub(super) full_coverage: bool,
@@ -86,6 +89,18 @@ pub(super) fn evaluate(
         matched: 0,
         missing_or_conflicting: Vec::new(),
         unexpected_removals: Vec::new(),
+        excluded_navigation: actions
+            .0
+            .iter()
+            .filter_map(|(&uid, a)| {
+                (a.kind == Kind::Unit
+                    && a.remove
+                    && a.policy_action == "remove_navigation"
+                    && a.proof == Some(OccurrenceResult::Cleared)
+                    && !a.unverified)
+                    .then_some(uid)
+            })
+            .collect(),
         material_unverified: actions
             .0
             .iter()
@@ -161,10 +176,30 @@ impl Coverage {
                     nearby.push(r.uid);
                 }
                 if !r.manual
-                    && r.text.trim() == elem.text.trim()
                     && actions.0.get(&r.uid).is_some_and(|action| {
-                        (r.kind == elem.kind || action.kind == elem.kind)
-                            && action.remove == elem.remove
+                        if action.remove != elem.remove
+                            || matches!(
+                                action.proof,
+                                Some(
+                                    OccurrenceResult::VerifiedSymbol
+                                        | OccurrenceResult::UnchangedFragment
+                                )
+                            )
+                        {
+                            return false;
+                        }
+                        // A preserved high/low limit has the same meaning on
+                        // the normalized drawing whatever its input polarity.
+                        if matches!(elem.kind, Kind::Alarm | Kind::ActiveAlarm)
+                            && crate::model::seals::semantic_kind(&elem.text) == Some(Kind::Alarm)
+                        {
+                            return !elem.remove
+                                && action.proof == Some(OccurrenceResult::Preserved)
+                                && matches!(action.kind, Kind::Alarm | Kind::ActiveAlarm)
+                                && r.text.trim().eq_ignore_ascii_case(elem.text.trim());
+                        }
+                        r.text.trim() == elem.text.trim()
+                            && (r.kind == elem.kind || action.kind == elem.kind)
                     })
                     && r.review_choice != Some(ReviewChoice::Pending)
                     && !r.blocks_export()
@@ -205,8 +240,10 @@ impl Coverage {
             self.unexpected_removals = observed
                 .iter()
                 .filter_map(|(r, _)| {
-                    (actions.0.get(&r.uid).is_some_and(|a| a.remove) && !used.contains(&r.uid))
-                        .then_some(r.uid)
+                    (actions.0.get(&r.uid).is_some_and(|a| a.remove)
+                        && !used.contains(&r.uid)
+                        && self.excluded_navigation.binary_search(&r.uid).is_err())
+                    .then_some(r.uid)
                 })
                 .collect();
         }
@@ -327,6 +364,148 @@ mod tests {
         assert_eq!(partial.material_unverified, vec![id]);
         assert!(!partial.verified(true));
         assert!(!p.regions[0].remove && p.regions[0].kind == Kind::Label);
+    }
+    #[test]
+    fn a_verified_graphic_cannot_substitute_for_a_referenced_ampere_unit() {
+        use crate::experion_theme::{OccurrenceCheck, OccurrenceEvidence, OccurrenceResult};
+        let mut p = sample();
+        p.regions[0].text = "A".into();
+        p.regions[0].kind = Kind::Unit;
+        let id = p.regions[0].uid;
+        for matched in [0, 99, 100] {
+            let measured = OccurrenceCheck {
+                region_uid: id,
+                kind: Kind::Unit,
+                result: OccurrenceResult::VerifiedSymbol,
+                evidence: (matched != 0).then_some(OccurrenceEvidence {
+                    method: "command_strokes_and_warning_triangle",
+                    samples: 100,
+                    matched,
+                }),
+                source_ink: 70,
+                retained_ink: 10,
+                overlapping_labels: vec![],
+            };
+            let observed = processing::AppliedActions::from_checks(
+                &p,
+                &Settings::default().operational(),
+                &[measured],
+                &[],
+            );
+            let mut c =
+                super::evaluate(&p, 1, &image::RgbImage::new(100, 100), None, &observed).unwrap();
+            assert_eq!(c.material_unverified.contains(&id), matched != 100);
+            let mut reference = spec(Scope::Full);
+            reference.elements[0].text = "A".into();
+            reference.elements[0].kind = Kind::Unit;
+            c.measure(&p, reference, &observed).unwrap();
+            assert_eq!(c.matched, 1);
+            assert!(!c.verified(true));
+        }
+    }
+
+    fn measure_first(
+        p: &Page,
+        expected: Option<(Kind, bool)>,
+        result: OccurrenceResult,
+        method: &'static str,
+    ) -> Coverage {
+        use crate::experion_theme::{OccurrenceCheck, OccurrenceEvidence};
+        let first = &p.regions[0];
+        let measured = OccurrenceCheck {
+            region_uid: first.uid,
+            kind: first.kind,
+            result,
+            evidence: Some(OccurrenceEvidence {
+                method,
+                samples: 20,
+                matched: 20,
+            }),
+            source_ink: 20,
+            retained_ink: 20,
+            overlapping_labels: vec![],
+        };
+        let actions = processing::AppliedActions::from_checks(
+            p,
+            &Settings::default().operational(),
+            &[measured],
+            &[],
+        );
+        let mut c = super::evaluate(p, 1, &image::RgbImage::new(100, 100), None, &actions).unwrap();
+        let mut reference = spec(Scope::Full);
+        if let Some((kind, remove)) = expected {
+            reference.elements[0].text = first.text.to_ascii_uppercase();
+            reference.elements[0].kind = kind;
+            reference.elements[0].remove = remove;
+        } else {
+            reference.elements.remove(0);
+        }
+        c.measure(p, reference, &actions).unwrap();
+        c
+    }
+    #[test]
+    fn reference_accepts_only_proven_retained_limit_roles() {
+        let mut page = sample();
+        for kind in [Kind::Alarm, Kind::ActiveAlarm] {
+            page.regions[0].kind = kind;
+            for text in ["L", "LL", "ll", "H", "HH"] {
+                page.regions[0].text = text.into();
+                for wanted in [Kind::Alarm, Kind::ActiveAlarm] {
+                    let check = |remove, result| {
+                        measure_first(&page, Some((wanted, remove)), result, "alarm_strokes")
+                    };
+                    assert!(check(false, OccurrenceResult::Preserved).verified(true));
+                    assert_eq!(check(true, OccurrenceResult::Preserved).matched, 1);
+                    assert_eq!(check(false, OccurrenceResult::Inconclusive).matched, 1);
+                    assert_eq!(check(false, OccurrenceResult::LostAlarm).matched, 1);
+                }
+            }
+        }
+        page.regions[0].kind = Kind::Unit;
+        page.regions[0].text = "L".into();
+        assert_eq!(
+            measure_first(
+                &page,
+                Some((Kind::Alarm, false)),
+                OccurrenceResult::Preserved,
+                "identical_luminance"
+            )
+            .matched,
+            1
+        );
+    }
+    #[test]
+    fn complete_engineering_reference_excludes_only_proven_station_controls() {
+        let mut page = sample();
+        page.regions[0].kind = Kind::Unit;
+        page.regions[0].text = "G".into();
+        let uid = page.regions[0].uid;
+        let station = measure_first(&page, None, OccurrenceResult::Cleared, "station_navigation");
+        assert!(station.verified(true));
+        assert_eq!(station.excluded_navigation, vec![uid]);
+        let process = measure_first(&page, None, OccurrenceResult::Cleared, "restored_readout");
+        assert!(!process.verified(true));
+        assert!(process.excluded_navigation.is_empty());
+        assert_eq!(process.unexpected_removals, vec![uid]);
+    }
+    #[test]
+    fn fragment_identity_preserves_pixels_but_cannot_prove_a_unit() {
+        let mut page = sample();
+        page.regions[0].kind = Kind::Unit;
+        page.regions[0].text = "C".into();
+        let check = |result| {
+            measure_first(
+                &page,
+                Some((Kind::Unit, false)),
+                result,
+                "identical_fragment_and_context",
+            )
+        };
+        let fragment = check(OccurrenceResult::UnchangedFragment);
+        assert!(fragment.material_unverified.is_empty());
+        assert_eq!(fragment.matched, 1);
+        assert!(!fragment.verified(true));
+        assert!(check(OccurrenceResult::Preserved).verified(true));
     }
     #[test]
     fn coverage_requires_every_distinct_occurrence_and_correct_role() {

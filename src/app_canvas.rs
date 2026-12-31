@@ -322,6 +322,13 @@ impl App {
         }
         if review {
             if let Some(target) = self.review.highlighted_bbox {
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Image,
+                        true,
+                        tr("Imagem original com o elemento em revisão destacado"),
+                    )
+                });
                 let bounds = box_rect(target, rect);
                 if bounds.intersects(image.clip) {
                     let visible = Rect::from_center_size(

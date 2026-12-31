@@ -523,6 +523,16 @@ impl Region {
     pub fn numeric_value(&self) -> bool {
         self.kind == Kind::Value && crate::numeric::parse_numeric_reading(&self.text).is_some()
     }
+    /// A text edit cannot turn the pixels of a compound reading into a
+    /// number-only field. Only split_reading may discard the suffix after
+    /// proving and saving a separate engineering-unit rectangle.
+    pub(crate) fn drops_unit_suffix(&self, edited_text: &str) -> bool {
+        self.text != edited_text
+            && crate::numeric::parse_numeric_reading(&self.text)
+                .is_some_and(|reading| reading.has_unit_suffix)
+            && !crate::numeric::parse_numeric_reading(edited_text)
+                .is_some_and(|reading| reading.has_unit_suffix)
+    }
     pub fn effective_numeric_rect(&self) -> BoxN {
         self.number_bbox
             .filter(|b| b.valid() && (self.rect.contains_center(*b) || b.iou(self.rect) >= 0.35))
@@ -1018,6 +1028,16 @@ pub struct PixelCleanup {
     pub version: SourceVersion,
     pub crop: BoxN,
 }
+impl PixelCleanup {
+    pub(crate) fn same_target(&self, prior: &Self) -> bool {
+        self.component == prior.component
+            && self.rect == prior.rect
+            && self.reason == prior.reason
+            && self.source == prior.source
+            && self.version == prior.version
+            && self.crop == prior.crop
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page {
@@ -1048,6 +1068,9 @@ pub struct Page {
     pub analysis_source_version: Option<SourceVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_crop: Option<BoxN>,
+    /// RGB bytes of the prepared image, including pages prepared off-screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preview_pixels: Option<[u8; 32]>,
     pub angle: f32,
     #[serde(default)]
     pub manual_angle: bool,
@@ -1077,15 +1100,19 @@ impl Page {
             pipeline_version: crate::versions::PAGE_ANALYSIS,
             analysis_source_version: source_version,
             analysis_crop: None,
+            preview_pixels: None,
             angle: 0.,
             manual_angle: false,
             warnings: vec![],
         }
     }
     pub fn crop_confirmed(&self) -> bool {
+        self.crop_confirmed_at(self.source.version().ok())
+    }
+    pub(crate) fn crop_confirmed_at(&self, version: Option<SourceVersion>) -> bool {
         self.crop_approval.as_ref().is_some_and(|approval| {
             self.crop == approval.crop
-                && self.source.version().ok() == Some(approval.source_version)
+                && version == Some(approval.source_version)
                 && self.manual_angle.then_some(self.angle) == approval.manual_angle
         })
     }
@@ -1115,6 +1142,18 @@ impl Page {
 
     pub fn normalize_loaded_session(&mut self) {
         self.touch_review();
+        // Old sessions could append contradictory decisions for one component.
+        // Keep the last decision without changing the order of other targets.
+        if self.pixel_cleanups.len() > 1 {
+            let mut unique = Vec::with_capacity(self.pixel_cleanups.len());
+            for decision in self.pixel_cleanups.drain(..).rev() {
+                if !unique.iter().any(|prior| decision.same_target(prior)) {
+                    unique.push(decision);
+                }
+            }
+            unique.reverse();
+            self.pixel_cleanups = unique;
+        }
         let mut ids = std::collections::HashSet::new();
         for region in &mut self.regions {
             if self.pipeline_version < 15

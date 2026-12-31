@@ -15,14 +15,8 @@ pub fn split_number_unit_by_ink_projection(
     if w < 8 || h < 8 || !rect.valid() || num_chars == 0 || unit_chars == 0 {
         return None;
     }
-    let x0 = (rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-    let y0 = (rect.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-    let x1 = ((rect.x + rect.w) * w as f32)
-        .ceil()
-        .clamp((x0 + 1) as f32, w as f32) as usize;
-    let y1 = ((rect.y + rect.h) * h as f32)
-        .ceil()
-        .clamp((y0 + 1) as f32, h as f32) as usize;
+    let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
+    let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
     let bw = x1 - x0;
     let bh = y1 - y0;
     if bw < 6 || bh < 4 {
@@ -516,14 +510,8 @@ pub fn find_dark_prefix_before_faint_suffix(img: &RgbImage, rect: BoxN) -> Optio
     if w < 10 || h < 10 || !rect.valid() {
         return None;
     }
-    let x0 = (rect.x * w as f32).floor().clamp(0., (w - 1) as f32) as usize;
-    let y0 = (rect.y * h as f32).floor().clamp(0., (h - 1) as f32) as usize;
-    let x1 = ((rect.x + rect.w) * w as f32)
-        .ceil()
-        .clamp((x0 + 1) as f32, w as f32) as usize;
-    let y1 = ((rect.y + rect.h) * h as f32)
-        .ceil()
-        .clamp((y0 + 1) as f32, h as f32) as usize;
+    let (x0, y0, x1, y1) = rect.to_pixel_rect(w as u32, h as u32);
+    let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
     let bw = x1 - x0;
     let bh = y1 - y0;
     if bw < 14 || bh < 5 {

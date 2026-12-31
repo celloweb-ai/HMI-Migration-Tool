@@ -2164,6 +2164,7 @@ fn clean_with_geometry_impl(
     let neutral_fill = fill_source.as_ref().map(|source| {
         emit_trace(&mut trace, "before-annunciators", &img);
         annunciators::normalize(source, &mut img, &protected_mask);
+        annunciators::pump_halos(source, &mut img, &protected_mask, page);
         emit_trace(&mut trace, "before-neutral-fill-v12", &img);
         let result = crate::neutral_fill::apply(source, &mut img, &protected_mask, page, &geometry);
         emit_trace(&mut trace, "after-neutral-fill-v12", &img);

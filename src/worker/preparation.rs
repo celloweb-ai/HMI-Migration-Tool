@@ -18,8 +18,41 @@ pub struct PreparedPage {
     pub cancelled: bool,
 }
 pub fn preparation_key(page: &Page, settings: &Settings) -> anyhow::Result<Vec<u8>> {
+    prepared_key_from(page, settings, analysis_key(page)?)
+}
+
+/// Discarded after one scheduling pass. Publication still reads fresh versions.
+#[derive(Default)]
+pub(crate) struct PreparationScan {
+    sources: HashMap<PathBuf, Option<SourceVersion>>,
+    runtime: Option<(Vec<u8>, Vec<u8>)>,
+}
+impl PreparationScan {
+    pub(crate) fn confirmed_key(&mut self, page: &Page, settings: &Settings) -> Option<Vec<u8>> {
+        let version = *self
+            .sources
+            .entry(page.source.path().clone())
+            .or_insert_with(|| page.source.version().ok());
+        if !page.crop_confirmed_at(version) {
+            return None;
+        }
+        let (engine, content) = self.runtime.get_or_insert_with(|| {
+            (
+                ocr::fresh_recognition_identity(),
+                ocr::recognition_content_identity(),
+            )
+        });
+        let analysis = analysis_key_at(page, version?, engine, content).ok()?;
+        prepared_key_from(page, settings, analysis).ok()
+    }
+}
+fn prepared_key_from(
+    page: &Page,
+    settings: &Settings,
+    analysis: Vec<u8>,
+) -> anyhow::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&(
-        analysis_key(page)?,
+        analysis,
         crate::neutral_fill::identity(),
         page.manual_angle.then_some(page.angle),
         settings.trim_system_chrome,
@@ -139,6 +172,12 @@ pub(super) fn prepare_with_progress(
     if let Some(normalized) = images.analyzed_page.take() {
         job.page = normalized;
     }
+    let preview = images
+        .normalized
+        .as_ref()
+        .and_then(DynamicImage::as_rgb8)
+        .ok_or_else(|| anyhow::anyhow!("Prévia RGB indisponível"))?;
+    job.page.preview_pixels = Some(export::pixel_proof(preview));
     anyhow::ensure!(
         job.page.source.version()? == version
             && preparation_key(&job.page, &job.settings)? == job.input,

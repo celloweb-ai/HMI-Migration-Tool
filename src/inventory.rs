@@ -78,12 +78,25 @@ fn cancelled(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+fn check_sources(pages: &[Page], cancel: &AtomicBool) -> Result<()> {
+    for page in pages {
+        cancelled(cancel)?;
+        ensure!(
+            !page.needs_ocr(),
+            "{}: execute o OCR e revise a página antes de exportar o inventário",
+            page.label
+        );
+    }
+    Ok(())
+}
+
 pub fn collect(
     pages: &[Page],
     settings: &Settings,
     cancel: &AtomicBool,
     mut progress: impl FnMut(usize, usize, String),
 ) -> Result<Vec<Row>> {
+    check_sources(pages, cancel)?;
     let settings = settings.operational();
     let mut rows = Vec::new();
     let mut budget = MAX_BYTES as usize;
@@ -92,13 +105,13 @@ pub fn collect(
         normalized.apply_operational_policy();
         let page = &normalized;
         cancelled(cancel)?;
-        ensure!(
-            !page.needs_ocr(),
-            "{}: execute o OCR e revise a página antes de exportar o inventário",
-            page.label
-        );
         progress(index, pages.len(), format!("Inventário · {}", page.label));
+        cancelled(cancel)?;
         let version = page.source.version()?;
+        ensure!(
+            Some(version) == page.analysis_source_version,
+            "A origem mudou durante a exportação do inventário"
+        );
         let original = ingest::load_native(&page.source)?;
         let hash = image_hash(&original);
         // Use the same disposable render roles and final pixel checks as the
@@ -193,14 +206,16 @@ pub fn collect(
         );
     }
     ensure!(!rows.is_empty(), "Nenhuma região no inventário selecionado");
+    check_sources(pages, cancel)?;
     Ok(rows)
 }
 
-fn raw_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
+fn raw_csv_bytes(rows: &[Row], cancel: &AtomicBool) -> Result<Vec<u8>> {
     let mut writer = csv::WriterBuilder::new()
         .terminator(csv::Terminator::CRLF)
         .from_writer(LimitedWriter::new(Vec::new(), MAX_BYTES));
     for row in rows {
+        cancelled(cancel)?;
         writer.serialize(row)?;
     }
     Ok(writer
@@ -223,8 +238,8 @@ fn escape_spreadsheet_text(value: &str) -> String {
         value.to_owned()
     }
 }
-fn spreadsheet_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
-    let raw = raw_csv_bytes(rows)?;
+fn spreadsheet_csv_bytes(rows: &[Row], cancel: &AtomicBool) -> Result<Vec<u8>> {
+    let raw = raw_csv_bytes(rows, cancel)?;
     let mut reader = csv::Reader::from_reader(raw.as_slice());
     let headers = reader.headers()?.clone();
     let mut extended = headers.clone();
@@ -234,6 +249,7 @@ fn spreadsheet_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
         .from_writer(LimitedWriter::new(Vec::new(), MAX_BYTES));
     writer.write_record(&extended)?;
     for record in reader.records() {
+        cancelled(cancel)?;
         let record = record?;
         let mut fields: Vec<_> = record
             .iter()
@@ -255,7 +271,13 @@ fn spreadsheet_csv_bytes(rows: &[Row]) -> Result<Vec<u8>> {
         .into_inner())
 }
 
+#[cfg(test)]
 pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
+    encode_checked(rows, extension, &AtomicBool::new(false))
+}
+
+fn encode_checked(rows: &[Row], extension: &str, cancel: &AtomicBool) -> Result<Vec<u8>> {
+    cancelled(cancel)?;
     ensure!(
         !rows.is_empty() && rows.len() <= MAX_ROWS,
         "Inventário vazio ou excessivo"
@@ -266,9 +288,9 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
             serde_json::to_writer_pretty(&mut output, rows)?;
             Ok(output.into_inner())
         }
-        "csv" => spreadsheet_csv_bytes(rows),
+        "csv" => spreadsheet_csv_bytes(rows, cancel),
         "xlsx" => {
-            let csv = raw_csv_bytes(rows)?;
+            let csv = raw_csv_bytes(rows, cancel)?;
             let mut reader = csv::Reader::from_reader(csv.as_slice());
             let headers = reader.headers()?.clone();
             let mut workbook = rust_xlsxwriter::Workbook::new();
@@ -280,6 +302,7 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
                 sheet.write_string_with_format(0, column as u16, text, &header)?;
             }
             for (index, record) in reader.records().enumerate() {
+                cancelled(cancel)?;
                 for (column, text) in record?.iter().enumerate() {
                     ensure!(
                         text.encode_utf16().count() <= 32767,
@@ -323,7 +346,9 @@ pub fn encode(rows: &[Row], extension: &str) -> Result<Vec<u8>> {
             sheet.set_column_hidden(headers.len() as u16 - 2)?;
             sheet.set_column_hidden(headers.len() as u16 - 1)?;
             let mut output = LimitedWriter::new(std::io::Cursor::new(Vec::new()), MAX_BYTES);
+            cancelled(cancel)?;
             workbook.save_to_writer(&mut output)?;
+            cancelled(cancel)?;
             Ok(output.into_inner().into_inner())
         }
         _ => anyhow::bail!("Formato de inventário: use CSV, XLSX ou JSON"),
@@ -452,27 +477,55 @@ pub fn decode(bytes: &[u8], extension: &str) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-pub fn write_file(path: &Path, rows: &[Row]) -> Result<()> {
+pub fn write_file(
+    path: &Path,
+    rows: &[Row],
+    expected: Option<crate::session::DiskRevision>,
+    pages: &[Page],
+    cancel: &AtomicBool,
+) -> Result<()> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    let bytes = encode(rows, extension)?;
+    let bytes = encode_checked(rows, extension, cancel)?;
+    cancelled(cancel)?;
     ensure!(
         bytes.len() as u64 <= MAX_BYTES,
         "Inventário excede 32 MiB; exporte uma seleção menor"
     );
     let temporary = crate::preferences::unique_temp_path(path);
-    publish_inventory(path, &temporary, &bytes)
+    publish_inventory(path, &temporary, &bytes, expected, pages, cancel)
 }
 
-fn publish_inventory(path: &Path, temporary: &Path, bytes: &[u8]) -> Result<()> {
+fn publish_inventory(
+    path: &Path,
+    temporary: &Path,
+    bytes: &[u8],
+    expected: Option<crate::session::DiskRevision>,
+    pages: &[Page],
+    cancel: &AtomicBool,
+) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(temporary)?;
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
+        cancelled(cancel)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(temporary, path)?;
+        check_sources(pages, cancel)?;
+        let _lock = crate::session::lock_destination(path)?;
+        ensure!(
+            crate::session::disk_revision(path)? == expected,
+            "O inventário de destino mudou. Escolha outro nome para salvar."
+        );
+        cancelled(cancel)?;
+        if expected.is_none() {
+            crate::export::publish(temporary, path)?;
+            #[cfg(not(windows))]
+            let _ = fs::remove_file(temporary);
+        } else {
+            fs::rename(temporary, path)?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -709,6 +762,28 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             Some(original)
         }
         .context("Coordenadas fora do recorte exportado")?;
+        if normalized_changed || pixels_changed {
+            // A point can be valid on both canvases while lying in the letterbox.
+            // Round-trip through the actual trim/rotation, allowing one pixel of rounding.
+            let edited = if normalized_changed {
+                normalized
+            } else {
+                pixel_rect
+            };
+            let requested = edited.to_pixel_rect(row.width, row.height);
+            let projected = geometry
+                .map_rect(rect)
+                .context("Coordenadas fora do recorte exportado")?
+                .to_pixel_rect(row.width, row.height);
+            ensure!(
+                rect.clipped_local(page.crop).is_some()
+                    && requested.0.abs_diff(projected.0) <= 1
+                    && requested.1.abs_diff(projected.1) <= 1
+                    && requested.2.abs_diff(projected.2) <= 1
+                    && requested.3.abs_diff(projected.3) <= 1,
+                "Coordenadas fora do recorte exportado"
+            );
+        }
         let region_index = *regions
             .get(&(page.id, row.region_uid))
             .context("Região do inventário não existe")?;
@@ -727,6 +802,14 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
         // cannot authorize a static number, dismiss analysis Pending, or turn an
         // automatic Unit into a broad manual protection rectangle.
         if changed {
+            ensure!(
+                row.kind == Kind::Protect || !row.text.trim().is_empty(),
+                "O texto da região não pode ficar vazio."
+            );
+            ensure!(
+                !region.drops_unit_suffix(&row.text),
+                "Separe o valor da unidade na revisão antes de corrigir a leitura."
+            );
             region.text = row.text.clone();
             region.kind = row.kind;
             region.rect = rect;
@@ -734,7 +817,16 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
             region.independently_confirmed = false;
             region.number_bbox = None;
             region.refresh_numeric_confirmation();
-            region.confirm_analysis();
+            if !region.confirm_analysis() {
+                // An edited status may need independent evidence (e.g. NORMAL).
+                // Neither the old reading nor the spreadsheet can authorize it.
+                ensure!(
+                    region.kind == Kind::Status,
+                    "Confira o texto e o tipo da região na revisão."
+                );
+                region.choose(crate::model::ReviewChoice::Pending);
+                region.removal_requested = false;
+            }
             page.clear_ocr_reclassification(row.region_uid);
             page.touch_review();
         }
@@ -756,6 +848,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changed_inventory_destination_and_late_cancel_preserve_external_bytes() {
+        let path = crate::preferences::unique_temp_path(
+            &std::env::temp_dir().join("inventory-revision.csv"),
+        );
+        let temp = crate::preferences::unique_temp_path(&path);
+        let cancel = AtomicBool::new(false);
+        fs::write(&path, b"old").unwrap();
+        let old = crate::session::disk_revision(&path).unwrap();
+        fs::write(&path, b"new").unwrap();
+        for expected in [None, old] {
+            assert!(publish_inventory(&path, &temp, b"ours", expected, &[], &cancel).is_err());
+            assert!(!temp.exists());
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+        let now = crate::session::disk_revision(&path).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(publish_inventory(&path, &temp, b"ours", now, &[], &cancel).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert!(!temp.exists());
+        cancel.store(false, Ordering::Relaxed);
+        publish_inventory(&path, &temp, b"ours", now, &[], &cancel).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"ours");
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn inventory_collision_preserves_the_unowned_temporary() {
         let target = crate::preferences::unique_temp_path(
             &std::env::temp_dir().join("inventory-collision.csv"),
@@ -765,7 +882,15 @@ mod tests {
             .unwrap()
             .write_all(b"other")
             .unwrap();
-        assert!(publish_inventory(&target, &temporary, b"ours").is_err());
+        assert!(publish_inventory(
+            &target,
+            &temporary,
+            b"ours",
+            None,
+            &[],
+            &AtomicBool::new(false)
+        )
+        .is_err());
         assert_eq!(fs::read(&temporary).unwrap(), b"other");
         assert!(!target.exists());
         fs::remove_file(temporary).unwrap();
@@ -937,9 +1062,23 @@ mod tests {
         );
         let mut reclassified = rows.clone();
         reclassified[0].kind = Kind::Status;
-        reclassified[0].text = "NORMAL".into();
-        let edits = import_edits(&reclassified, vec![page.clone()], &cancel).unwrap();
-        assert!(edits[0].readout_links.is_empty());
+        for text in ["NORMAL", "  Normal  "] {
+            reclassified[0].text = text.into();
+            let edits = import_edits(&reclassified, vec![page.clone()], &cancel).unwrap();
+            assert!(edits[0].readout_links.is_empty());
+            let status = &edits[0].regions[0];
+            assert_eq!(status.kind, Kind::Status);
+            assert_eq!(
+                status.review_choice,
+                Some(crate::model::ReviewChoice::Pending)
+            );
+            assert!(!status.remove && !status.removal_requested && !status.independently_confirmed);
+            assert!(!status.numeric_only && status.number_bbox.is_none());
+            let mut revised = page.clone();
+            revised.regions = edits[0].regions.clone();
+            assert!(!edits[0].still_current(&revised));
+            assert!(apply(&rows, &[revised], &cancel).is_err());
+        }
         let mut invalid = rows.clone();
         invalid[0].text = "99".into();
         invalid.push(rows[0].clone());
@@ -1047,6 +1186,65 @@ mod regression {
         });
         (path, page)
     }
+    #[test]
+    fn source_revision_is_bound_before_progress_and_checked_before_publication() {
+        let (path, page) = fixture("changed", Kind::Tag, "PT-100");
+        let cancel = AtomicBool::new(false);
+        let pages = [page];
+        let changed = collect(&pages, &Settings::default(), &cancel, |_, _, _| {
+            image::RgbImage::from_pixel(108, 100, image::Rgb([130u8; 3]))
+                .save(&path)
+                .unwrap();
+        });
+        assert!(changed.is_err());
+        let dst = path.with_extension("json");
+        let temp = crate::preferences::unique_temp_path(&dst);
+        assert!(publish_inventory(&dst, &temp, b"stale", None, &pages, &cancel).is_err());
+        assert!(!dst.exists() && !temp.exists());
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn reject_empty_identifiers_lost_suffix_and_letterbox_position() {
+        let (path, mut page) = fixture("letterbox", Kind::Tag, "PT-100");
+        page.crop = BoxN {
+            x: 0.25,
+            y: 0.,
+            w: 0.5,
+            h: 1.,
+        };
+        page.regions[0].rect = BoxN {
+            x: 0.30,
+            y: 0.30,
+            w: 0.05,
+            h: 0.06,
+        };
+        let cancel = AtomicBool::new(false);
+        let pages = [page];
+        let rows = collect(&pages, &Settings::default(), &cancel, |_, _, _| {}).unwrap();
+        let mut moved = rows.clone();
+        moved[0].x_px = 900;
+        assert!(apply(&moved, &pages, &cancel).is_err());
+        moved[0].x_px = 1300;
+        assert!(apply(&moved, &pages, &cancel).is_ok());
+        for (kind, text, edited) in [
+            (Kind::Tag, "PT-100", "  "),
+            (Kind::Unit, "barg", ""),
+            (Kind::Value, "12 barg", "12"),
+        ] {
+            let mut input = pages.clone();
+            let region = &mut input[0].regions[0];
+            region.kind = kind;
+            region.text = text.into();
+            let mut edited_rows = rows.clone();
+            edited_rows[0].kind = kind;
+            edited_rows[0].region_revision = region.revision();
+            edited_rows[0].text = edited.into();
+            assert!(apply(&edited_rows, &input, &cancel).is_err());
+            assert_eq!(input[0].regions[0].text, text);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn unchanged_inventory_does_not_turn_automatic_tags_into_manual_overrides() {
         let (path, page) = fixture("unchanged", Kind::Tag, "PT-100");

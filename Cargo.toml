@@ -1,6 +1,6 @@
 [package]
 name = "hmi-migration-tool"
-version = "4.1.12"
+version = "4.1.13"
 edition = "2021"
 description = "HMI Migration Tool: preparação offline de displays industriais para PI Vision"
 license = "MIT"
@@ -11,18 +11,18 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 csv = "=1.4.0"
 calamine = "=0.39.0"
-eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow"] }
+eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tiff"] }
 imageproc = { version = "=0.27.0", default-features = false }
 moxcms = "=0.8.1"
 fast_image_resize = { version = "=6.1.0", features = ["image"] }
 oar-ocr = { version = "=0.11.0", default-features = false, features = ["simd", "directml"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-23", "directml"] }
-pdfium-render = { version = "=0.8.37", default-features = false, features = ["pdfium_7543", "image_025", "sync"] }
+pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdfium_7543", "image_025", "thread_safe"] }
 quick-xml = "=0.41.0"
 rayon = "=1.12.0"
 regex = "1"
-rfd = "0.15"
+rfd = "=0.18.0"
 rust_xlsxwriter = "=0.104.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,6 +32,13 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_System_Com", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_Graphics_Dxgi", "Win32_System_LibraryLoader"] }
+
+[patch.crates-io]
+# egui-winit enables every platform by default. Select the Windows adapter.
+accesskit_winit = { path = "vendor/accesskit_winit" }
+# Keep the consumer APIs, replace the unmaintained parser and proc-macro.
+owned_ttf_parser = { path = "vendor/owned_ttf_parser" }
+paste = { path = "adapters/pastey" }
 
 [profile.release]
 opt-level = "s"

@@ -13,6 +13,7 @@ mod mode_fragment;
 mod nested_readings;
 mod output_alarm;
 mod paired_reading;
+mod setpoint_current;
 mod status_fragments;
 mod trimmed_zero;
 mod trip_hint;
@@ -640,6 +641,7 @@ pub(super) fn apply(
     qualified_readings::apply(rgb, rows);
     context::resolve(rows, rgb);
     suo::set_prefix(rgb, rows);
+    setpoint_current::apply(rgb, rows);
 
     let Some(models) = models else {
         flow_mode::trim_unit_padding(rgb, rows);

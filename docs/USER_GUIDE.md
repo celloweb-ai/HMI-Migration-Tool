@@ -1,6 +1,6 @@
 # HMI Migration Tool — User guide
 
-In version 4.1.12, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
+In version 4.1.13, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
 
 ## Start here
 
@@ -118,7 +118,7 @@ Locate regions in the review list. The blinking highlight on the original image 
 
 1. Choose Show review and select the item. Check the highlighted area on the original and the same area on the normalized image.
 2. In Correct analysis, check the recognized text and the expected result. If the type is wrong, open Correct classification. If you have just changed the type to Value, confirm the classification before separating the reading.
-3. When the recognized content allows it, choose Keep in image to preserve the element or Remove from image to clear the identified reading or dynamic status. If the reading has a unit, check the separation first.
+3. At the bottom of the panel, choose how the element should appear in the normalized image. Keep in image preserves the element. Remove from image clears the reading or dynamic status. Check that the number and unit are separate before removing the reading. Protected elements cannot be removed.
 4. If QA locates a colored component, check what it represents. Use Keep in image for a fixed symbol or Remove from image for the indicated residue. The action applies only to that component.
 5. Wait for the updated preview and QA results. Check the unit, frame and neighboring symbols. The list shows the decision for the treated item. Ctrl+Z undoes the change.
 
@@ -126,7 +126,7 @@ For an unconfirmed reading with empty text, use Recognize text in this region wh
 
 Changes stay in a draft until confirmed. Discard edit cancels the draft and Back to list returns to the queue. Drafts are excluded from saved sessions, inventories and the ZIP. When you have unsaved edits, Undo and Redo offer two options. Continue editing to keep your draft or discard the edit to move through the history of confirmed changes.
 
-When you open a reviewed item, check whether it was removed or kept. If the decision is correct, return to the list. Use the opposite action only to change the result.
+When you reopen an item, check the applied decision. If it is correct, return to the list. The panel offers the opposite action only when the change is allowed.
 
 ### When Review blocker appears
 
@@ -150,7 +150,7 @@ The preview, PNG and JPG use only white, black and shades of gray, including old
 
 When A and R appear above O, the letters sit directly on the background without boxes or dark fills. When U and R appear above O, check that the unused position stays empty. PSD, ESD and HIPPS badges retain black lettering on light gray. Check all four edges of each PSD badge and its connection to the valve.
 
-Cleanup removes **L, LL, H and HH** when their position beside a readout, the tag, the reading, the frame and the priority symbol confirm an active alarm indication. These letters remain in fixed limits, captions and units. When in doubt, compare the full indicator with the original capture.
+The application preserves **L, LL, H and HH** wherever they appear in the original, including active alarms. Cleanup removes active highlights and dynamic states. Printed limits, captions, units and outlines remain in the image.
 
 For SET @, the program removes the confirmed numeric value and keeps SET @ and the unit, including next to valve tags.
 

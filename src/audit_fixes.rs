@@ -205,6 +205,7 @@ fn bundle_contains_lossless_preview_quality_100_jpg_and_literal_excel_tags_at_fi
     let frame = processing::render_final(&image::DynamicImage::ImageRgb8(image), &page, &settings);
     assert!(frame.qa.passed, "{:?}", frame.qa);
     let coordinate = frame.geometry.map_rect(page.regions[0].rect).unwrap();
+    page.preview_pixels = Some(export::pixel_proof(&frame.image));
     let approval = export::review_configuration(&[page.clone()], &settings);
     let path = f.0.join("bundle.zip");
     let report = export::export_reviewed(
@@ -539,6 +540,11 @@ fn advisory_qa_mixed_batch_keeps_failed_qa_visible_and_exports_every_image() {
     let zip = f.0.join("qa.zip");
     let mut clean = f.ready("clean", &RgbImage::from_pixel(400, 220, Rgb([192; 3])));
     clean.id = 1;
+    p.preview_pixels = Some(export::pixel_proof(&frame.image));
+    let original = crate::ingest::load_native(&clean.source).unwrap();
+    clean.preview_pixels = Some(export::pixel_proof(
+        &processing::render_final(&original, &clean, &s).image,
+    ));
     let pages = vec![p, clean];
     let key = export::review_configuration(&pages, &s);
     let report =
@@ -576,6 +582,10 @@ fn advisory_qa_pending_region_can_be_exported_from_a_valid_session_without_clear
     let settings = settings();
     let session = f.0.join("input.pivision");
     let zip = f.0.join("pending.zip");
+    let original = crate::ingest::load_native(&p.source).unwrap();
+    p.preview_pixels = Some(export::pixel_proof(
+        &processing::render_final(&original, &p, &settings).image,
+    ));
     let pages = vec![p];
     crate::session::write_session_file(&session, &pages, &settings).unwrap();
     assert!(crate::cli::export_session(&session, &zip).is_err());

@@ -163,7 +163,8 @@ pub(super) fn audit(
         let key = Some(hash.finalize().into());
         let request = requests
             .iter()
-            .find(|r| r.component == key && r.reason == NAMES[class] && r.rect == rect);
+            // Older sessions could append opposite decisions for one finding.
+            .rfind(|r| r.component == key && r.reason == NAMES[class] && r.rect == rect);
         if request.is_some_and(|r| r.keep) {
             continue;
         }
@@ -358,6 +359,18 @@ mod tests {
         );
         assert_eq!(kept.findings.len(), 1);
         assert_eq!(kept.findings[0].pixels, 3);
+        let mut old = request.clone();
+        old.keep = false;
+        let mut legacy = image.clone();
+        let latest = audit(
+            &mut legacy,
+            &page,
+            &[old, request.clone()],
+            &mask,
+            &geometry,
+        );
+        assert_eq!(legacy, image);
+        assert_eq!(latest.findings.len(), kept.findings.len());
         let mut moved = geometry;
         moved.rotation = 1.;
         assert_eq!(

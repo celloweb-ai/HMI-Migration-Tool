@@ -774,8 +774,16 @@ fn tag_navigation_uses_final_letterbox_coordinates_and_associations_are_cached()
     let first = app.tag_rows(0);
     let second = app.tag_rows(0);
     assert!(Arc::ptr_eq(&first, &second));
+    let geometry = app.preview.geometry;
+    assert_eq!(first[0].tag, "PT-100");
+    assert!((first[0].y + first[0].h / 2. - center.y).abs() < 0.00001);
     app.project.pages[0].regions[0].text = "PT-200".into();
     app.invalidate();
+    assert!(
+        app.tag_rows(0).is_empty(),
+        "Stale geometry must not leak source coordinates"
+    );
+    app.set_preview_geometry(geometry);
     let changed = app.tag_rows(0);
     assert!(!Arc::ptr_eq(&first, &changed));
     assert_eq!(changed[0].tag, "PT-200");
@@ -965,6 +973,15 @@ fn failed_crop_confirmation_preserves_the_entire_batch() {
 #[test]
 fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_validation() {
     let ctx = egui::Context::default();
+    // This test delivers a full-size 3072 x 1806 preview after undo. The
+    // headless context has no GPU to report the supported texture size.
+    let _ = ctx.run(
+        egui::RawInput {
+            max_texture_side: Some(4096),
+            ..Default::default()
+        },
+        |_| {},
+    );
     let (mut app, out, work) = app(&ctx);
     let source = source("workflow");
     let mut page = Page::new(0, "P-102".into(), source.clone());
@@ -1065,6 +1082,25 @@ fn workflow_gates_future_steps_keeps_approvals_and_handles_stale_and_failed_vali
     app.flow.review_validation = None;
     app.flow.preparation.dirty = true;
     app.advance_workflow();
+    // Undo invalidates stale previews. Wait for the real restored page before
+    // taking the validation snapshot, exactly as the background worker does.
+    assert!(app.validation_waiting());
+    if app.flow.validation_request.is_none() {
+        let pending: Vec<_> = work
+            .try_iter()
+            .filter_map(|(_, task)| match task {
+                Task::PreparePage(job) => Some(*job),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pending.len(), 1);
+        for job in pending {
+            let (ticket, id, key) = (job.ticket, job.page.id, job.input.clone());
+            let prepared = worker::prepare_for_review(job, &mut None, &mut None).unwrap();
+            app.receive_prepared(&ctx, ticket, id, key, Ok(Box::new(prepared)));
+        }
+        app.finish_prepared_validation();
+    }
     let revision = app.flow.validation_request.unwrap();
     app.invalidate(); // edits made after the task snapshot
     out.send((
@@ -1154,6 +1190,11 @@ fn export_snapshot_always_reports_bundle_and_rejects_duplicate_dispatches() {
         .unwrap();
         app.receive(&ctx);
         assert_eq!(app.export.report.as_ref().unwrap().path, path);
+        assert_eq!(
+            app.export.last_error.as_deref(),
+            Some("fixture write failure")
+        );
+        assert!(app.workflow_instruction().starts_with("Falha ao exportar"));
         std::fs::remove_file(destination).unwrap();
     }
     std::fs::remove_file(source.path()).unwrap();
@@ -1615,6 +1656,19 @@ fn demo_uses_private_temp_files_and_does_not_replace_an_existing_path() {
 fn review_intent_cannot_follow_selection_or_a_late_validation_to_another_step() {
     let ctx = egui::Context::default();
     let (mut a, _out, work) = app(&ctx);
+    // A request without a selection must return to step one immediately.
+    a.flow.step = 2;
+    a.validate_preparation();
+    assert!(!a.validation_waiting());
+    assert_eq!(a.flow.step, 0);
+    let src = source("review-pending");
+    a.shell.demo_temp_paths.push(src.path().to_path_buf());
+    let mut p = Page::new(0, "pending".into(), src);
+    p.selected = true;
+    p.confirm_crop();
+    a.project.pages = vec![p];
+    a.selection.focus = Some(0);
+    a.bump_content();
     a.flow.step = 2;
     a.validate_preparation();
     assert!(a.validation_waiting());
@@ -1628,6 +1682,7 @@ fn review_intent_cannot_follow_selection_or_a_late_validation_to_another_step() 
     assert_eq!(a.flow.step, 0);
     a.flow.step = 2;
     a.validate_preparation();
+    assert!(a.validation_waiting());
     a.flow.step = 0;
     a.bump_content();
     assert!(!a.validation_waiting());
@@ -1797,8 +1852,11 @@ fn autocrop_snapshots_first_real_change_once_and_rescans_offscreen_pages() {
     let ctx = egui::Context::default();
     let (mut a, out, _work) = app(&ctx);
     a.project.pages = (0..2)
-        .map(|i| Page::new(i, "screen".into(), Source::Image("sample.bmp".into())))
+        .map(|i| Page::new(i, "screen".into(), source("batch-merge")))
         .collect();
+    a.shell
+        .demo_temp_paths
+        .push(a.project.pages[0].source.path().clone());
     a.flow.step = 1;
     a.selection.focus = Some(0);
     a.project.pages[1].crop.w = 0.9;
@@ -1806,7 +1864,12 @@ fn autocrop_snapshots_first_real_change_once_and_rescans_offscreen_pages() {
     let send = |a: &mut App, page: Page| {
         out.send((
             a.worker.project_generation,
-            Message::Updated(page.id, page.source, page.crop),
+            Message::Updated(
+                page.id,
+                page.source.clone(),
+                a.project.pages[page.id].crop,
+                Ok((page.source.version().unwrap(), Some(page.crop))),
+            ),
         ))
         .unwrap();
         a.receive(&ctx);
@@ -1943,4 +2006,57 @@ fn crop_shortcuts_never_commit_a_resize_in_progress() {
     assert_eq!(a.flow.step, 2);
     std::fs::remove_file(src.path()).unwrap();
     std::fs::remove_file(saved).unwrap();
+}
+
+#[test]
+fn uncertain_or_stale_batch_response_preserves_confirmed_crop_and_never_reports_success() {
+    let ctx = egui::Context::default();
+    let (mut a, out, _work) = app(&ctx);
+    let src = source("batch-failure");
+    a.shell.demo_temp_paths.push(src.path().clone());
+    let mut page = Page::new(0, "screen".into(), src.clone());
+    page.crop.w = 0.7;
+    page.angle = 1.6;
+    page.manual_angle = true;
+    page.analyzed = true;
+    assert!(page.confirm_crop());
+    let old = page.crop;
+    let rev = src.version().unwrap();
+    a.project.pages = vec![page];
+    a.flow.step = 1;
+    for result in [
+        Ok((rev, None)),
+        Err("error".into()),
+        Ok((rev, Some(BoxN { w: 0.6, ..old }))),
+    ] {
+        if matches!(result, Ok((_, Some(_)))) {
+            std::fs::write(src.path(), b"changed source").unwrap();
+        }
+        let inconclusive = matches!(result, Ok((_, None)));
+        a.dispatch(Task::AutoCrop(a.project.pages.clone()));
+        out.send((
+            a.worker.project_generation,
+            Message::Updated(0, src.clone(), old, result),
+        ))
+        .unwrap();
+        out.send((a.worker.project_generation, Message::Finished))
+            .unwrap();
+        a.receive(&ctx);
+        let p = &a.project.pages[0];
+        assert_eq!(p.crop, old);
+        assert_eq!(p.angle, 1.6);
+        assert!(p.crop_approval.is_some() && p.analyzed);
+        assert_eq!(a.feedback.notice_kind, NoticeKind::Warning);
+        assert!(a.feedback.notice.contains("screen"));
+        let problem = if inconclusive {
+            "Sem sugestão"
+        } else {
+            "Falhas"
+        };
+        assert!(a.feedback.notice.contains(&format!("{} 1", tr(problem))));
+        if !inconclusive {
+            assert!(a.feedback.errors.contains(&a.feedback.notice));
+        }
+        assert!(a.history.undo.is_empty());
+    }
 }

@@ -283,6 +283,12 @@ def validate_ui_evidence(path, version, source_sha256):
         if capture.resolve().parent != path.parent.resolve() or capture.is_symlink():
             raise ValueError("UI capture escaped its validation folder")
         captures.append(_png_capture(capture))
+    binding = proof.get("capture_sha256")
+    if (not isinstance(binding, dict) or set(binding) != set(stages)
+            or any(binding[stage] != image["sha256"] for stage, image in zip(stages, captures))
+            or len({image["sha256"] for image in captures}) != len(stages)
+            or any(w < 640 or h < 360 for w, h in (image["dimensions"] for image in captures))):
+        raise ValueError("UI capture is missing its stage binding, repeated, swapped or too small")
     return dict(proof, verified_captures=captures)
 
 def built_executable(report):
@@ -294,6 +300,25 @@ def built_executable(report):
     if digest != artifact["sha256"]:
         raise ValueError("Cargo executable changed after build")
     return path, digest
+
+
+def copy_local_licenses(pkg, dest):
+    """Include notices for path dependencies without walking the source tree."""
+    base = Path(pkg["manifest_path"]).resolve(strict=True).parent
+    root = ROOT.resolve()
+    if base == root or not base.is_relative_to(root):
+        raise ValueError(f"Unexpected local dependency directory: {base}")
+    out = dest / "licenses" / "rust" / f'{pkg["name"]}-{pkg["version"]}'
+    terms = [entry for entry in base.iterdir()
+             if entry.name.lower().startswith(("license", "licence", "copying", "notice", "copyright"))
+             and entry.is_file()]
+    if not any(path.name.lower().startswith(("license", "licence", "copying")) for path in terms):
+        raise ValueError(f"Missing license for local dependency {pkg['name']}")
+    out.mkdir(parents=True, exist_ok=True)
+    for source in terms:
+        if source.resolve(strict=True).parent != base:
+            raise ValueError(f"Notice outside dependency directory: {source}")
+        shutil.copy2(source, out / source.name)
 
 
 def main():
@@ -370,7 +395,11 @@ def main():
     notices.append("\n## Modelo de preenchimentos incorporado\n\nO executável incorpora neutral_fill_v12.onnx. O asset e seu SHA-256 estão registrados em docs/INTEGRACAO_MODELO_V12.md e no código-fonte assets/models/. A promoção para distribuição altera somente metadados de identificação, mantendo operações e pesos validados. Documentos, imagens, anotações e checkpoints de treinamento não acompanham o pacote. A licença do código não altera os termos dos pesos de origem.\n")
     notices.append("\n## Modelos OCR e Runtime\n\nPaddleOCR PP-OCRv6 Tiny (detecção) + Small (reconhecimento multilíngue): Apache-2.0 (models/LICENSE-Paddle.txt). ONNX Runtime: MIT e avisos de terceiros (models/ORT-LICENSE.txt, models/ORT-ThirdPartyNotices.txt). DirectML: termos Microsoft de redistribuição para aplicações no Windows (models/directml/DirectML-LICENSE.txt), LICENSE-CODE e avisos de terceiros também incluídos. Hashes fixados em models/manifest.json.\n\n## Dependências Rust\n\n")
     for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
-        if pkg["id"] not in resolved or not pkg["source"]:
+        if pkg["id"] not in resolved or pkg["id"] == meta["resolve"]["root"]:
+            continue
+        if not pkg["source"]:
+            copy_local_licenses(pkg, DEST)
+            notices.append(f'- {pkg["name"]} {pkg["version"]} (adaptador local): {pkg["license"]}\n')
             continue
         base = Path(pkg["manifest_path"]).parent
         out = DEST / "licenses" / "rust" / f'{pkg["name"]}-{pkg["version"]}'

@@ -46,13 +46,13 @@ def workspace_temporary():
         yield path
 
 
-def png():
+def png(color=0):
     def chunk(kind, payload):
         return (struct.pack(">I", len(payload)) + kind + payload
                 + struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", 640, 360, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\x00" + bytes([color])*1920)*360))
             + chunk(b"IEND", b""))
 
 
@@ -60,9 +60,12 @@ class NativeUiProofTest(unittest.TestCase):
     def fixture(self, folder):
         stages = ui_smoke_stages()
         self.assertEqual(len(stages), 23)
-        for stage in stages:
-            (folder / (stage + ".png")).write_bytes(png())
-        proof = dict(version="4.1.7", errors=[], preferences_written=False,
+        hashes = {}
+        for i, stage in enumerate(stages):
+            data = png(i)
+            (folder / (stage + ".png")).write_bytes(data)
+            hashes[stage] = hashlib.sha256(data).hexdigest()
+        proof = dict(version="4.1.7", errors=[], preferences_written=False, capture_sha256=hashes,
                      screenshots=stages, source_exe_sha256="a" * 64)
         path = folder / "ui-smoke.json"
         path.write_text(json.dumps(proof), encoding="utf-8")
@@ -73,9 +76,23 @@ class NativeUiProofTest(unittest.TestCase):
             path, _ = self.fixture(folder)
             result = validate_ui_evidence(path, "4.1.7", "a" * 64)
             self.assertEqual(len(result["verified_captures"]), 23)
-            for capture in result["verified_captures"]:
-                self.assertEqual(capture["sha256"], hashlib.sha256(png()).hexdigest())
-                self.assertEqual(capture["dimensions"], [1, 1])
+            for i, capture in enumerate(result["verified_captures"]):
+                self.assertEqual(capture["sha256"], hashlib.sha256(png(i)).hexdigest())
+                self.assertEqual(capture["dimensions"], [640, 360])
+
+    def test_swapped_and_frozen_stages_fail(self):
+        with workspace_temporary() as folder:
+            path, proof = self.fixture(folder)
+            a, b = proof["screenshots"][:2]
+            (folder/(a+".png")).write_bytes(png(1))
+            (folder/(b+".png")).write_bytes(png(0))
+            with self.assertRaisesRegex(ValueError, "binding"):
+                validate_ui_evidence(path, "4.1.7", "a"*64)
+            (folder/(a+".png")).write_bytes(png(0))
+            proof["capture_sha256"][b] = proof["capture_sha256"][a]
+            path.write_text(json.dumps(proof), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "repeated"):
+                validate_ui_evidence(path, "4.1.7", "a"*64)
 
     def test_old_count_missing_duplicate_or_foreign_stage_is_rejected(self):
         with workspace_temporary() as folder:

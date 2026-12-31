@@ -46,9 +46,10 @@ impl LocalReview {
                     continue;
                 }
                 seen.insert((row.page, uid), local.decisions.len());
-            } else if row.rect.is_none()
-                || !matches!(row.origin, Origin::MissingValue { .. })
-                    && !(row.origin == Origin::Quality && row.component.is_some())
+            } else if row.origin != Origin::Integrity
+                && (row.rect.is_none()
+                    || !matches!(row.origin, Origin::MissingValue { .. })
+                        && !(row.origin == Origin::Quality && row.component.is_some()))
             {
                 local.notices.push(row);
                 continue;
@@ -64,11 +65,33 @@ pub(super) struct ProblemCache {
     pub settings: Settings,
     records: Arc<Vec<Problem>>,
     per_page: HashMap<usize, Vec<usize>>,
+    current: Option<(usize, Arc<LocalReview>)>,
     pub ready: usize,
 }
 impl App {
-    pub(super) fn local_review(&mut self) -> LocalReview {
-        LocalReview::collect(self.review_problems(false))
+    pub(super) fn local_review(&mut self) -> Arc<LocalReview> {
+        let Some(id) = self.selection.focus else {
+            return Arc::default();
+        };
+        let records = self.batch_problems();
+        let Some(cache) = self.review.workspace.problem_cache.as_mut() else {
+            return Arc::default();
+        };
+        if let Some((page, local)) = &cache.current {
+            if *page == id {
+                return Arc::clone(local);
+            }
+        }
+        let rows = cache
+            .per_page
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|&i| records[i].clone())
+            .collect();
+        let local = Arc::new(LocalReview::collect(rows));
+        cache.current = Some((id, Arc::clone(&local)));
+        local
     }
     pub(super) fn review_problems(&mut self, batch: bool) -> Vec<Problem> {
         let rows = self.batch_problems();
@@ -304,6 +327,7 @@ impl App {
             settings: self.project.settings.clone(),
             records: Arc::clone(&problems),
             per_page,
+            current: None,
             ready,
         });
         problems
@@ -344,7 +368,8 @@ impl App {
             return;
         };
         let valid = self.project.pages.get(saved.page).is_some_and(|p| {
-            p.source == saved.source
+            p.selected
+                && p.source == saved.source
                 && p.crop == saved.crop
                 && p.source.version().ok() == saved.version
         });
@@ -482,14 +507,16 @@ impl App {
             self.review.workspace.problem =
                 Some((problem.page, problem.uid, problem.message.clone()));
             if let Some(rect) = problem.rect {
-                if self.prepared_quality(problem.page).is_some_and(|q| {
-                    q.pixel_findings.iter().any(|f| {
-                        f.component.is_some()
-                            && f.component == problem.component
-                            && f.rect == rect
-                            && problem.message.starts_with(&f.reason)
+                if problem.origin == Origin::Quality
+                    && self.prepared_quality(problem.page).is_some_and(|q| {
+                        q.pixel_findings.iter().any(|f| {
+                            f.component.is_some()
+                                && f.component == problem.component
+                                && f.rect == rect
+                                && problem.message.starts_with(&f.reason)
+                        })
                     })
-                }) {
+                {
                     self.review.workspace.pixel_problem = Some(problem.clone());
                 }
                 self.views.comparison = false;
@@ -550,8 +577,9 @@ impl App {
         {
             return;
         }
-        let rows = self.local_review().decisions;
-        let current = self.review_problem_position(&rows);
+        let local = self.local_review();
+        let rows = &local.decisions;
+        let current = self.review_problem_position(rows);
         let index = if forward {
             Some(current.map_or(0, |i| i + 1))
         } else {
@@ -622,6 +650,9 @@ impl App {
         let Some(problem) = self.review.workspace.pixel_problem.clone() else {
             return;
         };
+        if problem.origin != Origin::Quality {
+            return;
+        }
         let Some(version) = problem.version else {
             return;
         };
@@ -660,13 +691,28 @@ impl App {
             version,
             crop: problem.crop,
         };
-        if page.pixel_cleanups.contains(&request) || page.pixel_cleanups.len() >= 1000 {
+        let previous = page
+            .pixel_cleanups
+            .iter()
+            .rfind(|r| r.same_target(&request));
+        if previous == Some(&request) {
+            self.set_notice(
+                tr("Decisão já aplicada. Uma proteção pode impedir a limpeza completa."),
+                NoticeKind::Info,
+            );
+            return;
+        }
+        if previous.is_none() && page.pixel_cleanups.len() >= 1000 {
+            self.set_notice(
+                tr("Limite de 1.000 decisões de resíduos atingido nesta tela."),
+                NoticeKind::Warning,
+            );
             return;
         }
         self.snapshot();
-        self.project.pages[problem.page]
-            .pixel_cleanups
-            .push(request);
+        let decisions = &mut self.project.pages[problem.page].pixel_cleanups;
+        decisions.retain(|r| !r.same_target(&request));
+        decisions.push(request);
         self.review.workspace.pixel_problem = None;
         self.review.workspace.problem = None;
         self.review_committed(Some(problem.page));

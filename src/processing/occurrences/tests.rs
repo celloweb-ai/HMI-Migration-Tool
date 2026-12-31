@@ -1,5 +1,6 @@
 use super::*;
 use image::Rgb;
+mod glyphs;
 
 fn region(kind: Kind, text: &str, x: u32, y: u32, width: u32) -> Region {
     let remove = matches!(kind, Kind::Value | Kind::Status);
@@ -40,6 +41,87 @@ fn paint(img: &mut RgbImage, x: u32, y: u32, width: u32, height: u32, gray: u8) 
             img.put_pixel(i, j, Rgb([gray; 3]));
         }
     }
+}
+
+#[test]
+fn a_flat_field_cannot_override_damage_at_the_adjacent_units_rails() {
+    let field = region(Kind::Value, "123.4", 100, 100, 60);
+    let mut out = RgbImage::from_pixel(800, 300, Rgb([221; 3]));
+    for j in [100, 120] {
+        paint(&mut out, 95, j, 75, 1, 150);
+    }
+    let mut src = out.clone();
+    paint(&mut src, 100, 101, 57, 19, 0);
+    for x in (103..155).step_by(6) {
+        paint(&mut src, x, 104, 1, 12, 192);
+    }
+    for (i, (background, stem, final_tone)) in [
+        (156, 127, 192),
+        (235, 150, 136),
+        (218, 0, 0),
+        (221, 130, 130),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 157 + i as u32;
+        paint(&mut src, x, 101, 1, 19, background);
+        paint(&mut src, x, 106, 1, 8, stem);
+        paint(&mut out, x, 106, 1, 8, final_tone);
+    }
+    let check =
+        |a: &RgbImage, b: &RgbImage| evidence::verify(a, b, field.rect, field.kind, &field, None);
+    assert_eq!(
+        check(&src, &out).unwrap().1.method,
+        "restored_readout_adjacent_ink"
+    );
+    for (i, j) in [(159, 102), (159, 117), (160, 101), (165, 119)] {
+        let mut clipped = src.clone();
+        clipped.put_pixel(i, j, Rgb([0; 3]));
+        assert!(check(&clipped, &out).is_none(), "erased unit at ({i}, {j})");
+        let mut residue = out.clone();
+        residue.put_pixel(i, j, Rgb([0; 3]));
+        assert!(check(&src, &residue).is_none(), "residue at ({i}, {j})");
+    }
+}
+
+#[test]
+fn tiny_fragment_requires_unchanged_ink_in_the_box_and_its_surroundings() {
+    let (_, mut src) = canvas();
+    let mut unit = region(Kind::Unit, "C", 120, 100, 2);
+    unit.rect.h = 2. / 300.;
+    unit.independently_confirmed = false;
+    let check =
+        |a: &RgbImage, b: &RgbImage, u: &Region| evidence::verify(a, b, u.rect, u.kind, u, None);
+    assert!(check(&src, &src, &unit).is_none());
+    for k in 0..6 {
+        paint(&mut src, 118 + k, 98 + k, 1, 1, 32);
+        if k < 5 {
+            paint(&mut src, 119 + k, 98 + k, 1, 1, 70);
+        }
+    }
+    let (decision, proof) = check(&src, &src, &unit).unwrap();
+    assert_eq!(decision, OccurrenceResult::UnchangedFragment);
+    assert_eq!((proof.samples, proof.matched), (36, 36));
+    for (x, y) in [(120, 100), (123, 103), (118, 102)] {
+        let mut changed = src.clone();
+        changed.get_pixel_mut(x, y)[0] += 1;
+        assert!(check(&src, &changed, &unit).is_none());
+    }
+    let mut hole = src.clone();
+    paint(&mut hole, 120, 100, 2, 2, 192);
+    assert!(check(&hole, &hole, &unit).is_none());
+    unit.kind = Kind::Value;
+    assert!(check(&src, &src, &unit).is_none());
+    unit.kind = Kind::Unit;
+    unit.manual = true;
+    assert!(check(&src, &src, &unit).is_none());
+    unit.manual = false;
+    unit.independently_confirmed = true;
+    assert!(check(&src, &src, &unit).is_none());
+    unit.independently_confirmed = false;
+    unit.rect.x = 0.;
+    assert!(check(&src, &src, &unit).is_none());
 }
 
 #[test]
@@ -133,7 +215,8 @@ fn partial_unit_loss_is_not_hidden_by_retained_majority_or_soft_fringe() {
     assert!(missing_unit_strokes("barg", &ink));
     assert!(missing_unit_strokes("DegC", &ink));
     assert!(missing_unit_strokes("%", &ink));
-    assert!(!missing_unit_strokes("A", &ink));
+    assert!(missing_unit_strokes("A", &ink));
+    assert!(missing_unit_strokes("V", &ink));
     paint(&mut dst, 109, 106, 1, 8, 147);
     assert!(!missing_unit_strokes("%", &sample(&src, &dst, unit.rect)));
     paint(&mut src, 100, 100, 44, 20, 128);

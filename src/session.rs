@@ -232,7 +232,7 @@ pub(crate) fn save_session_revision(
 
 /// A stable sibling, independent of the target's file ID across replacements.
 /// Windows removes this lock on close, including after a process crash.
-fn lock_destination(path: &Path) -> Result<File> {
+pub(crate) fn lock_destination(path: &Path) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -333,6 +333,8 @@ mod tests {
         assert!(page.confirm_crop());
         page.apply_ocr_result(Vec::new(), 0., page.source.version()?);
         let settings = Settings::default().operational();
+        let frame = crate::processing::render_final(&image::open(&source)?, page, &settings);
+        page.preview_pixels = Some(crate::export::pixel_proof(&frame.image));
         let approved = crate::export::review_configuration(&pages, &settings);
         write_session_with_workflow(
             &session,

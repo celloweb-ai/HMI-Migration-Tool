@@ -8,7 +8,17 @@ enum Stage {
     Failed,
     Waiting,
 }
+// This inexpensive fingerprint avoids rebuilding the readout graph on repaint.
+// The worker always checks the normalized configuration again before approval.
+fn review_state(page: &Page, settings: &Settings) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut visual = settings.operational();
+    visual.png_only = false;
+    let bytes = serde_json::to_vec(&(page, visual)).ok()?;
+    Some(Sha256::digest(bytes).into())
+}
 struct Entry {
+    state: Option<[u8; 32]>,
     input: Vec<u8>,
     ticket: u64,
     token: Arc<AtomicBool>,
@@ -53,6 +63,7 @@ impl App {
         self.flow.preparation.entries.insert(
             id,
             Entry {
+                state: review_state(&self.project.pages[id], &self.project.settings),
                 input: worker::preparation_key(&self.project.pages[id], &self.project.settings)
                     .unwrap(),
                 ticket: 0,
@@ -294,15 +305,12 @@ impl App {
         }
         self.flow.preparation.dirty = false;
         self.flow.preparation.scanned = Some(Instant::now());
+        let mut scan = worker::PreparationScan::default();
         // Invalid crops cancel their own work even while the operator is back in step 2.
         for (&id, entry) in &mut self.flow.preparation.entries {
             let valid = self.project.pages.get(id).is_some_and(|p| {
                 p.selected
-                    && p.crop_confirmed()
-                    && worker::preparation_key(p, &self.project.settings)
-                        .ok()
-                        .as_ref()
-                        == Some(&entry.input)
+                    && scan.confirmed_key(p, &self.project.settings).as_ref() == Some(&entry.input)
             });
             if !valid {
                 entry.token.store(true, Ordering::Relaxed);
@@ -313,28 +321,31 @@ impl App {
         if self.flow.step != 2 || self.worker.busy || self.flow.preparation.paused {
             return;
         }
-        let mut pages = self.selected();
-        pages.sort_by_key(|p| Some(p.id) != self.selection.focus);
-        for page in pages.into_iter().filter(|p| p.crop_confirmed()) {
-            let Ok(input) = worker::preparation_key(&page, &self.project.settings) else {
+        let mut ids: Vec<_> = self
+            .project
+            .pages
+            .iter()
+            .filter(|p| p.selected)
+            .map(|p| p.id)
+            .collect();
+        ids.sort_by_key(|id| Some(*id) != self.selection.focus);
+        for id in ids {
+            let page = &self.project.pages[id];
+            let Some(input) = scan.confirmed_key(page, &self.project.settings) else {
                 continue;
             };
-            let configuration =
-                export::review_configuration(std::slice::from_ref(&page), &self.project.settings);
-            if self
-                .flow
-                .preparation
-                .entries
-                .get(&page.id)
-                .is_some_and(|entry| {
-                    entry.input == input
-                        && (entry.stage == Stage::Queued
-                            || entry.stage == Stage::Failed
-                            || entry.stage == Stage::Ready && entry.configuration == configuration)
-                })
-            {
+            let state = review_state(page, &self.project.settings);
+            if self.flow.preparation.entries.get(&id).is_some_and(|entry| {
+                entry.input == input
+                    && (entry.stage == Stage::Queued
+                        || entry.stage == Stage::Failed
+                        || entry.stage == Stage::Ready && state.is_some() && entry.state == state)
+            }) {
                 continue;
             }
+            let configuration =
+                export::review_configuration(std::slice::from_ref(page), &self.project.settings);
+            let page = page.clone();
             if let Some(old) = self.flow.preparation.entries.get(&page.id) {
                 old.token.store(true, Ordering::Relaxed);
             }
@@ -357,6 +368,7 @@ impl App {
                     ticket,
                     token,
                     stage: Stage::Queued,
+                    state,
                     configuration,
                     qa: None,
                     message: tr("Na fila"),
@@ -407,6 +419,9 @@ impl App {
                 let recognized = prepared.ocr_regions.is_some();
                 let current = &mut self.project.pages[id];
                 if same_review {
+                    if !prepared.cancelled && prepared.qa.is_some() {
+                        current.preview_pixels = prepared.page.preview_pixels;
+                    }
                     // Adopt the normalized regions and their stable UIDs together. Raw OCR
                     // alone would lose compound splitting and enqueue this input forever.
                     // A cached re-render of an unchanged saved page only
@@ -460,6 +475,7 @@ impl App {
                     && !self.project.pages[id].needs_ocr()
                 {
                     entry.stage = Stage::Ready;
+                    entry.state = review_state(&self.project.pages[id], &self.project.settings);
                     entry.configuration = configuration;
                     entry.qa = prepared.qa.clone();
                     entry.message = prepared.effective;
@@ -552,15 +568,15 @@ impl App {
         }
     }
     fn check_preparation_ready(&self, id: usize) -> bool {
-        self.flow.preparation.entries.get(&id).is_some_and(|e| {
-            e.stage == Stage::Ready
-                && self.project.pages.get(id).is_some_and(|p| {
-                    e.configuration
-                        == export::review_configuration(
-                            std::slice::from_ref(p),
-                            &self.project.settings,
-                        )
-                })
+        let Some(page) = self.project.pages.get(id) else {
+            return false;
+        };
+        self.flow.preparation.entries.get(&id).is_some_and(|entry| {
+            entry.stage == Stage::Ready
+                && entry.state.is_some()
+                && entry.state == review_state(page, &self.project.settings)
+                && page.crop_confirmed()
+                && !page.needs_ocr()
         })
     }
     fn cached_validation(&self, pages: &[Page]) -> Vec<worker::PreparedValidation> {
@@ -621,6 +637,38 @@ impl App {
         {
             return;
         }
+        if !self.project.pages.iter().any(|page| page.selected) {
+            self.invalidate_preparation_validation();
+            self.go(0);
+            return;
+        }
+        // A stale source leaves no job to complete a queued validation. Only
+        // query the disk for entries the scheduler couldn't enqueue.
+        if let Some(id) = self
+            .project
+            .pages
+            .iter()
+            .find(|p| {
+                p.selected
+                    && self
+                        .flow
+                        .preparation
+                        .entries
+                        .get(&p.id)
+                        .is_none_or(|entry| entry.stage == Stage::Waiting)
+                    && !p.crop_confirmed()
+            })
+            .map(|p| p.id)
+        {
+            self.invalidate_preparation_validation();
+            self.go(1);
+            self.set_focus(id);
+            self.set_notice(
+                tr("A origem ou o recorte mudou. Confirme o enquadramento novamente."),
+                NoticeKind::Warning,
+            );
+            return;
+        }
         if let Some((id, message)) =
             self.project
                 .pages
@@ -679,6 +727,28 @@ mod tests {
     use super::*;
     use crate::app::regression::{app, source};
     #[test]
+    fn changed_source_during_validation_returns_to_its_crop() {
+        let ctx = egui::Context::default();
+        let (mut app, _out, _work) = app(&ctx);
+        let src = source("invalidated-validation");
+        app.shell.demo_temp_paths.push(src.path().clone());
+        let mut page = Page::new(0, "test".into(), src.clone());
+        page.selected = true;
+        assert!(page.confirm_crop());
+        app.project.pages = vec![page];
+        app.flow.step = 2;
+        app.flow.reached = 2;
+        app.flow.preparation.waiting_validation = true;
+        std::fs::write(src.path(), b"changed").unwrap();
+        app.flow.preparation.dirty = true;
+        app.schedule_preparation();
+        app.finish_prepared_validation();
+        assert_eq!(app.flow.step, 1);
+        assert!(!app.validation_waiting());
+        assert_eq!(app.selection.focus, Some(0));
+        assert_eq!(app.feedback.notice_kind, NoticeKind::Warning);
+    }
+    #[test]
     fn final_preparation_while_inventory_is_busy_defers_then_dispatches_validation() {
         for success in [true, false] {
             let ctx = egui::Context::default();
@@ -708,6 +778,7 @@ mod tests {
                 app.selected(),
                 app.project.settings.clone(),
                 PathBuf::from("fixture-inventory.csv"),
+                None,
             ));
             assert!(app.worker.busy);
             let foreground = work.try_iter().collect::<Vec<_>>();

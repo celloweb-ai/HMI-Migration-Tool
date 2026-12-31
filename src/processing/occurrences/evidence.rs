@@ -62,6 +62,9 @@ pub(super) fn verify(
     }
     let n = pixels.len();
     if n < 6 {
+        if kind == Kind::Unit && !region.manual && !region.independently_confirmed {
+            return unchanged_fragment(before, after, (x, y, r, b));
+        }
         return None;
     }
     if kind != Kind::Unit {
@@ -159,6 +162,51 @@ pub(super) fn verify(
             "inverted_strokes",
             bright + dark,
             visible + to_light,
+        )
+    })
+}
+
+// At the output scale a short OCR fragment may have fewer than six samples.
+// Prove pixel identity, not recognition of the letter. A flat field, an
+// isolated speck or a surviving neighbour cannot stand in for the fragment.
+fn unchanged_fragment(
+    before: &RgbImage,
+    after: &RgbImage,
+    (x, y, r, b): Bounds,
+) -> Option<Decision> {
+    const RING: u32 = 2;
+    if r - x < 2
+        || b - y < 2
+        || x < RING
+        || y < RING
+        || before.width() - r < RING
+        || before.height() - b < RING
+    {
+        return None;
+    }
+    let (mut samples, mut dark, mut light, mut core) = (0, 0, 0, 0);
+    for j in y - RING..b + RING {
+        for i in x - RING..r + RING {
+            let p = before.get_pixel(i, j);
+            if p != after.get_pixel(i, j) || px_sat(p.0) != 0 {
+                return None;
+            }
+            samples += 1;
+            if p[0] < 128 {
+                dark += 1;
+                if (x..r).contains(&i) && (y..b).contains(&j) {
+                    core += 1;
+                }
+            }
+            light += usize::from(p[0] >= 170);
+        }
+    }
+    (core >= 2 && dark >= 8 && light >= 8).then(|| {
+        proof(
+            OccurrenceResult::UnchangedFragment,
+            "identical_fragment_and_context",
+            samples,
+            samples,
         )
     })
 }
@@ -579,17 +627,26 @@ fn restored_with_adjacent_ink(
     let last = bottom - 3;
     let source = |i, j| luma(src.get_pixel(i, j).0);
     let target = |i, j| out.get_pixel(i, j)[0];
-    // Two uninterrupted black columns must precede a partially covered
-    // column and a light background. A remaining digit cannot set the cut.
-    let seam = (r - (r - x) / 10..r - 3).find(|&i| {
-        (first..last).all(|j| {
-            source(i - 2, j) <= 16
-                && source(i - 1, j) <= 5
-                && (25..=150).contains(&source(i, j))
-                && source(i + 1, j).saturating_sub(source(i, j)) >= 60
-        }) && [first, last - 1]
+    // Two uninterrupted black columns must precede a rising edge. The
+    // first unit stroke can start *inside* the three resampled columns.
+    // Require the full rise above and below it. A smaller rise is allowed
+    // only where the original dark stroke continues outside the value box.
+    let seam = (r - (r - x) / 10..=r - 3).find(|&i| {
+        let rise = |j| source(i + 1, j).saturating_sub(source(i, j));
+        let transition = if i + 3 == r { 25..=180 } else { 25..=150 };
+        [first, last - 1]
             .iter()
-            .all(|&j| source(i + 1, j) >= 210 && source(i + 2, j) >= 210)
+            .all(|&j| rise(j) >= 60 && source(i + 1, j) >= 210 && source(i + 2, j) >= 210)
+            && (first..last).all(|j| {
+                source(i - 2, j) <= 16
+                    && source(i - 1, j) <= 5
+                    && transition.contains(&source(i, j))
+                    && (rise(j) >= 60
+                        || (i + 3 == r
+                            && rise(j) > 0
+                            && source(r - 1, j) < 110
+                            && source(r, j) < 170))
+            })
     })?;
     if !restored_readout(src, out, (x, y, seam - 1, b)) {
         return None;
@@ -598,7 +655,13 @@ fn restored_with_adjacent_ink(
     let mut ink = 0;
     for j in top + 1..bottom {
         if j < first || j >= last {
-            if !(seam - 1..r).all(|i| target(i, j) == target(x, j)) {
+            // A flat output beside a rail cannot prove that the tip of
+            // the unit was absent. Inspect the source at the clipped
+            // stem and require the continuation to be unchanged here too.
+            if !(seam - 1..r).all(|i| target(i, j) == target(x, j))
+                || (seam + 3 == r && source(r - 1, j) < 170)
+                || (r..end).any(|i| src.get_pixel(i, j) != out.get_pixel(i, j))
+            {
                 return None;
             }
             continue;
@@ -616,9 +679,18 @@ fn restored_with_adjacent_ink(
                 return None;
             }
             let delta = |row| i16::from(target(i, row)) - i16::from(source(i, row));
-            if delta(j).abs_diff(delta(first)) > 1 {
+            // At the far edge of the resampling halo, a black stem can
+            // clip to zero in both images. It must still be exactly black.
+            if i == r - 1 && source(i, j) == 0 {
+                if target(i, j) != 0 || delta(first).unsigned_abs() > 6 {
+                    return None;
+                }
+            } else if delta(j).abs_diff(delta(first)) > 1 {
                 return None;
             }
+        }
+        if seam + 3 == r && source(r - 1, j) < 110 && target(r - 1, j) < 110 && source(r, j) < 170 {
+            ink += 1;
         }
         // Past the transition require exact preservation through the OCR
         // margin and into the adjacent glyph, including its open spaces.
@@ -867,6 +939,69 @@ mod tests {
         }
         src.put_pixel(101, 34, Rgb([185; 3]));
         assert!(restored_with_adjacent_ink(&src, &out, bounds).is_none());
+    }
+
+    #[test]
+    fn reverse_plate_touching_unit_proves_the_clipped_stem_and_its_continuation() {
+        let mut src = RgbImage::from_pixel(150, 80, Rgb([221; 3]));
+        let mut out = src.clone();
+        let bounds = (20, 18, 105, 52);
+        for i in 14..115 {
+            for j in [20, 50] {
+                out.put_pixel(i, j, Rgb([150; 3]));
+            }
+        }
+        for j in 21..50 {
+            for i in 20..102 {
+                let ink = (25..46).contains(&j) && i < 100 && i % 6 == 0;
+                src.put_pixel(i, j, Rgb([if ink { 192 } else { 0 }; 3]));
+            }
+            // The stem touches the last column in the value OCR box.
+            let (a, b) = if (30..42).contains(&j) {
+                ([127, 150, 0, 130], [192, 136, 0, 130])
+            } else {
+                ([156, 235, 218, 221], [221; 4])
+            };
+            for i in 0..4 {
+                src.put_pixel(102 + i as u32, j, Rgb([a[i]; 3]));
+                out.put_pixel(102 + i as u32, j, Rgb([b[i]; 3]));
+            }
+        }
+        let check = |a: &RgbImage, b: &RgbImage| restored_with_adjacent_ink(a, b, bounds);
+        let (result, proof) = check(&src, &out).unwrap();
+        assert_eq!(result, Cleared);
+        assert_eq!(proof.method, "restored_readout_adjacent_ink");
+        assert_eq!(proof.matched, proof.samples);
+        for (i, j, value) in [
+            (23, 35, 110),  // missed digit in left margin
+            (101, 34, 130), // dark backing at the seam
+            (103, 34, 221), // lost antialiasing
+            (104, 34, 1),   // changed saturated stem
+            (104, 34, 221), // removed stem
+            (105, 34, 221), // broken continuation
+            (105, 47, 0),   // residue outside the OCR box at the lower margin
+            (114, 21, 100), // damaged last sample of the upper margin
+            (104, 20, 221), // upper rail
+            (102, 50, 221), // lower rail
+        ] {
+            let mut damaged = out.clone();
+            damaged.put_pixel(i, j, Rgb([value; 3]));
+            assert!(check(&src, &damaged).is_none(), "accepted ({i}, {j})");
+        }
+        for j in [21, 22, 47, 48, 49] {
+            let mut clipped = src.clone();
+            clipped.put_pixel(104, j, Rgb([0; 3]));
+            assert!(
+                check(&clipped, &out).is_none(),
+                "missed the erased tip at {j}"
+            );
+        }
+        // A detached vertical stroke cannot prove that this is a unit.
+        for j in 30..42 {
+            src.put_pixel(105, j, Rgb([221; 3]));
+            out.put_pixel(105, j, Rgb([221; 3]));
+        }
+        assert!(check(&src, &out).is_none());
     }
 
     #[test]

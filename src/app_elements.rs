@@ -2,6 +2,13 @@
 use super::*;
 
 #[derive(Default)]
+pub(super) struct QueueIndex {
+    pub uid: HashMap<u64, usize>,
+    pub tag_for: Vec<Option<usize>>,
+    pub visible: Vec<usize>,
+}
+
+#[derive(Default)]
 pub(super) struct ElementReview {
     pub selected_uid: Option<u64>,
     pub(super) all: bool,
@@ -11,6 +18,7 @@ pub(super) struct ElementReview {
     anchors: Vec<u64>,
     stamp: Option<(u64, u64, Settings)>,
     states: Arc<Vec<ReviewChoice>>,
+    pub index: Arc<QueueIndex>,
     cache: Option<(u64, usize, Arc<Vec<crate::review::Occurrence>>)>,
 }
 impl ElementReview {
@@ -93,6 +101,21 @@ impl App {
             }
             self.review.elements.anchors = regions.iter().map(|r| r.uid).collect();
             let links = Arc::new(crate::review::occurrences(&self.project.pages[page]));
+            let mut index = QueueIndex {
+                tag_for: vec![None; regions.len()],
+                ..Default::default()
+            };
+            let crop = self.project.pages[page].crop;
+            for (i, r) in regions.iter().enumerate() {
+                index.uid.insert(r.uid, i);
+                if r.rect.clipped_local(crop).is_some() {
+                    index.visible.push(i);
+                }
+            }
+            for link in links.iter() {
+                index.tag_for[link.value] = link.tag;
+            }
+            self.review.elements.index = Arc::new(index);
             self.review.elements.states = Arc::new(crate::review::choices(
                 &self.project.pages[page],
                 &self.project.settings,

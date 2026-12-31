@@ -303,11 +303,18 @@ impl App {
             // confirmed replacing it. Check again just before publication.
             disk_revision(&path)?
         };
+        let mut workflow = self.workflow();
+        let pages = self.session_pages(&path)?;
+        if matches!(pages, std::borrow::Cow::Owned(_)) {
+            // The persisted demo has a new source identity. Never transfer
+            // approval from the scratch path to the saved file.
+            workflow.approval = None;
+        }
         let revision = save_session_revision(
             &path,
-            &self.project.pages,
+            &pages,
             &self.project.settings,
-            Some(self.workflow()),
+            Some(workflow),
             expected,
         )?;
         self.record_session(path, revision);
@@ -316,6 +323,57 @@ impl App {
             NoticeKind::Success,
         );
         Ok(())
+    }
+
+    fn session_pages(
+        &self,
+        path: &std::path::Path,
+    ) -> anyhow::Result<std::borrow::Cow<'_, [Page]>> {
+        // Demo inputs normally live only until App::drop. Materialize one
+        // immutable sibling per saved project, leaving other sources alone.
+        let mut pages = std::borrow::Cow::Borrowed(self.project.pages.as_slice());
+        for (id, p) in self.project.pages.iter().enumerate() {
+            let input = p.source.path();
+            if !self.shell.demo_temp_paths.contains(input)
+                || !input
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("hmi-demo."))
+            {
+                continue;
+            }
+            let mut name = path.as_os_str().to_owned();
+            name.push(".demo.jpg");
+            let permanent = PathBuf::from(name);
+            let bytes = include_bytes!("../assets/Demo_Separacao.jpg");
+            let old = p.source.version()?;
+            let confirmed = p.crop_confirmed();
+            if !permanent.try_exists()? {
+                crate::preferences::write_new(&permanent, bytes)?;
+            }
+            let source = Source::Image(permanent);
+            let version = source.version()?;
+            anyhow::ensure!(
+                disk_revision(source.path())? == disk_revision(input)?
+                    && source.version()? == version
+                    && p.source.version()? == old,
+                "A imagem de demonstração mudou. Salve uma cópia da sessão com outro nome."
+            );
+            let stored = &mut pages.to_mut()[id];
+            stored.source = source;
+            if confirmed {
+                stored.confirm_crop();
+            }
+            if stored.analysis_source_version == Some(old) {
+                stored.analysis_source_version = Some(version);
+            }
+            for cleanup in &mut stored.pixel_cleanups {
+                if cleanup.source == p.source && cleanup.version == old {
+                    cleanup.source = stored.source.clone();
+                    cleanup.version = version;
+                }
+            }
+        }
+        Ok(pages)
     }
 
     fn offer_session_copy(&mut self) {
@@ -431,6 +489,45 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn saving_a_demo_keeps_its_pixels_after_drop_in_single_and_mixed_sessions() {
+        for mixed in [false, true] {
+            let ctx = egui::Context::default();
+            let (mut app, _out, _work) = regression::app(&ctx);
+            app.load_demo();
+            let temp = app.shell.demo_temp_paths[0].clone();
+            let mut page = Page::new(0, "demo".into(), Source::Image(temp.clone()));
+            assert!(page.confirm_crop());
+            page.analyzed = true;
+            app.project.pages = vec![page];
+            let other = regression::source("mixed-demo");
+            if mixed {
+                app.project
+                    .pages
+                    .push(Page::new(1, "external".into(), other.clone()));
+            }
+            let path =
+                crate::preferences::unique_temp_path(&std::env::temp_dir().join("demo.pivision"));
+            app.save_to(path.clone(), false).unwrap();
+            app.save_to(path.clone(), false).unwrap();
+            drop(app);
+            assert!(!temp.exists());
+            let (saved, _) = load_session_revision(&path).unwrap();
+            assert_eq!(saved.pages.len(), if mixed { 2 } else { 1 });
+            let restored = &saved.pages[0];
+            assert_eq!(
+                std::fs::read(restored.source.path()).unwrap().as_slice(),
+                include_bytes!("../assets/Demo_Separacao.jpg")
+            );
+            assert!(restored.analyzed && restored.crop_confirmed());
+            if mixed {
+                assert_eq!(saved.pages[1].source, other);
+            }
+            for item in [restored.source.path(), &path, other.path()] {
+                std::fs::remove_file(item).unwrap();
+            }
+        }
+    }
     #[test]
     fn empty_history_does_not_prompt_to_discard_an_edit() {
         let (mut app, _out, _work) = regression::app(&egui::Context::default());

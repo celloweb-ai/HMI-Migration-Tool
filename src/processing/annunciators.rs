@@ -370,6 +370,191 @@ fn subpixels(image: &mut RgbImage, mask: &image::GrayImage) {
     }
 }
 
+// A rounded amber pump halo may cut through a red command, joining the
+// outlines in the first border pass. Only finish that pair once the plate
+// has been normalized. Never infer an erasure from a pump tag alone.
+fn pump_halo(
+    source: &RgbImage,
+    image: &mut RgbImage,
+    mask: &image::GrayImage,
+    (left, _, right, bottom): (u32, u32, u32, u32),
+) {
+    const AMBER: [u8; 3] = [255, 198, 39];
+    const RED: [u8; 3] = [255, 0, 0];
+    let span = right - left;
+    if !(60..=450).contains(&span) {
+        return;
+    }
+    let cx = left + span / 2;
+    let radius = span * 3 / 4;
+    let mut rim = Vec::new();
+    let mut strip = Vec::new();
+    for y in bottom..(bottom + span).min(image.height()) {
+        for x in cx.saturating_sub(radius)..(cx + radius).min(image.width()) {
+            let p = image.get_pixel(x, y).0;
+            let points = match p {
+                AMBER => &mut rim,
+                RED => &mut strip,
+                _ => continue,
+            };
+            if source.get_pixel(x, y).0 != p || mask.get_pixel(x, y)[0] != 0 {
+                return;
+            }
+            points.push((x, y));
+        }
+    }
+    if rim.is_empty() || strip.is_empty() {
+        return;
+    }
+    let bounds = |points: &[(u32, u32)]| {
+        points
+            .iter()
+            .fold((u32::MAX, u32::MAX, 0, 0), |(l, t, r, b), &(x, y)| {
+                (l.min(x), t.min(y), r.max(x), b.max(y))
+            })
+    };
+    let (l, t, r, b) = bounds(&rim);
+    let (w, h) = (r - l + 1, b - t + 1);
+    let amber = |x, y| source.get_pixel(x, y).0 == AMBER;
+    if w < span * 3 / 4
+        || w > span * 5 / 4
+        || h * 2 < w
+        || h > w
+        || !(l..r).contains(&cx)
+        || t - bottom > h / 3
+        || l < w / 4
+        || r + 1 >= image.width()
+        || t == 0
+        || b + 1 >= image.height()
+        || rim
+            .iter()
+            .any(|&(x, y)| (x - l).min(r - x).min(y - t).min(b - y) > h / 16)
+        || (l..=r).filter(|&x| amber(x, t) && amber(x, b)).count() * 4 < w as usize * 3
+        || (t..=b).filter(|&y| amber(l, y) && amber(r, y)).count() * 4 < h as usize * 3
+        || [t - 1, b + 1]
+            .into_iter()
+            .any(|y| (l..=r).any(|x| image.get_pixel(x, y).0 != [192; 3]))
+    {
+        return;
+    }
+    // Prove a solid, narrow remnant directly touching the rim opposite
+    // the already cleared half of the *same* command, never a signal.
+    let (a, top, z, end) = bounds(&strip);
+    let rows = end - top + 1;
+    if a <= l
+        || z - l > h / 16
+        || top < t + h / 2
+        || end >= b
+        || rows < h / 5
+        || rows > h / 2
+        || strip.len() != ((z - a + 1) * rows) as usize
+        || (top..=end).any(|y| {
+            !(l..a).all(|x| amber(x, y))
+                || source.get_pixel(l - 1, y).0 != RED
+                || image.get_pixel(l - 1, y).0 != [221; 3]
+        })
+        || source.get_pixel(a, top - 1).0 == RED
+        || source.get_pixel(a, end + 1).0 == RED
+    {
+        return;
+    }
+    let cleared = (top..=end)
+        .map(|y| {
+            (l - w / 4..l)
+                .filter(|&x| source.get_pixel(x, y).0 == RED && image.get_pixel(x, y).0 == [221; 3])
+                .count()
+        })
+        .sum::<usize>();
+    if cleared * 16 < (w * rows) as usize {
+        return;
+    }
+    // Follow the rounded rim row by row. A pipe may be several pixels thick
+    // after PDF rasterization. Its two ends must start and stop on the same
+    // rows. A wide status plate, displaced ends or a single stub cannot join.
+    let limit = h / 16;
+    let ends = |left: bool, y: u32| {
+        let origin = if left { l } else { r - limit };
+        let last = origin + limit;
+        let start = (origin..=last).find(|&xx| amber(xx, y))?;
+        let stop = (start..=last).take_while(|&xx| amber(xx, y)).last()?;
+        if start < 2 || stop + 2 >= image.width() || amber(stop + 1, y) {
+            return None;
+        }
+        Some((start, stop))
+    };
+    let bridge = |x: u32, y: u32| {
+        let left = x - l <= limit;
+        if !left && r - x > limit || !amber(x, y) {
+            return None;
+        }
+        let (start, stop) = ends(left, y)?;
+        let p = image.get_pixel(start - 1, y).0;
+        if x > stop || p[0] >= 172 || p != [p[0]; 3] {
+            return None;
+        }
+        let witness = |yy| {
+            let (a, z) = ends(left, yy)?;
+            let matches = |xx| image.get_pixel(xx, yy).0 == p;
+            match (matches(a - 1), matches(z + 1)) {
+                (true, true) if matches(a - 2) && matches(z + 2) => Some(true),
+                (false, false) => Some(false),
+                _ => None,
+            }
+        };
+        if !witness(y)? {
+            return None;
+        }
+        let mut thickness = 1;
+        for step in [-1, 1] {
+            let mut yy = y;
+            loop {
+                yy = yy.checked_add_signed(step)?;
+                if yy <= t || yy >= b {
+                    return None;
+                }
+                if !witness(yy)? {
+                    break;
+                }
+                thickness += 1;
+                if thickness > limit {
+                    return None;
+                }
+            }
+        }
+        Some(p[0])
+    };
+    let mut repairs = Vec::new();
+    for (x, y) in rim.into_iter().chain(strip) {
+        let tone = bridge(x, y).unwrap_or(192);
+        repairs.push((x, y, tone));
+    }
+    for (x, y, tone) in repairs {
+        image.put_pixel(x, y, Rgb([tone; 3]));
+    }
+}
+
+pub(super) fn pump_halos(
+    source: &RgbImage,
+    image: &mut RgbImage,
+    mask: &image::GrayImage,
+    page: &Page,
+) {
+    for tag in &page.regions {
+        if tag.kind == Kind::Tag
+            && crate::domain_profile::PumpContext::AmberBorder.matches(tag.text.trim())
+        {
+            if let Some(rect) = tag.rect.clipped_local(page.crop) {
+                pump_halo(
+                    source,
+                    image,
+                    mask,
+                    rect.to_pixel_rect(image.width(), image.height()),
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn normalize(source: &RgbImage, image: &mut RgbImage, mask: &image::GrayImage) {
     normalize_plates(source, image, mask);
     invalid_reading(image, mask);
@@ -379,6 +564,118 @@ pub(super) fn normalize(source: &RgbImage, image: &mut RgbImage, mask: &image::G
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pump_halo_requires_closed_rim_cleared_command_and_no_protected_pixels() {
+        let tag = (65, 20, 165, 35);
+        let mut source = RgbImage::from_pixel(220, 150, Rgb([192; 3]));
+        for x in 40..210 {
+            source.put_pixel(x, 65, Rgb([95; 3]));
+        }
+        for x in 60..84 {
+            for y in 85..105 {
+                source.put_pixel(x, y, Rgb([255, 0, 0]));
+            }
+        }
+        for x in 80..180 {
+            for y in 40..120 {
+                if !(82..178).contains(&x) || !(42..118).contains(&y) {
+                    source.put_pixel(x, y, Rgb([255, 198, 39]));
+                }
+            }
+        }
+        let mut out = source.clone();
+        for x in 60..80 {
+            for y in 85..105 {
+                out.put_pixel(x, y, Rgb([221; 3]));
+            }
+        }
+        out.put_pixel(71, 93, Rgb([0; 3]));
+        for gray in [64, 94, 95, 96] {
+            for gap in [false, true] {
+                let mut src = source.clone();
+                let mut result = out.clone();
+                for x in 40..210 {
+                    if (80..82).contains(&x) || (178..180).contains(&x) {
+                        continue;
+                    }
+                    let p = Rgb([if gap && x == 82 { 192 } else { gray }; 3]);
+                    src.put_pixel(x, 65, p);
+                    result.put_pixel(x, 65, p);
+                }
+                pump_halo(&src, &mut result, &image::GrayImage::new(220, 150), tag);
+                for x in 80..82 {
+                    assert_eq!(result.get_pixel(x, 65).0, [if gap { 192 } else { gray }; 3]);
+                }
+                assert_eq!(result.get_pixel(178, 65).0, [gray; 3]);
+            }
+        }
+        for (width, offset, connected) in [(3, 0, true), (5, 0, true), (6, 0, false), (3, 1, false)]
+        {
+            let mut src = source.clone();
+            let mut result = out.clone();
+            for im in [&mut src, &mut result] {
+                for x in 50..120 {
+                    if (80..82).contains(&x) {
+                        continue;
+                    }
+                    let start = if x < 80 { 65 } else { 65 + offset };
+                    for y in 65..73 {
+                        let g = if (start..start + width).contains(&y) {
+                            94
+                        } else {
+                            192
+                        };
+                        im.put_pixel(x, y, Rgb([g; 3]));
+                    }
+                }
+            }
+            pump_halo(&src, &mut result, &image::GrayImage::new(220, 150), tag);
+            for x in 80..82 {
+                for y in 65..65 + width {
+                    assert_eq!(
+                        result.get_pixel(x, y).0,
+                        [if connected { 94 } else { 192 }; 3]
+                    );
+                }
+            }
+        }
+        for case in 0..5 {
+            let mut src = source.clone();
+            let mut result = out.clone();
+            let mut mask = image::GrayImage::new(220, 150);
+            match case {
+                1 => mask.put_pixel(80, 60, image::Luma([255])),
+                2 => result = source.clone(),
+                3 => {
+                    for x in 80..180 {
+                        src.put_pixel(x, 40, Rgb([192; 3]));
+                    }
+                }
+                4 => {
+                    src.put_pixel(140, 80, Rgb([255, 198, 39]));
+                    result.put_pixel(140, 80, Rgb([255, 198, 39]));
+                }
+                _ => {}
+            }
+            let before = result.clone();
+            pump_halo(&src, &mut result, &mask, tag);
+            if case != 0 {
+                assert_eq!(result, before);
+                continue;
+            }
+            for (x, y, p) in before.enumerate_pixels() {
+                let expected = if p[0] != 255 {
+                    *p
+                } else if y == 65 {
+                    Rgb([95; 3])
+                } else {
+                    Rgb([192; 3])
+                };
+                assert_eq!(*result.get_pixel(x, y), expected);
+            }
+        }
+    }
+
     #[test]
     fn lower_curve_keeps_luma_mask_frame_and_colored_line() {
         let mut src = RgbImage::from_pixel(125, 55, Rgb([210; 3]));

@@ -9,6 +9,33 @@ pub(crate) struct Component {
     pub bounds: (usize, usize, usize, usize),
 }
 impl FloodFill {
+    /// Four-connected flat surface, away from the crop border. The caller
+    /// decides which seed colors are eligible for each equipment symbol.
+    pub(crate) fn enclosed_surface(
+        &mut self,
+        source: &image::RgbImage,
+        (x0, y0): (u32, u32),
+        (sw, sh): (usize, usize),
+        seed: (usize, usize),
+        seen: &mut [bool],
+        color: [u8; 3],
+    ) -> Option<Component> {
+        let cc = self.take((sw, sh), seed, seen, 1, |xx, yy, dx, dy| {
+            dx.abs() + dy.abs() == 1
+                && source
+                    .get_pixel(x0 + xx as u32, y0 + yy as u32)
+                    .0
+                    .iter()
+                    .zip(color)
+                    .all(|(a, b)| a.abs_diff(b) <= 4)
+        });
+        let (a, b, c, d) = cc.bounds;
+        if a == 0 || b == 0 || c + 1 == sw || d + 1 == sh || cc.points.len() < 8 {
+            return None;
+        }
+        Some(cc)
+    }
+
     pub fn take(
         &mut self,
         size: (usize, usize),

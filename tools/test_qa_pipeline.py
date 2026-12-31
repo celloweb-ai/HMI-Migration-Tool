@@ -49,13 +49,16 @@ class Checks(unittest.TestCase):
         def native(args, **_):
             d = Path(args[2])
             d.mkdir()
+            (d/"normalized.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"fixture")
             save(d/"quality.json", dict(source_page=20, pipeline_version=qa_batch.RENDER_PIPELINE,
                  qa_gate=dict(passed=False, reasons=["review"]), regional_issues=[],
                  inspection_passed=False, normalization_verified=False))
             return subprocess.CompletedProcess(args, 1, stderr=b"review")
         with tempfile.TemporaryDirectory() as folder:
             settings = dict(pages=[dict(source=dict(Pdf=dict(page=19)))])
-            job = ["app", "vendor20", Path(folder), settings, None, ["v1"]]
+            exe = Path(folder)/"app.exe"
+            exe.write_bytes(b"test")
+            job = [exe, "vendor20", Path(folder), settings, None, ["v1"]]
             with patch.object(qa_batch.subprocess, "run", side_effect=native) as execute:
                 result = qa_batch.inspect(job)
                 self.assertEqual(result[1], "executada")
@@ -66,6 +69,61 @@ class Checks(unittest.TestCase):
                 job[-1] = ["v2"]
                 with self.assertRaises(ValueError):
                     qa_batch.inspect(job)
+
+    def test_unit_counts_require_an_in_frame_action_and_matching_proof(self):
+        from qa_batch import unit_counts
+        actions, checks = {}, []
+        for uid, label in enumerate(["preserved", "unchanged_fragment", "verified_symbol", "remove_navigation", "preserved"]):
+            proof = "cleared" if uid == 3 else label
+            actions[str(uid)] = dict(policy_action=label, remove=uid == 3, proof=proof, unverified=uid == 4)
+            checks.append(dict(region_uid=uid, kind="Unit", result=proof))
+        q = dict(regions=[dict(uid=i, kind="Unit") for i in range(6)],
+                 applied_actions=actions, qa_gate=dict(occurrences=checks))
+        self.assertEqual(unit_counts(q), [6, 1, 1, 1, 1, 1, 1])
+        checks[0]["result"] = "lost_unit"
+        self.assertEqual(unit_counts(q), [6, 0, 1, 1, 1, 1, 2])
+
+    def test_resume_rechecks_row_png_source_models_and_libraries(self):
+        def native(args, **_):
+            target = Path(args[2])
+            target.mkdir()
+            save(target/"quality.json", dict(source_page=20, pipeline_version=qa_batch.RENDER_PIPELINE,
+                 qa_gate=dict(passed=True, reasons=[]), regional_issues=[],
+                 inspection_passed=True, normalization_verified=False))
+            (target/"normalized.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"fixture")
+            return subprocess.CompletedProcess(args, 0, stderr=b"")
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            exe = base/"app.exe"
+            model = base/"models"/"cpu"/"ocr.onnx"
+            model.parent.mkdir(parents=True)
+            dll = base/"pdfium.dll"
+            for resource in (exe, model, dll):
+                resource.write_bytes(b"v1")
+            job = [exe, "vendor20", base, dict(pages=[dict(source=dict(Pdf=dict(page=19)))]), None, ["v1"]]
+            target = base/"vendor20"
+            manifest = target/"execucao-lote.json"
+            with patch.object(qa_batch.subprocess, "run", side_effect=native) as execute:
+                initial = qa_batch.inspect(job)
+                self.assertTrue(initial[6])
+                for artifact in (target/"normalized.png", target/"quality.json", base/"vendor20.pivision",
+                                 model, dll, exe):
+                    original = artifact.read_bytes()
+                    artifact.unlink()
+                    with self.assertRaises((ValueError, OSError)):
+                        qa_batch.inspect(job)
+                    artifact.write_bytes(original + b" ")
+                    with self.assertRaises(ValueError):
+                        qa_batch.inspect(job)
+                    artifact.write_bytes(original)
+                    self.assertEqual(qa_batch.inspect(job), initial)
+                edited = qa_batch.load(manifest)
+                edited["row"][6] = False
+                save(manifest, edited)
+                with self.assertRaises(ValueError):
+                    qa_batch.inspect(job)
+                self.assertEqual(execute.call_count, 1)
 
     @staticmethod
     def duplicate_fixture():
@@ -103,7 +161,9 @@ class Checks(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             payload = dict(pages=[dict(source=dict(Pdf=dict(page=19)))])
-            job = ["app", "vendor20", Path(folder), payload, None, ["new-build"]]
+            exe = Path(folder)/"app.exe"
+            exe.write_bytes(b"test")
+            job = [exe, "vendor20", Path(folder), payload, None, ["new-build"]]
             with patch.object(qa_batch.subprocess, "run", side_effect=stale_native):
                 with self.assertRaises(ValueError):
                     qa_batch.inspect(job)

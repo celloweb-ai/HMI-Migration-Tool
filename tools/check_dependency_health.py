@@ -10,10 +10,31 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Triage history, not an allowlist. Warnings are always included and a
-# disappearing advisory must never break the next release.
-WINDOWS = {"chrono", "paste", "ttf-parser"}
-LOCK_ONLY = {"zbus_names", "zvariant", "zvariant_derive"}
+# A local [patch] can retain the name expected by a consumer. Prove which
+# crate provides the implementation, independently of RustSec's source filter.
+ADAPTERS = {"paste": "pastey", "owned_ttf_parser": "xberg-ttf-parser"}
+
+
+def adapter_sources(lock):
+    packages = lock["package"]
+    verified = {}
+    for alias, implementation in ADAPTERS.items():
+        local = [p for p in packages if p["name"] == alias]
+        if len(local) != 1 or "source" in local[0] or "checksum" in local[0]:
+            raise ValueError(f"Expected a single local adapter for {alias}")
+        edges = local[0].get("dependencies", [])
+        candidates = [
+            p for p in packages if p["name"] == implementation
+            and edges in ([implementation], [f"{implementation} {p['version']}"])
+        ]
+        if len(candidates) != 1:
+            raise ValueError(f"Unexpected dependencies for {alias}: {edges}")
+        provider = candidates[0]
+        if (provider.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
+                or not re.fullmatch(r"[0-9a-f]{64}", provider.get("checksum", ""))):
+            raise ValueError(f"Expected a checksummed crates.io source for {implementation}")
+        verified[alias] = {k: provider[k] for k in ("name", "version", "source", "checksum")}
+    return verified
 
 
 def parse_tree(text):
@@ -45,7 +66,7 @@ def classify(report, trees):
             "upstream": warning["advisory"].get("url"),
             "patched": warning["versions"]["patched"],
             "targets": targets,
-            "review": name not in WINDOWS | LOCK_ONLY or (name in LOCK_ONLY and bool(targets)),
+            "review": True,
         })
     return sorted(rows, key=lambda row: (row["name"], row["version"]))
 
@@ -74,8 +95,10 @@ def main():
         for target in targets
     }
     warnings = classify(report, trees)
+    lock = (ROOT / "Cargo.lock").read_bytes()
     summary = {
-        "lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+        "lock_sha256": hashlib.sha256(lock).hexdigest(),
+        "adapter_sources": adapter_sources(tomllib.loads(lock.decode("utf-8"))),
         "database": report["database"],
         "target_package_counts": {target: len(deps) for target, deps in trees.items()},
         "maintenance": warnings,
@@ -85,12 +108,13 @@ def main():
     args.output.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for warning in warnings:
         targets = ", ".join(f"{name} ({kind})" for name, kind in warning["targets"].items())
-        level = "REVIEW" if warning["review"] else "maintenance"
-        print(f"{level}: {warning['id']} {warning['name']} {warning['version']}"
+        print(f"REVIEW: {warning['id']} {warning['name']} {warning['version']}"
               f" - {targets or 'absent from checked trees'}")
     for kind, entries in summary["other_warnings"].items():
         print(f"REVIEW: {kind} {json.dumps(entries)}")
     print(f"Maintenance warnings: {len(warnings)}. Report: {args.output}")
+    if warnings:
+        raise SystemExit("Unmaintained dependencies found in Cargo.lock")
 
 
 if __name__ == "__main__":

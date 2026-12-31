@@ -70,23 +70,45 @@ impl AppliedActions {
             };
             let remove = match proof {
                 Some(Cleared) => true,
-                Some(Preserved | Residual | Protected) => false,
+                Some(Preserved | VerifiedSymbol | UnchangedFragment | Residual | Protected) => {
+                    false
+                }
                 _ => planned != "preserved",
             };
             let policy_action = match proof {
-                Some(Cleared) if kind == Kind::Unit => "remove_navigation",
+                Some(Cleared)
+                    if kind == Kind::Unit
+                        && check.is_some_and(|c| {
+                            c.evidence.as_ref().is_some_and(|e| {
+                                e.method == "station_navigation" && e.samples > 0 && e.matched > 0
+                            })
+                        }) =>
+                {
+                    "remove_navigation"
+                }
                 Some(Cleared) if kind == Kind::Status => "remove_status",
                 Some(Cleared) if kind == Kind::Value => "remove_value",
                 Some(Protected) => "protected",
                 Some(Preserved) => "preserved",
+                Some(VerifiedSymbol) => "verified_symbol",
+                Some(UnchangedFragment) => "unchanged_fragment",
                 Some(LostUnit) => "lost_unit",
+                Some(LostAlarm) => "lost_alarm",
                 Some(Residual) => "residual",
                 _ => planned,
             };
             let unverified = match proof {
                 Some(Cleared | Preserved) => false,
+                Some(VerifiedSymbol | UnchangedFragment) => !check.is_some_and(|c| {
+                    (c.kind == Kind::Unit
+                        || c.result == UnchangedFragment
+                            && matches!(c.kind, Kind::Alarm | Kind::ActiveAlarm))
+                        && c.evidence
+                            .as_ref()
+                            .is_some_and(|e| e.samples > 0 && e.samples == e.matched)
+                }),
                 Some(_) => true,
-                None => remove || kind == Kind::Unit,
+                None => remove || kind == Kind::Unit || alarm::is_limit(r),
             };
             items.insert(
                 r.uid,

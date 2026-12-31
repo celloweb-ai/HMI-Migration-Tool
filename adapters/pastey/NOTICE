@@ -1,0 +1,5 @@
+Local HMI Migration Tool macro adapter, distributed under the MIT license.
+
+The local package name "paste" is required by tokenizers and rav1e.
+This adapter only re-exports macros implemented in the separately distributed
+pastey package. It contains no source from the retired crates.io paste package.

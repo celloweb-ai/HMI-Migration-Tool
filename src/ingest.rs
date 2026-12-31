@@ -332,7 +332,7 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
     let mut pages = vec![];
     match ext.as_str() {
         "pdf" => {
-            let count = with_document(path, |doc| Ok(doc.pages().len()))?;
+            let count = with_document(path, |doc| pdf_page_count(doc.pages().len()))?;
             anyhow::ensure!(
                 start.saturating_add(usize::from(count)) <= crate::session::MAX_PAGES,
                 "Documento excede 10.000 páginas"
@@ -586,7 +586,7 @@ fn validate_dimensions(w: u32, h: u32) -> Result<()> {
 fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Result<DynamicImage> {
     let img = match source {
         Source::Pdf { path, page } => with_document(path, |doc| {
-            let page = doc.pages().get(*page)?;
+            let page = doc.pages().get(i32::from(*page))?;
             let page_w = page.width().value;
             let page_h = page.height().value;
             if !page_w.is_finite() || !page_h.is_finite() || page_w <= 0. || page_h <= 0. {
@@ -609,7 +609,9 @@ fn load_scaled(source: &Source, max_width: u32, dpi: f32, max_side: u32) -> Resu
                     .set_target_width(width as i32)
                     .set_maximum_height(max_side as i32),
             )?;
-            Ok(bitmap.as_image())
+            bitmap
+                .as_image()
+                .context("Falha ao converter a página PDF em imagem")
         })?,
         Source::Image(path) => decode(ImageReader::open(path)?.with_guessed_format()?)?,
         Source::Docx {
@@ -686,7 +688,7 @@ pub fn extract_pdf_text_tokens(source: &Source, crop: BoxN) -> Result<Vec<PdfTex
         return Ok(vec![]);
     };
     with_document(path, |doc| {
-        let pdf = doc.pages().get(*index)?;
+        let pdf = doc.pages().get(i32::from(*index))?;
         let (width, height) = (pdf.width().value, pdf.height().value);
         if !width.is_finite()
             || !height.is_finite()
@@ -841,6 +843,17 @@ fn check_pdf_chars(len: i32) -> Result<()> {
     Ok(())
 }
 
+// PDFium uses signed indices. Reject invalid counts before converting to the
+// session's u16 page indices, including a document larger than that range.
+fn pdf_page_count(count: i32) -> Result<u16> {
+    let pages = u16::try_from(count).context("Quantidade inválida de páginas PDF")?;
+    anyhow::ensure!(
+        (1..=crate::session::MAX_PAGES).contains(&usize::from(pages)),
+        "Documento PDF vazio ou com mais de 10.000 páginas"
+    );
+    Ok(pages)
+}
+
 fn collect_pdf_texts(
     count: u16,
     mut remaining: usize,
@@ -864,8 +877,9 @@ fn collect_pdf_texts(
 /// Extract searchable plain text for every page of a PDF document.
 pub fn extract_pdf_page_texts(path: &Path) -> Result<Vec<String>> {
     with_document(path, |doc| {
-        collect_pdf_texts(doc.pages().len(), MAX_PDF_SEARCH_BYTES, |index| {
-            let Ok(page) = doc.pages().get(index) else {
+        let count = pdf_page_count(doc.pages().len())?;
+        collect_pdf_texts(count, MAX_PDF_SEARCH_BYTES, |index| {
+            let Ok(page) = doc.pages().get(i32::from(index)) else {
                 return Ok(String::new());
             };
             let Ok(text) = page.text() else {
@@ -1054,7 +1068,7 @@ fn pdf_layout(source: &Source) -> Result<Option<PdfLayout>> {
         return Ok(None);
     };
     with_document(path, |doc| {
-        let pdf = doc.pages().get(*index)?;
+        let pdf = doc.pages().get(i32::from(*index))?;
         let (width, height) = (pdf.width().value, pdf.height().value);
         if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
             return Ok(None);

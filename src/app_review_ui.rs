@@ -173,7 +173,19 @@ impl App {
         let selected = self
             .review_problem_position(&local.decisions)
             .and_then(|i| local.decisions.get(i));
-        if let Some(problem) = selected.filter(|p| self.can_discard_missing_link(p)) {
+        if let Some(blocker) =
+            selected.filter(|p| p.origin == app_review_problems::Origin::Integrity)
+        {
+            ui.label(RichText::new(tr("Bloqueio de integridade")).strong());
+            ui.label(tr(&blocker.message));
+            ui.label(tr(
+                "Confira o recorte e a imagem original. Volte à revisão para validar novamente.",
+            ));
+            if ui.soft_button(tr("Conferir recorte")).clicked() {
+                self.go(1);
+                return;
+            }
+        } else if let Some(problem) = selected.filter(|p| self.can_discard_missing_link(p)) {
             ui.label(tr("Confira o vínculo destacado na imagem original."));
             let discard = ui.soft_button(tr("Descartar vínculo sem leitura")).help_on_hover(tr(
                 "Descarta apenas o vínculo selecionado cujo valor não foi reencontrado. Mantém as regiões e os outros vínculos. Ctrl+Z desfaz.",
@@ -197,20 +209,26 @@ impl App {
                 })
         }) {
             ui.label(tr("O resíduo selecionado pisca na imagem original."));
-            let remove = ui.soft_button(tr("Remover da imagem")).help_on_hover(tr("Neutraliza somente os pixels coloridos do ponto identificado pela qualidade. Preserva texto, unidades e contornos. A verificação continua obrigatória; Ctrl+Z desfaz."));
-            ui_kit::prompt_action(ui, &remove);
-            if remove.clicked() {
+            let choice = app_review_editor::image_choice(
+                ui,
+                true,
+                true,
+                Some("O símbolo fixo fica visível."),
+                Some("Limpa só o resíduo destacado."),
+            );
+            if choice == Some(ReviewChoice::Remove) {
                 self.remove_pixel_problem();
                 return;
             }
-            if ui
-                .soft_button(tr("Manter na imagem"))
-                .help_on_hover(tr("Confirmar componente estático"))
-                .clicked()
-            {
+            if choice == Some(ReviewChoice::Keep) {
                 self.resolve_pixel_problem(true);
                 return;
             }
+            ui.label(
+                RichText::new(tr("A original não muda. Ctrl+Z desfaz."))
+                    .small()
+                    .color(palette().muted),
+            );
         } else if n > 0 {
             ui.label(tr(
                 "Selecione um item para conferir o destaque na imagem original.",
@@ -417,49 +435,52 @@ impl App {
             }
         }
     }
-    fn review_queue(&mut self, ui: &mut egui::Ui, local: app_review_problems::LocalReview) {
+    fn review_queue(&mut self, ui: &mut egui::Ui, local: Arc<app_review_problems::LocalReview>) {
         let Some(id) = self.selection.focus else {
             return;
         };
         let all = self.review.elements.all;
         let states = self.element_states();
         let page = &self.project.pages[id];
-        let mut rows = Vec::new();
-        if all {
-            // The secondary list mirrors the crop, without prepending warnings.
-            for (i, region) in page.regions.iter().enumerate() {
-                if region.rect.clipped_local(page.crop).is_some() {
-                    rows.push((Some(i), None));
-                }
-            }
+        let index = Arc::clone(&self.review.elements.index);
+        let last = self.recent_treatment(id).filter(|&i| {
+            !all && !local
+                .decisions
+                .iter()
+                .any(|p| p.uid == Some(page.regions[i].uid))
+        });
+        let count = if all {
+            index.visible.len()
         } else {
-            for problem in &local.decisions {
-                let index = problem
-                    .uid
-                    .and_then(|uid| page.regions.iter().position(|r| r.uid == uid));
-                rows.push((index, Some(problem)));
-            }
-            if let Some(last) = self.recent_treatment(id) {
-                if !rows.iter().any(|(i, _)| *i == Some(last)) {
-                    rows.push((Some(last), None));
-                }
-            }
-        }
+            local.decisions.len() + usize::from(last.is_some())
+        };
         let current = self.review_problem_position(&local.decisions);
         let anchor = self
             .review
             .workspace
             .queue_anchor
             .and_then(|(page_id, uid)| {
-                rows.iter().position(|(i, _)| {
-                    page_id == id && i.is_some_and(|i| page.regions[i].uid == uid)
-                })
+                if page_id != id || !self.review.workspace.focus_queue {
+                    return None;
+                }
+                if all {
+                    index.visible.binary_search(index.uid.get(&uid)?).ok()
+                } else {
+                    local
+                        .decisions
+                        .iter()
+                        .position(|p| p.uid == Some(uid))
+                        .or_else(|| {
+                            last.filter(|&i| page.regions[i].uid == uid)
+                                .map(|_| local.decisions.len())
+                        })
+                }
             });
         let focus_row = anchor.unwrap_or(
             self.review
                 .workspace
                 .queue_position
-                .min(rows.len().saturating_sub(1)),
+                .min(count.saturating_sub(1)),
         );
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("review-queue-body", id, all))
@@ -468,10 +489,13 @@ impl App {
             scroll = scroll.vertical_scroll_offset(self.review.workspace.list_scroll);
             self.review.workspace.restore_scroll = false;
         }
-        // Only the long inventory needs fixed-height virtualization. Decision
-        // cards can wrap all causes and technical explanations at any width.
-        let height = 68.;
-        if all && self.review.workspace.focus_queue {
+        // Three wrapped lines, measured in the current font and scale. The
+        // full cause is also available on hover and in the selected item.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let height = (ui.text_style_height(&egui::TextStyle::Button) * 3.
+            + 2. * ui.spacing().button_padding.y)
+            .max(68.);
+        if self.review.workspace.focus_queue {
             let stride = height + ui.spacing().item_spacing.y;
             let start = focus_row as f32 * stride;
             if start < self.review.workspace.list_scroll
@@ -480,10 +504,19 @@ impl App {
                 scroll = scroll.vertical_scroll_offset(start);
             }
         }
-        let links = (!all && !local.decisions.is_empty()).then(|| crate::review::occurrences(page));
         let path = page.source.path().display().to_string();
+        let lookup = index;
         let mut draw_row = |ui: &mut egui::Ui, row: usize| {
-            let (index, problem) = rows[row];
+            let (index, problem) = if all {
+                (Some(lookup.visible[row]), None)
+            } else if let Some(problem) = local.decisions.get(row) {
+                (
+                    problem.uid.and_then(|uid| lookup.uid.get(&uid).copied()),
+                    Some(problem),
+                )
+            } else {
+                (last, None)
+            };
             let region = index.map(|i| &self.project.pages[id].regions[i]);
             let uid = region.map(|r| r.uid);
             let selected = index.is_some_and(|i| Some(i) == self.review.selected_region)
@@ -493,14 +526,9 @@ impl App {
                 && index
                     .is_some_and(|i| states.get(i).is_some_and(|s| *s != ReviewChoice::Pending));
             let title = if let Some(r) = region {
-                let tag = links
-                    .as_ref()
-                    .and_then(|occurrences| {
-                        occurrences
-                            .iter()
-                            .find(|o| Some(o.value) == index)
-                            .and_then(|o| o.tag)
-                    })
+                let tag = index
+                    .filter(|_| !all)
+                    .and_then(|i| lookup.tag_for[i])
                     .and_then(|i| self.project.pages[id].regions.get(i))
                     .map(|t| format!("{} ", t.text))
                     .unwrap_or_default();
@@ -530,7 +558,15 @@ impl App {
             } else {
                 palette().text
             };
-            let button = egui::Button::new(RichText::new(&title).color(color))
+            let mut label = egui::text::LayoutJob::simple(
+                title.clone(),
+                font.clone(),
+                color,
+                (ui.available_width() - 2. * ui.spacing().button_padding.x).max(1.),
+            );
+            label.wrap.max_rows = 3;
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(label));
+            let button = egui::Button::new(galley)
                 .selected(selected)
                 .corner_radius(8.)
                 .fill(if selected {
@@ -546,17 +582,9 @@ impl App {
                         palette().border
                     },
                 ));
-            let button = if all {
-                button.truncate()
-            } else {
-                button.wrap()
-            };
             let response = ui
                 .push_id(target, |ui| {
-                    ui.soft_add_sized(
-                        [ui.available_width(), if all { height } else { 0. }],
-                        button,
-                    )
+                    ui.soft_add_sized([ui.available_width(), height], button)
                 })
                 .inner;
             if row == 0 && problem.is_some() && current.is_none() {
@@ -585,7 +613,8 @@ impl App {
                 self.review.elements.keyboard = true;
             }
             if response.clicked()
-                || response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                || response.has_focus()
+                    && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::Enter))
             {
                 self.review.workspace.queue_position = row;
                 if let Some(problem) = problem {
@@ -599,40 +628,39 @@ impl App {
             self.review.workspace.draft.is_some()
         };
         let mut retry = false;
-        let area = if all {
-            scroll.show_rows(ui, height, rows.len(), |ui, range| {
-                for row in range {
-                    if draw_row(ui, row) {
-                        break;
+        let area = scroll.show_viewport(ui, |ui, viewport| {
+            let stride = height + ui.spacing().item_spacing.y;
+            let start = ((viewport.min.y / stride).floor() as usize).min(count);
+            let end = ((viewport.max.y / stride).ceil() as usize + 1).min(count);
+            ui.add_space(start as f32 * stride);
+            ui.skip_ahead_auto_ids(start);
+            for row in start..end {
+                if draw_row(ui, row) {
+                    return;
+                }
+            }
+            ui.add_space(count.saturating_sub(end) as f32 * stride);
+            if all {
+                return;
+            }
+            if count > 0 && !local.notices.is_empty() {
+                ui.separator();
+                ui.label(RichText::new(tr("Avisos técnicos")).strong());
+            }
+            for notice in &local.notices {
+                ui.label(tr(&notice.message));
+                match notice.origin {
+                    app_review_problems::Origin::Preparation => {
+                        retry |= ui.soft_small_button(tr("Tentar novamente")).clicked();
                     }
-                }
-            })
-        } else {
-            scroll.show(ui, |ui| {
-                for row in 0..rows.len() {
-                    if draw_row(ui, row) {
-                        return;
+                    app_review_problems::Origin::Source => {
+                        ui.add(egui::Label::new(&path).truncate())
+                            .help_on_hover(&path);
                     }
+                    _ => {}
                 }
-                if !rows.is_empty() && !local.notices.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new(tr("Avisos técnicos")).strong());
-                }
-                for notice in &local.notices {
-                    ui.label(tr(&notice.message));
-                    match notice.origin {
-                        app_review_problems::Origin::Preparation => {
-                            retry |= ui.soft_small_button(tr("Tentar novamente")).clicked();
-                        }
-                        app_review_problems::Origin::Source => {
-                            ui.add(egui::Label::new(&path).truncate())
-                                .help_on_hover(&path);
-                        }
-                        _ => {}
-                    }
-                }
-            })
-        };
+            }
+        });
         self.review.workspace.list_scroll = area.state.offset.y;
         if retry {
             self.retry_preparation(id);
@@ -896,20 +924,17 @@ impl App {
         };
         let recognized = self.tag_count(id);
         let rows = self.tag_rows(id);
-        let exported = self
-            .preview
-            .geometry
-            .map(|geometry| export::output_tags(&self.project.pages[id], &geometry).len());
         ui.heading(tr("Tags desta tela"));
         ui.label(tr(format!(
             "{} identificadores reconhecidos pela normalização",
             recognized
         )));
-        if let Some(n) = exported {
+        if self.preview.geometry.is_some() {
             ui.label(tr(format!(
                 "{} linhas de tags na geometria de saída atual",
-                n
+                rows.len()
             )));
+            ui.label(tr("Coordenadas X e Y na imagem normalizada, de 0 a 1."));
         } else {
             ui.label(tr(
                 "Quantidade de linhas de saída pendente da geometria final.",
@@ -919,6 +944,7 @@ impl App {
         for row in rows.iter() {
             if ui.soft_button(&row.tag).clicked() {
                 self.select_element(id, row.region_id);
+                self.review.workspace.enter_pane(Pane::Queue);
             }
             ui.label(format!(
                 "{} · {} · {:.3}, {:.3}",

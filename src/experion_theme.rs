@@ -1371,11 +1371,18 @@ pub struct PixelFinding {
 pub enum OccurrenceResult {
     Cleared,
     Preserved,
+    /// A composite graphic was verified. Its spurious OCR text cannot
+    /// satisfy a reference for a real unit.
+    VerifiedSymbol,
+    /// Pixel identity of an unresolved graphic, without confirming the OCR text.
+    UnchangedFragment,
     Protected,
     Inconclusive,
     Residual,
     LostUnit,
+    LostAlarm,
 }
+pub(crate) const ALARM_STROKE_LOSS: &str = "O limite de alarme perdeu traços na imagem final";
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct OccurrenceCheck {
     pub region_uid: u64,
@@ -1441,6 +1448,12 @@ impl QaGateReport {
             Some("pixels explicitamente protegidos alterados")
         } else if self.damaged_static_edge_pixels > 0 {
             Some("pixels de contorno estático alterados")
+        } else if self
+            .occurrences
+            .iter()
+            .any(|o| o.result == OccurrenceResult::LostAlarm)
+        {
+            Some(ALARM_STROKE_LOSS)
         } else {
             self.occurrences
                 .iter()

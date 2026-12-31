@@ -353,6 +353,8 @@ fn v12_synthetic_conversion_export_round_trip() -> Result<()> {
         .context("Missing synthetic preview")?
         .to_rgb8();
     anyhow::ensure!(normalized == frame.image, "Preview differs");
+    let mut page = page;
+    page.preview_pixels = Some(crate::export::pixel_proof(&frame.image));
     let approved = crate::export::review_configuration(std::slice::from_ref(&page), &settings);
     let path = directory.join("conversion.zip");
     let session = directory.join("review.pivision");
@@ -440,6 +442,8 @@ fn v12_preview_export_png_jpg_and_tag_workbook() -> Result<()> {
         let expected_tags = crate::export::output_tags(&page, &frame.geometry);
         anyhow::ensure!(!expected_tags.is_empty(), "Expected real OCR tags");
         let path = output.join(format!("{}.zip", page.label));
+        let mut page = page;
+        page.preview_pixels = Some(crate::export::pixel_proof(&frame.image));
         let approved = crate::export::review_configuration(std::slice::from_ref(&page), &settings);
         let report = crate::export::export_reviewed(
             vec![page.clone()],
@@ -580,6 +584,8 @@ fn v12_real_pdf_crop_ocr_conversion_and_export() -> Result<()> {
         // identifier may be outside the accepted display crop. The mandatory
         // workbook still needs its fourteen headers and exactly these rows,
         // including zero. assert_archive verifies that contract below.
+        let mut page = page;
+        page.preview_pixels = Some(crate::export::pixel_proof(&frame.image));
         let approved = crate::export::review_configuration(std::slice::from_ref(&page), &settings);
         let zip = folder.join("conversion.zip");
         let ocr_before = serde_json::to_value(crate::ocr::last_timing_report())?;

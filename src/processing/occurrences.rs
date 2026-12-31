@@ -8,6 +8,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub(crate) mod actions;
+mod alarm;
+mod command_symbol;
 mod evidence;
 mod percent;
 mod readout;
@@ -593,6 +595,7 @@ struct Ink {
     retained: usize,
     light_before: usize,
     erased_core: usize,
+    erased_dark: usize,
     erased_suffix: usize,
     added_suffix: usize,
     dark_after: usize,
@@ -639,6 +642,7 @@ fn sample(before: &RgbImage, after: &RgbImage, b: BoxN) -> Ink {
             }
             if a < 128 {
                 stats.erased_core += usize::from(b >= 170);
+                stats.erased_dark += usize::from(a < 105 && b >= 170);
                 stats.source += 1;
                 stats.retained += usize::from(b < 145);
                 stats.similar += usize::from(a.abs_diff(b) <= 16);
@@ -653,6 +657,14 @@ fn sample(before: &RgbImage, after: &RgbImage, b: BoxN) -> Ink {
 // deliberately excludes the inverse command cells and soft fringes.
 fn missing_unit_strokes(text: &str, ink: &Ink) -> bool {
     let unit = text.trim();
+    if matches!(unit, "A" | "V") {
+        // A small crossbar can be only two source pixels. Gray command
+        // surfaces (115..149) are not the ink of an electrical measurement.
+        return ink.light_before * 5 >= ink.pixels * 2
+            && ink.source >= 8
+            && (ink.erased_dark >= 2
+                || (ink.erased_core >= 4 && ink.light_before * 10 >= ink.pixels * 7));
+    }
     (matches!(unit, "%" | "m")
         || unit.eq_ignore_ascii_case("μS/cm")
         || unit.eq_ignore_ascii_case("µS/cm")
@@ -732,9 +744,11 @@ pub(super) fn verify(
         // The OCR role already includes contextual units (m, µS/cm, μS/cm).
         // Reapplying the standalone vocabulary here would discard them.
         let unit = region.kind == Kind::Unit && !region.remove;
+        let limit = alarm::is_limit(region);
         let suffix = suffixes.get(&region.uid);
         let field = inferred.contains(&region.uid) || suffix.is_some();
         if !(unit
+            || limit
             || field
             || (matches!(region.kind, Kind::Value | Kind::Status | Kind::ActiveAlarm)
                 && region_is_removable(region, page, settings)))
@@ -790,33 +804,19 @@ pub(super) fn verify(
         let kind = if field { Kind::Status } else { region.kind };
         // A terminal status has already passed the overlap checks in
         // sequence_status. Its co-located tag is the duplicate OCR reading.
-        let mut first = classify(kind, &ink, protected && suffix.is_none());
-        let mut unit_proof = None;
-        if kind == Kind::Unit
-            && first == OccurrenceResult::Preserved
-            && missing_unit_strokes(&region.text, &ink)
-        {
-            unit_proof = percent::after_zero(
-                original,
-                &frame.image,
-                page,
-                &frame.geometry,
-                region,
-                b,
-                ink.erased_core,
-            );
-            if unit_proof.is_none() {
-                first = OccurrenceResult::LostUnit;
-            }
-        }
+        let (mut first, mut initial_proof) = if limit {
+            alarm::measure(original, &frame.image, b, region)
+        } else {
+            (classify(kind, &ink, protected && suffix.is_none()), None)
+        };
         if kind == Kind::Unit
             && first != OccurrenceResult::LostUnit
             && unit_ink::lost_prefix(original, &frame.image, page, &frame.geometry, region, b)
         {
             first = OccurrenceResult::LostUnit;
-            unit_proof = None;
+            initial_proof = None;
         }
-        let (mut result, mut evidence) = if first == OccurrenceResult::Inconclusive {
+        let (mut result, mut evidence) = if !limit && first == OccurrenceResult::Inconclusive {
             evidence::verify(
                 original,
                 &frame.image,
@@ -827,8 +827,47 @@ pub(super) fn verify(
             )
             .map_or((first, None), |(result, proof)| (result, Some(proof)))
         } else {
-            (first, unit_proof)
+            (first, initial_proof)
         };
+        if kind == Kind::Unit && result == OccurrenceResult::Inconclusive {
+            if let Some(proof) = command_symbol::verify(
+                original,
+                &frame.image,
+                page,
+                &frame.geometry,
+                region,
+                b,
+                &labels,
+            ) {
+                (result, evidence) = (OccurrenceResult::VerifiedSymbol, Some(proof));
+            }
+        }
+        // Losing more strokes can move a glyph from Preserved to
+        // Inconclusive. Check both outcomes unless actual inverse strokes
+        // or a verified command explain the change in polarity.
+        if kind == Kind::Unit
+            && evidence.is_none()
+            && matches!(
+                result,
+                OccurrenceResult::Preserved | OccurrenceResult::Inconclusive
+            )
+            && missing_unit_strokes(&region.text, &ink)
+        {
+            evidence = percent::after_zero(
+                original,
+                &frame.image,
+                page,
+                &frame.geometry,
+                region,
+                b,
+                ink.erased_core,
+            );
+            result = if evidence.is_some() {
+                OccurrenceResult::Preserved
+            } else {
+                OccurrenceResult::LostUnit
+            };
+        }
         if kind == Kind::Value
             && !protected
             && suffix.is_none()
@@ -878,6 +917,7 @@ pub(super) fn verify(
                 "A unidade perdeu traços na imagem final"
             }
             OccurrenceResult::LostUnit => "A unidade desapareceu da imagem final",
+            OccurrenceResult::LostAlarm => crate::experion_theme::ALARM_STROKE_LOSS,
             _ => continue,
         };
         qa.passed = false;

@@ -2,6 +2,12 @@
 
 Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a distribuição.
 
+## 4.1.13 — revisão, OCR e proteção de alarmes
+
+- O pipeline 41 verifica a preservação de alarmes, unidades e contornos. O OCR 40 trata a leitura de corrente nos campos SP e PV.
+- A revisão mostra o efeito das decisões, mantém o foco e oferece navegação por teclado. A exportação compara cada PNG com a prévia aprovada.
+- O cache e a retomada dos testes verificam a integridade das entradas e saídas. Consulte as [notas da versão](docs/RELEASE_4.1.13.md) e os [critérios de QA](docs/QA_4.1.13.md).
+
 ## 4.1.12 — integridade da exportação e revisão guiada
 
 - O pipeline 39 verifica a ação aplicada a cada ocorrência e impede a gravação do ZIP quando detecta perda de unidades, contornos ou áreas protegidas. Uma medição sem prova suficiente impede a certificação integral.

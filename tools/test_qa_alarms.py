@@ -46,7 +46,12 @@ class AlarmReview(unittest.TestCase):
                     self.assertTrue(qa_alarms.beside_readout(candidate, rows, size))
                     for row in rows:
                         self.assertFalse(qa_alarms.beside_readout(candidate, [r for r in rows if r != row], size))
-                for kind in ("Unit", "Label", "ActiveAlarm"):
+                for kind in ("Alarm", "ActiveAlarm"):
+                    for spelling in (text, text.title(), " " + text.lower() + " "):
+                        active = dict(candidate, kind=kind, text=spelling)
+                        self.assertTrue(qa_alarms.beside_readout(active, rows, size))
+                        self.assertFalse(qa_alarms.beside_readout(dict(active, remove=True), rows, size))
+                for kind in ("Unit", "Label"):
                     self.assertFalse(qa_alarms.beside_readout(dict(candidate, kind=kind), rows, size))
                 self.assertFalse(qa_alarms.beside_readout(dict(candidate, remove=True), rows, size))
                 self.assertFalse(qa_alarms.beside_readout(token("Alarm", text, .60, .6), rows, size))

@@ -1,6 +1,6 @@
 # Como medir a cobertura do OCR
 
-O pipeline 39 aplica as mesmas regras gerais de normalização às telas, com base nas evidências da imagem. O processamento funciona sem inventário e sem referências por página. No relatório `quality.json`, confira `pipeline_version` na raiz. Esse campo identifica a normalização usada na inspeção. A revisão de reconhecimento da página pode ser diferente.
+O pipeline 41 aplica as mesmas regras gerais de normalização às telas, com base nas evidências da imagem. O processamento funciona sem inventário e sem referências por página. No relatório `quality.json`, confira `pipeline_version` na raiz. Esse campo identifica a normalização usada na inspeção. A revisão de reconhecimento da página pode ser diferente.
 
 Uma tela pode parecer limpa e ainda conter um valor esquecido. Para aferir a cobertura, pode-se comparar o resultado a uma lista externa de ocorrências esperadas. Essa conferência complementar acontece depois da análise. A lista não fornece palavras ao reconhecedor, não define as remoções e não altera a imagem. A medição cobre apenas as ocorrências anotadas.
 
@@ -34,16 +34,20 @@ O exemplo abaixo usa dados fictícios. Substitua a página, as dimensões, o has
   "elements": [
     {"id": "tag-1", "text": "PI-1000-01", "kind": "Tag", "box_px": [400, 120, 545, 144], "remove": false},
     {"id": "pv-1", "text": "12.3", "kind": "Value", "box_px": [408, 155, 468, 181], "remove": true},
-    {"id": "unidade-1", "text": "Barg", "kind": "Unit", "box_px": [475, 155, 533, 181], "remove": false}
+    {"id": "unidade-1", "text": "Barg", "kind": "Unit", "box_px": [475, 155, 533, 181], "remove": false},
+    {"id": "limite-1", "text": "LL", "kind": "Alarm", "box_px": [538, 155, 565, 181], "remove": false},
+    {"id": "limite-2", "text": "H", "kind": "ActiveAlarm", "box_px": [538, 185, 553, 211], "remove": false}
   ]
 }
 ```
 
-Cada `id` deve ser único. A caixa `box_px` contém os limites esquerdo, superior, direito e inferior em pixels de `original-crop.png`, excluindo o limite direito e o inferior. Use as classes `Label`, `Tag`, `Value`, `Unit`, `Status`, `Alarm`, `Interlock` ou `Protect`. O arquivo aceita de 1 a 4.096 ocorrências e até 4 MiB.
+Cada `id` deve ser único. A caixa `box_px` contém os limites esquerdo, superior, direito e inferior em pixels de `original-crop.png`, excluindo o limite direito e o inferior. Use as classes `Label`, `Tag`, `Value`, `Unit`, `Status`, `Alarm`, `ActiveAlarm`, `Interlock` ou `Protect`. O arquivo aceita de 1 a 4.096 ocorrências e até 4 MiB.
+
+Para L, LL, H e HH, use `Alarm` quando o limite estiver impresso e `ActiveAlarm` quando o indicador estiver ativo na captura. Nos dois casos, marque `remove` como `false`. Esses dois papéis são equivalentes somente na conferência de um limite com preservação demonstrada. A comparação de letras de limite aceita variações de maiúsculas e minúsculas. O litro continua sendo `Unit`.
 
 ## Interpretar a inspeção
 
-A correspondência exige texto igual, classe compatível e a mesma ação. Só os espaços nas extremidades do texto são ignorados. A classe pode coincidir com a da região original ou com a identificada na normalização. Cada caixa deve conter o centro da outra e a área de interseção dividida pela área de união deve ser pelo menos 0,35. Uma região manual, pendente, bloqueada ou ambígua não comprova a leitura. Duas ocorrências não podem aproveitar a mesma detecção.
+A correspondência exige texto igual, classe compatível e a mesma ação. Exceto nos limites descritos acima, só os espaços nas extremidades do texto são ignorados. A classe pode coincidir com a da região original ou com a identificada na normalização. Cada caixa deve conter o centro da outra e a área de interseção dividida pela área de união deve ser pelo menos 0,35. Uma região manual, pendente, bloqueada ou ambígua não comprova a leitura. Duas ocorrências não podem aproveitar a mesma detecção.
 
 Para conferir uma região, procure seu identificador em `applied_actions` e compare com `qa_gate.occurrences`. Um estado reconhecido inicialmente como rótulo pode ser identificado pela geometria do campo e removido na normalização.
 
@@ -56,6 +60,9 @@ Para conferir uma região, procure seu identificador em `applied_actions` e comp
 
 - `ocr_coverage.matched` e `required` dão a contagem. Sem inventário, o total esperado e `all_required_matched` ficam nulos. Nesse caso a cobertura é desconhecida.
 - `missing_or_conflicting` mostra o elemento esperado, o motivo da divergência e os identificadores próximos para conferência. Em inventário completo, `unexpected_removals` aponta também regiões selecionadas para remoção sem correspondência.
+- `excluded_navigation` lista os controles de estação comprovadamente removidos na barra de navegação. Eles dispensam referência de engenharia. Uma remoção dentro da sinótica continua sujeita à conferência.
+- `unchanged_fragment` comprova a identidade visual de um fragmento sem atestar o texto reconhecido. Esse resultado e `verified_symbol` não podem comprovar uma unidade ou um limite de alarme da referência.
+- `lost_alarm` indica perda de traços em um limite de alarme e bloqueia a exportação. A perda comprovada de uma unidade gera `lost_unit`. A verificação mede também traços parciais em A, V e %.
 - `full_coverage` só pode ser verdadeiro para um inventário completo, com todas as ocorrências confirmadas e nenhuma remoção extra. A ferramenta confia no escopo declarado pelo responsável pelo inventário.
 - `material_unverified` lista identificadores sem confirmação visual suficiente. Mesmo com `full_coverage: true`, uma ocorrência inconclusiva nessa lista impede confirmar a normalização.
 - `normalization_verified` exige `inspection_passed: true`, `full_coverage: true` e `material_unverified` vazio. Um resultado favorável vale para o recorte, a referência e a configuração conferidos.

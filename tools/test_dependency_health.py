@@ -2,8 +2,12 @@
 import unittest
 from unittest.mock import patch
 import subprocess
+import json
+import tempfile
+import tomllib
+from pathlib import Path
 
-from check_dependency_health import cargo, classify, parse_tree
+from check_dependency_health import ROOT, adapter_sources, cargo, classify, main, parse_tree
 
 
 def report(*packages):
@@ -18,6 +22,45 @@ def report(*packages):
 
 
 class DependencyHealth(unittest.TestCase):
+    def test_replacements_are_reachable_and_old_components_cannot_reenter_the_lock(self):
+        graph = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        retired = {"chrono", "ttf-parser", "zbus_names", "zvariant", "zvariant_derive"}
+        self.assertFalse(retired.intersection(p["name"] for p in graph["package"]))
+        sources = adapter_sources(graph)
+        self.assertEqual(sources["paste"]["name"], "pastey")
+        self.assertEqual(sources["owned_ttf_parser"]["name"], "xberg-ttf-parser")
+        for alias, provider in sources.items():
+            with self.subTest(alias=alias):
+                adapter = next(p for p in graph["package"] if p["name"] == alias)
+                with patch.dict(adapter, source=provider["source"]):
+                    with self.assertRaises(ValueError):
+                        adapter_sources(graph)
+                with patch.dict(adapter, dependencies=["unexpected"]):
+                    with self.assertRaises(ValueError):
+                        adapter_sources(graph)
+                crate = next(p for p in graph["package"] if p.get("checksum") == provider["checksum"])
+                with patch.dict(crate, source="git+https://example.invalid/replaced"):
+                    with self.assertRaises(ValueError):
+                        adapter_sources(graph)
+
+    def test_reintroduced_warning_fails_after_writing_evidence_even_outside_windows(self):
+        audit = dict(report(("zvariant", "5.15.2")), database={})
+        with tempfile.TemporaryDirectory() as tmp:
+            result = Path(tmp) / "health.json"
+            def mock_cargo(cmd, *args):
+                return json.dumps(audit) if cmd == "audit" else "another v1.0.0"
+
+            with (patch("sys.argv", ["check_dependency_health.py", str(result)]),
+                  patch("check_dependency_health.cargo", side_effect=mock_cargo),
+                  patch("builtins.print") as printed):
+                with self.assertRaisesRegex(SystemExit, "Unmaintained"):
+                    main()
+                printed.assert_any_call("REVIEW: TEST zvariant 5.15.2 - absent from checked trees")
+            item, = json.loads(result.read_text(encoding="utf-8"))["maintenance"]
+            self.assertEqual(item["name"], "zvariant")
+            self.assertTrue(item["review"])
+            self.assertFalse(item["targets"])
+
     def test_target_membership_uses_exact_version_and_identifies_host_macros(self):
         trees = {
             "msvc": parse_tree("paste v1.0.15 (proc-macro)\nchrono v0.4.45 (*)"),

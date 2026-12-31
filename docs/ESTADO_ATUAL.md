@@ -1,12 +1,14 @@
 # Estado atual — HMI Migration Tool
 
-## Versão 4.1.12
+## Versão 4.1.13
 
-O **pipeline 39** controla a normalização, a aprovação da revisão e a inspeção do resultado. O reconhecimento de páginas continua na revisão 38 e o formato da sessão na revisão 36. Para comparar execuções da mesma versão do aplicativo, confira `pipeline_version` no nível principal de `quality.json` e registre o SHA-256 do executável. Abra a sessão e valide o lote novamente se a aprovação anterior estiver desatualizada.
+A revisão exige a mesma imagem RGB na prévia e na exportação. Sessões antigas podem exigir nova aprovação. Ao transferir uma sessão com a demonstração, leve o arquivo de apoio com o sufixo `.demo.jpg` junto do projeto. O cache de OCR sem prova de integridade é refeito. A retomada de um lote de QA também verifica o PNG, o relatório, a origem, a referência e os recursos usados na execução.
 
-O QA bloqueia o pacote inteiro ao confirmar perda de uma unidade, alteração de pixels protegidos ou dano a um contorno estático. Evidência insuficiente exige conferência e impede atestar a normalização completa. A [cobertura do OCR](COBERTURA_OCR.md) explica como comparar a intenção de remoção com a evidência na imagem final.
+O **pipeline 41** controla a normalização, a aprovação da revisão e a inspeção do resultado. O reconhecimento de páginas usa a revisão 40 e o formato da sessão permanece na revisão 36. Para comparar execuções da mesma versão do aplicativo, confira `pipeline_version` no nível principal de `quality.json` e registre o SHA-256 do executável. Abra a sessão e valide o lote novamente se a aprovação anterior estiver desatualizada.
 
-Na revisão, **Retomar preparação** recupera o trabalho após uma pausa. **Revisar bloqueio** leva à ocorrência correspondente. Confira o [fluxo de revisão e exportação](REVISAO_E_EXPORTACAO.md) e os [critérios de verificação atuais](QA_4.1.12.md).
+O QA bloqueia o pacote inteiro ao confirmar perda de um limite de alarme ou de uma unidade, alteração de pixels protegidos ou dano a um contorno estático. Evidência insuficiente exige conferência e impede atestar a normalização completa. A [cobertura do OCR](COBERTURA_OCR.md) explica como comparar a intenção de remoção com a evidência na imagem final.
+
+Na revisão, **Retomar preparação** recupera o trabalho após uma pausa. **Revisar bloqueio** leva à ocorrência correspondente. Confira o [fluxo de revisão e exportação](REVISAO_E_EXPORTACAO.md) e os [critérios de verificação atuais](QA_4.1.13.md).
 
 ## Histórico da 4.1.11
 

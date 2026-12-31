@@ -1,5 +1,7 @@
 //! Functional regressions for HMS-UX-AUD-003 Rev02 (T01–T32).
 use super::*;
+#[path = "app_review_audit_tests.rs"]
+mod audit_412;
 #[path = "app_review_workflow_tests.rs"]
 mod workflow_regression;
 use app_review_workspace::{Action, Pane};
@@ -281,27 +283,12 @@ fn frame(
 }
 
 #[test]
-fn audit4111_partial_result_precedes_package_cards_and_does_not_claim_success() {
+fn failed_export_precedes_package_cards_and_does_not_claim_success() {
     let (ctx, mut app, _work, _out) = fixture(3);
     crate::localization::set_language(Language::Portuguese);
     app.flow.step = 3;
     app.flow.reached = 3;
-    app.export.report = Some(ExportReport {
-        requested: 3,
-        exported: 1,
-        failed: 2,
-        tags: 0,
-        occurrences: 0,
-        qa_warning_screens: 0,
-        dimensions: (3072, 1806),
-        format: OutputFormat::Png,
-        path: "test.zip".into(),
-        configuration: export::configuration(&app.selected(), &app.project.settings),
-        warnings: vec!["Falha".into()],
-        filters_applied: vec![],
-        bytes: 24,
-    });
-    assert!(app.workflow_instruction().starts_with("Exportação parcial"));
+    app.export.last_error = Some("Teste de falha".into());
     let draw = |app: &mut App| {
         ctx.run(
             egui::RawInput {
@@ -315,11 +302,13 @@ fn audit4111_partial_result_precedes_package_cards_and_does_not_claim_success() 
         .shapes
     };
     let shapes = draw(&mut app);
-    let title = regression::ux_text_centers(&shapes, "Exportação parcial — confira as falhas");
+    let title = regression::ux_text_centers(
+        &shapes,
+        "Falha ao exportar. Confira o erro e tente novamente.",
+    );
     assert_eq!(title.len(), 1);
     assert!(title[0].y < 240.);
     assert!(regression::ux_text_centers(&shapes, "Pacote pronto para exportação").is_empty());
-    app.export.last_error = Some("Teste de falha".into());
     assert!(app.workflow_instruction().starts_with("Falha ao exportar"));
     assert!(!regression::ux_text_centers(&draw(&mut app), "Teste de falha").is_empty());
 }
@@ -1529,6 +1518,13 @@ fn t32_queue_uses_export_intersection_and_tags_use_output_geometry() {
     let rows = export::output_tags(&app.project.pages[0], &geometry);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].tag, "tag literal");
+    app.set_preview_geometry(Some(geometry));
+    let visible = app.tag_rows(0);
+    assert_eq!(visible.len(), rows.len());
+    assert_eq!(visible[0].tag_uid, rows[0].tag_uid);
+    assert_eq!((visible[0].x, visible[0].y), (rows[0].x, rows[0].y));
+    app.set_preview_geometry(None);
+    assert!(app.tag_rows(0).is_empty());
 }
 
 #[test]
@@ -1974,7 +1970,7 @@ fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_expli
         },
     ];
     app.fixture_prepared(0, qa.clone());
-    app.fixture_prepared(1, qa);
+    app.fixture_prepared(1, qa.clone());
     let before = export::review_configuration(&app.selected(), &app.project.settings);
     app.next_review_problem(true);
     assert_eq!(app.review.highlighted_bbox, Some(first));
@@ -2024,6 +2020,15 @@ fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_expli
         2,
         "A decision cannot waive image QA"
     );
+    app.fixture_prepared(0, qa);
+    let local = app.local_review();
+    app.focus_problem(&local.decisions[0]);
+    app.resolve_pixel_problem(true);
+    assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
+    assert!(app.project.pages[0].pixel_cleanups[0].keep);
+    app.undo();
+    assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
+    assert!(!app.project.pages[0].pixel_cleanups[0].keep);
 }
 
 #[test]

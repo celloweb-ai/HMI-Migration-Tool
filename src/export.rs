@@ -24,6 +24,20 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 
 mod verification;
 
+pub(crate) fn pixel_proof(image: &image::RgbImage) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(image.as_raw()).into()
+}
+
+fn verify_preview(page: &Page, frame: &image::RgbImage) -> Result<()> {
+    anyhow::ensure!(
+        page.preview_pixels == Some(pixel_proof(frame)),
+        "{} · Imagem diferente da prévia aprovada ou sem prova de pixels. Refaça a revisão.",
+        page.label
+    );
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct TagRow {
     pub region_id: usize,
@@ -299,6 +313,7 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
                 &p.regions,
                 &p.readout_links,
                 &p.pixel_cleanups,
+                p.preview_pixels,
             )
         })
         .collect();
@@ -688,6 +703,7 @@ fn export_impl(
                 check_cancel()?;
                 let processed = processing::render_operational(&original, &p, settings_ref).0;
                 processed.qa.check_integrity()?;
+                if approved.is_some() { verify_preview(&p,&processed.image)?; }
                 let final_tags=output_tags(&p,&processed.geometry);
                 let output = processed.image;
                 let post_report = processed.report;
@@ -830,7 +846,7 @@ fn publish_verified(
 }
 
 #[cfg(windows)]
-fn publish(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{
         core::PCWSTR,
@@ -852,7 +868,7 @@ fn publish(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 #[cfg(not(windows))]
-fn publish(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn publish(source: &Path, destination: &Path) -> Result<()> {
     fs::hard_link(source, destination)?;
     Ok(())
 }
@@ -874,6 +890,16 @@ mod tests {
     }
 
     use crate::model::{BoxN, Region, Source};
+    #[test]
+    fn proof_requires_the_approved_pixels_even_when_the_change_is_neutral() {
+        let mut p = Page::new(0, "A".into(), Source::Image("a.bmp".into()));
+        let mut image = image::RgbImage::from_pixel(48, 31, image::Rgb([192; 3]));
+        assert!(verify_preview(&p, &image).is_err());
+        p.preview_pixels = Some(pixel_proof(&image));
+        assert!(verify_preview(&p, &image).is_ok());
+        image.put_pixel(30, 20, image::Rgb([191; 3]));
+        assert!(verify_preview(&p, &image).is_err());
+    }
     #[test]
     fn report_uses_actual_png_only_policy_and_review_ignores_encoding() {
         let both = Settings::default();

@@ -2,6 +2,58 @@
 use super::*;
 
 #[test]
+fn review_shows_the_target_and_both_effects_before_any_decision() {
+    let (ctx, mut app, _work, _out) = fixture(1);
+    let mut item = region(Kind::Value, "140.00");
+    item.review_choice = Some(ReviewChoice::Pending);
+    item.removal_requested = true;
+    app.project.pages[0].regions.push(item);
+    app.fixture_prepared(0, qa());
+    app.open_region_draft(0, 0);
+    let shapes = frame(&ctx, &mut app, vec![]);
+    let mut last = 0.;
+    for text in [
+        "O que fazer com o destaque?",
+        "“140.00”",
+        "Manter na imagem",
+        "O conteúdo inteiro fica visível.",
+        "Remover da imagem",
+        "Sai só o número. A unidade fica.",
+        "A original não muda. Ctrl+Z desfaz.",
+    ] {
+        let positions = regression::ux_text_centers(&shapes, text);
+        assert_eq!(positions.len(), 1, "{text}");
+        assert!(positions[0].y > last, "{text}");
+        last = positions[0].y;
+    }
+    assert!(app.history.undo.is_empty());
+}
+
+#[test]
+fn leaving_an_edit_makes_the_image_change_explicit() {
+    for (kind, text, action) in [
+        (Kind::Value, "10", "Remover e prosseguir"),
+        (Kind::Value, "10 barg", "Salvar como pendente e prosseguir"),
+        (Kind::Label, "VALVE", "Manter e prosseguir"),
+    ] {
+        let (ctx, mut app, _work, _out) = fixture(1);
+        existing_draft(&mut app, 0, kind, "11");
+        app.review.workspace.draft.as_mut().unwrap().value.text = text.into();
+        app.draft_changed();
+        assert!(app.guard_review(Action::CloseEditor));
+        let mut show = || {
+            ctx.run(Default::default(), |ctx| app.review_draft_modal(ctx))
+                .shapes
+        };
+        show();
+        let shapes = show();
+        assert_eq!(regression::ux_text_centers(&shapes, action).len(), 1);
+        assert!(regression::ux_text_centers(&shapes, "Aplicar e prosseguir").is_empty());
+        assert!(app.review_draft_dirty());
+    }
+}
+
+#[test]
 fn audit4111_settled_choice_offers_only_the_opposite_action() {
     for (remove, result, action, redundant) in [
         (
@@ -276,7 +328,7 @@ fn audit4111_missing_link_after_edit() {
     assert!(app.apply_region_draft() && app.apply_adjustment());
     app.review.workspace.pending = None;
     app.perform_review_action(action, &ctx);
-    let rows = app.local_review().decisions;
+    let rows = app.local_review().decisions.clone();
     assert_eq!(rows.len(), 1);
     assert!(app.can_discard_missing_link(&rows[0]));
     assert_eq!(app.review_problem_position(&rows), Some(0));
@@ -325,7 +377,7 @@ fn audit4111_alt_down_editor() {
     app.project.pages[0].regions = vec![pending_label("A-1234"), pending_label("B-2345")];
     app.next_review_problem(true);
     frame(&ctx, &mut app, vec![]);
-    let rows = app.local_review().decisions;
+    let rows = app.local_review().decisions.clone();
     assert_eq!(app.review_problem_position(&rows), Some(0));
     alt_key(&ctx, &mut app, egui::Key::ArrowDown);
     assert_eq!(app.review_problem_position(&rows), Some(1));

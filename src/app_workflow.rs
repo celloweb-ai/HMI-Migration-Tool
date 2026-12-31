@@ -132,7 +132,6 @@ impl App {
             2 if !self.batch_problems().is_empty() => "Confira os avisos na fila ou continue para exportar o lote.",
             2 => "Confira a imagem normalizada e continue para exportação.",
             3 if self.export.last_error.is_some() => "Falha ao exportar. Confira o erro e tente novamente.",
-            3 if self.export.report.as_ref().is_some_and(|r| r.failed > 0) => "Exportação parcial. Confira as falhas antes de tentar novamente.",
             3 if self.report_matches_current() => "Pacote salvo. Você pode abrir a pasta ou voltar à revisão.",
             _ => "Confira o conteúdo e escolha onde salvar o pacote ZIP.",
         }

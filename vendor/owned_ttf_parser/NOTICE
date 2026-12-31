@@ -1,0 +1,7 @@
+owned_ttf_parser 0.25.3 by Alex Butler and contributors, Apache-2.0
+https://github.com/alexheretic/owned-ttf-parser/tree/74ba37b4fedac573f78982e83ed434c9121a82fe
+Crates.io archive SHA-256 9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f
+
+HMI Migration Tool uses the original wrapper source and license. The local
+manifest and README select xberg-ttf-parser 1.1.0 as the parser and disable
+publication of this adapter. The parser has its own MIT license.
