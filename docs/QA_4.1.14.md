@@ -39,6 +39,7 @@ Inspecione a imagem em tamanho real e amplie os detalhes. Confira também os ele
 | Valor de abertura separado pelo OCR, como `97` e `%` | Conferir o último traço do número, as duas alças e a diagonal do símbolo. A borda de um ícone vizinho não faz parte do percentual. |
 | Quadro de sequência | Os índices e os títulos permanentes das etapas permanecem. Conferir a continuidade dos quatro lados de cada quadro. O número em um campo de execução à direita da legenda correspondente é variável. |
 | Ícone de alarme sobre um motor | Remover o ícone, conferir o arco e o pedestal, preservar letras de comando. Uma sobreposição de OCR não autoriza a apagar uma unidade de engenharia ou uma decisão manual. |
+| Ícone de alarme atravessado por uma tubulação comprovada nas duas laterais | Preservar a linha completa, inclusive dentro do ícone. Conferir a retirada do aro e dos pixels suavizados em vários tons, sem confundir esses pixels com a tubulação. |
 
 Para reproduzir um lote, preserve o PDF, a página, o recorte, os parâmetros e os modelos de OCR de cada execução. Verifique o SHA-256 do executável antes e depois de cada página. Uma mudança de binário durante o teste exige repetir o lote com uma única compilação. Para testar o reconhecimento use uma pasta de cache vazia por página.
 

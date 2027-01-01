@@ -5,6 +5,7 @@
 Esta revisão parte da 4.1.13 e integra seletivamente as correções da auditoria. Mantém os recursos de revisão, salvamento concorrente, processamento de campos e captura nativa do Windows. O modelo v12 permanece com os mesmos pesos.
 
 - A limpeza cromática valida o lote inteiro antes de alterar a imagem. Um limite encontrado depois da primeira ocorrência não deixa uma remoção parcial.
+- A limpeza de ícones de alarme preserva uma tubulação que atravessa o ícone quando a continuidade e as laterais da linha são comprovadas na origem. O alcance da remoção do ícone e das bordas suavizadas permanece controlado.
 - A revisão trata componentes compactos verdes e azuis ainda sem papel estático comprovado, conservando as proteções e a decisão por ocorrência. A conversão em cinza não comprova a retirada de um estado.
 - Importação, inventário e exportação conferem capacidade, identidade da origem e avisos antes de promover o resultado. Identificadores de tela não representam a quantidade de páginas do projeto.
 - A evidência da interface vincula os 23 cenários ao executável, aos estados observados e às imagens completas, preservando a captura nativa do Windows.

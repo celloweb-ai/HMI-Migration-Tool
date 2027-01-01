@@ -6,6 +6,7 @@ Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a 
 
 - Preserva a arquitetura e os recursos da 4.1.13; renderização 42 e sessões 37, com reconhecimento 41.
 - Limpeza cromática transacional, revisão de componentes verdes/azuis e proteções por ocorrência.
+- Preserva tubulações comprovadas na origem quando um ícone de alarme cruza a linha, mantendo o alcance da limpeza do ícone.
 - Limites de importação/inventário e identidade da exportação incluem contexto e avisos atuais.
 - Evidência de interface vinculada ao executável e estados; proveniência de build e gate de modelo reforçados.
 - Descoberta do CRT x64 em instalações compatíveis do Visual Studio, conservando verificação de assinatura e bytes.

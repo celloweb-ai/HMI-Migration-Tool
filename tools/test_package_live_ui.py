@@ -126,7 +126,8 @@ class LiveUiPackageTests(unittest.TestCase):
     def test_packaged_mutation_after_its_run_is_not_a_current_approval(self):
         def native(executable, output):
             result = self.accept(executable, output)
-            if Path(executable) == self.packaged:
+            # Windows can spell the same file through long and 8.3 paths.
+            if Path(executable).samefile(self.packaged):
                 self.packaged.write_bytes(b"changed post-icon bytes")
             return result
         with patch("accept_ui.accept", side_effect=native):
@@ -141,6 +142,26 @@ class LiveUiPackageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "canonical"):
                 self.run_gate()
         native.assert_not_called()
+
+    def test_packaged_mutation_fixture_follows_physical_identity_through_an_alias(self):
+        import os
+        alias = self.packaged.with_name("Packaged-alias.exe")
+        try:
+            os.link(self.packaged, alias)
+        except OSError as error:
+            self.skipTest(f"Filesystem cannot create a local hardlink fixture: {error}")
+        self.assertNotEqual(alias.resolve(), self.packaged.resolve())
+        self.assertTrue(alias.samefile(self.packaged))
+        def native(executable, output):
+            result = self.accept(executable, output)
+            if Path(executable).samefile(self.packaged):
+                self.packaged.write_bytes(b"changed via physically identical alias")
+            return result
+        with patch("accept_ui.accept", side_effect=native):
+            with self.assertRaisesRegex(ValueError, "Packaged executable changed"):
+                package.run_live_ui_acceptance(self.source,digest(self.source),alias,self.qa,"4.1.14")
+        self.assertEqual(self.packaged.read_bytes(), b"changed via physically identical alias")
+        self.assertFalse(json.loads((self.qa / "ui-acceptance.json").read_text())["passed"])
 
     def test_post_icon_identity_is_not_replaced_by_arbitrary_staging_bytes(self):
         expected = digest(self.packaged)
