@@ -1,0 +1,2 @@
+# Pinned upstream notices are verified byte-for-byte on Windows and Linux.
+* -text whitespace=cr-at-eol,-blank-at-eof

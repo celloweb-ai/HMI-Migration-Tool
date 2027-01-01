@@ -13,6 +13,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Neutrality gate for tracked source
         run: python tools/check_neutrality.py --repo
+      - name: Provision pinned software OpenGL for UI tests
+        run: python tools/windows_test_gl.py provision --destination "evidence/.mesa-test-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Check test OpenGL before compiling
+        run: python tools/windows_test_gl.py probe --driver "evidence/.mesa-test-${{ github.run_id }}-${{ github.run_attempt }}" --output "evidence/windows-opengl-${{ github.run_id }}-${{ github.run_attempt }}.json"
       - name: Rust toolchain
         run: |
           rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
@@ -42,13 +46,16 @@ jobs:
           path: evidence/dependency-health.json
           if-no-files-found: error
       - name: Build and package current sources
-        run: python tools/package.py --run-ui-acceptance --qa-directory "evidence/windows-ui-${{ github.run_id }}-${{ github.run_attempt }}"
+        run: python tools/package.py --run-ui-acceptance --ui-test-renderer "evidence/.mesa-test-${{ github.run_id }}-${{ github.run_attempt }}" --ui-renderer-preflight "evidence/windows-opengl-${{ github.run_id }}-${{ github.run_attempt }}.json" --qa-directory "evidence/windows-ui-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Preserve native UI acceptance evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: Windows-native-UI-${{ github.run_id }}-${{ github.run_attempt }}
-          path: evidence/windows-ui-*/
+          path: |
+            evidence/windows-ui-*/
+            evidence/windows-opengl-*.json
+            evidence/windows-opengl-*.log
           include-hidden-files: true
           if-no-files-found: warn
       - name: Neutrality gate for the portable package

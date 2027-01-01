@@ -4,6 +4,8 @@ Revise o fundo na escala de destino antes de inserir os dados dinâmicos no PI V
 
 O aplicativo prepara imagens de fundo de sinóticos industriais para o PI Vision. No Windows 10 ou 11 x64, escolha uma opção da versão 4.1.14. O MSI e o Setup EXE instalam o programa para o usuário atual. Para usar o ZIP portátil, siga as instruções abaixo e mantenha as pastas de modelos e as DLLs junto ao executável. A ajuda completa abre com F1 ou Ajuda → Guia de uso.
 
+A interface precisa de um driver com **OpenGL 2.0 ou superior**. Usar OCR em CPU não elimina esse requisito gráfico; confira o driver também em máquinas virtuais e sessões remotas.
+
 ## Desbloqueio do pacote no Windows
 
 O pacote é destinado ao uso interno. Use a origem autorizada pela organização e confira a versão antes de executá-lo.

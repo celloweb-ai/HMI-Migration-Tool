@@ -185,6 +185,132 @@ class LiveUiPackageTests(unittest.TestCase):
         self.assertEqual(sha, digest(self.source))
         self.assertEqual(json.loads((self.qa / "build-artifact.json").read_text(encoding="utf-8-sig"))["sha256"], sha)
 
+    def mesa_driver(self):
+        from copy import deepcopy
+        import windows_test_gl as gl
+        from test_windows_test_gl import fake_pe
+        spec = deepcopy(gl.manifest())
+        spec["licenses"] = []
+        driver = self.root / "evidence/.mesa-test-driver"
+        driver.mkdir(exist_ok=True)
+        for file in spec["files"]:
+            data = fake_pe(file["name"])
+            (driver / file["name"]).write_bytes(data)
+            file.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+        mock = patch.object(gl, "manifest", return_value=spec)
+        mock.start(); self.addCleanup(mock.stop)
+        return driver
+
+    def mesa_accept(self, executable, output, **kwargs):
+        import windows_test_gl as gl
+        self.assertEqual(kwargs, {"test_renderer": True})
+        gl.verify_driver(Path(executable).parent, runtime=True)
+        result = self.accept(executable, output)
+        # Orchestration fixture only; this is not proof of a native renderer.
+        (output / "renderer.json").write_text(json.dumps({"synthetic_orchestration_fixture": True}))
+        return result
+
+    def run_mesa_gate(self, driver, qa=None):
+        return package.run_live_ui_acceptance(self.source, digest(self.source), self.packaged, qa or self.qa, "4.1.14", test_renderer_directory=driver)
+
+    def test_explicit_mesa_uses_two_private_copies_without_product_or_qa_dlls(self):
+        driver = self.mesa_driver()
+        original_source, original_packaged = self.source.read_bytes(), self.packaged.read_bytes()
+        with patch("accept_ui.accept", side_effect=self.mesa_accept) as native:
+            result = self.run_mesa_gate(driver)
+        self.assertEqual(native.call_count, 2)
+        self.assertEqual(len({p.parent for p in self.calls}), 2)
+        for copy, original in zip(self.calls, (self.source, self.packaged)):
+            self.assertNotEqual(copy, original.resolve())
+            self.assertEqual(copy.read_bytes(), original.read_bytes())
+            self.assertTrue(copy.parent.is_relative_to((self.root / "evidence").resolve()))
+            self.assertFalse(copy.parent.is_relative_to(self.qa.resolve()))
+            self.assertFalse(copy.parent.is_relative_to((self.root / "target").resolve()))
+            self.assertFalse(copy.parent.is_relative_to((self.root / "release").resolve()))
+        self.assertEqual(self.source.read_bytes(), original_source)
+        self.assertEqual(self.packaged.read_bytes(), original_packaged)
+        package.assert_no_test_renderer(self.packaged.parent)
+        self.assertFalse(any(p.suffix.lower() in {".dll", ".exe", ".onnx"} for p in self.qa.rglob("*")))
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["test_renderer_enabled"])
+        self.assertEqual(result["source_copy"]["original_sha256"], digest(self.source))
+        self.assertEqual(result["packaged_copy"]["original_sha256"], digest(self.packaged))
+        self.assertEqual(len(result["renderer_probes"]), 2)
+
+    def test_mesa_mode_rechecks_both_copies_originals_and_renderer_after_gui(self):
+        driver = self.mesa_driver()
+        source_before, packaged_before = self.source.read_bytes(), self.packaged.read_bytes()
+        driver_before = (driver / "opengl32.dll").read_bytes()
+        for mode in ("source-copy", "packaged-copy", "source-original", "packaged-original", "renderer-copy", "renderer-source", "asset-copy", "asset-original"):
+            with self.subTest(mode=mode):
+                self.source.write_bytes(source_before); self.packaged.write_bytes(packaged_before)
+                (driver / "opengl32.dll").write_bytes(driver_before)
+                model = self.packaged.parent / "models/onnxruntime.dll"
+                model.write_bytes(b"canonical Windows runtime fixture")
+                self.calls = []
+                qa = self.qa.with_name(mode); qa.mkdir()
+                def native(executable, output, **kwargs):
+                    result = self.mesa_accept(executable, output, **kwargs)
+                    if len(self.calls) == 2:
+                        targets = {"source-copy": self.calls[0], "packaged-copy": self.calls[1],
+                                   "source-original": self.source, "packaged-original": self.packaged,
+                                   "renderer-copy": self.calls[0].parent / "opengl32.dll",
+                                   "renderer-source": driver / "opengl32.dll",
+                                   "asset-copy": self.calls[1].parent / "models/onnxruntime.dll",
+                                   "asset-original": model}
+                        targets[mode].write_bytes(b"mutation must never be accepted")
+                    return result
+                with patch("accept_ui.accept", side_effect=native), self.assertRaises((ValueError, RuntimeError)):
+                    self.run_mesa_gate(driver, qa)
+                self.assertFalse(json.loads((qa / "ui-acceptance.json").read_text())["passed"])
+
+    def test_mesa_second_gui_failure_still_blocks_sha_and_publication(self):
+        driver = self.mesa_driver()
+        def native(executable, output, **kwargs):
+            if self.calls:
+                raise RuntimeError("real second invocation boundary failed")
+            return self.mesa_accept(executable, output, **kwargs)
+        final = self.packaged.parent.with_name("HMI_Migration_Tool_4.1.14_Windows_x64")
+        with patch("accept_ui.accept", side_effect=native), patch.object(package, "publish_package") as publish:
+            with self.assertRaisesRegex(RuntimeError, "second invocation"):
+                package.finalize_package(self.packaged.parent, final, "4.1.14", ui_acceptance=lambda: self.run_mesa_gate(driver))
+        publish.assert_not_called()
+        self.assertFalse((self.packaged.parent / "SHA256SUMS.txt").exists())
+
+    def test_test_renderer_contamination_in_product_or_qa_is_rejected(self):
+        file = self.packaged.parent / "opengl32.dll"
+        file.write_bytes(b"must not ship")
+        with patch("accept_ui.accept") as native, self.assertRaisesRegex(ValueError, "product payload"):
+            self.run_gate()
+        native.assert_not_called()
+        file.unlink()
+        driver = self.mesa_driver()
+        def native(executable, output, **kwargs):
+            result = self.mesa_accept(executable, output, **kwargs)
+            (output / "opengl32.dll").write_bytes(b"must not enter QA")
+            return result
+        with patch("accept_ui.accept", side_effect=native), self.assertRaisesRegex(ValueError, "UI evidence"):
+            self.run_mesa_gate(driver)
+        self.assertFalse(json.loads((self.qa / "ui-acceptance.json").read_text())["passed"])
+
+    def test_preflight_is_copied_as_text_before_single_build_without_precreating_qa(self):
+        import windows_test_gl as gl
+        driver = self.mesa_driver()
+        preflight = self.root / "evidence/windows-opengl-test.json"
+        proof = {**gl.verify_driver(driver), "passed": True, "native_execution": True,
+                 "version": "4.5 Mesa 26.3.3", "vendor": "Mesa", "renderer": "llvmpipe"}
+        preflight.write_text(json.dumps(proof))
+        preflight.with_suffix(".log").write_text("Synthetic preflight metadata boundary")
+        qa = self.qa.with_name("windows-ui-new")
+        self.assertFalse(qa.exists())
+        with patch.object(package, "package_version", return_value="4.1.14"), patch.object(package, "build_release_artifact", side_effect=RuntimeError("stop at build boundary")) as build:
+            with self.assertRaisesRegex(RuntimeError, "build boundary"):
+                package.main(run_ui_acceptance=True, qa_directory=qa, test_renderer_directory=driver, renderer_preflight=preflight)
+        self.assertEqual(build.call_count, 1)
+        self.assertEqual((qa / "preflight-renderer.json").read_bytes(), preflight.read_bytes())
+        self.assertEqual((qa / "preflight-renderer.log").read_bytes(), preflight.with_suffix(".log").read_bytes())
+        self.assertFalse(any(p.suffix.lower() == ".dll" for p in qa.rglob("*")))
+
     def test_evidence_is_new_and_cannot_escape_the_checkout(self):
         with self.assertRaises(FileExistsError):
             package.create_ui_evidence_directory("4.1.14", self.qa)

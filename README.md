@@ -46,6 +46,8 @@ A [versão 4.1.14 para Windows x64](https://github.com/celloweb-ai/HMI-Migration
 
 O OCR usa PaddleOCR PP-OCRv6 Tiny/Small, texto PDF quando disponível, tiles e confirmação local. O modelo **v12 de preenchimentos neutros** está incorporado ao executável e atua automaticamente na mesma preparação usada pela prévia e exportação, conservando textos e proteções. Usa ONNX Runtime CPU, sem instalação de pesos ou controles adicionais. DirectML continua opcional para OCR, com fallback CPU. Consulte o [contrato de integração e validação](docs/INTEGRACAO_MODELO_V12.md).
 
+A interface requer um driver com **OpenGL 2.0 ou superior**. O processamento OCR em CPU não substitui esse requisito gráfico, inclusive em VMs e sessões remotas.
+
 ## Portátil no Windows — uso interno
 
 Depois de baixar o ZIP da origem interna autorizada, **desbloqueie o ZIP antes de extrair**: botão direito no arquivo → Propriedades → Desbloquear → Aplicar. Como alternativa, use PowerShell:
@@ -65,7 +67,7 @@ MSI e Setup EXE instalam o aplicativo para o usuário atual. Consulte [Instalado
 
 ## Desenvolvimento e documentação
 
-Windows 10/11 x64, Rust 1.99.1 e Python 3.11+. `python tools/fetch_assets.py` provisiona os assets; `tools/build.ps1` valida; `python tools/package.py` compila e empacota. O CI mantém fmt, Clippy, testes Rust/Python, aceitação OCR real, audit, deny, neutralidade, portátil e instalação/desinstalação MSI/Setup. Não foram adicionadas dependências Rust/Python.
+Windows 10/11 x64, Rust 1.99.1 e Python 3.11+. `python tools/fetch_assets.py` provisiona os assets; `tools/build.ps1` valida; `python tools/package.py` compila e empacota. O CI mantém fmt, Clippy, testes Rust/Python, aceitação OCR real, audit, deny, neutralidade, portátil e instalação/desinstalação MSI/Setup. As ferramentas de pesquisa e os drivers gráficos usados somente nos testes ficam fora do pacote distribuído.
 
 - [Guia de uso](docs/GUIA_DE_USO.md)
 - [User guide — English](docs/USER_GUIDE.md)

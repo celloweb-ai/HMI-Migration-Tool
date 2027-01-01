@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "scope": "Windows CI only; never a product runtime or system driver",
+  "provider": "pal1000/mesa-dist-win",
+  "release": "26.3.3",
+  "release_url": "https://github.com/pal1000/mesa-dist-win/releases/tag/26.3.3",
+  "published_at": "2026-12-24T15:54:42Z",
+  "archive": {
+    "url": "https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z",
+    "size": 66311245,
+    "sha256": "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c",
+    "github_asset_id": 935375656
+  },
+  "files": [
+    {
+      "member": "x64/opengl32.dll",
+      "name": "opengl32.dll",
+      "size": 139264,
+      "sha256": "096d79fd497f064d8b8876a2d836365f42f31755e08b0e80e2a86d71748fcd5f"
+    },
+    {
+      "member": "x64/libgallium_wgl.dll",
+      "name": "libgallium_wgl.dll",
+      "size": 61739008,
+      "sha256": "05e99522986d33fa8189978e508adb65c6cf4b37178373f6bc74950e81ebb560"
+    }
+  ],
+  "licenses": [
+    {
+      "path": "licenses/windows-test-gl/mesa-dist-MIT.txt",
+      "sha256": "9cd0121dc070f0ac65c1fc266bee74bdbbc22cea4210ae72ae0c1f076448d4cc",
+      "url": "https://raw.githubusercontent.com/pal1000/mesa-dist-win/26.3.3/LICENSE"
+    },
+    {
+      "path": "licenses/windows-test-gl/Mesa-license.rst",
+      "sha256": "0d1a0472ecc81830e75c20d59b0ea02841e3db21255e0ebad97ab682c54d6615",
+      "url": "https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.3.3/docs/license.rst"
+    },
+    {
+      "path": "licenses/windows-test-gl/Mesa-MIT.txt",
+      "sha256": "323c587d0ccf10e376f8bf9a7f31fb4ca6078105194b42e0b1e0ee2bc9bde71f",
+      "url": "https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.3.3/licenses/MIT"
+    },
+    {
+      "path": "licenses/windows-test-gl/LLVM-LICENSE.txt",
+      "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-23.1.8/llvm/LICENSE.TXT"
+    },
+    {
+      "path": "licenses/windows-test-gl/Mesa-llvmpipe-NOTICE.txt",
+      "sha256": "f73594d354f501b1f83292f100c3be793aa1a984f4fca5e3c388a737b664f544",
+      "url": "https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.3.3/src/gallium/drivers/llvmpipe/lp_screen.c",
+      "scope": "Original leading copyright/license comment; source body omitted"
+    },
+    {
+      "path": "licenses/windows-test-gl/Mesa-WGL-NOTICE.txt",
+      "sha256": "f73594d354f501b1f83292f100c3be793aa1a984f4fca5e3c388a737b664f544",
+      "url": "https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.3.3/src/gallium/frontends/wgl/stw_device.c",
+      "scope": "Original leading copyright/license comment; source body omitted"
+    }
+  ],
+  "environment": {
+    "GALLIUM_DRIVER": "llvmpipe",
+    "LIBGL_ALWAYS_SOFTWARE": "true"
+  },
+  "minimum_opengl": [
+    2,
+    0
+  ]
+}

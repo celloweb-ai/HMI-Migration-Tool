@@ -391,7 +391,9 @@ def stage_source_ui_runtime(executable, digest, packaged_directory, destination)
         target.parent.mkdir(parents=True, exist_ok=True)
         copy_verified_asset(packaged_directory / "models" / relative, target, asset["sha256"])
         copied[(Path("models") / relative).as_posix()] = asset["sha256"]
-    shutil.copy2(packaged_directory / "models/manifest.json", models / "manifest.json")
+    expected_manifest = file_sha256(packaged_directory / "models/manifest.json")
+    copy_verified_asset(packaged_directory / "models/manifest.json", models / "manifest.json", expected_manifest)
+    copied["models/manifest.json"] = expected_manifest
     crt = json.loads((packaged_directory / "vc-runtime.json").read_text(encoding="utf-8"))
     if set(crt["files"]) != set(FILES):
         raise ValueError("Source UI requires the complete verified CRT payload")
@@ -407,45 +409,98 @@ def stage_source_ui_runtime(executable, digest, packaged_directory, destination)
     return candidate, copied, readiness
 
 
-def run_live_ui_acceptance(executable, source_digest, packaged_executable, qa, version, packaged_expected_sha256=None):
-    """Execute two fresh 23-stage GUI runs, keeping the two byte identities distinct."""
+def assert_no_test_renderer(directory):
+    """The official product always uses its host's OpenGL, never the CI test DLLs."""
+    forbidden = {"opengl32.dll", "libgallium_wgl.dll", "renderer.json", ".mesa-test-licenses"}
+    if any(path.name.lower() in forbidden for path in Path(directory).rglob("*")):
+        raise ValueError("Test renderer must never enter the product payload")
+
+
+def assert_ui_evidence_has_no_binary_payload(directory):
+    """QA carries captures and text receipts; never the renderer or application runtime."""
+    for path in Path(directory).rglob("*"):
+        if path.is_symlink() or (path.is_file() and path.suffix.lower() not in {".png", ".jpg", ".json", ".log"}):
+            raise ValueError("Unexpected binary/runtime payload in UI evidence: " + path.name)
+
+
+def run_live_ui_acceptance(executable, source_digest, packaged_executable, qa, version, packaged_expected_sha256=None, *, test_renderer_directory=None):
+    """Execute two real 23-stage GUI runs, isolating any explicit test renderer."""
     try:
         from .accept_ui import accept
+        from . import windows_test_gl
     except ImportError:
         from accept_ui import accept
+        import windows_test_gl
     original = Path(executable).resolve()
     packaged_executable, qa = Path(packaged_executable).resolve(), Path(qa).resolve()
     packaged_digest = packaged_expected_sha256 or file_sha256(packaged_executable)
     summary = {"version": version, "passed": False, "phase": "source-runtime",
                "source_executable": str(original), "source_exe_sha256": source_digest,
-               "packaged_executable": str(packaged_executable), "packaged_exe_sha256": packaged_digest}
+               "packaged_executable": str(packaged_executable), "packaged_exe_sha256": packaged_digest,
+               "test_renderer_enabled": test_renderer_directory is not None}
+    copies = []
     def record():
         (qa / "ui-acceptance.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    record()
-    try:
-        if file_sha256(packaged_executable) != packaged_digest:
-            raise ValueError("Packaged executable differs from the post-icon build identity")
-        runtime = Path(tempfile.mkdtemp(prefix=".source-ui-runtime-", dir=ROOT / "evidence"))
-        source_copy, copied, readiness = stage_source_ui_runtime(original, source_digest, packaged_executable.parent, runtime)
-        source_record = {"original_path": str(original), "original_sha256": source_digest,
-                         "copy_path": str(source_copy), "copy_sha256": file_sha256(source_copy),
-                         "runtime_files_sha256": copied, "readiness": readiness}
-        (qa / "source-executable.json").write_text(json.dumps(source_record, indent=2), encoding="utf-8")
-        summary["source_copy"] = source_record
-        summary["phase"] = "source-ui"; record()
-        accept(source_copy, qa / "source-ui")
-        source = validate_ui_evidence(qa / "source-ui/ui-smoke.json", version, source_digest)
-        if file_sha256(original) != source_digest or file_sha256(source_copy) != source_digest:
-            raise ValueError("Cargo executable or its UI copy changed during acceptance")
-        summary["source_stages"] = len(source["screenshots"])
-        summary["phase"] = "packaged-ui"; record()
-        accept(packaged_executable, qa / "packaged-ui")
-        packaged = validate_ui_evidence(qa / "packaged-ui/ui-smoke.json", version, packaged_digest)
+    def unchanged():
+        if file_sha256(original) != source_digest:
+            raise ValueError("Cargo executable changed during acceptance")
         if file_sha256(packaged_executable) != packaged_digest:
             raise ValueError("Packaged executable changed during UI acceptance")
-        if file_sha256(original) != source_digest or file_sha256(source_copy) != source_digest:
-            raise ValueError("Cargo executable or its UI copy changed after acceptance")
+        for candidate, files in copies:
+            for relative, expected in files.items():
+                if file_sha256(candidate.parent / relative) != expected:
+                    raise ValueError("Cargo executable or its UI copy/runtime changed during acceptance")
+                if relative != candidate.name and file_sha256(packaged_executable.parent / relative) != expected:
+                    raise ValueError("Canonical packaged runtime changed during UI acceptance")
+            if test_renderer_directory is not None:
+                windows_test_gl.verify_driver(candidate.parent, runtime=True)
+                windows_test_gl.verify_driver(test_renderer_directory)
+        assert_no_test_renderer(packaged_executable.parent)
+    def private_copy(executable, expected, prefix):
+        runtime = Path(tempfile.mkdtemp(prefix=prefix, dir=ROOT / "evidence"))
+        candidate, copied, readiness = stage_source_ui_runtime(executable, expected, packaged_executable.parent, runtime)
+        renderer = None
+        if test_renderer_directory is not None:
+            renderer = windows_test_gl.stage_driver(test_renderer_directory, runtime)
+        copies.append((candidate, copied))
+        proof = {"original_path": str(executable), "original_sha256": expected,
+                 "copy_path": str(candidate), "copy_sha256": file_sha256(candidate),
+                 "runtime_files_sha256": copied, "readiness": readiness}
+        if renderer is not None:
+            proof["test_renderer"] = renderer
+        return candidate, proof
+    record()
+    try:
+        assert_no_test_renderer(packaged_executable.parent)
+        if file_sha256(packaged_executable) != packaged_digest:
+            raise ValueError("Packaged executable differs from the post-icon build identity")
+        if test_renderer_directory is not None:
+            driver = Path(test_renderer_directory).resolve(strict=True)
+            if any(driver.is_relative_to((ROOT / name).resolve()) for name in ("target", "release")) or driver.is_relative_to(qa):
+                raise ValueError("Test renderer must remain outside target, product and QA directories")
+            windows_test_gl.verify_driver(driver)
+        source_copy, source_record = private_copy(original, source_digest, ".source-ui-runtime-")
+        (qa / "source-executable.json").write_text(json.dumps(source_record, indent=2), encoding="utf-8")
+        summary["source_copy"] = source_record
+        packaged_copy = packaged_executable
+        if test_renderer_directory is not None:
+            packaged_copy, packaged_record = private_copy(packaged_executable, packaged_digest, ".packaged-ui-runtime-")
+            summary["packaged_copy"] = packaged_record
+        unchanged()
+        summary["phase"] = "source-ui"; record()
+        kwargs = {"test_renderer": True} if test_renderer_directory is not None else {}
+        accept(source_copy, qa / "source-ui", **kwargs)
+        source = validate_ui_evidence(qa / "source-ui/ui-smoke.json", version, source_digest)
+        unchanged()
+        summary["source_stages"] = len(source["screenshots"])
+        summary["phase"] = "packaged-ui"; record()
+        accept(packaged_copy, qa / "packaged-ui", **kwargs)
+        packaged = validate_ui_evidence(qa / "packaged-ui/ui-smoke.json", version, packaged_digest)
+        unchanged()
         summary["packaged_stages"] = len(packaged["screenshots"])
+        assert_ui_evidence_has_no_binary_payload(qa)
+        if test_renderer_directory is not None:
+            summary["renderer_probes"] = {name: json.loads((qa / name / "renderer.json").read_text(encoding="utf-8")) for name in ("source-ui", "packaged-ui")}
         (packaged_executable.parent / "ui-smoke-source.json").write_text(json.dumps(source, indent=2), encoding="utf-8")
         (packaged_executable.parent / "ui-smoke.json").write_text(json.dumps(packaged, indent=2), encoding="utf-8")
         summary.update(passed=True, phase="complete"); record()
@@ -455,10 +510,35 @@ def run_live_ui_acceptance(executable, source_digest, packaged_executable, qa, v
         raise
 
 
-def main(*, run_ui_acceptance=False, qa_directory=None):
+def main(*, run_ui_acceptance=False, qa_directory=None, test_renderer_directory=None, renderer_preflight=None):
+    if test_renderer_directory is not None and not run_ui_acceptance:
+        raise ValueError("Test renderer requires both real UI acceptances")
     CARGO_HOME = Path(os.environ.get("CARGO_HOME", ROOT / ".dev/cargo-home" if (ROOT / ".dev/cargo-home").is_dir() else Path.home() / ".cargo"))
     VERSION = package_version()
     qa = create_ui_evidence_directory(VERSION, qa_directory) if run_ui_acceptance else None
+    if test_renderer_directory is not None:
+        try:
+            from . import windows_test_gl
+        except ImportError:
+            import windows_test_gl
+        windows_test_gl.verify_driver(test_renderer_directory)
+        windows_test_gl.renderer_environment()
+    if renderer_preflight is not None:
+        if test_renderer_directory is None:
+            raise ValueError("Preflight renderer evidence requires the explicit test renderer")
+        try:
+            from . import windows_test_gl
+        except ImportError:
+            import windows_test_gl
+        source = Path(renderer_preflight).resolve(strict=True)
+        report = json.loads(source.read_text(encoding="utf-8"))
+        provenance = windows_test_gl.verify_driver(test_renderer_directory)
+        if report.get("passed") is not True or report.get("native_execution") is not True or any(report.get(key) != value for key, value in provenance.items()):
+            raise ValueError("Preflight renderer evidence does not match the pinned native test driver")
+        windows_test_gl.check_renderer_strings(report)
+        copy_verified_asset(source, qa / "preflight-renderer.json", file_sha256(source))
+        log = source.with_suffix(".log")
+        copy_verified_asset(log, qa / "preflight-renderer.log", file_sha256(log))
     executable, source_sha256 = build_release_artifact(CARGO_HOME, qa)
     release_root = ROOT / "release"
     release_root.mkdir(exist_ok=True)
@@ -602,14 +682,16 @@ def main(*, run_ui_acceptance=False, qa_directory=None):
         (DEST / "ui-smoke.json").write_text(json.dumps(proof, indent=2), encoding="utf-8")
     ui_gate = None
     if run_ui_acceptance:
-        ui_gate = lambda: run_live_ui_acceptance(executable, source_sha256, packaged_executable, qa, VERSION, packaged_sha256)
+        ui_gate = lambda: run_live_ui_acceptance(executable, source_sha256, packaged_executable, qa, VERSION, packaged_sha256, test_renderer_directory=test_renderer_directory)
     finalize_package(DEST, final_destination, VERSION, ui_acceptance=ui_gate)
 
 
 def finalize_package(DEST, final_destination, VERSION, *, ui_acceptance=None):
     """Commit staging only after any requested live GUI gates complete."""
+    assert_no_test_renderer(DEST)
     if ui_acceptance is not None:
         ui_acceptance()
+    assert_no_test_renderer(DEST)
     release_root = final_destination.parent
     packaged_executable = DEST / "HMI_Migration_Tool.exe"
     lines=[]
@@ -654,8 +736,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-portable", type=Path, help="Check the existing portable folder and ZIP without rebuilding")
     parser.add_argument("--run-ui-acceptance", action="store_true", help="Execute and validate fresh native UI runs of source and packaged executables before publication")
+    parser.add_argument("--ui-renderer-preflight", type=Path, help="Copy current early native probe JSON/log into new QA (requires --ui-test-renderer)")
+    parser.add_argument("--ui-test-renderer", type=Path, help="Explicit Windows CI-only pinned Mesa directory; both GUIs run in private copies, never in the product")
     parser.add_argument("--qa-directory", type=Path, help="New evidence directory for live UI acceptance (must be within evidence/)")
     args = parser.parse_args()
+    if args.ui_renderer_preflight is not None and args.ui_test_renderer is None:
+        parser.error("--ui-renderer-preflight requires --ui-test-renderer")
+    if args.ui_test_renderer is not None and not args.run_ui_acceptance:
+        parser.error("--ui-test-renderer requires --run-ui-acceptance")
     if args.qa_directory is not None and not args.run_ui_acceptance:
         parser.error("--qa-directory requires --run-ui-acceptance")
     if args.check_portable and args.run_ui_acceptance:
@@ -666,4 +754,4 @@ if __name__ == "__main__":
         check_portable(args.check_portable, current)
         print("Verified portable self-test, documentation and both unblock helpers in the directory and ZIP")
     else:
-        main(run_ui_acceptance=args.run_ui_acceptance, qa_directory=args.qa_directory)
+        main(run_ui_acceptance=args.run_ui_acceptance, qa_directory=args.qa_directory, test_renderer_directory=args.ui_test_renderer, renderer_preflight=args.ui_renderer_preflight)

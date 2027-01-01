@@ -1,3 +1,4 @@
 # Binary models and their integrity contracts retain exact bytes.
 *.onnx -text
 tests/fixtures/hmi_canvas_seg_synthetic.json -text
+tools/windows-test-gl.json -text
