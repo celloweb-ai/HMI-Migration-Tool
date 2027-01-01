@@ -124,3 +124,23 @@ class PortableProofTest(unittest.TestCase):
             report.write_text(json.dumps(dict(passed=True, app="HMI Migration Tool", version="1.2.2")))
             with self.assertRaisesRegex(ValueError, "self-test"):
                 check_portable(root, "1.2.3")
+
+
+class VerifiedAssetCopyTest(unittest.TestCase):
+    def test_divergent_runtime_and_copy_time_mutation_are_rejected(self):
+        from package import copy_verified_asset
+        import hashlib
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            source, target = Path(tmp)/"onnxruntime.dll", Path(tmp)/"staged.dll"
+            pinned = hashlib.sha256(b"canonical Windows fixture").hexdigest()
+            source.write_bytes(b"\x7fELF local test runtime")
+            with self.assertRaisesRegex(RuntimeError,"integrity"):
+                copy_verified_asset(source,target,pinned)
+            self.assertFalse(target.exists())
+            source.write_bytes(b"canonical Windows fixture")
+            copy_verified_asset(source,target,pinned)
+            self.assertEqual(source.read_bytes(),target.read_bytes())
+            def corrupt(src,dst): dst.write_bytes(b"changed during copy")
+            with patch("package.shutil.copy2",side_effect=corrupt), self.assertRaisesRegex(RuntimeError,"staging"):
+                copy_verified_asset(source,target,pinned)

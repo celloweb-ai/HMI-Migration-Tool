@@ -48,6 +48,8 @@ fn data_is_valid(version: u32, pages: &[Page], settings: &Settings) -> bool {
                                 | "pixels amarelos residuais"
                                 | "pixels ciano residuais"
                                 | "pixels magenta residuais"
+                                | "pixels verdes residuais"
+                                | "pixels azuis residuais"
                         )
                 })
                 // Re-recognition can leave pending links even if no glyph survived.
@@ -744,5 +746,110 @@ mod tests {
         assert_eq!(loaded.workflow.as_ref().unwrap().step, 3);
         assert_eq!(loaded.workflow.as_ref().unwrap().reached, 3);
         fs::remove_file(project).unwrap();
+    }
+    #[test]
+    fn unavailable_source_quarantines_review_without_destroying_saved_decisions() {
+        use crate::model::{BoxN, Kind, PixelCleanup, Region, ReviewChoice};
+        let directory =
+            crate::preferences::unique_temp_path(&std::env::temp_dir().join("session-quarantine"));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("source.dat");
+        let parked = directory.join("parked.dat");
+        fs::write(&source, b"unchanged source").unwrap();
+        let mut page = Page::new(0, "screen".into(), Source::Image(source.clone()));
+        page.analyzed = true;
+        let version = page.source.version().unwrap();
+        page.analysis_source_version = Some(version);
+        page.analysis_crop = Some(page.crop);
+        page.regions.push(Region {
+            uid: crate::model::new_region_id(),
+            kind: Kind::Label,
+            text: "STATIC".into(),
+            rect: BoxN::default(),
+            manual: true,
+            remove: false,
+            numeric_only: false,
+            number_bbox: None,
+            confidence: Some(1.),
+            independently_confirmed: false,
+            removal_requested: false,
+            review_choice: Some(ReviewChoice::Keep),
+        });
+        page.pixel_cleanups.push(PixelCleanup {
+            component: Some([7; 32]),
+            keep: true,
+            rect: page.crop,
+            reason: "pixels magenta residuais".into(),
+            source: page.source.clone(),
+            version,
+            crop: page.crop,
+        });
+        page.readout_links.push(crate::review::ReadoutLink {
+            role: crate::review::ReadoutRole::Pv,
+            value: page.crop,
+            value_uid: None,
+            tag_uid: None,
+            unit_uid: None,
+            tag: None,
+            unit: None,
+        });
+        let project = directory.join("session.pivision");
+        write_session_file(&project, &[page], &Settings::default()).unwrap();
+        let initial = load_validated_session(&project).unwrap().pages.remove(0);
+        fs::rename(&source, &parked).unwrap();
+        let unavailable = load_validated_session(&project).unwrap().pages.remove(0);
+        assert!(unavailable.needs_ocr());
+        write_session_file(&project, &[unavailable], &Settings::default()).unwrap();
+        let unavailable = load_validated_session(&project).unwrap().pages.remove(0);
+        assert!(unavailable.needs_ocr());
+        assert_eq!(unavailable.regions, initial.regions);
+        assert_eq!(unavailable.readout_links, initial.readout_links);
+        assert_eq!(unavailable.pixel_cleanups, initial.pixel_cleanups);
+        fs::rename(&parked, &source).unwrap();
+        let mut restored = load_validated_session(&project).unwrap().pages.remove(0);
+        assert_eq!(restored.source.version().unwrap(), version);
+        assert!(!restored.prepare_changed_source(version));
+        assert_eq!(restored.readout_links, initial.readout_links);
+        assert_eq!(restored.pixel_cleanups, initial.pixel_cleanups);
+        assert!(
+            restored.needs_ocr(),
+            "Missing-source quarantine never certifies analysis"
+        );
+        fs::write(&source, b"materially different source").unwrap();
+        assert!(restored.prepare_changed_source(restored.source.version().unwrap()));
+        assert!(restored.pixel_cleanups.is_empty() && restored.readout_links.is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn green_and_blue_component_receipts_roundtrip_without_changing_wire_format() {
+        let directory =
+            crate::preferences::unique_temp_path(&std::env::temp_dir().join("six-color-session"));
+        fs::create_dir(&directory).unwrap();
+        let file = directory.join("source.dat");
+        fs::write(&file, b"source").unwrap();
+        let mut page = Page::new(0, "screen".into(), Source::Image(file));
+        for (reason, keep) in [
+            ("pixels verdes residuais", true),
+            ("pixels azuis residuais", false),
+        ] {
+            page.pixel_cleanups.push(crate::model::PixelCleanup {
+                component: Some([17; 32]),
+                keep,
+                rect: page.crop,
+                reason: reason.into(),
+                source: page.source.clone(),
+                version: page.source.version().unwrap(),
+                crop: page.crop,
+            });
+        }
+        let path = directory.join("project.pivision");
+        write_session_file(&path, std::slice::from_ref(&page), &Settings::default()).unwrap();
+        let actual = load_validated_session(&path).unwrap();
+        assert_eq!(actual.pages[0].pixel_cleanups, page.pixel_cleanups);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["pages"][0]["pixel_cleanups"][0]["component"].is_array());
+        assert_eq!(saved["pages"][0]["pixel_cleanups"][0]["keep"], true);
+        assert!(saved["pages"][0].get("static_color_reviews").is_none());
+        fs::remove_dir_all(directory).unwrap();
     }
 }

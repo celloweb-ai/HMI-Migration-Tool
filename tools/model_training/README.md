@@ -177,3 +177,12 @@ verifica a identidade do protocolo, dos dados e do controlador, a paridade ONNX,
 cobertura por tela, alterações indevidas e a melhoria medida no teste reservado.
 A geração local de um candidato exige revisão visual independente antes de sua adoção.
 O processo não altera o modelo incorporado automaticamente.
+
+
+### Promotion evidence added in4.1.14
+
+The public `promote.py source destination --sha256 HASH --root DATA --protocol PROTOCOL` command remains available. `--data-root` is an alias; the candidate run is the source directory. Promotion still changes identification metadata only and does not install weights into the application.
+
+Evaluation freezes keep schema3 and remain exclusive/create-once, before final-test inference. New freezes bind the promotion/report policy and the Rust render source digest. `build.rs` hashes every recursive `src/**/*.rs` file plus `Cargo.toml`, `Cargo.lock` and `build.rs`, including UTF8 relative paths and bytes. This identifies those sources, not compiler, native dependencies, hardware or driver. Final-render evidence is produced by the frozen native benchmark and binds candidate, controller, source digest, summaries, baseline and final rasters.
+
+After complete validation/test comparisons and render parity, run `python tools/model_training/promotion_gate.py DATA RUN PROTOCOL --write-review-template RUN/visual-review.json` to create a **pending** review template. An independent reviewer must actually inspect all changed components and final screens, record identity/time/conclusion, explicitly approve each screen and resolve all findings. The gate validates a current attestation; it cannot prove that a human inspected the images. Missing/stale/partial evidence blocks promotion. Historical freezes are preserved and cannot be regenerated after observing final-test inference to obtain approval. No bypass flag is provided. Synthetic tests are not candidate quality evidence.

@@ -1,0 +1,293 @@
+{
+  "schema_version": 1,
+  "windows": {
+    "default": [
+      1360,
+      860
+    ],
+    "minimum": [
+      1120,
+      740
+    ]
+  },
+  "stages": [
+    {
+      "name": "01-about-pt-light",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": true,
+      "step": 0,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "about"
+    },
+    {
+      "name": "02-about-en-dark",
+      "language": "en-US",
+      "theme": "dark",
+      "about": true,
+      "step": 0,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "about"
+    },
+    {
+      "name": "03-about-en-light",
+      "language": "en-US",
+      "theme": "light",
+      "about": true,
+      "step": 0,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "about"
+    },
+    {
+      "name": "04-about-pt-dark",
+      "language": "pt-BR",
+      "theme": "dark",
+      "about": true,
+      "step": 0,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "about"
+    },
+    {
+      "name": "05-select-en-light",
+      "language": "en-US",
+      "theme": "light",
+      "about": false,
+      "step": 0,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "06-select-pt-dark",
+      "language": "pt-BR",
+      "theme": "dark",
+      "about": false,
+      "step": 0,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "07-crop-en-dark",
+      "language": "en-US",
+      "theme": "dark",
+      "about": false,
+      "step": 1,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "08-review-en-light",
+      "language": "en-US",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "09-review-package-en-dark",
+      "language": "en-US",
+      "theme": "dark",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "10-review-pt-dark",
+      "language": "pt-BR",
+      "theme": "dark",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "adjustments"
+    },
+    {
+      "name": "11-normalized-zoom",
+      "language": "en-US",
+      "theme": "dark",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": 1.0,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "12-normalized-expanded",
+      "language": "en-US",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "expanded_normalized",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "13-values-minimum-window",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": true,
+      "pane": "queue"
+    },
+    {
+      "name": "14-comparison-pt-light",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "comparison",
+      "target_zoom": null,
+      "split": 0.5,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "15-comparison-en-dark-zoom",
+      "language": "en-US",
+      "theme": "dark",
+      "about": false,
+      "step": 2,
+      "view": "comparison",
+      "target_zoom": 0.8,
+      "split": 0.5,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "16-comparison-full-original",
+      "language": "pt-BR",
+      "theme": "dark",
+      "about": false,
+      "step": 2,
+      "view": "comparison",
+      "target_zoom": null,
+      "split": 1.0,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "17-comparison-full-normalized",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "comparison",
+      "target_zoom": null,
+      "split": 0.0,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "18-review-batch-three",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue",
+      "prepared_pages": 3,
+      "selected_pages": 3
+    },
+    {
+      "name": "19-partial-export-warning",
+      "language": "pt-BR",
+      "theme": "dark",
+      "about": false,
+      "step": 3,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "export"
+    },
+    {
+      "name": "20-help-pt-light",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 0,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "help"
+    },
+    {
+      "name": "21-export-pt-light",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 3,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "export"
+    },
+    {
+      "name": "22-review-pt-light",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "queue"
+    },
+    {
+      "name": "23-region-editor-pt-light",
+      "language": "pt-BR",
+      "theme": "light",
+      "about": false,
+      "step": 2,
+      "view": "two_panels",
+      "target_zoom": null,
+      "split": null,
+      "minimum_window": false,
+      "pane": "editor"
+    }
+  ]
+}

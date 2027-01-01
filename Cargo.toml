@@ -1,6 +1,6 @@
 [package]
 name = "hmi-migration-tool"
-version = "4.1.13"
+version = "4.1.14"
 edition = "2021"
 description = "HMI Migration Tool: preparação offline de displays industriais para PI Vision"
 license = "MIT"
@@ -39,6 +39,9 @@ accesskit_winit = { path = "vendor/accesskit_winit" }
 # Keep the consumer APIs, replace the unmaintained parser and proc-macro.
 owned_ttf_parser = { path = "vendor/owned_ttf_parser" }
 paste = { path = "adapters/pastey" }
+
+[build-dependencies]
+sha2 = "=0.10.9"
 
 [profile.release]
 opt-level = "s"

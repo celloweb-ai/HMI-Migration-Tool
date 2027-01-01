@@ -24,7 +24,7 @@ fn export_model_comparison_baseline() -> Result<()> {
         if destination.join("complete.json").is_file() {
             let cached: serde_json::Value =
                 serde_json::from_slice(&fs::read(destination.join("complete.json"))?)?;
-            anyhow::ensure!(cached["pipeline"] == crate::versions::RENDER_PIPELINE && cached["rgb_sha256"] == sample["rgb_sha256"] && cached["version"]==env!("CARGO_PKG_VERSION") && cached["model_identity"]==serde_json::json!(crate::neutral_fill::identity()),
+            anyhow::ensure!(cached["render_source_sha256"] == env!("HMI_RENDER_SOURCE_SHA256") && cached["pipeline"] == crate::versions::RENDER_PIPELINE && cached["rgb_sha256"] == sample["rgb_sha256"] && cached["version"]==env!("CARGO_PKG_VERSION") && cached["model_identity"]==serde_json::json!(crate::neutral_fill::identity()),
                 "Baseline from another render version: use a new dataset directory; immutable prior evidence was preserved");
             continue;
         }
@@ -75,6 +75,7 @@ fn export_model_comparison_baseline() -> Result<()> {
                 "sample": sid, "rgb_sha256": sample["rgb_sha256"],
                 "pipeline": crate::versions::RENDER_PIPELINE, "version": env!("CARGO_PKG_VERSION"),
                 "model_identity":crate::neutral_fill::identity(),
+                "render_source_sha256":env!("HMI_RENDER_SOURCE_SHA256"),
                 "geometry": geometry, "regions": page.regions, "settings": settings,
                 "qa": preview.qa_gate, "ocr_timing": crate::ocr::last_timing_report(),
                 "seconds": started.elapsed().as_secs_f64(),
@@ -98,12 +99,16 @@ fn fit_model_comparison_candidates() -> Result<()> {
         PathBuf::from(std::env::var_os("HMI_MODEL_RUN_ROOT").context("Set HMI_MODEL_RUN_ROOT")?);
     use sha2::{Digest, Sha256};
     let mut reports = Vec::new();
+    let digest = |path: &std::path::Path| -> Result<String> {
+        Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
+    };
+    let controller_sha256 = format!("{:x}", Sha256::digest(include_bytes!("model_benchmark.rs")));
     for split in ["validation", "test"] {
         let comparison = run.join(format!("comparison-{split}"));
         if !comparison.join("summary.json").is_file() {
             continue;
         }
-        for entry in fs::read_dir(comparison)? {
+        for entry in fs::read_dir(&comparison)? {
             let directory = entry?.path();
             if !directory.is_dir() || !directory.join("candidate-native.png").is_file() {
                 continue;
@@ -152,7 +157,14 @@ fn fit_model_comparison_candidates() -> Result<()> {
             reports.push(serde_json::json!({
                 "sample": sid.to_string_lossy(), "split": split,
                 "baseline_preview_pixel_exact": true,
-                "candidate_native_sha256": format!("{:x}", Sha256::digest(fs::read(directory.join("candidate-native.png"))?)),
+                "model_sha256": digest(&run.join("canvas_fill_candidate.onnx"))?,
+                "comparison_summary_sha256": digest(&comparison.join("summary.json"))?,
+                "controller_sha256": controller_sha256,
+                "render_source_sha256": env!("HMI_RENDER_SOURCE_SHA256"),
+                "candidate_native_sha256": digest(&directory.join("candidate-native.png"))?,
+                "candidate_final_sha256": digest(&directory.join("candidate-final.png"))?,
+                "baseline_final_sha256": digest(&baseline.join("current-final.png"))?,
+                "baseline_complete_sha256": digest(&baseline.join("complete.json"))?,
                 "final_dimensions": candidate.dimensions(),
                 "protected_final_pixels": report.protected_pixels_checked,
                 "extra_protected_final_changes": protected_changes,

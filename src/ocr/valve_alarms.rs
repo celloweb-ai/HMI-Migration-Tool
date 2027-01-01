@@ -115,6 +115,77 @@ pub(crate) fn detect_regions(
     detect_for_cleanup(img, regions, crop).0
 }
 
+// A short line can lose one lead behind a colored frame or the valve.
+// Prove its visible band using neutral source flanks outside the *existing*
+// icon bounds plus a nearby uninterrupted same-tone source stroke. This is
+// preservation only: it neither widens erasure nor invents an occluded link.
+fn visible_short_crossings(
+    image: &RgbImage,
+    bounds: [u32; 4],
+    halo: u32,
+    background: [u8; 3],
+) -> [Vec<Option<[u8; 3]>>; 2] {
+    std::array::from_fn(|axis| {
+        let [x0, y0, x1, y1] = bounds;
+        let (a, b, c, d, width, height) = if axis == 0 {
+            (x0, y0, x1, y1, image.width(), image.height())
+        } else {
+            (y0, x0, y1, x1, image.height(), image.width())
+        };
+        let pixel = |x, y| {
+            if axis == 0 {
+                image.get_pixel(x, y).0
+            } else {
+                image.get_pixel(y, x).0
+            }
+        };
+        let same = |p, q| color_dist(p, q) <= 8.;
+        let reach = halo + 2;
+        let empty = || vec![None; (d - b + 1) as usize];
+        if a < 2 || c + 2 >= width {
+            return empty();
+        }
+        let candidates: Vec<_> = (b..=d)
+            .map(|y| {
+                let shade = pixel(a - 1, y);
+                if px_sat(shade) > 24
+                    || color_dist(shade, background) <= 3.
+                    || !(1..=2)
+                        .all(|n| same(pixel(a - n, y), shade) && same(pixel(c + n, y), shade))
+                {
+                    return None;
+                }
+                // A broad field is not a thin pipe. Both source leads must have
+                // contrasting flanks on each side of this bounded stroke band.
+                let flanked = |x| {
+                    (y.saturating_sub(reach)..y).any(|j| !same(pixel(x, j), shade))
+                        && (y + 1..(y + reach + 1).min(height)).any(|j| !same(pixel(x, j), shade))
+                };
+                (flanked(a - 1) && flanked(c + 1)).then_some(shade)
+            })
+            .collect();
+        let solid: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, &shade)| {
+                shade.filter(|&shade| (a..=c).all(|x| same(pixel(x, b + index as u32), shade)))
+            })
+            .collect();
+        candidates
+            .iter()
+            .enumerate()
+            .map(|(index, &shade)| {
+                shade.filter(|&shade| {
+                    let pad = (halo + 1) as usize;
+                    solid[index.saturating_sub(pad)..(index + pad + 1).min(solid.len())]
+                        .iter()
+                        .any(|witness| witness.is_some_and(|w| same(w, shade)))
+                })
+            })
+            .collect()
+    })
+}
+
 /// Paired HH/LL warning slots must retain their original colour connectivity
 /// until the frame classifier has inspected the source. The split separates
 /// those rectangular slots from ordinary independent alarm icons.
@@ -348,6 +419,7 @@ pub(crate) fn detect_for_cleanup(
                         continue;
                     }
                     let background = median_rgb_of(&samples, tone.canvas());
+                    let crossings = visible_short_crossings(img, [a, b, c, d], halo, background);
                     let mut pixels = Vec::new();
                     for yy in b..=d {
                         for xx in a..=c {
@@ -386,7 +458,15 @@ pub(crate) fn detect_for_cleanup(
                                             .take_while(|&y| dark(xx, y))
                                             .count()
                                         >= bh as usize * 2));
-                            if !line && color_dist(img.get_pixel(xx, yy).0, background) > 3. {
+                            let pixel = img.get_pixel(xx, yy).0;
+                            let short_line = (xx < left || xx > right || yy < top || yy > bottom)
+                                && [
+                                    crossings[0][(yy - b) as usize],
+                                    crossings[1][(xx - a) as usize],
+                                ]
+                                .into_iter()
+                                .any(|witness| witness.is_some_and(|w| color_dist(w, pixel) <= 8.));
+                            if !line && !short_line && color_dist(pixel, background) > 3. {
                                 pixels.push((xx, yy));
                             }
                         }
@@ -714,5 +794,136 @@ pub(crate) mod tests {
             assert_eq!(image.get_pixel(160, y), original.get_pixel(160, y));
         }
         assert_eq!(image.get_pixel(172, 135).0, [192; 3]);
+    }
+    #[test]
+    fn a_short_pipe_of_another_tone_is_not_absorbed_into_the_warning_rim() {
+        for rim in [0u8, 20, 40] {
+            for pipe in [rim, 70u8, 95, 120] {
+                let (mut image, page) = fixture();
+                for y in 127..151 {
+                    for x in 160..184 {
+                        if x == 160 || x == 183 || y == 127 || y == 150 {
+                            image.put_pixel(x, y, Rgb([rim; 3]));
+                        }
+                    }
+                }
+                // The left lead is occluded by a colored frame and the
+                // right one ends at a valve. This run cannot meet the old
+                // long-line predicate, but its visible source is still pipe.
+                for y in 124..127 {
+                    for x in 147..154 {
+                        image.put_pixel(x, y, Rgb([255, 0, 255]));
+                    }
+                    for x in 154..190 {
+                        image.put_pixel(x, y, Rgb([pipe; 3]));
+                    }
+                }
+                let source = image.clone();
+                let icons = detect(&image, &page);
+                assert_eq!(icons.len(), 1, "rim{rim},pipe{pipe}");
+                icons[0].erase(&mut image);
+                for (x, y, original) in source.enumerate_pixels() {
+                    let expected = if (160..184).contains(&x) && (127..151).contains(&y) {
+                        [192; 3]
+                    } else {
+                        original.0
+                    };
+                    assert_eq!(
+                        image.get_pixel(x, y).0,
+                        expected,
+                        "rim{rim},pipe{pipe},at{x},{y}"
+                    );
+                }
+                assert!(!icons[0].remains(&image));
+            }
+        }
+    }
+
+    #[test]
+    fn equal_tone_pipes_still_need_geometry_and_a_dark_canvas_does_not_supply_a_light_surface() {
+        let (mut image, page) = fixture();
+        for y in 124..127 {
+            for x in 0..400 {
+                image.put_pixel(x, y, Rgb([20; 3]));
+            }
+        }
+        let source = image.clone();
+        let icons = detect(&image, &page);
+        assert_eq!(icons.len(), 1);
+        icons[0].erase(&mut image);
+        for y in 124..127 {
+            for x in 0..400 {
+                assert_eq!(image.get_pixel(x, y), source.get_pixel(x, y));
+            }
+        }
+        assert_eq!(image.get_pixel(172, 135).0, [192; 3]);
+        let (mut dark, page) = fixture();
+        for pixel in dark.pixels_mut() {
+            if pixel.0 == [192; 3] {
+                pixel.0 = [60; 3];
+            }
+        }
+        assert!(detect(&dark, &page).is_empty());
+    }
+
+    #[test]
+    fn a_complete_antialias_rim_is_erased_but_does_not_own_a_crossing_same_shade_pipe() {
+        for (aa, crossing, mixed) in [95u8, 163, 185, 205].into_iter().flat_map(|aa| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |crossing| [false, true].map(|mixed| (aa, crossing, mixed)))
+        }) {
+            let (mut image, page) = fixture();
+            for y in 126..152 {
+                for x in 159..185 {
+                    if x == 159 || x == 184 || y == 126 || y == 151 {
+                        image.put_pixel(x, y, Rgb([aa; 3]));
+                    }
+                }
+            }
+            if mixed {
+                for (x, y) in [
+                    (159, 127),
+                    (160, 126),
+                    (183, 126),
+                    (184, 127),
+                    (159, 150),
+                    (160, 151),
+                    (183, 151),
+                    (184, 150),
+                ] {
+                    image.put_pixel(x, y, Rgb([95; 3]));
+                }
+            }
+            if crossing {
+                for y in 124..127 {
+                    for x in 147..154 {
+                        image.put_pixel(x, y, Rgb([255, 0, 255]));
+                    }
+                    for x in 154..190 {
+                        image.put_pixel(x, y, Rgb([aa; 3]));
+                    }
+                }
+            }
+            let source = image.clone();
+            let icons = detect(&image, &page);
+            assert_eq!(icons.len(), 1);
+            icons[0].erase(&mut image);
+            for (x, y, original) in source.enumerate_pixels() {
+                let pipe = crossing && (154..190).contains(&x) && (124..127).contains(&y);
+                let rim_and_core = (159..185).contains(&x) && (126..152).contains(&y);
+                let expected = if rim_and_core && !pipe {
+                    [192; 3]
+                } else {
+                    original.0
+                };
+                assert_eq!(
+                    image.get_pixel(x, y).0,
+                    expected,
+                    "aa{aa},crossing{crossing},mixed{mixed},at{x},{y}"
+                );
+            }
+            assert!(!icons[0].remains(&image));
+        }
     }
 }

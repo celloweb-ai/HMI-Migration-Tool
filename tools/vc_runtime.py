@@ -14,10 +14,12 @@ def locate():
     # Only the redistributable payload of the licensed VS installation.
     # Never use a copy from a developer's system directory or PATH.
     tool = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    # VS 2026 uses installation major 18. Only licensed VS 17/18 payloads
+    # are candidates; Windows/System32, PATH and unrelated DLLs remain excluded.
     # Some VS 2022 workloads include the CRT but don't register the standalone
     # Redist component. Verify the actual files in each complete VS installation.
     result = subprocess.check_output([
-        str(tool), "-products", "*", "-version", "[17.0,18.0)",
+        str(tool), "-products", "*", "-version", "[17.0,19.0)",
         "-property", "installationPath", "-utf8",
     ], encoding="utf-8").strip()
     for location in result.splitlines():
@@ -28,7 +30,7 @@ def locate():
             return select_payload(root / "VC/Redist/MSVC")
         except FileNotFoundError:
             continue
-    raise FileNotFoundError("Install the Visual Studio 2022 C++ x64 redistributable component")
+    raise FileNotFoundError("Install a Visual Studio 2022 or 2026 C++ x64 redistributable component")
 
 
 def select_payload(root):
@@ -46,9 +48,9 @@ def select_payload(root):
 def copy_runtime(destination):
     directory = locate()
     record = {
-        "source": "Microsoft Visual Studio 2022 / VC / Redist / MSVC",
+        "source": "Microsoft Visual Studio 2022 or 2026 / VC / Redist / MSVC",
         "release": directory.parents[1].name, "architecture": "x64", "set": directory.name,
-        "license": "Microsoft Visual Studio 2022 license, Distributable Code",
+        "license": "Microsoft Visual Studio license, Distributable Code",
         "redistribution_list": REDIST_LIST, "files": {},
     }
     for name in FILES:

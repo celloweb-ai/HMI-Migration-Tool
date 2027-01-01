@@ -22,6 +22,8 @@ pub(crate) const SUPPORTED_EXTENSIONS: &[&str] =
     &["pdf", "docx", "png", "jpg", "jpeg", "bmp", "tif", "tiff"];
 pub(crate) use crate::model::source_revision::MAX_SOURCE_BYTES;
 const MAX_MEMBER: u64 = 80 * 1024 * 1024;
+/// Material admission diagnostics must survive analytical OCR refreshes.
+pub(crate) const DOCX_WARNING_PREFIX: &str = "DOCX:";
 const MAX_DOCX_LAYOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DOCX_RELS_BYTES: u64 = 4 * 1024 * 1024;
@@ -140,7 +142,9 @@ pub fn with_document<T>(
 }
 
 fn enforce_source_size(path: &Path) -> Result<()> {
-    if path.metadata()?.len() > MAX_SOURCE_BYTES {
+    let metadata = path.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "A origem deve ser um arquivo regular");
+    if metadata.len() > MAX_SOURCE_BYTES {
         bail!("Arquivo excede 512 MiB");
     }
     Ok(())
@@ -197,6 +201,16 @@ impl XmlStructure {
                     .depth
                     .checked_sub(1)
                     .context("Fechamento XML inesperado")?
+            }
+            Event::DocType(_) => bail!("DTD não é permitido no XML DOCX"),
+            Event::Text(text) if self.depth == 0 => {
+                anyhow::ensure!(
+                    text.xml10_content()?.trim().is_empty(),
+                    "Texto fora da raiz XML DOCX"
+                );
+            }
+            Event::CData(_) | Event::GeneralRef(_) if self.depth == 0 => {
+                bail!("Conteúdo fora da raiz XML DOCX")
             }
             Event::Eof => anyhow::ensure!(self.root && self.depth == 0, "Estrutura DOCX truncada"),
             _ => (),
@@ -329,17 +343,21 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
         .to_string_lossy()
         .to_lowercase();
     let file = path.file_name().unwrap_or_default().to_string_lossy();
+    let version_source = Source::Image(path.to_owned());
+    let import_version = version_source.version()?;
     let mut pages = vec![];
     match ext.as_str() {
         "pdf" => {
             let count = with_document(path, |doc| pdf_page_count(doc.pages().len()))?;
             anyhow::ensure!(
-                start.saturating_add(usize::from(count)) <= crate::session::MAX_PAGES,
+                usize::from(count) <= crate::session::MAX_PAGES,
                 "Documento excede 10.000 páginas"
             );
             for i in 0..count {
                 pages.push(Page::new(
-                    start + pages.len(),
+                    start
+                        .checked_add(pages.len())
+                        .context("IDs de página excedem a capacidade")?,
                     format!("{file} · Pág. {}", i + 1),
                     Source::Pdf {
                         path: path.to_path_buf(),
@@ -356,7 +374,7 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
                 .context("Estrutura DOCX ausente ou ilegível")?;
             let figures = docx::figures(&xml, &targets)?;
             anyhow::ensure!(
-                start.saturating_add(figures.len()) <= crate::session::MAX_PAGES,
+                figures.len() <= crate::session::MAX_PAGES,
                 "O DOCX excede o limite de páginas da sessão"
             );
             let checks = docx::validate_media(&mut ar, &figures)?;
@@ -371,7 +389,9 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
                     }
                 };
                 let mut page = Page::new(
-                    start + pages.len(),
+                    start
+                        .checked_add(pages.len())
+                        .context("IDs de página excedem a capacidade")?,
                     format!("{file} · Fig. {}", occurrence + 1),
                     Source::Docx {
                         path: path.to_path_buf(),
@@ -388,6 +408,9 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
                     "DOCX sem imagens raster decodificáveis. {}",
                     discarded.join("; ")
                 );
+            }
+            for page in &mut pages {
+                page.warnings.push(format!("{DOCX_WARNING_PREFIX} importação de figuras raster por ocorrência, com transformações DrawingML; a composição completa de textos/formas Word não é renderizada. Para essa composição, converta o documento completo para PDF."));
             }
             if !discarded.is_empty() {
                 let warning = format!(
@@ -424,8 +447,12 @@ pub fn import(path: &Path, start: usize) -> Result<Vec<Page>> {
         _ => bail!("Formato não suportado: {ext}"),
     }
     anyhow::ensure!(
-        start.saturating_add(pages.len()) <= crate::session::MAX_PAGES,
+        pages.len() <= crate::session::MAX_PAGES,
         "A importação excede o limite de páginas da sessão"
+    );
+    anyhow::ensure!(
+        version_source.version()? == import_version,
+        "A origem mudou durante a importação; nenhum item foi admitido"
     );
     Ok(pages)
 }

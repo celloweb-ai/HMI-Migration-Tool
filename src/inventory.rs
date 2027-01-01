@@ -1,7 +1,7 @@
 //! Round-trippable review inventory, separate from the mandatory Tags.xlsx in image ZIPs.
 use crate::bounded_io::LimitedWriter;
 use crate::{
-    export, ingest,
+    ingest,
     model::{BoxN, Kind, Page, Settings},
     processing::ImageGeometry,
 };
@@ -123,15 +123,20 @@ pub fn collect(
         let frame_geometry = frame.geometry;
         let safety_records = frame.safety_records;
         let geometry = serde_json::to_string(&frame_geometry)?;
-        let tags = export::tags(page);
+        let occurrences = crate::review::occurrences(page);
         let mut associations = HashMap::new();
-        for tag in &tags {
-            // Inventory v2 has one row per region. Do not invent a unique
-            // value for a shared tag. The workbook expands all occurrences.
-            associations
-                .entry(tag.region_id)
-                .and_modify(|v| *v = None)
-                .or_insert(Some(tag));
+        for occurrence in &occurrences {
+            // A Value row keeps its own readout. A shared Tag never invents
+            // a unique value; the separate occurrence workbook expands 1:N.
+            for region_id in [Some(occurrence.value), occurrence.tag]
+                .into_iter()
+                .flatten()
+            {
+                associations
+                    .entry(region_id)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(occurrence));
+            }
         }
         let records: HashMap<_, _> = safety_records.iter().map(|r| (r.uid, r)).collect();
         for (region_id, region) in page.regions.iter().enumerate() {
@@ -148,12 +153,18 @@ pub fn collect(
             let action = records
                 .get(&region.uid)
                 .map_or(applied.policy_action, |r| r.action);
+            let unit = association
+                .and_then(|o| o.unit)
+                .map_or("", |i| page.regions[i].text.as_str());
+            let value = association.map_or("", |o| page.regions[o.value].text.as_str());
+            ensure!(rows.len() < MAX_ROWS, "Inventário excede 100.000 regiões");
             let required = geometry.len()
                 + page.label.len()
                 + region.text.len()
                 + hash.len()
-                + association.map_or(0, |r| r.unit.len() + r.value.len())
-                + 160;
+                + unit.len()
+                + value.len()
+                + std::mem::size_of::<Row>();
             budget = budget
                 .checked_sub(required)
                 .context("Inventário excede 32 MiB")?;
@@ -166,8 +177,8 @@ pub fn collect(
                 screen: page.label.clone(),
                 kind: region.kind,
                 text: region.text.clone(),
-                unit: association.map(|r| r.unit.clone()).unwrap_or_default(),
-                value: association.map(|r| r.value.clone()).unwrap_or_default(),
+                unit: unit.to_owned(),
+                value: value.to_owned(),
                 remove: applied.remove,
                 policy_action: action.into(),
                 requested_remove: Some(region.remove),
@@ -282,6 +293,8 @@ fn encode_checked(rows: &[Row], extension: &str, cancel: &AtomicBool) -> Result<
         !rows.is_empty() && rows.len() <= MAX_ROWS,
         "Inventário vazio ou excessivo"
     );
+    let mut preflight = LimitedWriter::new(std::io::sink(), MAX_BYTES);
+    serde_json::to_writer(&mut preflight, rows)?;
     match extension.to_ascii_lowercase().as_str() {
         "json" => {
             let mut output = LimitedWriter::new(Vec::new(), MAX_BYTES);
@@ -293,6 +306,31 @@ fn encode_checked(rows: &[Row], extension: &str, cancel: &AtomicBool) -> Result<
             let csv = raw_csv_bytes(rows, cancel)?;
             let mut reader = csv::Reader::from_reader(csv.as_slice());
             let headers = reader.headers()?.clone();
+            let mut estimated = LimitedWriter::new(std::io::sink(), MAX_BYTES);
+            for record in reader.records() {
+                cancelled(cancel)?;
+                for text in record?.iter() {
+                    ensure!(
+                        text.encode_utf16().count() <= 32767,
+                        "Texto excede o limite de célula XLSX"
+                    );
+                    let charge = (text.len() as u64).saturating_mul(6).saturating_add(96);
+                    ensure!(
+                        charge <= estimated.remaining(),
+                        "Conteúdo XLSX excede 32 MiB; exporte um lote menor"
+                    );
+                    // Charge without allocating an escaped duplicate of the cell.
+                    let block = [0u8; 4096];
+                    let mut remaining = charge;
+                    while remaining > 0 {
+                        let n = remaining.min(block.len() as u64) as usize;
+                        estimated.write_all(&block[..n])?;
+                        remaining -= n as u64;
+                    }
+                }
+            }
+            let mut reader = csv::Reader::from_reader(csv.as_slice());
+            let _ = reader.headers()?;
             let mut workbook = rust_xlsxwriter::Workbook::new();
             let sheet = workbook.add_worksheet();
             sheet.set_name("Inventory")?;
@@ -312,7 +350,6 @@ fn encode_checked(rows: &[Row], extension: &str, cancel: &AtomicBool) -> Result<
                     if matches!(
                         key,
                         "schema"
-                            | "page_id"
                             | "region_id"
                             | "width"
                             | "height"
@@ -638,6 +675,7 @@ fn sync_readout_links(before: &Page, page: &mut Page) {
 
 pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Page>> {
     cancelled(cancel)?;
+    ensure!(rows.len() <= MAX_ROWS, "Inventário excede 100.000 regiões");
     let mut updated = pages.to_vec();
     let mut regions = HashMap::new();
     for page in pages {
@@ -657,6 +695,7 @@ pub fn apply(rows: &[Row], pages: &[Page], cancel: &AtomicBool) -> Result<Vec<Pa
         .enumerate()
         .map(|(index, page)| (page.id, index))
         .collect();
+    ensure!(indices.len() == pages.len(), "ID de página duplicado");
     let mut hashes = HashMap::new();
     let mut seen = HashSet::new();
     for row in rows {
@@ -1386,5 +1425,31 @@ mod regression {
         assert!(error
             .to_string()
             .contains("Planilha de inventário excessiva"));
+    }
+}
+
+#[cfg(test)]
+mod selective_integration_tests {
+    use super::*;
+    fn row() -> Row {
+        serde_json::from_value(serde_json::json!({
+            "schema":2,"page_id":9007199254740993_u64,"region_id":0,"region_uid":18446744073709551614_u64,
+            "region_revision":"test","screen":"=literal","kind":"Label","text":"literal","unit":"","value":"",
+            "remove":false,"policy_action":"preserve","width":100,"height":100,
+            "x":0.1,"y":0.1,"w":0.1,"h":0.1,"x_px":10,"y_px":10,"w_px":10,"h_px":10,
+            "source_x":0.1,"source_y":0.1,"source_w":0.1,"source_h":0.1,"source_hash":"hash","geometry":"{}"
+        })).unwrap()
+    }
+    #[test]
+    fn xlsx_preserves_large_page_and_region_ids_and_rejects_oversized_cells() {
+        let input = row();
+        let bytes = encode(std::slice::from_ref(&input), "xlsx").unwrap();
+        let result = decode(&bytes, "xlsx").unwrap();
+        assert_eq!(result[0].page_id, input.page_id);
+        assert_eq!(result[0].region_uid, input.region_uid);
+        assert_eq!(result[0].screen, "=literal");
+        let mut too_wide = input;
+        too_wide.text = "😀".repeat(16384);
+        assert!(encode(&[too_wide], "xlsx").is_err());
     }
 }

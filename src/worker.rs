@@ -23,7 +23,7 @@ use std::{
 };
 
 pub enum Task {
-    Import(Vec<PathBuf>, usize),
+    Import(Vec<PathBuf>, usize, usize),
     Thumbnails(Vec<Page>, Vec<Page>),
     LoadZoom(usize, Source),
     SearchText(Vec<Page>, String, u64),
@@ -569,6 +569,56 @@ fn search_text_once<T>(
 
 pub type TaskSender = Sender<(u64, Task)>;
 pub type MessageReceiver = Receiver<(u64, Message)>;
+// Import is one transaction. IDs and page counts have different domains.
+fn import_batch_with(
+    paths: Vec<PathBuf>,
+    start: usize,
+    existing_pages: usize,
+    cancel: &AtomicBool,
+    mut import: impl FnMut(&std::path::Path, usize) -> anyhow::Result<Vec<Page>>,
+) -> (Vec<Page>, Vec<String>) {
+    let mut pages = Vec::new();
+    let mut errors = Vec::new();
+    if existing_pages > crate::session::MAX_PAGES {
+        return (pages, vec!["Projeto excede 10.000 páginas".into()]);
+    }
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) {
+            return (Vec::new(), errors);
+        }
+        let Some(next) = start.checked_add(pages.len()) else {
+            errors.push("Identificadores de páginas excedem o limite".into());
+            return (Vec::new(), errors);
+        };
+        match import(&path, next) {
+            Ok(imported) => {
+                let total = existing_pages
+                    .checked_add(pages.len())
+                    .and_then(|count| count.checked_add(imported.len()));
+                if total.is_none_or(|count| count > crate::session::MAX_PAGES) {
+                    errors.push("Projeto excede 10.000 páginas".into());
+                    return (Vec::new(), errors);
+                }
+                for warning in imported
+                    .iter()
+                    .flat_map(|p| &p.warnings)
+                    .filter(|w| w.starts_with("DOCX:"))
+                {
+                    if !errors.contains(warning) {
+                        errors.push(warning.clone());
+                    }
+                }
+                pages.extend(imported);
+            }
+            Err(error) => errors.push(format!("{}: {error:#}", path.display())),
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        pages.clear();
+    }
+    (pages, errors)
+}
+
 pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, MessageReceiver) {
     let (tx, rx) = mpsc::channel();
     let (out, input) = mpsc::channel();
@@ -624,29 +674,9 @@ pub fn start(ctx: egui::Context, cancel: Arc<AtomicBool>) -> (TaskSender, Messag
                 Work::Task(task) => *task,
             };
             match task {
-                Task::Import(paths, start) => {
-                    let mut pages = vec![];
-                    let mut errors = vec![];
-                    for path in paths {
-                        if cancel.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        match ingest::import(&path, start + pages.len()) {
-                            Ok(p) => {
-                                for warning in p
-                                    .iter()
-                                    .flat_map(|p| &p.warnings)
-                                    .filter(|w| w.starts_with("DOCX:"))
-                                {
-                                    if !errors.contains(warning) {
-                                        errors.push(warning.clone());
-                                    }
-                                }
-                                pages.extend(p);
-                            }
-                            Err(e) => errors.push(format!("{}: {e:#}", path.display())),
-                        }
-                    }
+                Task::Import(paths, start, existing_pages) => {
+                    let (pages, errors) =
+                        import_batch_with(paths, start, existing_pages, &cancel, ingest::import);
                     send(Message::Imported(pages, errors));
                 }
                 Task::Thumbnails(..) => {
@@ -1669,5 +1699,61 @@ fn worker_colors_match_the_previous_rgba_upload_for_opaque_and_transparent_pixel
         let new = color_image(&img);
         assert_eq!(new.size, old.size);
         assert_eq!(new.pixels, old.pixels);
+    }
+}
+
+#[cfg(test)]
+mod import_transaction_tests {
+    use super::*;
+    fn page(id: usize) -> Page {
+        Page::new(
+            id,
+            "page".into(),
+            Source::Image("unavailable-test-source.png".into()),
+        )
+    }
+    #[test]
+    fn cumulative_limit_is_transactional_and_distinct_from_start_id() {
+        let paths = vec!["a".into(), "b".into()];
+        let mut calls = 0;
+        let (pages, errors) = import_batch_with(
+            paths,
+            700,
+            crate::session::MAX_PAGES - 1,
+            &AtomicBool::new(false),
+            |_, id| {
+                calls += 1;
+                Ok(vec![page(id)])
+            },
+        );
+        assert_eq!(calls, 2);
+        assert!(pages.is_empty());
+        assert_eq!(errors, ["Projeto excede 10.000 páginas"]);
+        let (pages, errors) = import_batch_with(
+            vec!["a".into()],
+            700,
+            crate::session::MAX_PAGES - 1,
+            &AtomicBool::new(false),
+            |_, id| Ok(vec![page(id)]),
+        );
+        assert!(errors.is_empty());
+        assert_eq!(pages[0].id, 700);
+    }
+    #[test]
+    fn overflowing_next_id_stops_before_import_and_discards_partial_batch() {
+        let mut calls = 0;
+        let (pages, errors) = import_batch_with(
+            vec!["a".into(), "b".into()],
+            usize::MAX,
+            0,
+            &AtomicBool::new(false),
+            |_, id| {
+                calls += 1;
+                Ok(vec![page(id)])
+            },
+        );
+        assert_eq!(calls, 1);
+        assert!(pages.is_empty());
+        assert_eq!(errors, ["Identificadores de páginas excedem o limite"]);
     }
 }

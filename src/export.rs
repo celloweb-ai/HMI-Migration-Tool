@@ -61,6 +61,14 @@ pub fn tag_names(page: &Page) -> impl Iterator<Item = String> + '_ {
         .filter_map(|r| ocr::normalize_tag(&r.text))
 }
 pub fn tags(page: &Page) -> Vec<TagRow> {
+    build_tag_rows(page, None, false).expect("unbounded tag view")
+}
+
+fn build_tag_rows(
+    page: &Page,
+    geometry: Option<&processing::ImageGeometry>,
+    bounded: bool,
+) -> Result<Vec<TagRow>> {
     let occurrences = crate::review::occurrences(page);
     let mut links: HashMap<usize, Vec<&crate::review::Occurrence>> = HashMap::new();
     for occurrence in &occurrences {
@@ -69,61 +77,81 @@ pub fn tags(page: &Page) -> Vec<TagRow> {
         }
     }
     let mut rows = Vec::new();
+    let mut bytes = 0;
     for (region_id, r) in page
         .regions
         .iter()
         .enumerate()
         .filter(|(_, r)| r.kind == Kind::Tag)
     {
-        let tag = ocr::normalize_tag(&r.text).unwrap_or_else(|| r.text.trim().to_owned());
-        let row = |link: Option<&crate::review::Occurrence>| TagRow {
-            region_id,
-            tag_uid: r.uid,
-            unit_uid: link.and_then(|o| o.unit).map(|i| page.regions[i].uid),
-            role: link.map(|o| o.role).unwrap_or_default(),
-            value_uid: link.map(|o| page.regions[o.value].uid),
-            screen: page.label.clone(),
-            tag: tag.clone(),
-            unit: link
-                .and_then(|o| o.unit)
-                .map(|i| page.regions[i].text.clone())
-                .unwrap_or_default(),
-            value: link
-                .map(|o| page.regions[o.value].text.clone())
-                .unwrap_or_default(),
-            x: r.rect.x,
-            y: r.rect.y,
-            w: r.rect.w,
-            h: r.rect.h,
-        };
-        if let Some(linked) = links.get(&region_id) {
-            rows.extend(linked.iter().map(|link| row(Some(link))));
+        let rect = if let Some(geometry) = geometry {
+            let Some(rect) = geometry.map_rect(r.rect) else {
+                continue;
+            };
+            rect
         } else {
-            rows.push(row(None));
+            r.rect
+        };
+        let associated = links.get(&region_id);
+        for index in 0..associated.map_or(1, Vec::len) {
+            let link = associated.and_then(|items| items.get(index)).copied();
+            let unit = link
+                .and_then(|o| o.unit)
+                .map(|i| page.regions[i].text.as_str())
+                .unwrap_or("");
+            let value = link
+                .map(|o| page.regions[o.value].text.as_str())
+                .unwrap_or("");
+            if bounded {
+                anyhow::ensure!(
+                    rows.len() < MAX_TAG_ROWS,
+                    "A planilha excede 100.000 ocorrências; exporte um lote menor"
+                );
+                account_tag_text([&page.label, &r.text, value, unit, ""], &mut bytes)?;
+            }
+            rows.push(TagRow {
+                region_id,
+                tag_uid: r.uid,
+                role: link.map(|o| o.role).unwrap_or_default(),
+                value_uid: link.map(|o| page.regions[o.value].uid),
+                unit_uid: link.and_then(|o| o.unit).map(|i| page.regions[i].uid),
+                screen: page.label.clone(),
+                tag: ocr::normalize_tag(&r.text).unwrap_or_else(|| r.text.trim().to_owned()),
+                unit: unit.to_owned(),
+                value: value.to_owned(),
+                x: rect.x,
+                y: rect.y,
+                w: rect.w,
+                h: rect.h,
+            });
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// The tag view and the mandatory workbook share this exact geometry filter.
 pub(crate) fn output_tags(page: &Page, geometry: &processing::ImageGeometry) -> Vec<TagRow> {
-    let mut rows = tags(page);
-    rows.retain_mut(|tag| {
-        let Some(rect) = geometry.map_rect(crate::model::BoxN {
-            x: tag.x,
-            y: tag.y,
-            w: tag.w,
-            h: tag.h,
-        }) else {
-            return false;
-        };
-        tag.x = rect.x;
-        tag.y = rect.y;
-        tag.w = rect.w;
-        tag.h = rect.h;
-        true
-    });
-    rows
+    build_tag_rows(page, Some(geometry), false).expect("unbounded tag view")
+}
+
+const MAX_TAG_METADATA_BYTES: u64 = 32 * 1024 * 1024;
+fn account_tag_text(texts: [&str; 5], used: &mut u64) -> Result<()> {
+    for text in texts {
+        anyhow::ensure!(
+            text.encode_utf16().count() <= 32767,
+            "Texto excede o limite de célula XLSX"
+        );
+        let next = used.saturating_add((text.len() as u64).saturating_mul(6).saturating_add(256));
+        anyhow::ensure!(
+            next <= MAX_TAG_METADATA_BYTES,
+            "Metadados Tags.xlsx excedem 32 MiB; exporte um lote menor"
+        );
+        *used = next;
+    }
+    Ok(())
+}
+fn account_tag_metadata(tag: &TagRow, stem: &str, used: &mut u64) -> Result<()> {
+    account_tag_text([&tag.screen, &tag.tag, &tag.value, &tag.unit, stem], used)
 }
 
 const TAG_HEADERS: [&str; 14] = [
@@ -161,6 +189,10 @@ fn tag_workbook(
         rows.len() <= MAX_TAG_ROWS,
         "A planilha excede 100.000 ocorrências; exporte um lote menor"
     );
+    let mut metadata_bytes = 0;
+    for (tag, stem) in rows {
+        account_tag_metadata(tag, stem, &mut metadata_bytes)?;
+    }
     let mut workbook = rust_xlsxwriter::Workbook::new();
     let sheet = workbook.add_worksheet();
     sheet.set_name("Tags")?;
@@ -313,6 +345,7 @@ fn configuration_with_model(pages: &[Page], settings: &Settings, model: (&str, &
                 &p.regions,
                 &p.readout_links,
                 &p.pixel_cleanups,
+                &p.warnings,
                 p.preview_pixels,
             )
         })
@@ -620,6 +653,7 @@ fn export_impl(
     let mut zip = ZipWriter::new(file);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     let mut tag_rows = Vec::new();
+    let mut tag_metadata_bytes = 0;
     let mut screens = Vec::with_capacity(pages.len());
     let mut warnings = vec![];
     let mut exported = 0;
@@ -704,7 +738,7 @@ fn export_impl(
                 let processed = processing::render_operational(&original, &p, settings_ref).0;
                 processed.qa.check_integrity()?;
                 if approved.is_some() { verify_preview(&p,&processed.image)?; }
-                let final_tags=output_tags(&p,&processed.geometry);
+                let final_tags=build_tag_rows(&p,Some(&processed.geometry),true)?;
                 let output = processed.image;
                 let post_report = processed.report;
                 let qa_warning = qa_warning(&p, settings_ref, &processed.qa);
@@ -754,7 +788,10 @@ fn export_impl(
                         tag_rows.len().saturating_add(rp.tags.len()) <= MAX_TAG_ROWS,
                         "A planilha excede 100.000 ocorrências. Exporte um lote menor."
                     );
-                    tag_rows.extend(rp.tags.into_iter().map(|tag| (tag, unique_stem.clone())));
+                    for tag in rp.tags {
+                        account_tag_metadata(&tag, &unique_stem, &mut tag_metadata_bytes)?;
+                        tag_rows.push((tag, unique_stem.clone()));
+                    }
                     if let Some(message) = rp.qa_warning {
                         qa_warning_screens += 1;
                         warnings.push(message);
@@ -1478,4 +1515,26 @@ fn approved_export_never_restarts_bounded_candidate_discovery() {
         .regions
         .iter()
         .any(|u| u.kind == Kind::Unit && u.text == "%" && !u.remove));
+}
+
+#[cfg(test)]
+mod selective_integration_tests {
+    use super::*;
+    #[test]
+    fn material_admission_warnings_invalidate_the_export_snapshot() {
+        let mut page = Page::new(1, "A".into(), Source::Image("missing-test.png".into()));
+        let before = configuration(std::slice::from_ref(&page), &Settings::default());
+        page.warnings
+            .push("DOCX: composição Word não renderizada".into());
+        assert_ne!(before, configuration(&[page], &Settings::default()));
+    }
+    #[test]
+    fn xlsx_budget_is_checked_on_borrowed_text_before_building_rows() {
+        let mut used = 0;
+        assert!(account_tag_text([&"😀".repeat(16384), "", "", "", ""], &mut used).is_err());
+        let mut used = MAX_TAG_METADATA_BYTES - 5;
+        assert!(account_tag_text(["x", "", "", "", ""], &mut used).is_err());
+        let page = Page::new(0, "test".into(), Source::Image("test.png".into()));
+        assert!(build_tag_rows(&page, None, true).unwrap().is_empty());
+    }
 }

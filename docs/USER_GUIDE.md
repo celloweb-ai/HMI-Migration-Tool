@@ -1,6 +1,6 @@
 # HMI Migration Tool — User guide
 
-In version 4.1.13, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
+In version 4.1.14, compare the normalized image with the original before exporting. Check engineering units, outlines, valve badges and pump indicators. Tags.xlsx retains the original readings linked to tags.
 
 ## Start here
 

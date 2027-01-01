@@ -233,6 +233,9 @@ pub fn inspect(
         serde_json::to_vec_pretty(&serde_json::json!({
             "app": crate::branding::APP_NAME, "version": env!("CARGO_PKG_VERSION"),
             "pipeline_version": crate::versions::RENDER_PIPELINE, "inspection_passed": passed,
+            "render_source_sha256": env!("HMI_RENDER_SOURCE_SHA256"),
+            "session_schema": crate::versions::SESSION_SCHEMA,
+            "page_analysis_version": crate::versions::PAGE_ANALYSIS,
             "source_dimensions": [original.width(), original.height()], "source_crop": page.crop,
             "pdf_render":pdf_details,
             "neutral_fill_trace": fill_report,

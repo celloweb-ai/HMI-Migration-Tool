@@ -218,7 +218,7 @@ fn language_buttons_translate_the_open_interface_and_persist_both_directions() {
     std::fs::remove_file(path).unwrap();
 }
 
-fn canvas_ux_fixture(ctx: &egui::Context) -> App {
+pub(super) fn canvas_ux_fixture(ctx: &egui::Context) -> App {
     let _ = ctx.run(
         egui::RawInput {
             max_texture_side: Some(4096),
@@ -258,7 +258,7 @@ fn canvas_ux_fixture(ctx: &egui::Context) -> App {
     app
 }
 
-fn canvas_ux_frame(
+pub(super) fn canvas_ux_frame(
     ctx: &egui::Context,
     app: &mut App,
     size: Vec2,
@@ -1941,6 +1941,9 @@ fn paint_checks_reuse_metadata_but_navigation_rechecks_the_file() {
     let ctx = egui::Context::default();
     let (mut a, _, _) = app(&ctx);
     let src = source("passive-revision");
+    // This scenario proves reuse of stable metadata, not recent-write policy.
+    // Let the OS change stamp pass the same 3s settling window as source hashes.
+    std::thread::sleep(Duration::from_millis(3100));
     let mut page = Page::new(0, "Display".into(), src.clone());
     page.selected = true;
     assert!(page.confirm_crop());

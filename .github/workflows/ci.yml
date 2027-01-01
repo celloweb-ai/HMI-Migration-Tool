@@ -42,7 +42,15 @@ jobs:
           path: evidence/dependency-health.json
           if-no-files-found: error
       - name: Build and package current sources
-        run: python tools/package.py
+        run: python tools/package.py --run-ui-acceptance --qa-directory "evidence/windows-ui-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Preserve native UI acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Windows-native-UI-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/windows-ui-*/
+          include-hidden-files: true
+          if-no-files-found: warn
       - name: Neutrality gate for the portable package
         run: |
           $appVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value

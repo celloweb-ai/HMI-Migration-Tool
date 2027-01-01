@@ -199,6 +199,9 @@ impl App {
             let path = page.source.path();
             if seen.insert(path) {
                 let stamp = crate::model::source_revision::fingerprint(path).ok()??;
+                if !crate::model::source_revision::cacheable(&stamp) {
+                    return None;
+                }
                 hash.update(serde_json::to_vec(&(path, stamp)).ok()?);
             }
         }

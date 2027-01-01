@@ -3,9 +3,56 @@ import argparse
 from copy import deepcopy
 import hashlib
 import json
+import sys
+import os
+import tempfile
 from pathlib import Path
 
 import onnx
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from promotion_gate import require_promotion_evidence
+
+def _require_app_graph(model):
+    tensors = {item.name: item for item in model.graph.output}
+    if len(model.graph.input) != 1 or model.graph.input[0].name != "input" or set(tensors) != {"probs", "fill_probs"}:
+        raise ValueError("Candidate does not implement the app model interface")
+    for tensor, channels in [(model.graph.input[0], 3), (tensors["probs"], 7), (tensors["fill_probs"], 1)]:
+        kind = tensor.type.tensor_type
+        if kind.elem_type != onnx.TensorProto.FLOAT or len(kind.shape.dim) != 4 or kind.shape.dim[1].dim_value != channels:
+            raise ValueError("Candidate dtype/layout/channel contract differs from the app")
+        for index, expected in [(0, 1), (2, 192), (3, 192)]:
+            dim = kind.shape.dim[index]
+            if dim.HasField("dim_value") and dim.dim_value != expected:
+                raise ValueError("Candidate fixed shape cannot accept the app patch")
+    # Walk nested graphs/functions/sparse tensors without resolving any external paths.
+    def embedded(message):
+        if isinstance(message, onnx.TensorProto):
+            if message.external_data or message.data_location == onnx.TensorProto.EXTERNAL:
+                raise ValueError("External model weights cannot be promoted")
+        for field, value in message.ListFields():
+            if field.message_type is not None:
+                if field.is_repeated:
+                    for child in value: embedded(child)
+                else: embedded(value)
+    embedded(model)
+
+
+def _atomic_write(path, data):
+    path = Path(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".partial", delete=False) as file:
+            temporary = Path(file.name)
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 
 
 def _read(path):
@@ -103,16 +150,27 @@ def require_evidence(source, root, protocol):
     return sha(freeze_file)
 
 
-def promote(source, destination, expected_sha256, *, root=None, protocol=None):
+def promote(source, destination, expected_sha256, *, root=None, protocol=None, reference_model=None, data_root=None, run=None):
+    # Keep the 4.1.13 API/--root; explicit run is an optional compatible alias.
+    source, destination = Path(source), Path(destination)
+    root = root if root is not None else data_root
+    run = Path(run) if run is not None else source.parent
+    if source.stat().st_size > 512 * 1024 * 1024:
+        raise ValueError("Model exceeds 512 MiB")
     if hashlib.sha256(source.read_bytes()).hexdigest() != expected_sha256:
         raise ValueError("Unexpected trained model digest")
     if root is None or protocol is None:
         raise ValueError("Frozen evaluation evidence is required")
-    freeze_digest = require_evidence(source, root, protocol)
-    return _rewrite_metadata(source, destination, expected_sha256, freeze_digest)
+    if source.resolve() != (run / "canvas_fill_candidate.onnx").resolve():
+        raise ValueError("Evidence run does not contain this candidate")
+    if destination.suffix.lower() != ".onnx" or source.resolve() == destination.resolve():
+        raise ValueError("Promotion must preserve the candidate source and write a separate ONNX")
+    evidence = require_promotion_evidence(root, run, protocol, expected_sha256, reference_model)
+    _require_app_graph(onnx.load_model_from_string(source.read_bytes()))
+    return _rewrite_metadata(source, destination, expected_sha256, evidence["bindings"]["evaluation_frozen_sha256"], evidence)
 
 
-def _rewrite_metadata(source, destination, expected_sha256, freeze_digest):
+def _rewrite_metadata(source, destination, expected_sha256, freeze_digest, evidence=None):
     original_bytes=source.read_bytes()
     if hashlib.sha256(original_bytes).hexdigest()!=expected_sha256:
         raise ValueError("Unexpected trained model digest")
@@ -139,7 +197,10 @@ def _rewrite_metadata(source, destination, expected_sha256, freeze_digest):
         existing.domain=original.domain
         existing.model_version=original.model_version
         if existing.SerializeToString()!=original.SerializeToString():raise FileExistsError(destination)
-    onnx.save(bundled,destination)
+    bundled_bytes = bundled.SerializeToString()
+    if hashlib.sha256(source.read_bytes()).hexdigest() != expected_sha256:
+        raise ValueError("Candidate changed during promotion")
+    _atomic_write(destination, bundled_bytes)
     report={"schema":1,"freeze_sha256":freeze_digest,"model":"neutral_fill_v12", "trained_sha256":expected_sha256,
             "bundled_sha256":hashlib.sha256(destination.read_bytes()).hexdigest(),
             "computational_graph_unchanged":True,"changes":["graph.name","doc_string","domain","model_version"],
@@ -147,7 +208,9 @@ def _rewrite_metadata(source, destination, expected_sha256, freeze_digest):
             "output":{"name":"fill_probs","shape":[1,1,192,192]},
             "threshold":.95,"core_kernel":5,"source_rim_pixels":1,
             "policy":"source_neutral_component_core_with_all_recognized_text_and_app_protection_veto/v1"}
-    destination.with_suffix(".json").write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
+    if evidence is not None:
+        report["promotion_evidence"] = evidence
+    _atomic_write(destination.with_suffix(".json"), (json.dumps(report,indent=2)+"\n").encode("utf-8"))
     return report
 
 
@@ -156,10 +219,11 @@ def main():
     parser.add_argument("source",type=Path)
     parser.add_argument("destination",type=Path)
     parser.add_argument("--sha256",required=True)
-    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--root", "--data-root", dest="root", type=Path, required=True)
+    parser.add_argument("--reference-model", type=Path)
     parser.add_argument("--protocol", type=Path, required=True)
     args=parser.parse_args()
-    print(json.dumps(promote(args.source,args.destination,args.sha256,root=args.root,protocol=args.protocol),indent=2))
+    print(json.dumps(promote(args.source,args.destination,args.sha256,root=args.root,protocol=args.protocol,reference_model=args.reference_model),indent=2))
 
 
 if __name__=="__main__":main()

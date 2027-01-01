@@ -44,7 +44,7 @@ pub(crate) fn fingerprint(path: &Path) -> io::Result<Option<Stamp>> {
     stamp(&File::open(path)?)
 }
 
-fn cacheable(stamp: &Stamp) -> bool {
+pub(crate) fn cacheable(stamp: &Stamp) -> bool {
     // ChangeTime can have coarser resolution than rapid writes (including on
     // Windows CI volumes). Never reuse a digest within the timestamp's settling
     // window, even when length and the restored modification time also agree.

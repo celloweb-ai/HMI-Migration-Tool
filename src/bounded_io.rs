@@ -11,6 +11,9 @@ impl<W> LimitedWriter<W> {
             remaining: limit,
         }
     }
+    pub fn remaining(&self) -> u64 {
+        self.remaining
+    }
     pub fn into_inner(self) -> W {
         self.inner
     }

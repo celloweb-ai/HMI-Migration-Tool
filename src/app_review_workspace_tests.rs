@@ -1939,96 +1939,107 @@ fn t07_escape_cancels_a_partial_gesture_without_interrupting_ocr() {
 
 #[test]
 fn located_quality_navigation_is_bidirectional_local_and_removes_pixels_by_explicit_decision() {
-    let (ctx, mut app, _, _) = fixture(2);
-    let mut qa = qa();
-    qa.passed = false;
-    qa.red_pixels = 40;
-    qa.reasons = vec!["pixels vermelhos residuais: 40".into()];
-    let first = BoxN {
-        x: 0.2,
-        y: 0.3,
-        w: 0.02,
-        h: 0.03,
-    };
-    let second = BoxN {
-        x: 0.6,
-        y: 0.7,
-        ..first
-    };
-    qa.pixel_findings = vec![
-        crate::experion_theme::PixelFinding {
-            component: Some([42; 32]),
-            reason: "pixels vermelhos residuais".into(),
-            rect: first,
-            pixels: 20,
-        },
-        crate::experion_theme::PixelFinding {
-            component: Some([42; 32]),
-            reason: "pixels vermelhos residuais".into(),
-            rect: second,
-            pixels: 20,
-        },
-    ];
-    app.fixture_prepared(0, qa.clone());
-    app.fixture_prepared(1, qa.clone());
-    let before = export::review_configuration(&app.selected(), &app.project.settings);
-    app.next_review_problem(true);
-    assert_eq!(app.review.highlighted_bbox, Some(first));
-    app.next_review_problem(true);
-    assert_eq!(app.review.highlighted_bbox, Some(second));
-    app.next_review_problem(false);
-    assert_eq!(app.review.highlighted_bbox, Some(first));
-    assert_eq!(app.selection.focus, Some(0));
-    assert!(!app.views.comparison);
-    assert!(app.project.pages[0].regions.is_empty());
-    // Queue buttons are focusable widgets too. egui's generic
-    // wants_keyboard_input() is true here and must not swallow their shortcuts.
-    for (key, expected) in [(egui::Key::ArrowDown, second), (egui::Key::ArrowUp, first)] {
-        app.review.workspace.focus_queue = true;
-        frame(&ctx, &mut app, vec![]);
-        assert_eq!(
-            ctx.memory(|m| m.focused()),
-            app.review.workspace.queue_focus
-        );
-        assert!(ctx.wants_keyboard_input());
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(380., 740.))),
-                events: vec![key_event(key, egui::Modifiers::ALT)],
-                ..Default::default()
+    for reason in [
+        "pixels vermelhos residuais",
+        "pixels verdes residuais",
+        "pixels azuis residuais",
+    ] {
+        let (ctx, mut app, _, _) = fixture(2);
+        let mut qa = qa();
+        qa.passed = false;
+        qa.red_pixels = if reason == "pixels vermelhos residuais" {
+            40
+        } else {
+            0
+        };
+        qa.reasons = vec![format!("{reason}: 40")];
+        let first = BoxN {
+            x: 0.2,
+            y: 0.3,
+            w: 0.02,
+            h: 0.03,
+        };
+        let second = BoxN {
+            x: 0.6,
+            y: 0.7,
+            ..first
+        };
+        qa.pixel_findings = vec![
+            crate::experion_theme::PixelFinding {
+                component: Some([42; 32]),
+                reason: reason.into(),
+                rect: first,
+                pixels: 20,
             },
-            |ctx| {
-                app.element_shortcuts(ctx);
-                egui::CentralPanel::default().show(ctx, |ui| app.review_controls(ui));
+            crate::experion_theme::PixelFinding {
+                component: Some([42; 32]),
+                reason: reason.into(),
+                rect: second,
+                pixels: 20,
             },
-        );
-        assert_eq!(app.review.highlighted_bbox, Some(expected));
+        ];
+        app.fixture_prepared(0, qa.clone());
+        app.fixture_prepared(1, qa.clone());
+        let before = export::review_configuration(&app.selected(), &app.project.settings);
+        app.next_review_problem(true);
+        assert_eq!(app.review.highlighted_bbox, Some(first));
+        app.next_review_problem(true);
+        assert_eq!(app.review.highlighted_bbox, Some(second));
+        app.next_review_problem(false);
+        assert_eq!(app.review.highlighted_bbox, Some(first));
         assert_eq!(app.selection.focus, Some(0));
+        assert!(!app.views.comparison);
+        assert!(app.project.pages[0].regions.is_empty());
+        // Queue buttons are focusable widgets too. egui's generic
+        // wants_keyboard_input() is true here and must not swallow their shortcuts.
+        for (key, expected) in [(egui::Key::ArrowDown, second), (egui::Key::ArrowUp, first)] {
+            app.review.workspace.focus_queue = true;
+            frame(&ctx, &mut app, vec![]);
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                app.review.workspace.queue_focus
+            );
+            assert!(ctx.wants_keyboard_input());
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(380., 740.))),
+                    events: vec![key_event(key, egui::Modifiers::ALT)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.element_shortcuts(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| app.review_controls(ui));
+                },
+            );
+            assert_eq!(app.review.highlighted_bbox, Some(expected));
+            assert_eq!(app.selection.focus, Some(0));
+        }
+        app.remove_pixel_problem();
+        assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
+        assert!(
+            app.project.pages[0].regions.is_empty()
+                && app.project.pages[1].pixel_cleanups.is_empty()
+        );
+        assert_eq!(app.history.undo.len(), 1);
+        assert_ne!(
+            before,
+            export::review_configuration(&app.selected(), &app.project.settings)
+        );
+        assert_eq!(
+            app.checked_workflow_limit(),
+            2,
+            "A decision cannot waive image QA"
+        );
+        app.fixture_prepared(0, qa);
+        let local = app.local_review();
+        app.focus_problem(&local.decisions[0]);
+        app.resolve_pixel_problem(true);
+        assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
+        assert!(app.project.pages[0].pixel_cleanups[0].keep);
+        app.undo();
+        assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
+        assert!(!app.project.pages[0].pixel_cleanups[0].keep);
     }
-    app.remove_pixel_problem();
-    assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
-    assert!(
-        app.project.pages[0].regions.is_empty() && app.project.pages[1].pixel_cleanups.is_empty()
-    );
-    assert_eq!(app.history.undo.len(), 1);
-    assert_ne!(
-        before,
-        export::review_configuration(&app.selected(), &app.project.settings)
-    );
-    assert_eq!(
-        app.checked_workflow_limit(),
-        2,
-        "A decision cannot waive image QA"
-    );
-    app.fixture_prepared(0, qa);
-    let local = app.local_review();
-    app.focus_problem(&local.decisions[0]);
-    app.resolve_pixel_problem(true);
-    assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
-    assert!(app.project.pages[0].pixel_cleanups[0].keep);
-    app.undo();
-    assert_eq!(app.project.pages[0].pixel_cleanups.len(), 1);
-    assert!(!app.project.pages[0].pixel_cleanups[0].keep);
 }
 
 #[test]
@@ -2207,4 +2218,18 @@ fn review_blocker_navigates_to_unsafe_removal_and_keep_needs_no_fake_ocr() {
     assert!(export::validate_for_export(&app.selected(), &app.project.settings).is_empty());
     app.undo();
     assert!(!export::validate_for_export(&app.selected(), &app.project.settings).is_empty());
+}
+
+#[test]
+fn recent_source_stamps_cannot_authorize_a_persistent_workflow_memo() {
+    let (_, app, _, _) = fixture(1);
+    assert!(
+        app.workflow_key().is_none(),
+        "Freshly written metadata is not a stable cache identity"
+    );
+    std::fs::remove_file(app.project.pages[0].source.path()).unwrap();
+    assert!(
+        app.workflow_key().is_none(),
+        "Unavailable sources never yield a cache identity"
+    );
 }

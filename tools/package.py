@@ -221,13 +221,9 @@ def publish_package(staging, destination, temporary_archive, archive, release_ro
 
 def ui_smoke_stages():
     """Use this source revision's native smoke contract, rather than a stale count."""
-    source = (ROOT / "src/app_smoke.rs").read_text(encoding="utf-8-sig")
-    declaration = re.search(
-        r"const\s+SMOKE_STAGES\s*:\s*\[.*?;\s*(\d+)\s*\]\s*=\s*\[(.*?)\];", source, re.S)
-    if declaration is None:
-        raise ValueError("Native UI smoke stage declaration is missing")
-    stages = re.findall(r'"(\d{2}-[a-z0-9-]+)"', declaration[2])
-    if len(stages) != int(declaration[1]) or len(stages) != len(set(stages)):
+    contract = json.loads((ROOT / "assets/ui-smoke-stages.json").read_text(encoding="utf-8"))
+    stages = [stage["name"] for stage in contract["stages"]]
+    if not stages or len(stages) != len(set(stages)) or any(not re.fullmatch(r"\d{2}-[a-z0-9-]+", stage) for stage in stages):
         raise ValueError("Native UI smoke stage identities are incomplete or duplicated")
     return stages
 
@@ -237,6 +233,11 @@ def _png_capture(path):
     if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
         raise ValueError("UI capture is missing or exceeds the file limit: " + path.name)
     payload = path.read_bytes()
+    try:
+        from .ui_evidence import png_dimensions
+    except ImportError:
+        from ui_evidence import png_dimensions
+    png_dimensions(payload)
     if not payload.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("UI capture is not a PNG: " + path.name)
     offset, dimensions, has_image = 8, None, False
@@ -269,6 +270,10 @@ def _png_capture(path):
 
 
 def validate_ui_evidence(path, version, source_sha256):
+    try:
+        from .ui_evidence import validate_ui_evidence as validate_shared
+    except ImportError:
+        from ui_evidence import validate_ui_evidence as validate_shared
     proof = json.loads(path.read_text(encoding="utf-8-sig"))
     stages = ui_smoke_stages()
     if (proof.get("version") != version or proof.get("errors") != []
@@ -289,6 +294,7 @@ def validate_ui_evidence(path, version, source_sha256):
             or len({image["sha256"] for image in captures}) != len(stages)
             or any(w < 640 or h < 360 for w, h in (image["dimensions"] for image in captures))):
         raise ValueError("UI capture is missing its stage binding, repeated, swapped or too small")
+    validate_shared(path, version, source_sha256)
     return dict(proof, verified_captures=captures)
 
 def built_executable(report):
@@ -321,15 +327,139 @@ def copy_local_licenses(pkg, dest):
         shutil.copy2(source, out / source.name)
 
 
-def main():
-    CARGO_HOME = Path(os.environ.get("CARGO_HOME", ROOT / ".dev/cargo-home" if (ROOT / ".dev/cargo-home").is_dir() else Path.home() / ".cargo"))
-    VERSION = package_version()
+def copy_verified_asset(source, destination, expected_sha256):
+    """Revalidate canonical bytes on both sides of staging; never bless a local runtime."""
+    if hashlib.sha256(source.read_bytes()).hexdigest() != expected_sha256:
+        raise RuntimeError(f"Model/runtime integrity failure: {source.name}")
+    shutil.copy2(source, destination)
+    if hashlib.sha256(destination.read_bytes()).hexdigest() != expected_sha256:
+        raise RuntimeError(f"Asset changed while staging: {source.name}")
+
+
+def file_sha256(path):
+    with Path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def create_ui_evidence_directory(version, requested=None):
+    evidence = ROOT / "evidence"
+    evidence.mkdir(exist_ok=True)
+    if requested is None:
+        return Path(tempfile.mkdtemp(prefix=f"windows-ui-{version}-", dir=evidence))
+    directory = Path(requested).resolve()
+    if not directory.is_relative_to(evidence.resolve()):
+        raise ValueError("UI evidence must remain in this checkout's evidence directory")
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
+def build_release_artifact(cargo_home, qa=None):
+    """One Cargo build, with the effective path/hash retained for UI provenance."""
     with tempfile.TemporaryDirectory() as tmp:
         artifact = Path(tmp) / "build.json"
         subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "tools/build.ps1"),
                         "-ReleaseOnly", "-ArtifactReport", str(artifact), "-Python", sys.executable],
-                       cwd=ROOT, env={**os.environ, "CARGO_HOME": str(CARGO_HOME)}, check=True)
-        executable, source_sha256 = built_executable(artifact)
+                       cwd=ROOT, env={**os.environ, "CARGO_HOME": str(cargo_home)}, check=True)
+        executable, digest = built_executable(artifact)
+        if qa is not None:
+            shutil.copy2(artifact, qa / "build-artifact.json")
+    return executable, digest
+
+
+def stage_source_ui_runtime(executable, digest, packaged_directory, destination):
+    """Run unchanged Cargo bytes with verified adjacent assets, outside target."""
+    try:
+        from .asset_paths import relative_path
+        from .asset_readiness import wait_for_assets
+        from .vc_runtime import FILES
+    except ImportError:
+        from asset_paths import relative_path
+        from asset_readiness import wait_for_assets
+        from vc_runtime import FILES
+    manifest = json.loads((ROOT / "runtime/asset-manifest.json").read_text(encoding="utf-8"))
+    if json.loads((packaged_directory / "models/manifest.json").read_text(encoding="utf-8")) != manifest:
+        raise ValueError("Source UI runtime manifest differs from canonical assets")
+    models = destination / "models"
+    models.mkdir()
+    copied = {}
+    candidate = destination / executable.name
+    copy_verified_asset(executable, candidate, digest)
+    copied[candidate.name] = digest
+    for asset in manifest["assets"]:
+        relative = relative_path(asset)
+        target = models / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copy_verified_asset(packaged_directory / "models" / relative, target, asset["sha256"])
+        copied[(Path("models") / relative).as_posix()] = asset["sha256"]
+    shutil.copy2(packaged_directory / "models/manifest.json", models / "manifest.json")
+    crt = json.loads((packaged_directory / "vc-runtime.json").read_text(encoding="utf-8"))
+    if set(crt["files"]) != set(FILES):
+        raise ValueError("Source UI requires the complete verified CRT payload")
+    for name in FILES:
+        expected = crt["files"][name]["sha256"]
+        copy_verified_asset(packaged_directory / name, destination / name, expected)
+        copied[name] = expected
+    for name in ("pdfium.dll", "vc-runtime.json"):
+        expected = file_sha256(packaged_directory / name)
+        copy_verified_asset(packaged_directory / name, destination / name, expected)
+        copied[name] = expected
+    readiness = wait_for_assets(models)
+    return candidate, copied, readiness
+
+
+def run_live_ui_acceptance(executable, source_digest, packaged_executable, qa, version, packaged_expected_sha256=None):
+    """Execute two fresh 23-stage GUI runs, keeping the two byte identities distinct."""
+    try:
+        from .accept_ui import accept
+    except ImportError:
+        from accept_ui import accept
+    original = Path(executable).resolve()
+    packaged_executable, qa = Path(packaged_executable).resolve(), Path(qa).resolve()
+    packaged_digest = packaged_expected_sha256 or file_sha256(packaged_executable)
+    summary = {"version": version, "passed": False, "phase": "source-runtime",
+               "source_executable": str(original), "source_exe_sha256": source_digest,
+               "packaged_executable": str(packaged_executable), "packaged_exe_sha256": packaged_digest}
+    def record():
+        (qa / "ui-acceptance.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    record()
+    try:
+        if file_sha256(packaged_executable) != packaged_digest:
+            raise ValueError("Packaged executable differs from the post-icon build identity")
+        runtime = Path(tempfile.mkdtemp(prefix=".source-ui-runtime-", dir=ROOT / "evidence"))
+        source_copy, copied, readiness = stage_source_ui_runtime(original, source_digest, packaged_executable.parent, runtime)
+        source_record = {"original_path": str(original), "original_sha256": source_digest,
+                         "copy_path": str(source_copy), "copy_sha256": file_sha256(source_copy),
+                         "runtime_files_sha256": copied, "readiness": readiness}
+        (qa / "source-executable.json").write_text(json.dumps(source_record, indent=2), encoding="utf-8")
+        summary["source_copy"] = source_record
+        summary["phase"] = "source-ui"; record()
+        accept(source_copy, qa / "source-ui")
+        source = validate_ui_evidence(qa / "source-ui/ui-smoke.json", version, source_digest)
+        if file_sha256(original) != source_digest or file_sha256(source_copy) != source_digest:
+            raise ValueError("Cargo executable or its UI copy changed during acceptance")
+        summary["source_stages"] = len(source["screenshots"])
+        summary["phase"] = "packaged-ui"; record()
+        accept(packaged_executable, qa / "packaged-ui")
+        packaged = validate_ui_evidence(qa / "packaged-ui/ui-smoke.json", version, packaged_digest)
+        if file_sha256(packaged_executable) != packaged_digest:
+            raise ValueError("Packaged executable changed during UI acceptance")
+        if file_sha256(original) != source_digest or file_sha256(source_copy) != source_digest:
+            raise ValueError("Cargo executable or its UI copy changed after acceptance")
+        summary["packaged_stages"] = len(packaged["screenshots"])
+        (packaged_executable.parent / "ui-smoke-source.json").write_text(json.dumps(source, indent=2), encoding="utf-8")
+        (packaged_executable.parent / "ui-smoke.json").write_text(json.dumps(packaged, indent=2), encoding="utf-8")
+        summary.update(passed=True, phase="complete"); record()
+        return summary
+    except BaseException as error:
+        summary.update(error_type=type(error).__name__, error=str(error)); record()
+        raise
+
+
+def main(*, run_ui_acceptance=False, qa_directory=None):
+    CARGO_HOME = Path(os.environ.get("CARGO_HOME", ROOT / ".dev/cargo-home" if (ROOT / ".dev/cargo-home").is_dir() else Path.home() / ".cargo"))
+    VERSION = package_version()
+    qa = create_ui_evidence_directory(VERSION, qa_directory) if run_ui_acceptance else None
+    executable, source_sha256 = build_release_artifact(CARGO_HOME, qa)
     release_root = ROOT / "release"
     release_root.mkdir(exist_ok=True)
     if not release_root.resolve().is_relative_to(ROOT.resolve()):
@@ -342,12 +472,13 @@ def main():
     if hashlib.sha256(packaged_executable.read_bytes()).hexdigest() != source_sha256:
         raise ValueError("Cargo executable changed during copy")
     embed_icon(packaged_executable,icon)
+    packaged_sha256 = file_sha256(packaged_executable)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     (DEST / "build.json").write_text(json.dumps({
         "revision": revision, "version": VERSION, "profile": "release",
         "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)),
         "source_exe_sha256": source_sha256,
-        "packaged_exe_sha256": hashlib.sha256(packaged_executable.read_bytes()).hexdigest(),
+        "packaged_exe_sha256": packaged_sha256,
         "cargo_lock_sha256": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
     }, indent=2), encoding="utf-8")
     pdfium=ROOT / "runtime/pdfium.dll"
@@ -362,7 +493,9 @@ def main():
     copy_user_documents(DEST)
     copy_unblock_scripts(DEST)
     models = ROOT / "runtime/models"
-    manifest = json.loads((models / "manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads((ROOT / "runtime/asset-manifest.json").read_text(encoding="utf-8"))
+    if json.loads((models / "manifest.json").read_text(encoding="utf-8")) != manifest:
+        raise RuntimeError("Provisioned model manifest differs from the canonical asset manifest")
     (DEST / "models").mkdir(exist_ok=True)
     for asset in manifest["assets"]:
         try:
@@ -375,7 +508,7 @@ def main():
             raise RuntimeError(f'Model/runtime integrity failure: {asset["name"]}')
         target_asset = DEST / "models" / relative
         target_asset.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_asset, target_asset)
+        copy_verified_asset(src_asset, target_asset, asset["sha256"])
     shutil.copy2(models / "manifest.json", DEST / "models" / "manifest.json")
     shutil.copy2(ROOT / "assets/Demo_Separacao.jpg", DEST / "Demo_Separacao.jpg")
     shutil.copy2(icon,DEST / "HMI_Migration_Tool.ico")
@@ -464,9 +597,21 @@ def main():
             raise RuntimeError("OCR performance validation does not match this build")
         shutil.copy2(ocr_validation, DEST / "ocr-performance.json")
     ui_evidence=ROOT / "evidence" / f"interface-final-{VERSION}-validated" / "ui-smoke.json"
-    if ui_evidence.is_file():
+    if not run_ui_acceptance and ui_evidence.is_file():
         proof = validate_ui_evidence(ui_evidence, VERSION, source_sha256)
         (DEST / "ui-smoke.json").write_text(json.dumps(proof, indent=2), encoding="utf-8")
+    ui_gate = None
+    if run_ui_acceptance:
+        ui_gate = lambda: run_live_ui_acceptance(executable, source_sha256, packaged_executable, qa, VERSION, packaged_sha256)
+    finalize_package(DEST, final_destination, VERSION, ui_acceptance=ui_gate)
+
+
+def finalize_package(DEST, final_destination, VERSION, *, ui_acceptance=None):
+    """Commit staging only after any requested live GUI gates complete."""
+    if ui_acceptance is not None:
+        ui_acceptance()
+    release_root = final_destination.parent
+    packaged_executable = DEST / "HMI_Migration_Tool.exe"
     lines=[]
     for file in sorted(DEST.rglob("*")):
         if file.is_file() and file.name != "SHA256SUMS.txt":
@@ -508,11 +653,17 @@ def main():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-portable", type=Path, help="Check the existing portable folder and ZIP without rebuilding")
+    parser.add_argument("--run-ui-acceptance", action="store_true", help="Execute and validate fresh native UI runs of source and packaged executables before publication")
+    parser.add_argument("--qa-directory", type=Path, help="New evidence directory for live UI acceptance (must be within evidence/)")
     args = parser.parse_args()
+    if args.qa_directory is not None and not args.run_ui_acceptance:
+        parser.error("--qa-directory requires --run-ui-acceptance")
+    if args.check_portable and args.run_ui_acceptance:
+        parser.error("--check-portable cannot execute new UI acceptance")
     if args.check_portable:
         current = package_version()
         check_document_links(args.check_portable)
         check_portable(args.check_portable, current)
         print("Verified portable self-test, documentation and both unblock helpers in the directory and ZIP")
     else:
-        main()
+        main(run_ui_acceptance=args.run_ui_acceptance, qa_directory=args.qa_directory)

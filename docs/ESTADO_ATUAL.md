@@ -1,6 +1,12 @@
 # Estado atual — HMI Migration Tool
 
-## Versão 4.1.13
+## Versão 4.1.14
+
+Integração seletiva a partir da 4.1.13, preservando seus contratos e os pesos do modelo v12. Renderização 42, reconhecimento 41, sessão 37 e cache de miniaturas 36 têm limites independentes. A revisão da interface vincula o executável aos estados capturados; a limpeza cromática deve concluir o plano inteiro antes de aplicar qualquer alteração.
+
+Os [critérios de QA](QA_4.1.14.md) e as [notas desta revisão](RELEASE_4.1.14.md) delimitam os contratos. Os manifestos que acompanham a distribuição registram a origem, os hashes e os ensaios efetivamente realizados. Resultados de uma versão anterior não validam automaticamente esta revisão. A tag e os instaladores 4.1.13 são preservados.
+
+## Histórico da 4.1.13
 
 A revisão exige a mesma imagem RGB na prévia e na exportação. Sessões antigas podem exigir nova aprovação. Ao transferir uma sessão com a demonstração, leve o arquivo de apoio com o sufixo `.demo.jpg` junto do projeto. O cache de OCR sem prova de integridade é refeito. A retomada de um lote de QA também verifica o PNG, o relatório, a origem, a referência e os recursos usados na execução.
 

@@ -19,6 +19,7 @@ pub struct ViewState {
     last_viewport: Vec2,
     pan_active: bool,
     rendered: bool,
+    rendered_scale: f32,
 }
 impl ViewState {
     pub fn fit(&mut self) {
@@ -30,6 +31,9 @@ impl ViewState {
         self.target_scroll_norm = None;
         self.target_scroll_frac = None;
         self.just_synced = false;
+    }
+    pub fn effective_scale(&self) -> Option<f32> {
+        self.rendered.then_some(self.rendered_scale)
     }
     pub fn initialized(&self) -> bool {
         self.rendered
@@ -328,7 +332,8 @@ fn show_layers(
                 } else {
                     state.pan_active = false;
                 }
-                let size = image.size_vec2() * state.scale.unwrap_or(fit);
+                let render_scale = state.scale.unwrap_or(fit);
+                let size = image.size_vec2() * render_scale;
                 state.last_size = size;
                 state.last_viewport = viewport;
                 let mut scroll = egui::ScrollArea::both()
@@ -497,6 +502,7 @@ fn show_layers(
                 let (rect, response, clip, divider_dragging) = scroll_output.inner;
                 let suppressed = state.just_synced;
                 state.just_synced = false;
+                state.rendered_scale = render_scale;
                 state.rendered = true;
                 let user_scroll = panning
                     || (ui.rect_contains_pointer(ui.max_rect())

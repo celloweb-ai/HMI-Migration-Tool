@@ -4200,6 +4200,76 @@ mod tests {
     }
 
     #[test]
+    fn preparation_keeps_first_process_headers_and_units_without_preserving_document_chrome() {
+        let mut source = full_station_window(1);
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(
+            "../runtime/models/NotoSans-Regular.ttf"
+        ))
+        .unwrap();
+        let mut page = Page::new(
+            0,
+            "process headers".into(),
+            crate::model::Source::Image("unused".into()),
+        );
+        for (text, x, y, width, size, kind) in [
+            ("DRAWING-01", 90, 8, 300, 30., Kind::Tag),
+            ("PROCESS OVERVIEW", 620, 182, 440, 28., Kind::Label),
+            ("ALARM PANEL A", 100, 235, 330, 20., Kind::Label),
+            ("ALARM PANEL B", 560, 235, 330, 20., Kind::Label),
+            ("ALARM PANEL C", 1020, 235, 330, 20., Kind::Label),
+            ("ALARM PANEL D", 1480, 235, 330, 20., Kind::Label),
+            // The same lexical identifier is process content here. Source
+            // geometry/role, not a global document-name rule, decides the crop.
+            ("DRAWING-01", 200, 340, 300, 22., Kind::Tag),
+            ("m3/hr", 530, 340, 100, 22., Kind::Unit),
+        ] {
+            imageproc::drawing::draw_text_mut(&mut source, Rgb([0; 3]), x, y, size, &font, text);
+            let mut region = navigation_label_for_audit(
+                text,
+                [x as u32, y as u32, width, size as u32 + 4],
+                source.dimensions(),
+            );
+            region.kind = kind;
+            page.regions.push(region);
+        }
+        for x in 40..1960 {
+            source.put_pixel(x, 310, Rgb([70; 3]));
+        }
+        let original = image::DynamicImage::ImageRgb8(source.clone());
+        let (prepared, geometry, _) =
+            crate::processing::prepare_canvas(&original, &page, &Settings::default());
+        assert!(geometry.crop.1 >= 180 && geometry.crop.1 < 216);
+        assert!(!geometry.damaged_title);
+        for y in 216..geometry.crop.1 + geometry.crop.3 {
+            for x in geometry.crop.0..geometry.crop.0 + geometry.crop.2 {
+                assert_eq!(
+                    prepared.get_pixel(x - geometry.crop.0, y - geometry.crop.1),
+                    source.get_pixel(x, y),
+                    "Process source changed at{x},{y}"
+                );
+            }
+        }
+        for manual in [false, true] {
+            let mut protected = page.clone();
+            let guard = &mut protected.regions[0];
+            guard.remove = false;
+            if manual {
+                guard.manual = true;
+                guard.review_choice = Some(crate::model::ReviewChoice::Keep);
+            } else {
+                guard.kind = Kind::Protect;
+            }
+            let (image, geometry, _) =
+                crate::processing::prepare_canvas(&original, &protected, &Settings::default());
+            assert_eq!(geometry.crop, (0, 0, source.width(), source.height()));
+            assert_eq!(
+                image, source,
+                "An explicit source decision takes precedence over Station trim"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires the private native inspection corpus and HMI_STATION_CASES"]
     fn local_station_chrome_preserves_native_title_and_process_pixels() {
         use crate::model::Source;

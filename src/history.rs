@@ -88,6 +88,11 @@ fn estimated_bytes(session: &Session) -> usize {
         .map(String::capacity)
         .sum::<usize>();
     for page in &session.pages {
+        // BTreeMap nodes are heap allocations, not part of size_of::<Page>().
+        // Reserve entry payload plus conservative node/edge overhead.
+        bytes = bytes.saturating_add(page.ocr_reclassifications.len().saturating_mul(
+            size_of::<(u64, crate::model::ReviewChoice)>() + 4 * size_of::<usize>(),
+        ));
         bytes += page.analysis_recognition.as_ref().map_or(0, Vec::capacity);
         bytes += page.readout_links.capacity() * size_of::<crate::review::ReadoutLink>();
         bytes += page.pixel_cleanups.capacity() * size_of::<crate::model::PixelCleanup>();
@@ -165,5 +170,32 @@ mod tests {
             history.pop_back().unwrap().session_path.unwrap(),
             std::path::PathBuf::from("project-19.pivision")
         );
+    }
+    #[test]
+    fn recovered_decision_maps_count_toward_undo_budget() {
+        let page = Page::new(0, "screen".into(), Source::Image("missing.png".into()));
+        let mut session = Session {
+            version: crate::versions::SESSION_SCHEMA,
+            pages: vec![page],
+            settings: Settings::default(),
+            workflow: None,
+            session_path: None,
+        };
+        let small = estimated_bytes(&session);
+        for id in 0..1000 {
+            session.pages[0]
+                .ocr_reclassifications
+                .insert(id, crate::model::ReviewChoice::Keep);
+        }
+        let large = estimated_bytes(&session);
+        assert!(large >= small + 1000 * size_of::<(u64, crate::model::ReviewChoice)>());
+        let mut history = History {
+            budget: large + 1,
+            ..History::default()
+        };
+        history.push_back(session.clone());
+        history.push_back(session);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.retained_bytes, large);
     }
 }

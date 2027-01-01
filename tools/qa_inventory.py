@@ -14,9 +14,9 @@ import tempfile
 # Bind current candidate tools to the application's analysis generation.
 # Historical evidence remains immutable and must use its original tool snapshot.
 # Mirrors src/versions.rs. Inspection artifacts can be validated outside the repository.
-SESSION_SCHEMA = 36
-PAGE_ANALYSIS = 40
-RENDER_PIPELINE = 41
+SESSION_SCHEMA = 37
+PAGE_ANALYSIS = 41
+RENDER_PIPELINE = 42
 
 
 def csv_row(values):

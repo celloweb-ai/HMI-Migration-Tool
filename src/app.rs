@@ -894,7 +894,11 @@ impl App {
         }
         let start = if replace { 0 } else { self.project.pages.len() };
         self.worker.pending_import = Some((replace, warn));
-        self.dispatch(Task::Import(chosen, start));
+        self.dispatch(Task::Import(
+            chosen,
+            start,
+            if replace { 0 } else { self.project.pages.len() },
+        ));
     }
     fn dialog_import(&mut self) {
         if let Some(files) = rfd::FileDialog::new()

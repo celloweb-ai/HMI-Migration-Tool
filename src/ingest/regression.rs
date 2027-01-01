@@ -481,3 +481,227 @@ fn docx_search_shares_blip_targets_and_rejects_logical_amplification() {
     let xml = format!("<p>{}</p>", block.repeat(256));
     assert!(parse_docx_paragraphs(xml.as_bytes(), &targets).is_err());
 }
+
+#[test]
+fn page_identity_is_not_the_session_page_count_and_overflow_is_transactional() {
+    let path = crate::preferences::unique_temp_path(&std::env::temp_dir().join("high-id.docx"))
+        .with_extension("docx");
+    occurrence_docx(&path, true, false);
+    let pages = import(&path, crate::session::MAX_PAGES + 27).unwrap();
+    assert!(!pages.is_empty());
+    assert_eq!(pages[0].id, crate::session::MAX_PAGES + 27);
+    assert!(pages.iter().all(|p| p
+        .warnings
+        .iter()
+        .any(|w| w.starts_with(DOCX_WARNING_PREFIX) && w.contains("composição"))));
+    assert!(import(&path, usize::MAX).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+fn docx_members(path: &Path, members: &[(&str, &[u8])]) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in members {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+#[test]
+fn docx_structure_errors_never_fall_back_to_untransformed_raw_media() {
+    let path = std::env::temp_dir().join(format!("hmi-docx-structure-{}.docx", std::process::id()));
+    let rels = br#"<Relationships><Relationship Id="a" Target="media/a.png"/></Relationships>"#;
+    let xml = br#"<document><p><pic><blip embed="a"/><xfrm flipH="1"/></pic></p></document>"#;
+    let mut png = Cursor::new(Vec::new());
+    image::RgbImage::from_fn(3, 2, |x, _| image::Rgb([x as u8 * 70, 20, 30]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    docx_members(
+        &path,
+        &[
+            ("word/_rels/document.xml.rels", rels),
+            ("word/document.xml", xml),
+            ("word/media/a.png", png.get_ref()),
+        ],
+    );
+    let pages = import(&path, 0).unwrap();
+    assert_eq!(
+        load_native(&pages[0].source)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0,
+        [140, 20, 30]
+    );
+    // Corrupt XML bytes while retaining the ZIP member's original CRC.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let position = bytes
+        .windows(xml.len())
+        .position(|part| part == xml)
+        .unwrap();
+    let flip = xml
+        .windows(b"flipH=\"1\"".len())
+        .position(|part| part == b"flipH=\"1\"")
+        .unwrap();
+    bytes[position + flip + 7] = b'0';
+    parse_docx_paragraphs(&bytes[position..position + xml.len()], &HashMap::new()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let error = format!("{:#}", import(&path, 0).unwrap_err()).to_lowercase();
+    assert!(
+        error.contains("checksum") || error.contains("crc"),
+        "{error}"
+    );
+    docx_members(
+        &path,
+        &[
+            ("word/_rels/document.xml.rels", rels),
+            ("word/media/a.png", png.get_ref()),
+        ],
+    );
+    assert!(import(&path, 0).is_err());
+    docx_members(
+        &path,
+        &[
+            ("word/document.xml", xml),
+            ("word/media/a.png", png.get_ref()),
+        ],
+    );
+    assert!(import(&path, 0).is_err());
+    docx_members(
+        &path,
+        &[
+            ("word/_rels/document.xml.rels", rels),
+            ("word/document.xml", b"<document><p>"),
+            ("word/media/a.png", png.get_ref()),
+        ],
+    );
+    assert!(import(&path, 0).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn docx_mixed_unsupported_vml_and_unresolved_figures_are_counted_in_order() {
+    let path = std::env::temp_dir().join(format!("hmi-docx-mixed-{}.docx", std::process::id()));
+    let rels = br#"<Relationships><Relationship Id="v" Target="media/vector.emf"/><Relationship Id="a" Target="media/a.png"/></Relationships>"#;
+    let xml = br#"<document><p><pic><blip embed="v"/></pic><imagedata id="a"/><pic><blip embed="missing"/></pic><pic><blip embed="a"/></pic></p></document>"#;
+    let mut png = Cursor::new(Vec::new());
+    image::RgbImage::new(3, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    docx_members(
+        &path,
+        &[
+            ("word/_rels/document.xml.rels", rels),
+            ("word/document.xml", xml),
+            ("word/media/a.png", png.get_ref()),
+            ("word/media/vector.emf", b"unsupported"),
+        ],
+    );
+    let pages = import(&path, 5).unwrap();
+    assert_eq!(pages.len(), 1);
+    assert!(matches!(
+        pages[0].source,
+        Source::Docx {
+            occurrence: Some(3),
+            ..
+        }
+    ));
+    let warning = pages[0].warnings.join(" ");
+    assert!(warning.contains("3 figura(s)"));
+    for ordinal in [1, 2, 3] {
+        assert!(warning.contains(&format!("Figura {ordinal}")));
+    }
+    assert!(warning.contains("composição completa"));
+    assert!(pages[0]
+        .warnings
+        .iter()
+        .all(|warning| warning.starts_with(DOCX_WARNING_PREFIX)));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn docx_xml_rejects_dtd_and_outside_root_content_in_all_metadata_paths() {
+    for xml in [
+        b"<!DOCTYPE document><document/>".as_slice(),
+        b"outside<document/>",
+        b"<document/>outside",
+        b"<![CDATA[outside]]><document/>",
+    ] {
+        assert!(parse_docx_paragraphs(xml, &HashMap::new()).is_err());
+        assert!(docx::figures(xml, &HashMap::new()).is_err());
+    }
+}
+
+#[test]
+fn synthetic_cmyk_jpeg_decodes_red_without_rgb_channel_inversion() {
+    // Neutral 2x2 CMYK (0,255,255,0) fixture generated with Pillow, no plant content.
+    let bytes: &[u8] = &[
+        255, 216, 255, 238, 0, 14, 65, 100, 111, 98, 101, 0, 100, 0, 0, 0, 0, 0, 255, 219, 0, 67,
+        0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 255, 192, 0, 20, 8, 0, 2, 0, 2, 4, 67, 17, 0, 77, 17, 0, 89, 17, 0, 75, 17,
+        0, 255, 196, 0, 31, 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6,
+        7, 8, 9, 10, 11, 255, 196, 0, 181, 16, 0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125, 1,
+        2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35,
+        66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38,
+        39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86,
+        87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121,
+        122, 131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154,
+        162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186,
+        194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218,
+        225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241, 242, 243, 244, 245, 246, 247, 248,
+        249, 250, 255, 218, 0, 14, 4, 67, 0, 77, 0, 89, 0, 75, 0, 0, 63, 0, 254, 254, 43, 252, 255,
+        0, 235, 252, 255, 0, 235, 251, 248, 175, 255, 217,
+    ];
+    let image = decode(
+        ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .unwrap(),
+    )
+    .unwrap()
+    .to_rgb8();
+    assert_eq!(image.dimensions(), (2, 2));
+    for pixel in image.pixels() {
+        assert!(
+            pixel[0] >= 250 && pixel[1] <= 5 && pixel[2] <= 5,
+            "{pixel:?}"
+        );
+    }
+}
+
+#[test]
+fn embedded_invalid_icc_fails_and_alpha_has_explicit_canvas_composition() {
+    use image::ImageEncoder;
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+    encoder.set_icc_profile(b"invalid ICC".to_vec()).unwrap();
+    encoder
+        .write_image(&[100, 50, 0, 128], 1, 1, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    assert!(decode(ImageReader::with_format(
+        Cursor::new(bytes),
+        image::ImageFormat::Png
+    ))
+    .is_err());
+    let image = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        2,
+        2,
+        image::Rgba([100, 50, 0, 128]),
+    ));
+    assert_eq!(opaque(&image, [255; 3]).get_pixel(0, 0).0, [177, 152, 127]);
+    assert_eq!(opaque(&image, [0; 3]).get_pixel(0, 0).0, [50, 25, 0]);
+    let path = std::env::temp_dir().join(format!("hmi-alpha-canvas-{}.png", std::process::id()));
+    image.save(&path).unwrap();
+    assert_eq!(
+        load_native(&Source::Image(path.clone()))
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0,
+        [177, 152, 127]
+    );
+    std::fs::remove_file(path).unwrap();
+}

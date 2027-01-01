@@ -1532,5 +1532,10 @@
   "Recortes aplicados": "Crops applied",
   "Sem sugestão": "No suggestion",
   "Falhas": "Failures",
-  "Canceladas": "Cancelled"
+  "Canceladas": "Cancelled",
+  "pixels verdes residuais": "residual green pixels",
+  "pixels azuis residuais": "residual blue pixels",
+  "pixels verdes residuais: {}": "residual green pixels: {}",
+  "pixels azuis residuais: {}": "residual blue pixels: {}",
+  "Identificadores de páginas excedem o limite": "Page identifiers exceed the limit"
 }

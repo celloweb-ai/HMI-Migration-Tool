@@ -46,13 +46,13 @@ def workspace_temporary():
         yield path
 
 
-def png(color=0):
+def png(color=0, width=640, height=360):
     def chunk(kind, payload):
         return (struct.pack(">I", len(payload)) + kind + payload
                 + struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", 640, 360, 8, 2, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress((b"\x00" + bytes([color])*1920)*360))
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress((b"\x00" + bytes([color])*(width*3))*height))
             + chunk(b"IEND", b""))
 
 
@@ -60,13 +60,22 @@ class NativeUiProofTest(unittest.TestCase):
     def fixture(self, folder):
         stages = ui_smoke_stages()
         self.assertEqual(len(stages), 23)
-        hashes = {}
-        for i, stage in enumerate(stages):
-            data = png(i)
+        hashes, states = {}, []
+        contract = json.loads((ROOT / "assets/ui-smoke-stages.json").read_text())
+        for i, spec in enumerate(contract["stages"]):
+            stage = spec["name"]
+            width, height = contract["windows"]["minimum" if spec["minimum_window"] else "default"]
+            data = png(i, width, height)
             (folder / (stage + ".png")).write_bytes(data)
             hashes[stage] = hashlib.sha256(data).hexdigest()
-        proof = dict(version="4.1.7", errors=[], preferences_written=False, capture_sha256=hashes,
-                     screenshots=stages, source_exe_sha256="a" * 64)
+            states.append(dict(name=stage,verified=True,observed_step=spec["step"],observed_view=spec["view"],
+                observed_pane=spec["pane"],observed_language=spec["language"],observed_theme=spec["theme"],
+                observed_zoom=spec["target_zoom"],observed_split=spec["split"],focus_page_id=0,revision=1,
+                observed_prepared_pages=3,observed_selected_pages=3,
+                observed_viewport_width=width,observed_viewport_height=height,pixels_per_point=1.,
+                screenshot_sha256=hashes[stage],screenshot_width=width,screenshot_height=height))
+        proof = dict(schema_version=1,version="4.1.7",errors=[],preferences_written=False,capture_sha256=hashes,
+                     stages=states,screenshots=stages,source_exe_sha256="a"*64)
         path = folder / "ui-smoke.json"
         path.write_text(json.dumps(proof), encoding="utf-8")
         return path, proof
@@ -77,8 +86,8 @@ class NativeUiProofTest(unittest.TestCase):
             result = validate_ui_evidence(path, "4.1.7", "a" * 64)
             self.assertEqual(len(result["verified_captures"]), 23)
             for i, capture in enumerate(result["verified_captures"]):
-                self.assertEqual(capture["sha256"], hashlib.sha256(png(i)).hexdigest())
-                self.assertEqual(capture["dimensions"], [640, 360])
+                self.assertEqual(capture["sha256"], result["stages"][i]["screenshot_sha256"])
+                self.assertEqual(capture["dimensions"], [result["stages"][i]["screenshot_width"], result["stages"][i]["screenshot_height"]])
 
     def test_swapped_and_frozen_stages_fail(self):
         with workspace_temporary() as folder:
@@ -88,7 +97,7 @@ class NativeUiProofTest(unittest.TestCase):
             (folder/(b+".png")).write_bytes(png(0))
             with self.assertRaisesRegex(ValueError, "binding"):
                 validate_ui_evidence(path, "4.1.7", "a"*64)
-            (folder/(a+".png")).write_bytes(png(0))
+            (folder/(a+".png")).write_bytes(png(0,proof["stages"][0]["screenshot_width"],proof["stages"][0]["screenshot_height"]))
             proof["capture_sha256"][b] = proof["capture_sha256"][a]
             path.write_text(json.dumps(proof), encoding="utf8")
             with self.assertRaisesRegex(ValueError, "repeated"):

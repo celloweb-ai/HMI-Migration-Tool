@@ -2,6 +2,16 @@
 
 Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a distribuição.
 
+## 4.1.14 — integração seletiva da auditoria
+
+- Preserva a arquitetura e os recursos da 4.1.13; renderização 42 e sessões 37, com reconhecimento 41.
+- Limpeza cromática transacional, revisão de componentes verdes/azuis e proteções por ocorrência.
+- Limites de importação/inventário e identidade da exportação incluem contexto e avisos atuais.
+- Evidência de interface vinculada ao executável e estados; proveniência de build e gate de modelo reforçados.
+- Descoberta do CRT x64 em instalações compatíveis do Visual Studio, conservando verificação de assinatura e bytes.
+
+Consulte as [notas da revisão](docs/RELEASE_4.1.14.md) e os [critérios de QA](docs/QA_4.1.14.md). Os resultados serão identificados pelos manifestos da distribuição correspondente.
+
 ## 4.1.13 — revisão, OCR e proteção de alarmes
 
 - O pipeline 41 verifica a preservação de alarmes, unidades e contornos. O OCR 40 trata a leitura de corrente nos campos SP e PV.

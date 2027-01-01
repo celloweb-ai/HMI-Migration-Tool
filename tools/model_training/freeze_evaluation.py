@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from compare import dependency_hashes
+from render_identity import render_source_digest
 
 
 def sha(path):
@@ -60,7 +61,9 @@ def freeze(root,run,protocol,reference_model):
             raise ValueError("Validation used a different reference candidate")
         if report.get("dependencies_sha256")!=dependency_hashes():
             raise ValueError("Validation used different preprocessing/inference dependencies")
-    frozen={"schema":3,"run_sha256":sha(run/"run.json"),"parity_sha256":sha(run/"parity/report.json"),
+    frozen={"render_source_sha256":render_source_digest(),
+            "promotion_policy_sha256":{name:sha(Path(__file__).with_name(name)) for name in ("promotion_gate.py","report.py")},
+            "schema":3,"run_sha256":sha(run/"run.json"),"parity_sha256":sha(run/"parity/report.json"),
             "split_audit_sha256":sha(root/"split-audit.json"),"frozen_utc":datetime.now(timezone.utc).isoformat(),
             "model_sha256":sha(model),"controller_sha256":sha(Path(__file__).with_name("compare.py")),
             "dependencies_sha256":dependency_hashes(),"reference_model_sha256":reference_sha,
