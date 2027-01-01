@@ -130,6 +130,19 @@ def validate_ui_evidence(path, version, source_exe_sha256, stages_path=STAGES):
                 for value, target in zip(observed, window))
                 or type(ppp) not in (float, int) or not math.isfinite(ppp) or not 0.25 <= ppp <= 8):
             raise ValueError(f"UI stage viewport was not applied: {spec['name']}")
+        if spec.get("help_close_visible") is True:
+            button, clip = state.get("observed_help_close_rect"), state.get("observed_help_clip_rect")
+            def valid_rect(rect):
+                return (isinstance(rect, list) and len(rect) == 4
+                        and all(type(v) in (int, float) and math.isfinite(v) for v in rect)
+                        and rect[0] < rect[2] and rect[1] < rect[3])
+            if (state.get("observed_help_close_visible") is not True
+                    or not valid_rect(button) or not valid_rect(clip)
+                    or not (0 <= button[0] < button[2] <= observed[0]
+                            and 0 <= button[1] < button[3] <= observed[1])
+                    or not (clip[0] <= button[0] and clip[1] <= button[1]
+                            and button[2] <= clip[2] and button[3] <= clip[3])):
+                raise ValueError(f"UI Help Close is not fully visible and unclipped: {spec['name']}")
         png = path.parent / (spec["name"] + ".png")
         if not png.is_file() or png.stat().st_size > 64 * 1024 * 1024:
             raise ValueError(f"Missing or oversized UI capture: {spec['name']}")

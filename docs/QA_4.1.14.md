@@ -21,6 +21,8 @@ Confira uma linha com dois botões junto de CTRL e leituras duplicadas de um del
 
 ## Comparação visual
 
+Abra o guia de uso e deixe a janela aberta por vários quadros. Percorra os capítulos em português e inglês, reduza a janela para 640 × 480 e volte ao tamanho normal. A ação Fechar deve permanecer inteira dentro da área visível e responder ao clique; o conteúdo longo deve rolar dentro do guia. O estado “ajuda aberta” sozinho não comprova a disponibilidade dessa ação.
+
 Inspecione a imagem em tamanho real e amplie os detalhes. Confira também os elementos vizinhos e as áreas em que nenhuma alteração era esperada.
 
 | Exemplo na origem | Resultado esperado |

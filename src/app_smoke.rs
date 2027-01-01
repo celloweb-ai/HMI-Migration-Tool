@@ -176,6 +176,7 @@ struct SmokeStage {
     pane: String,
     prepared_pages: Option<usize>,
     selected_pages: Option<usize>,
+    help_close_visible: Option<bool>,
 }
 fn plan() -> &'static SmokePlan {
     static PLAN: std::sync::OnceLock<SmokePlan> = std::sync::OnceLock::new();
@@ -209,6 +210,9 @@ struct SmokeEvidence {
     observed_step: usize,
     observed_prepared_pages: usize,
     observed_selected_pages: usize,
+    observed_help_close_visible: Option<bool>,
+    observed_help_close_rect: Option<[f32; 4]>,
+    observed_help_clip_rect: Option<[f32; 4]>,
     observed_view: String,
     observed_pane: String,
     observed_zoom: Option<f32>,
@@ -543,7 +547,16 @@ impl App {
                 .selected_pages
                 .is_none_or(|expected| selected_pages == expected);
         let pane_ready = pane != "adjustments" || self.review.workspace.adjustment.is_some();
+        let help_close_visible =
+            (pane == "help").then(|| self.shell.help.guide_close_visible(ctx.content_rect()));
+        let help_geometry = (pane == "help")
+            .then(|| self.shell.help.guide_close_geometry())
+            .flatten();
+        let rect_array = |r: Rect| [r.min.x, r.min.y, r.max.x, r.max.y];
         let verified = viewport_ready
+            && spec
+                .help_close_visible
+                .is_none_or(|expected| help_close_visible == Some(expected))
             && counts_ready
             && pane_ready
             && self.flow.step == spec.step
@@ -571,6 +584,9 @@ impl App {
             observed_step: self.flow.step,
             observed_prepared_pages: prepared_pages,
             observed_selected_pages: selected_pages,
+            observed_help_close_visible: help_close_visible,
+            observed_help_close_rect: help_geometry.map(|(button, _)| rect_array(button)),
+            observed_help_clip_rect: help_geometry.map(|(_, clip)| rect_array(clip)),
             observed_view: view.into(),
             observed_pane: pane.into(),
             observed_zoom: zoom,

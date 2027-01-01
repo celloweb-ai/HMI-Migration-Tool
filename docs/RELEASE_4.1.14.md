@@ -9,6 +9,7 @@ Esta revisão parte da 4.1.13 e integra seletivamente as correções da auditori
 - A revisão trata componentes compactos verdes e azuis ainda sem papel estático comprovado, conservando as proteções e a decisão por ocorrência. A conversão em cinza não comprova a retirada de um estado.
 - Importação, inventário e exportação conferem capacidade, identidade da origem e avisos antes de promover o resultado. Identificadores de tela não representam a quantidade de páginas do projeto.
 - A evidência da interface vincula os 23 cenários ao executável, aos estados observados e às imagens completas, preservando a captura nativa do Windows.
+- O guia de uso mantém a ação Fechar dentro da janela após vários quadros e redimensionamentos. O aceite da ajuda exige a geometria visível do controle, além do estado de abertura.
 - O empacotamento localiza o conjunto x64 redistribuível nas instalações compatíveis do Visual Studio e conserva a verificação de origem, assinatura do fornecedor e hashes.
 - A promoção de modelos exige identificação da fonte compilada e revisão visual vinculada à candidata; esta revisão não treina nem promove novos pesos.
 

@@ -251,7 +251,8 @@
       "target_zoom": null,
       "split": null,
       "minimum_window": false,
-      "pane": "help"
+      "pane": "help",
+      "help_close_visible": true
     },
     {
       "name": "21-export-pt-light",

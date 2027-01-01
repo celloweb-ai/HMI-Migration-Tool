@@ -9,6 +9,7 @@ Consulte o [estado atual](docs/ESTADO_ATUAL.md) para conferir a validação e a 
 - Preserva tubulações comprovadas na origem quando um ícone de alarme cruza a linha, mantendo o alcance da limpeza do ícone.
 - Limites de importação/inventário e identidade da exportação incluem contexto e avisos atuais.
 - Evidência de interface vinculada ao executável e estados; proveniência de build e gate de modelo reforçados.
+- Limita a altura do guia de uso após redimensionamentos e verifica a visibilidade da ação Fechar na captura da ajuda.
 - Descoberta do CRT x64 em instalações compatíveis do Visual Studio, conservando verificação de assinatura e bytes.
 
 Consulte as [notas da revisão](docs/RELEASE_4.1.14.md) e os [critérios de QA](docs/QA_4.1.14.md). Os resultados serão identificados pelos manifestos da distribuição correspondente.

@@ -6,6 +6,22 @@ pub(super) struct HelpState {
     topic: usize,
     query: String,
     review: Option<ReviewHelp>,
+    guide_close: Option<(Rect, Rect)>,
+}
+
+impl HelpState {
+    pub(super) fn guide_close_geometry(&self) -> Option<(Rect, Rect)> {
+        self.guide_close
+    }
+    pub(super) fn guide_close_visible(&self, viewport: Rect) -> bool {
+        self.guide_close.is_some_and(|(button, clip)| {
+            button.is_finite()
+                && button.is_positive()
+                && clip.is_finite()
+                && viewport.contains_rect(button)
+                && clip.contains_rect(button)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -230,6 +246,7 @@ impl App {
     }
 
     pub(super) fn help_window(&mut self, ctx: &egui::Context) {
+        self.shell.help.guide_close = None;
         if self.shell.show_help && !self.shell.confirm_close {
             if let Some(topic) = self.shell.help.review {
                 let response = egui::Modal::new(egui::Id::new("review-help-modal"))
@@ -280,10 +297,10 @@ impl App {
 }
 
 fn show_guide(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) -> Rect {
+    state.guide_close = None;
     let available = ctx.content_rect().size();
     let width = (available.x - 64.).clamp(280., 960.);
     let wide = width >= 730.;
-    let height = (available.y - if wide { 210. } else { 250. }).clamp(90., 540.);
     let guide = chapters();
     let focus_search = ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F));
     let response = egui::Modal::new(egui::Id::new("user-help-modal"))
@@ -325,11 +342,16 @@ fn show_guide(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) -> Re
             ui.label(RichText::new(format!("{} / {} {}", hits.len(), guide.len(),
                 wording("assuntos", "topics"))).small().color(palette().muted));
             ui.separator();
+            // Measure the real header before reserving a bounded body and a
+            // separate fixed footer, including the narrow topic picker.
+            let height = (available.y - 64. - ui.min_rect().height() - 72.
+                - if wide { 0. } else { 44. }).clamp(60., 540.);
             if wide {
-                ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(width, height),
+                    egui::Layout::left_to_right(egui::Align::Min), |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(190.);
-                        egui::ScrollArea::vertical().id_salt("guide-topics").max_height(height).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("guide-topics").max_height(height).auto_shrink([false,false]).show(ui, |ui| {
                             for &index in &hits {
                                 if ui.soft_selectable_label(state.topic == index, &guide[index].title).clicked() {
                                     state.topic = index;
@@ -338,7 +360,12 @@ fn show_guide(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) -> Re
                             }
                         });
                     });
-                    ui.separator();
+                    // Separator::vertical takes all available height. Its
+                    // unbounded allocation can grow the modal over frames.
+                    let (divider, _) = ui.allocate_exact_size(
+                        Vec2::new(1., height), egui::Sense::hover());
+                    ui.painter().line_segment([divider.center_top(), divider.center_bottom()],
+                        Stroke::new(1.0_f32, palette().border));
                     ui.vertical(|ui| {
                         ui.set_width((width - 212.).max(240.));
                         guide_body(ui, guide, &hits, state, height, query_changed);
@@ -360,8 +387,9 @@ fn show_guide(ctx: &egui::Context, open: &mut bool, state: &mut HelpState) -> Re
             }
             ui.separator();
             let close = ui.soft_add_sized([ui.available_width(), 34.],
-                egui::Button::new(wording("Fechar", "Close"))).clicked();
-            (ui.min_rect(), close)
+                egui::Button::new(wording("Fechar", "Close")));
+            state.guide_close = Some((close.rect, ui.clip_rect().intersect(ctx.content_rect())));
+            (ui.min_rect(), close.clicked())
         });
     if response.inner.1 || response.should_close() {
         *open = false;
@@ -380,6 +408,7 @@ fn guide_body(
     egui::ScrollArea::vertical()
         .id_salt(("guide-body", state.topic))
         .max_height(height)
+        .auto_shrink([false, false])
         .show(ui, |ui| {
             let Some(chapter) = guide.get(state.topic).filter(|_| !hits.is_empty()) else {
                 ui.label(wording(
@@ -603,5 +632,68 @@ mod tests {
             handle_shortcuts(ctx, &mut open, &mut state);
             assert!(ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
         });
+    }
+    #[test]
+    fn real_style_guide_close_stays_visible_after_many_frames_and_resizes() {
+        let _restore = LanguageGuard(crate::localization::language());
+        for language in [Language::Portuguese, Language::English] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(ui_kit::embedded_fonts());
+            // The production text metrics and spacing expose overflow hidden
+            // by Context::default() and its shorter three-frame sizing test.
+            let mut style = egui::Style::default();
+            style.spacing.item_spacing = Vec2::new(10., 10.);
+            style.spacing.button_padding = Vec2::new(13., 9.);
+            for (kind, size) in [
+                (egui::TextStyle::Body, 15.),
+                (egui::TextStyle::Button, 14.),
+                (egui::TextStyle::Heading, 26.),
+                (egui::TextStyle::Small, 12.),
+            ] {
+                style
+                    .text_styles
+                    .insert(kind, egui::FontId::proportional(size));
+            }
+            ctx.set_style(style);
+            let (mut app, _, _) = regression::app(&ctx);
+            app.shell.preferences.language = language;
+            app.shell.preferences.theme = Theme::Light;
+            app.shell.preferences.apply(&ctx);
+            app.shell.show_help = true;
+            let mut time = 0.;
+            for topic in 0..chapters().len() {
+                app.shell.help.topic = topic;
+                for size in [
+                    Vec2::new(1360., 860.),
+                    Vec2::new(640., 480.),
+                    Vec2::new(1120., 740.),
+                    Vec2::new(1360., 860.),
+                ] {
+                    for frame in 0..24 {
+                        time += 1. / 60.;
+                        let viewport = Rect::from_min_size(Pos2::ZERO, size);
+                        let _ = ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(viewport),
+                                time: Some(time),
+                                max_texture_side: Some(4096),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                app.top(ctx);
+                                app.footer(ctx);
+                                egui::CentralPanel::default().show(ctx, |_| {});
+                                app.help_window(ctx);
+                            },
+                        );
+                        if frame >= 4 {
+                            assert!(app.shell.help.guide_close_visible(viewport),
+                                "Close outside viewport: lang={language:?} topic={topic} size={size:?} frame={frame} geometry={:?}",
+                                app.shell.help.guide_close);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -44,6 +44,9 @@ class UiEvidenceTest(unittest.TestCase):
                            "observed_split": spec["split"], "focus_page_id": 0, "revision": 1,
                            "observed_viewport_width": width, "observed_viewport_height": height,
                            "pixels_per_point": 1.0,
+                           "observed_help_close_visible": spec.get("help_close_visible"),
+                           "observed_help_close_rect": [100, height-50, width-100, height-16] if spec.get("help_close_visible") else None,
+                           "observed_help_clip_rect": [0, 0, width, height] if spec.get("help_close_visible") else None,
                            "screenshot_sha256": hashlib.sha256(png).hexdigest(),
                            "screenshot_width": width, "screenshot_height": height})
         self.proof = {"schema_version": 1, "version": "test-version", "source_exe_sha256": self.digest,
@@ -73,6 +76,17 @@ class UiEvidenceTest(unittest.TestCase):
             report["stages"][index][key] = wrong
             with self.assertRaises(ValueError):
                 self.validate(report)
+
+    def test_help_close_geometry_cannot_be_certified_by_a_boolean_or_the_stage_name(self):
+        for key, wrong in [("observed_help_close_visible", False),
+                           ("observed_help_close_visible", None),
+                           ("observed_help_close_rect", [100, 849, 1200, 883]),
+                           ("observed_help_close_rect", [100, 20, 1200, float("inf")]),
+                           ("observed_help_clip_rect", [100, 10, 1200, 40])]:
+            proof = deepcopy(self.proof)
+            proof["stages"][19][key] = wrong
+            with self.subTest(key=key, wrong=wrong):
+                with self.assertRaises(ValueError): self.validate(proof)
 
     def test_stale_binary_missing_state_and_preference_mutation_are_rejected(self):
         for key, value in [("source_exe_sha256", "0" * 64), ("stages", []),

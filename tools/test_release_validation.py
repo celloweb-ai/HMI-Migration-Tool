@@ -72,6 +72,9 @@ class NativeUiProofTest(unittest.TestCase):
                 observed_pane=spec["pane"],observed_language=spec["language"],observed_theme=spec["theme"],
                 observed_zoom=spec["target_zoom"],observed_split=spec["split"],focus_page_id=0,revision=1,
                 observed_prepared_pages=3,observed_selected_pages=3,
+                observed_help_close_visible=spec.get("help_close_visible"),
+                observed_help_close_rect=[100,height-50,width-100,height-16] if spec.get("help_close_visible") else None,
+                observed_help_clip_rect=[0,0,width,height] if spec.get("help_close_visible") else None,
                 observed_viewport_width=width,observed_viewport_height=height,pixels_per_point=1.,
                 screenshot_sha256=hashes[stage],screenshot_width=width,screenshot_height=height))
         proof = dict(schema_version=1,version="4.1.7",errors=[],preferences_written=False,capture_sha256=hashes,
@@ -88,6 +91,21 @@ class NativeUiProofTest(unittest.TestCase):
             for i, capture in enumerate(result["verified_captures"]):
                 self.assertEqual(capture["sha256"], result["stages"][i]["screenshot_sha256"])
                 self.assertEqual(capture["dimensions"], [result["stages"][i]["screenshot_width"], result["stages"][i]["screenshot_height"]])
+
+    def test_missing_or_false_observed_help_close_cannot_validate_the_help_stage(self):
+        with workspace_temporary() as folder:
+            path, proof = self.fixture(folder)
+            contract = json.loads((ROOT / "assets/ui-smoke-stages.json").read_text())
+            index = next(i for i, stage in enumerate(contract["stages"]) if stage.get("help_close_visible") is True)
+            for missing in (False, True):
+                changed = json.loads(json.dumps(proof))
+                if missing:
+                    changed["stages"][index].pop("observed_help_close_visible")
+                else:
+                    changed["stages"][index]["observed_help_close_visible"] = False
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    validate_ui_evidence(path, "4.1.7", "a" * 64)
 
     def test_swapped_and_frozen_stages_fail(self):
         with workspace_temporary() as folder:
